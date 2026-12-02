@@ -377,3 +377,12 @@ mod tests {
         assert_eq!(read_record::<u64>(&path).unwrap(), Some(2));
     }
 }
+
+/// The old marker remains readable for hooks launched by mixed installations.
+pub fn worker_depth() -> u64 {
+    ["SEGUIMI_REVIEWER_DEPTH", "DUE_WORKER_DEPTH"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok()?.parse().ok())
+        .max()
+        .unwrap_or(0)
+}

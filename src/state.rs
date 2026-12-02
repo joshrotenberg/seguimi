@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use due_core::{Provider, SavedSession};
+use crate::session::Provider;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tempfile::NamedTempFile;
@@ -52,7 +52,7 @@ pub struct Target {
 
 impl Target {
     pub fn is_reviewer(&self) -> bool {
-        due_session::first_prompt(&self.file())
+        crate::session::first_prompt(&self.file())
             .ok()
             .flatten()
             .is_some_and(|prompt| {
@@ -62,12 +62,12 @@ impl Target {
             })
     }
 
-    pub fn file(&self) -> due_session::SessionFile {
-        let provider = match self.key.provider {
-            Provider::Claude => due_session::Provider::Claude,
-            Provider::Codex => due_session::Provider::Codex,
-        };
-        due_session::SessionFile::with_identity(provider, &self.key.id, &self.transcript_path)
+    pub fn file(&self) -> crate::session::SessionFile {
+        crate::session::SessionFile::with_identity(
+            self.key.provider,
+            &self.key.id,
+            &self.transcript_path,
+        )
     }
 }
 
@@ -88,6 +88,7 @@ pub struct Definition {
     pub settings: Settings,
     pub reviewer: ReviewerPlan,
     pub reviewer_timeout: Option<Duration>,
+    #[serde(default, deserialize_with = "saved_reviewer")]
     pub saved_session: Option<SavedReviewer>,
     #[serde(default)]
     pub reviewer_indexed: bool,
@@ -150,6 +151,8 @@ pub struct Review {
     pub transcript_note: Option<String>,
     /// CLI and reviewer provenance.
     pub provenance: Option<Value>,
+    /// Elapsed review time in milliseconds.
+    pub duration_ms: Option<u64>,
     /// Whether the reviewer was asked once to correct invalid JSON.
     #[serde(default)]
     pub retried: bool,
@@ -220,37 +223,67 @@ pub enum RotationReason {
     Timeout,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct SavedReviewer {
-    native_id: String,
-    worker: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_released_at: Option<u64>,
+    pub native_id: String,
+    pub provider: Provider,
+    pub cwd: PathBuf,
+}
+
+impl<'de> Deserialize<'de> for SavedReviewer {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Identity {
+            provider: Provider,
+            cwd: PathBuf,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Format {
+            Current {
+                native_id: String,
+                #[serde(flatten)]
+                identity: Identity,
+            },
+            Legacy {
+                native_id: String,
+                worker: Identity,
+            },
+        }
+
+        let (native_id, identity) = match Format::deserialize(input)? {
+            Format::Current {
+                native_id,
+                identity,
+            }
+            | Format::Legacy {
+                native_id,
+                worker: identity,
+            } => (native_id, identity),
+        };
+        Ok(Self {
+            native_id,
+            provider: identity.provider,
+            cwd: identity.cwd,
+        })
+    }
+}
+
+fn saved_reviewer<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<SavedReviewer>, D::Error> {
+    // An obsolete session format can be discarded without losing the follower.
+    let value = Option::<Value>::deserialize(input)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 impl SavedReviewer {
-    pub fn capture(saved: SavedSession) -> serde_json::Result<Self> {
-        Ok(Self {
-            native_id: saved.native_id,
-            worker: serde_json::to_value(saved.worker)?,
-            lease_released_at: None,
-        })
-    }
-
-    pub fn for_resume(&self) -> Option<SavedSession> {
-        let worker = serde_json::from_value(self.worker.clone()).ok()?;
-        Some(SavedSession::new(self.native_id.clone(), worker))
-    }
-
-    pub fn cwd(&self) -> Option<&Path> {
-        self.worker.get("cwd")?.as_str().map(Path::new)
-    }
-
-    pub fn session_key(&self) -> Option<SessionKey> {
-        Some(SessionKey {
-            provider: self.worker.get("provider")?.as_str()?.parse().ok()?,
+    pub fn session_key(&self) -> SessionKey {
+        SessionKey {
+            provider: self.provider,
             id: self.native_id.clone(),
-        })
+        }
     }
 }
 
@@ -262,13 +295,13 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub fn read(file: &due_session::SessionFile, position: u64) -> io::Result<Self> {
+    pub fn read(file: &crate::session::SessionFile, position: u64) -> io::Result<Self> {
         const HASH_LIMIT: usize = 4096;
         let start = position.saturating_sub(HASH_LIMIT as u64);
         let (identity, bytes) = if file.compressed {
             // Archived checkpoints are at the end of the decompressed stream.
             let identity = FileIdentity::read(&file.path)?;
-            let (tail, tail_start) = due_session::transcript_tail(file, HASH_LIMIT)?;
+            let (tail, tail_start) = crate::session::transcript_tail(file, HASH_LIMIT)?;
             let end = position
                 .checked_sub(tail_start)
                 .filter(|end| *end <= tail.len() as u64)
@@ -309,7 +342,7 @@ impl Checkpoint {
         })
     }
 
-    pub fn same_prefix(&self, file: &due_session::SessionFile) -> io::Result<bool> {
+    pub fn same_prefix(&self, file: &crate::session::SessionFile) -> io::Result<bool> {
         match self.prefix_hash {
             Some(saved) => Ok(Self::read(file, self.position)?.prefix_hash == Some(saved)),
             None => Ok(true),
@@ -368,9 +401,7 @@ impl FileIdentity {
     }
 }
 
-// Carry a clone through detached cleanup so a contender cannot resume while
-// the prior native worker is still settling.
-pub type Lease = Arc<File>;
+pub type Lease = File;
 
 #[derive(Serialize)]
 pub struct PendingRecheck {
@@ -678,7 +709,7 @@ impl Store {
         SessionKey::valid_id(&key.id).then(|| {
             self.root
                 .join("reviewer-sessions")
-                .join(key.provider.as_str())
+                .join(key.provider.name())
                 .join(format!("{}.json", key.id))
         })
     }
@@ -772,7 +803,7 @@ impl Store {
     pub fn prune_reviewers(&self) -> Result<()> {
         let cutoff = now_ms().saturating_sub(REVIEWER_RETENTION_MS);
         for provider in [Provider::Claude, Provider::Codex] {
-            let dir = self.root.join("reviewer-sessions").join(provider.as_str());
+            let dir = self.root.join("reviewer-sessions").join(provider.name());
             if !dir.is_dir() {
                 continue;
             }
@@ -934,7 +965,7 @@ impl Store {
     fn open_lease(&self, id: Uuid) -> Result<Option<Lease>> {
         let path = self.lease_path(id);
         fs::create_dir_all(path.parent().unwrap())?;
-        Ok(lock(&path, false)?.map(Arc::new))
+        Ok(lock(&path, false)?)
     }
 
     pub fn lock_auto_follow(&self) -> Result<File> {
@@ -945,7 +976,7 @@ impl Store {
     fn session_dir(&self, key: &SessionKey) -> PathBuf {
         self.followers()
             .join("by-session")
-            .join(key.provider.as_str())
+            .join(key.provider.name())
             .join(&key.id)
     }
 
@@ -979,7 +1010,7 @@ impl Store {
                     && definition
                         .saved_session
                         .as_ref()
-                        .and_then(SavedReviewer::session_key)
+                        .map(SavedReviewer::session_key)
                         .is_none_or(|key| {
                             self.record_reviewer_logged(
                                 id,

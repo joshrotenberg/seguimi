@@ -3,7 +3,6 @@ use std::{
     collections::{HashSet, VecDeque},
     ffi::OsStr,
     fs::OpenOptions,
-    future::Future,
     io::Read,
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -14,15 +13,10 @@ use std::{
     time::Duration,
 };
 
-use due_core::{
-    Assignment, Engine, FollowUp, RunRef, RunSnapshot, SavedSession, SessionInput, SessionRef,
-    WaitOptions, WorkerOptions, result::Status,
-};
-use due_session::{Event, Follow, Item, SessionFile, redact, replay_tail, replay_turn_tail};
 use tokio::{
     io::AsyncReadExt,
     process::Command,
-    sync::{oneshot, watch},
+    sync::{Mutex as AsyncMutex, watch},
     task::JoinHandle,
     time::{Instant, MissedTickBehavior},
 };
@@ -32,6 +26,8 @@ use crate::{
     Result,
     config::{ReviewerPlan, Settings},
     findings::{self, Attribution, Range, ReviewReply, bounded_redaction},
+    reviewer::{Launcher, Turn},
+    session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
         self, Checkpoint, Definition, FileIdentity, Lease, PendingRecheck, Review, ReviewerStart,
         RotationReason, SavedReviewer, SessionKey, Store,
@@ -42,9 +38,6 @@ const POLL: Duration = Duration::from_millis(200);
 const HOUR: Duration = Duration::from_secs(3600);
 const ACTIVITY_LIMIT: usize = 24 * 1024;
 pub const HISTORY_LIMIT: usize = 512 * 1024;
-pub(crate) const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
-const SETTLE_LIMIT: Duration = SHUTDOWN_LIMIT.saturating_sub(Duration::from_secs(1));
-const RESUME_COOLDOWN: Duration = Duration::from_secs(15);
 const RETRY_FLOOR: Duration = Duration::from_secs(20);
 const DIFF_LIMIT: usize = 32 * 1024;
 pub(crate) const REVIEWER_PROMPT_PREFIX: &str = concat!(
@@ -61,7 +54,7 @@ pub(crate) const REVIEWER_PROMPT_PREFIX: &str = concat!(
 pub struct Control {
     pub settings: Settings,
     pub reviewer: ReviewerPlan,
-    pub worker: WorkerOptions,
+    pub cwd: PathBuf,
     pub timeout: Duration,
     pub paused: bool,
     pub has_target_cwd: bool,
@@ -73,7 +66,8 @@ pub struct Live {
     control: watch::Sender<Control>,
     schedule: Arc<Mutex<Schedule>>,
     reviewing: Arc<AtomicBool>,
-    stop: oneshot::Sender<()>,
+    stop: watch::Sender<bool>,
+    reviewing_process: Arc<AsyncMutex<()>>,
     join: JoinHandle<Result<()>>,
     restored_at: Option<u64>,
 }
@@ -81,8 +75,6 @@ pub struct Live {
 #[derive(Default)]
 struct Schedule {
     manual: bool,
-    pending_review: Option<&'static str>,
-    resume_not_before: Option<u64>,
     reviews: VecDeque<ReviewUse>,
 }
 
@@ -150,7 +142,7 @@ impl Schedule {
 
 impl Live {
     pub fn start(
-        engine: Arc<Engine>,
+        launcher: Arc<Launcher>,
         store: Store,
         definition: &Definition,
         history: History,
@@ -159,39 +151,37 @@ impl Live {
         restored_at: Option<u64>,
     ) -> Self {
         let (control, settings) = watch::channel(control);
-        let (stop, stopped) = oneshot::channel();
-        let schedule = Arc::new(Mutex::new(Schedule {
-            resume_not_before: resume_not_before(definition),
-            ..Schedule::default()
-        }));
+        let (stop, stopped) = watch::channel(false);
+        let reviewing_process = Arc::new(AsyncMutex::new(()));
+        let schedule = Arc::new(Mutex::new(Schedule::default()));
         let reviewing = Arc::new(AtomicBool::new(false));
         let last_position = history.start;
         let task = Task {
-            engine,
+            launcher,
             store,
             id: definition.id,
             depth: definition.depth,
-            lease,
+            _lease: lease,
+            stopped,
+            reviewing_process: reviewing_process.clone(),
             history,
             settings,
             schedule: schedule.clone(),
             reviewing: reviewing.clone(),
             attempted_rechecks: definition.attempted_rechecks.clone(),
             last_check: Instant::now(),
-            reviewer: None,
-            active_run: None,
-            resumed_key: None,
             last_diff: None,
             reviewed: definition.last_review.is_some(),
             restarting: restored_at.is_some(),
             last_position,
         };
-        let join = tokio::spawn(task.run(stopped));
+        let join = tokio::spawn(task.run());
         Self {
             control,
             schedule,
             reviewing,
             stop,
+            reviewing_process,
             join,
             restored_at,
         }
@@ -211,15 +201,7 @@ impl Live {
                 None => "Follower review budget is disabled. Configure reviews_per_hour above zero to make a review available.".into(),
             }.into());
         }
-        if schedule.pending_review.is_some()
-            || schedule
-                .resume_not_before
-                .is_some_and(|at| at > state::now_ms())
-        {
-            schedule.pending_review = Some("manual");
-        } else {
-            schedule.manual = true;
-        }
+        schedule.manual = true;
         Ok(())
     }
 
@@ -240,7 +222,7 @@ impl Live {
         });
     }
 
-    pub fn configure(&self, mut control: Control) {
+    pub fn configure(&self, mut control: Control) -> impl std::future::Future<Output = ()> + use<> {
         let previous = self.control.borrow();
         control.generation = previous.generation.wrapping_add(1);
         control.pause_epoch = previous.pause_epoch;
@@ -251,6 +233,8 @@ impl Live {
         }
         drop(schedule);
         self.control.send_replace(control);
+        let reviewing_process = self.reviewing_process.clone();
+        async move { drop(reviewing_process.lock_owned().await) }
     }
 
     pub fn active(&self) -> bool {
@@ -266,7 +250,7 @@ impl Live {
     }
 
     pub async fn stop(self) -> Result<()> {
-        let _ = self.stop.send(());
+        let _ = self.stop.send(true);
         self.join.await?
     }
 }
@@ -474,22 +458,14 @@ impl History {
 
     fn poll(&mut self) -> std::io::Result<()> {
         if !self.opened {
-            if self.transcript_note.is_some()
-                || self.file.compressed
-                || self.initial_limit.is_some()
-            {
-                self.initialize(None)?;
-            } else {
-                self.follow = Some(Follow::open(&self.file, Some(0), Duration::ZERO)?);
-                self.opened = true;
-            }
+            self.initialize(None)?;
         }
         // Yield to other followers and MCP tools even with a busy transcript.
         for _ in 0..128 {
-            let Some(Item::Event(event)) = self
+            let Some(event) = self
                 .follow
                 .as_mut()
-                .map(|follow| follow.next(Duration::ZERO))
+                .map(Follow::next)
                 .transpose()?
                 .flatten()
             else {
@@ -632,20 +608,19 @@ fn redact_tool(text: &str) -> String {
 }
 
 struct Task {
-    engine: Arc<Engine>,
+    launcher: Arc<Launcher>,
     store: Store,
     id: Uuid,
     depth: u64,
-    lease: Lease,
+    _lease: Lease,
+    stopped: watch::Receiver<bool>,
+    reviewing_process: Arc<AsyncMutex<()>>,
     history: History,
     settings: watch::Receiver<Control>,
     schedule: Arc<Mutex<Schedule>>,
     reviewing: Arc<AtomicBool>,
     attempted_rechecks: HashSet<Uuid>,
     last_check: Instant,
-    reviewer: Option<(ReviewerPlan, SessionRef)>,
-    active_run: Option<RunRef>,
-    resumed_key: Option<SessionKey>,
     last_diff: Option<String>,
     reviewed: bool,
     restarting: bool,
@@ -653,21 +628,16 @@ struct Task {
 }
 
 impl Task {
-    async fn run(mut self, mut stop: oneshot::Receiver<()>) -> Result<()> {
-        let running = tokio::select! {
-            biased;
-            _ = &mut stop => Ok(()),
-            result = self.poll() => result,
-        };
-        let cleanup = self.retire().await;
+    async fn run(mut self) -> Result<()> {
+        let running = self.poll().await;
         self.reviewing.store(false, Ordering::Relaxed);
-        if let Err(error) = &running {
+        if let Err(error) = running {
             self.store.update(self.id, true, |definition| {
                 definition.error = Some(bounded_redaction(&error.to_string(), 1024));
                 Ok(Some(()))
             })?;
         }
-        cleanup
+        Ok(())
     }
 
     async fn poll(&mut self) -> Result<()> {
@@ -675,17 +645,12 @@ impl Task {
         timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                biased;
+                _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
                 _ = timer.tick() => {}
                 changed = self.settings.changed() => { if changed.is_err() { return Ok(()) } }
             }
             let control = self.settings.borrow_and_update().clone();
-            if self
-                .reviewer
-                .as_ref()
-                .is_some_and(|(plan, _)| plan != &control.reviewer)
-            {
-                self.retire().await?;
-            }
             if let Err(error) = self.history.poll()
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -703,19 +668,9 @@ impl Task {
         let settings = &control.settings;
         let mut schedule = self.schedule.lock().unwrap();
         if control.paused || !schedule.available(settings.reviews_per_hour) {
-            schedule.manual = false;
             return None;
         }
-        if let Some(reason) = schedule.pending_review {
-            if schedule
-                .resume_not_before
-                .is_some_and(|at| at > state::now_ms())
-            {
-                return None;
-            }
-            return Some(reason);
-        }
-        if std::mem::take(&mut schedule.manual) {
+        if schedule.manual {
             return Some("manual");
         }
         let now = Instant::now();
@@ -750,47 +705,19 @@ impl Task {
             definition.last_review.as_ref(),
             control.settings.rotate_after_input_tokens,
         );
-        if self.restarting
-            && self.reviewer.is_none()
-            && !control.worker.ephemeral
-            && rotate.is_none()
-            && let Some(at) = resume_not_before(&definition).filter(|at| *at > state::now_ms())
-        {
-            let mut schedule = self.schedule.lock().unwrap();
-            schedule.pending_review = Some(reason);
-            schedule.resume_not_before = Some(at);
-            return Ok(());
-        }
         self.last_check = Instant::now();
         let diff = if control.settings.capture_diff && control.has_target_cwd {
-            capture_diff(&control.worker.cwd).await
+            capture_diff(&control.cwd).await
         } else {
             None
         };
-        // A pause/configure received during a diff applies before admission.
-        if self.settings.has_changed().unwrap_or(false) {
-            if reason == "manual" {
-                let latest = self.settings.borrow();
-                let mut schedule = self.schedule.lock().unwrap();
-                if schedule.pending_review.is_none()
-                    && !latest.paused
-                    && schedule.available(latest.settings.reviews_per_hour)
-                {
-                    schedule.manual = true;
-                }
-            }
-            return Ok(());
-        }
         let diff_changed = diff.as_ref().is_some_and(|current| {
             self.last_diff
                 .as_ref()
                 .map_or(!current.is_empty(), |last| last != current)
         });
-        self.history.ended = false;
-        self.history.tools = 0;
         let first_manual =
             reason == "manual" && !self.reviewed && !self.history.latest_ask.is_empty();
-        self.schedule.lock().unwrap().pending_review = None;
         let mut rechecks = definition.pending_rechecks();
         let pending: HashSet<_> = rechecks.iter().map(|recheck| recheck.token).collect();
         self.attempted_rechecks
@@ -799,6 +726,7 @@ impl Task {
             .iter()
             .any(|token| !self.attempted_rechecks.contains(token));
         if !self.history.dirty && !diff_changed && !first_manual && !fresh_recheck {
+            self.consume_trigger();
             return Ok(());
         }
         rechecks.sort_by_key(|recheck| self.attempted_rechecks.contains(&recheck.token));
@@ -824,6 +752,25 @@ impl Task {
                 None => note,
             });
         }
+        // A queued review does not spend its timeout or budget before admission.
+        let launcher = self.launcher.clone();
+        let mut updates = self.settings.clone();
+        let admission = async {
+            let _ = updates
+                .wait_for(|latest| latest.paused || latest.generation != control.generation)
+                .await;
+        };
+        let _slot = tokio::select! {
+            biased;
+            _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
+            () = admission => return Ok(()),
+            permit = launcher.slots.acquire() => permit?,
+        };
+        let _process = self.reviewing_process.clone().lock_owned().await;
+        if *self.stopped.borrow() || self.settings.has_changed().unwrap_or(true) {
+            return Ok(());
+        }
+        self.consume_trigger();
         self.schedule.lock().unwrap().record_review();
         self.reviewing.store(true, Ordering::Relaxed);
         let result = self
@@ -889,6 +836,12 @@ impl Task {
         Ok(())
     }
 
+    fn consume_trigger(&mut self) {
+        self.schedule.lock().unwrap().manual = false;
+        self.history.ended = false;
+        self.history.tools = 0;
+    }
+
     fn prompt(
         &self,
         control: &Control,
@@ -918,15 +871,12 @@ impl Task {
         let mut prompt = format!(
             "Focus\n{focus}\n\nLatest user ask\n{ask}\n\nAssistant and tool activity\n{activity}\n\nTracked diff\n{diff}"
         );
-        if rechecks.is_empty() {
-            prompt.push_str(
-                "\n\nReturn only a JSON array. Return [] when there are no new findings.",
-            );
-        } else {
+        prompt.push_str("\n\nReturn only a JSON object with findings and rechecks arrays. Use empty arrays when there are no findings or rechecks. Use null for an unspecified evidence line.");
+        if !rechecks.is_empty() {
             prompt.push_str(concat!(
                 "\n\nResolved findings to recheck\n",
                 "Confirm each fix or report it still open. Return an object with findings and rechecks arrays. ",
-                "For each recheck, include its exact id, a verdict of confirmed or still_open, and optional detail.\n"
+                "For each recheck, include its exact id, a verdict of confirmed or still_open, and detail (null when omitted).\n"
             ));
             prompt.push_str(&serde_json::to_string(rechecks)?);
         }
@@ -943,6 +893,7 @@ impl Task {
         rotate: Option<RotationReason>,
     ) -> Result<Option<CompletedReview>> {
         let id = Uuid::new_v4();
+        let started = Instant::now();
         let mut review = Review {
             start: state::ReviewStartTime {
                 started_at: state::now_ms(),
@@ -957,6 +908,7 @@ impl Task {
             resume_error: None,
             transcript_note,
             provenance: None,
+            duration_ms: None,
             retried: false,
             input_tokens: None,
             output_tokens: None,
@@ -970,27 +922,10 @@ impl Task {
             Ok(None) => return Ok(None),
             Err(error) => {
                 review.error = Some(bounded_redaction(&error.to_string(), 1024));
-                if let Err(error) = self.retire().await {
-                    review
-                        .warnings
-                        .push(bounded_redaction(&error.to_string(), 1024));
-                }
                 (ReviewReply::default(), None)
             }
         };
-        if review.error.is_some()
-            && self.restarting
-            && let Err(error) = self.retire().await
-        {
-            review
-                .warnings
-                .push(bounded_redaction(&error.to_string(), 1024));
-        }
-        let saved = if review.error.is_none() {
-            saved.map(SavedReviewer::capture).transpose()?
-        } else {
-            None
-        };
+        review.duration_ms = Some(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
         let completed_at = state::now_ms();
         review.completed_at = Some(completed_at);
         let attribution = Attribution {
@@ -1013,89 +948,84 @@ impl Task {
     }
 
     async fn perform(
-        &mut self,
+        &self,
         control: &Control,
         review: &mut Review,
         mut prompt: String,
         definition: &Definition,
-    ) -> Result<Option<(ReviewReply, Option<SavedSession>)>> {
+    ) -> Result<Option<(ReviewReply, Option<SavedReviewer>)>> {
         let mut deadline = Instant::now() + control.timeout;
-        let started = if review.rotation_reason.is_some() {
-            review.reviewer_start = Some(ReviewerStart::Rotated);
-            // The old conversation must not be resumed if the new one fails.
+        let rotated = review.rotation_reason.is_some();
+        if rotated {
+            // Discard the old conversation even if this launch fails.
             self.store.update(self.id, true, |definition| {
                 definition.saved_session = None;
                 definition.reviewer_reviews = 0;
                 Ok(Some(()))
             })?;
-            if let Err(error) = self.retire().await {
-                review
-                    .warnings
-                    .push(bounded_redaction(&error.to_string(), 1024));
-            }
-            prompt = format!("{}\n\n{prompt}", known_findings(definition));
-            deadline = Instant::now() + control.timeout;
-            self.assignment(control, None, prompt, deadline).await?
-        } else if let Some((_, live)) = &self.reviewer {
-            self.assignment(control, Some(live.clone().into()), prompt, deadline)
-                .await?
-        } else {
-            let mut resumed = None;
-            if self.restarting
-                && !control.worker.ephemeral
-                && let Some(saved) = definition
-                    .saved_session
-                    .as_ref()
-                    .and_then(SavedReviewer::for_resume)
+        }
+        let saved = definition.saved_session.as_ref().filter(|saved| {
+            !rotated && saved.provider == control.reviewer.provider && saved.cwd == control.cwd
+        });
+        let mut result = None;
+        if let Some(saved) = saved {
+            review.reviewer_start = Some(ReviewerStart::Resumed);
+            match self
+                .assignment(control, Some(&saved.native_id), &prompt, deadline)
+                .await
             {
-                match self.resume(control, saved, prompt.clone(), deadline).await {
-                    Ok(None) => return Ok(None),
-                    Ok(Some(snapshot)) => {
-                        review.reviewer_start = Some(ReviewerStart::Resumed);
-                        resumed = Some(snapshot);
-                    }
-                    Err(error) => {
-                        review.resume_error = Some(bounded_redaction(&error.to_string(), 1024));
-                        self.retire().await?;
-                    }
+                Ok(None) => return Ok(None),
+                Ok(Some(native)) if native.error.is_none() || native.timed_out => {
+                    result = Some(native)
+                }
+                Ok(Some(native)) => {
+                    review.resume_error = native.error.map(|error| bounded_redaction(&error, 1024));
+                }
+                Err(error) => {
+                    review.resume_error = Some(bounded_redaction(&error.to_string(), 1024));
                 }
             }
-            if resumed.is_some() {
-                resumed
+        }
+        let mut native = if let Some(native) = result {
+            native
+        } else {
+            review.reviewer_start = Some(if rotated {
+                ReviewerStart::Rotated
+            } else if self.restarting || saved.is_some() {
+                ReviewerStart::FreshAfterRestart
             } else {
-                review.reviewer_start = Some(if self.restarting {
-                    prompt = format!("{}\n\n{prompt}", known_findings(definition));
-                    ReviewerStart::FreshAfterRestart
-                } else {
-                    ReviewerStart::Fresh
-                });
-                // A failed native resume can spend its entire turn allowance.
-                deadline = Instant::now() + control.timeout;
-                self.assignment(control, None, prompt, deadline).await?
+                ReviewerStart::Fresh
+            });
+            if rotated || self.restarting || self.reviewed {
+                prompt = format!("{}\n\n{prompt}", known_findings(definition));
             }
-        };
-        let Some(mut snapshot) = started else {
-            return Ok(None);
+            deadline = Instant::now() + control.timeout;
+            let Some(native) = self.assignment(control, None, &prompt, deadline).await? else {
+                return Ok(None);
+            };
+            native
         };
         loop {
-            let result = snapshot.result.ok_or("review finished without a result")?;
-            review.reviewer_session.clone_from(&result.session_id);
-            review.provenance = Some(serde_json::to_value(&result.provenance)?);
-            if let Some(usage) = &result.usage {
-                review.input_tokens = review.input_tokens.max(usage.input_tokens);
-                review.output_tokens = review.output_tokens.max(usage.output_tokens);
+            review.reviewer_session.clone_from(&native.session_id);
+            review.provenance = Some(native.provenance(&control.reviewer));
+            review.input_tokens = review.input_tokens.max(native.input_tokens);
+            review.output_tokens = review.output_tokens.max(native.output_tokens);
+            review.timed_out = native.timed_out;
+            if let Some(error) = native.error {
+                review.error = Some(bounded_redaction(&error, 1024));
+                return Ok(Some((ReviewReply::default(), None)));
             }
-            review.timed_out = matches!(result.status, Status::TimedOut);
-            if !matches!(result.status, Status::Succeeded) {
-                review.error = Some(bounded_redaction(&run_error(&result).to_string(), 1024));
-                if let Err(error) = self.retire().await {
-                    review
-                        .warnings
-                        .push(bounded_redaction(&error.to_string(), 1024));
-                }
-                return Ok(Some((ReviewReply::default(), snapshot.saved_session)));
-            }
-            match findings::parse(&result.text) {
+            let parsed = if let Some(structured) = &native.structured {
+                findings::parse_structured(structured)
+            } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&native.text)
+                && value["findings"].is_array()
+                && value["rechecks"].is_array()
+            {
+                findings::parse_structured(&value)
+            } else {
+                findings::parse(&native.text)
+            };
+            match parsed {
                 Ok(reply) => {
                     if reply.skipped > 0 {
                         review.warnings.push(format!(
@@ -1104,7 +1034,12 @@ impl Task {
                         ));
                     }
                     review.warnings.extend(reply.warnings.iter().cloned());
-                    return Ok(Some((reply, snapshot.saved_session)));
+                    let saved = native.session_id.map(|native_id| SavedReviewer {
+                        native_id,
+                        provider: control.reviewer.provider,
+                        cwd: control.cwd.clone(),
+                    });
+                    return Ok(Some((reply, saved)));
                 }
                 Err(error)
                     if review.retried
@@ -1112,7 +1047,7 @@ impl Task {
                         || self.settings.borrow().paused =>
                 {
                     review.error = Some(bounded_redaction(&error, 1024));
-                    return Ok(Some((ReviewReply::default(), snapshot.saved_session)));
+                    return Ok(Some((ReviewReply::default(), None)));
                 }
                 Err(error) => {
                     let reason = bounded_redaction(&error, 1024);
@@ -1123,176 +1058,69 @@ impl Task {
                     let Some(next) = self
                         .assignment(
                             control,
-                            Some(snapshot.session.into()),
-                            retry,
+                            native.session_id.as_deref(),
+                            &retry,
                             retry_deadline(deadline, Instant::now()),
                         )
                         .await?
                     else {
                         return Ok(None);
                     };
-                    snapshot = next;
+                    native = next;
                 }
             }
         }
-    }
-
-    async fn resume(
-        &mut self,
-        control: &Control,
-        saved: SavedSession,
-        prompt: String,
-        deadline: Instant,
-    ) -> Result<Option<RunSnapshot>> {
-        if saved.worker.ephemeral
-            || serde_json::to_value(&saved.worker)? != serde_json::to_value(&control.worker)?
-        {
-            return Err("Saved reviewer options do not match the current reviewer.".into());
-        }
-        let snapshot = self
-            .assignment(control, Some(SessionInput::Saved(saved)), prompt, deadline)
-            .await?;
-        if let Some(snapshot) = &snapshot {
-            let result = snapshot
-                .result
-                .as_ref()
-                .ok_or("resumed reviewer returned no result")?;
-            if !matches!(result.status, Status::Succeeded) {
-                return Err(run_error(result));
-            }
-        }
-        Ok(snapshot)
     }
 
     async fn assignment(
-        &mut self,
+        &self,
         control: &Control,
-        session: Option<SessionInput>,
-        prompt: String,
+        resume: Option<&str>,
+        prompt: &str,
         deadline: Instant,
-    ) -> Result<Option<RunSnapshot>> {
-        let timeout = deadline.saturating_duration_since(Instant::now());
-        if timeout.is_zero() {
-            return Err("Review deadline elapsed before admission.".into());
-        }
+    ) -> Result<Option<crate::reviewer::Reply>> {
+        let mut stopped = self.stopped.clone();
         let mut updates = self.settings.clone();
-        if updates.borrow().generation != control.generation {
+        let cancelled =
+            || *self.stopped.borrow() || self.settings.borrow().generation != control.generation;
+        if cancelled() {
             return Ok(None);
         }
-        let prompt = format!("{REVIEWER_PROMPT_PREFIX}{prompt}");
-        match &session {
-            Some(SessionInput::Saved(saved)) => {
-                self.resumed_key = Some(SessionKey {
-                    provider: saved.worker.provider,
-                    id: saved.native_id.clone(),
-                })
-            }
-            None => self.resumed_key = None,
-            Some(_) => {}
-        }
-
-        let run = if let Some(session) = session {
-            let mut follow_up = FollowUp::new(prompt);
-            follow_up.timeout = Some(timeout);
-            let run = self.engine.follow_up(session, follow_up).await?;
-            // Keep the admitted run available to retire even if inspect fails.
-            self.active_run = Some(run.clone());
-            let snapshot = self.engine.inspect(&run)?;
-            self.reviewer = Some((control.reviewer.clone(), snapshot.session));
-            run
-        } else {
-            let mut assignment = Assignment::new(control.worker.clone(), prompt);
-            assignment.timeout = Some(timeout);
-            let snapshot = self.engine.spawn_with_snapshot(assignment).await?;
-            self.reviewer = Some((control.reviewer.clone(), snapshot.session));
-            self.active_run = Some(snapshot.run.clone());
-            snapshot.run
-        };
-        let reconfigured = async {
-            while updates.changed().await.is_ok() {
-                if updates.borrow_and_update().generation != control.generation {
-                    return;
-                }
-            }
-        };
-        let native_session = self.reviewer.as_ref().map(|(_, session)| session.clone());
-        let engine = self.engine.clone();
-        let provider = control.reviewer.provider;
-        let reviewer_depth = self.depth.saturating_add(1);
-        let wait = engine.wait(std::slice::from_ref(&run), WaitOptions::default());
-        tokio::pin!(wait, reconfigured);
-        let mut observe = tokio::time::interval(Duration::from_millis(100));
-        let mut attempted = false;
-        let mut finished = loop {
+        let stop = async {
             tokio::select! {
-                biased;
-                () = &mut reconfigured => {
-                    self.retire().await?;
-                    return Ok(None);
-                }
-                result = &mut wait => break result?,
-                _ = observe.tick(), if !attempted => {
-                    if let Some(id) = native_session.as_ref().and_then(|session| engine.native_session_id(session)) {
-                        attempted = true;
-                        self.store.record_reviewer_logged(self.id, &SessionKey { provider, id }, reviewer_depth);
-                    }
-                }
+                _ = stopped.wait_for(|stopped| *stopped) => {}
+                _ = updates.wait_for(|latest| latest.generation != control.generation) => {}
             }
         };
-        let snapshot = finished
-            .runs
-            .pop()
-            .ok_or("review finished without a snapshot")?;
-        self.engine.release_run(&run)?;
-        self.active_run = None;
-        if !attempted && let Some(id) = engine.native_session_id(&snapshot.session) {
-            self.store.record_reviewer_logged(
-                self.id,
-                &SessionKey { provider, id },
-                reviewer_depth,
-            );
+        let prompt = format!("{REVIEWER_PROMPT_PREFIX}{prompt}");
+        let depth = self.depth.saturating_add(1);
+        let result = self
+            .launcher
+            .review(
+                &control.reviewer,
+                &control.cwd,
+                depth,
+                Turn {
+                    prompt: &prompt,
+                    resume,
+                    deadline,
+                },
+                stop,
+            )
+            .await;
+        if let Ok(result) = &result
+            && let Some(id) = &result.session_id
+        {
+            let key = SessionKey {
+                provider: control.reviewer.provider,
+                id: id.clone(),
+            };
+            self.store.record_reviewer_logged(self.id, &key, depth);
         }
-        Ok(Some(snapshot))
-    }
-
-    async fn retire(&mut self) -> Result<()> {
-        let reviewer = self.reviewer.take();
-        let run = self.active_run.take();
-        if reviewer.is_none() && run.is_none() {
-            return Ok(());
+        if cancelled() {
+            return Ok(None);
         }
-        let resumed_key = self.resumed_key.take();
-        let key = reviewer
-            .as_ref()
-            .and_then(|(plan, session)| {
-                Some(SessionKey {
-                    provider: plan.provider,
-                    id: self.engine.native_session_id(session)?,
-                })
-            })
-            .or(resumed_key);
-        let session = reviewer.map(|(_, session)| session);
-        let store = self.store.clone();
-        let id = self.id;
-        settle_with_lease(
-            self.lease.clone(),
-            settle(self.engine.clone(), session, run),
-            SETTLE_LIMIT,
-            move || {
-                store.update(id, true, |definition| {
-                    let Some(saved) = definition.saved_session.as_mut().filter(|saved| {
-                        key.as_ref()
-                            .is_none_or(|key| saved.session_key().as_ref() == Some(key))
-                    }) else {
-                        return Ok(None);
-                    };
-                    saved.lease_released_at = Some(state::now_ms());
-                    Ok(Some(()))
-                })?;
-                Ok(())
-            },
-        )
-        .await
+        result.map(Some)
     }
 }
 
@@ -1301,14 +1129,6 @@ struct CompletedReview {
     reply: ReviewReply,
     attribution: Attribution,
     saved: Option<SavedReviewer>,
-}
-
-fn resume_not_before(definition: &Definition) -> Option<u64> {
-    definition
-        .saved_session
-        .as_ref()?
-        .lease_released_at
-        .map(|at| at.saturating_add(RESUME_COOLDOWN.as_millis() as u64))
 }
 
 fn rotation_reason(last: Option<&Review>, threshold: u64) -> Option<RotationReason> {
@@ -1324,15 +1144,6 @@ fn rotation_reason(last: Option<&Review>, threshold: u64) -> Option<RotationReas
 
 fn retry_deadline(review_deadline: Instant, now: Instant) -> Instant {
     review_deadline.max(now + RETRY_FLOOR)
-}
-
-fn run_error(result: &due_core::result::RunResult) -> crate::Error {
-    result
-        .error
-        .as_ref()
-        .map(|error| error.message.as_str())
-        .unwrap_or("reviewer turn failed")
-        .into()
 }
 
 fn known_findings(definition: &Definition) -> String {
@@ -1380,106 +1191,6 @@ fn known_findings(definition: &Definition) -> String {
         ));
     }
     prompt
-}
-
-async fn settle_with_lease(
-    lease: Lease,
-    cleanup: impl Future<Output = Result<()>> + Send + 'static,
-    limit: Duration,
-    record_release: impl FnOnce() -> Result<()> + Send + 'static,
-) -> Result<()> {
-    // Keep cleanup owned if reconfiguration is cancelled. On timeout,
-    // checkpoint the saved session before releasing the lease and letting
-    // the worker continue settling.
-    let (send, receive) = oneshot::channel();
-    tokio::spawn(async move {
-        tokio::pin!(cleanup);
-        match tokio::time::timeout(limit, &mut cleanup).await {
-            Ok(result) => {
-                drop(lease);
-                let _ = send.send(result);
-            }
-            Err(_) => {
-                let elapsed = "Reviewer release deadline exceeded. Cleanup is still pending.";
-                let result = if let Err(error) = record_release() {
-                    eprintln!(
-                        "seguimi: saving reviewer lease release failed: {}",
-                        bounded_redaction(&error.to_string(), 1024)
-                    );
-                    let _ = send.send(Err(elapsed.into()));
-                    // If the timestamp could not be written, protect the
-                    // saved session with the lease for the cooldown instead.
-                    let finished = tokio::time::timeout(RESUME_COOLDOWN, &mut cleanup).await;
-                    drop(lease);
-                    match finished {
-                        Ok(result) => result,
-                        Err(_) => cleanup.await,
-                    }
-                } else {
-                    drop(lease);
-                    let _ = send.send(Err(elapsed.into()));
-                    cleanup.await
-                };
-                if let Err(error) = result {
-                    eprintln!(
-                        "seguimi: reviewer cleanup failed: {}",
-                        bounded_redaction(&error.to_string(), 1024)
-                    );
-                }
-            }
-        }
-    });
-    receive.await?
-}
-
-async fn settle(
-    engine: Arc<Engine>,
-    session: Option<SessionRef>,
-    run: Option<RunRef>,
-) -> Result<()> {
-    if let Some(run) = &run {
-        let _ = engine.interrupt(run).await;
-    }
-    let session = match (session, &run) {
-        (Some(session), _) => session,
-        // Admission succeeded but inspect did not. The run still owns its
-        // logical session, which wait can recover after it has settled.
-        (None, Some(run)) => match engine
-            .wait(std::slice::from_ref(run), WaitOptions::default())
-            .await
-        {
-            Ok(mut result) => {
-                result
-                    .runs
-                    .pop()
-                    .ok_or("review finished without a snapshot")?
-                    .session
-            }
-            Err(error) if error.kind == due_core::ErrorKind::UnknownRun => return Ok(()),
-            Err(error) if error.kind == due_core::ErrorKind::Closed => {
-                return Ok(engine.shutdown().await?);
-            }
-            Err(error) => return Err(error.into()),
-        },
-        (None, None) => return Ok(()),
-    };
-    let mut release = engine.release_session(&session).await;
-    if let Err(error) = &release
-        && error.kind == due_core::ErrorKind::Busy
-        && let Some(run) = run
-    {
-        // A failed interrupt can leave native startup or submission in
-        // progress. Due will cancel after that call has returned.
-        let _ = engine.wait(&[run], WaitOptions::default()).await;
-        release = engine.release_session(&session).await;
-    }
-    match release {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind == due_core::ErrorKind::UnknownSession => Ok(()),
-        // Shutdown may outlast the bounded lease hold in settle_with_lease.
-        Err(error) if error.kind == due_core::ErrorKind::Closed => Ok(engine.shutdown().await?),
-        Err(error) => Err(error.into()),
-    }
 }
 
 async fn capture_diff(cwd: &Path) -> Option<String> {
@@ -1706,45 +1417,5 @@ mod tests {
             retry_deadline(deadline, now + Duration::from_secs(35)),
             now + Duration::from_secs(55)
         );
-    }
-
-    #[tokio::test]
-    async fn cleanup_deadline_drops_the_lease_while_cleanup_is_pending() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let lease = Arc::new(file.reopen().unwrap());
-        lease.lock().unwrap();
-        let (finish, wait) = oneshot::channel();
-        let (completed, completion) = oneshot::channel();
-        let (mark, marked) = oneshot::channel();
-        let timestamp_writer = file.reopen().unwrap();
-        let result = settle_with_lease(
-            lease,
-            async move {
-                wait.await?;
-                let _ = completed.send(());
-                Ok(())
-            },
-            Duration::from_millis(10),
-            move || {
-                assert!(matches!(
-                    timestamp_writer.try_lock(),
-                    Err(std::fs::TryLockError::WouldBlock)
-                ));
-                mark.send(())
-                    .map_err(|_| "missing timestamp observer".into())
-            },
-        )
-        .await;
-        marked.await.unwrap();
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("deadline exceeded")
-        );
-        let probe = file.reopen().unwrap();
-        probe.try_lock().unwrap();
-        assert!(finish.send(()).is_ok(), "cleanup must still be running");
-        completion.await.unwrap();
     }
 }

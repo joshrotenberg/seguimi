@@ -94,11 +94,6 @@ pub fn redact_str(text: &str) -> Cow<'_, str> {
     out
 }
 
-/// The text with recognized secrets replaced by `[redacted:<kind>]`.
-pub fn redact(text: &str) -> String {
-    redact_str(text).into_owned()
-}
-
 /// A key that names a secret: one ending in a secret word, optionally plural (`DB_PASSWORD`,
 /// `apiKey`, `client_secret`, `tokens`). A key with a word after it describes a secret
 /// rather than holding one (`token_type`, `secret_name`, `private_key_path`, `tokenizer`),
@@ -121,15 +116,6 @@ fn looks_like_a_value(s: &str) -> bool {
         && !s.chars().all(|c| c.is_ascii_digit())
         && !s.chars().any(char::is_whitespace)
         && !s.starts_with("[redacted:")
-}
-
-/// A conservative check before parsing JSON embedded in a string. Escapes can
-/// hide a key or a pattern match until decoding. Without escapes, quoted spans
-/// contain the exact keys and string values the JSON redactor would inspect.
-pub fn json_text_may_need_redaction(text: &str) -> bool {
-    text.contains('\\')
-        || text.split('"').skip(1).step_by(2).any(names_a_secret)
-        || rules().iter().any(|rule| rule.re.is_match(text))
 }
 
 /// Redact a JSON string with its inherited key context.

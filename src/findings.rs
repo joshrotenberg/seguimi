@@ -1,4 +1,4 @@
-use due_session::redact;
+use crate::session::redact;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -129,7 +129,7 @@ pub struct Attribution {
     pub completed_at: u64,
     /// Provider that ran the review.
     #[schemars(with = "Option<String>")]
-    pub reviewer_provider: Option<due_core::Provider>,
+    pub reviewer_provider: Option<crate::session::Provider>,
     /// Why this reviewer was chosen.
     pub reviewer_selection: Option<crate::config::ReviewerSelection>,
     /// Native reviewer and CLI provenance.
@@ -420,6 +420,68 @@ pub struct ReviewReply {
     pub skipped: usize,
     /// Diagnostics from parsing the reviewer output.
     pub warnings: Vec<String>,
+}
+
+/// Use the subset of JSON Schema both providers accept for structured output.
+pub fn reply_schema() -> serde_json::Value {
+    use serde_json::json;
+
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["findings", "rechecks"],
+        "properties": {
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["severity", "title", "detail", "evidence", "fingerprint"],
+                    "properties": {
+                        "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
+                        "title": {"type": "string"},
+                        "detail": {"type": "string"},
+                        "evidence": {"anyOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["path", "line"],
+                                "properties": {
+                                    "path": {"type": "string"},
+                                    "line": {"type": ["integer", "null"]}
+                                }
+                            }}
+                        ]},
+                        "fingerprint": {"type": "string"}
+                    }
+                }
+            },
+            "rechecks": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "verdict", "detail"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "verdict": {"type": "string", "enum": ["confirmed", "still_open"]},
+                        "detail": {"type": ["string", "null"]}
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub fn parse_structured(value: &serde_json::Value) -> Result<ReviewReply, String> {
+    if value["findings"].is_array()
+        && value["rechecks"].is_array()
+        && let Some((reply, _)) = candidate(value)
+    {
+        return Ok(reply);
+    }
+    Err("Structured review did not contain readable findings and rechecks arrays.".into())
 }
 
 const CORE_FIELDS: [&str; 4] = ["severity", "detail", "evidence", "fingerprint"];

@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-use due_core::{Engine, Limits};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,8 +30,9 @@ use crate::{
         FollowersPage, LastReview, PublicReview, ReviewSummary, Summary, Update, UpdatesPage, View,
     },
     findings::{Id, Status, bounded_redaction},
-    follower::{Control, HISTORY_LIMIT, History, Live, SHUTDOWN_LIMIT},
+    follower::{Control, HISTORY_LIMIT, History, Live},
     process,
+    reviewer::Launcher,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target},
 };
 
@@ -43,10 +43,11 @@ const HARD_RESTORE_TIMES: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 const LEASE_WAIT_LIMIT: Duration = Duration::from_secs(60);
+const STDIO_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 const MAX_FOLLOWERS: usize = 16;
 
 struct App {
-    engine: Arc<Engine>,
+    launcher: Arc<Launcher>,
     depth: u64,
     config: Config,
     store: Store,
@@ -341,7 +342,7 @@ impl App {
         let provider = input
             .provider
             .as_deref()
-            .map(str::parse::<due_session::Provider>)
+            .map(str::parse::<crate::session::Provider>)
             .transpose()?;
         if let Some(id) = input.adopt.as_deref() {
             return self
@@ -411,12 +412,11 @@ impl App {
         &self,
         registrations: &[Registration],
         session: Option<&str>,
-        provider: Option<due_session::Provider>,
+        provider: Option<crate::session::Provider>,
         initial_limit: usize,
     ) -> Result<Target> {
-        let matches_provider = |target: &Target| {
-            provider.is_none_or(|provider| provider.name() == target.key.provider.as_str())
-        };
+        let matches_provider =
+            |target: &Target| provider.is_none_or(|provider| provider == target.key.provider);
         let Some(id) = session else {
             let target = Self::current(registrations)?.ok_or_else(missing_registration)?;
             if !matches_provider(target) {
@@ -526,7 +526,7 @@ impl App {
         live.followers.insert(
             id,
             Live::start(
-                self.engine.clone(),
+                self.launcher.clone(),
                 self.store.clone(),
                 &definition,
                 history,
@@ -549,7 +549,7 @@ impl App {
         &self,
         id: &str,
         session: Option<&str>,
-        provider: Option<due_session::Provider>,
+        provider: Option<crate::session::Provider>,
         patch: Patch,
         registrations: &[Registration],
     ) -> Result<Value> {
@@ -569,9 +569,7 @@ impl App {
             .await?
         } else {
             Self::current(registrations)?.ok_or_else(missing_registration)?;
-            if provider
-                .is_some_and(|provider| provider.name() != definition.target.key.provider.as_str())
-            {
+            if provider.is_some_and(|provider| provider != definition.target.key.provider) {
                 return Err("provider does not match the saved target session".into());
             }
             definition.target.clone()
@@ -657,12 +655,11 @@ impl App {
             }
             stored.target = target;
             stored.settings = control.settings.clone();
-            if stored.reviewer != control.reviewer
-                || stored.saved_session.as_ref().is_some_and(|saved| {
-                    saved.cwd().is_some_and(|cwd| cwd != control.worker.cwd)
-                        || saved.session_key().as_ref() == Some(&stored.target.key)
-                })
-            {
+            if stored.saved_session.as_ref().is_some_and(|saved| {
+                saved.provider != control.reviewer.provider
+                    || saved.cwd != control.cwd
+                    || saved.session_key() == stored.target.key
+            }) {
                 stored.saved_session = None;
                 stored.reviewer_reviews = 0;
             }
@@ -680,7 +677,7 @@ impl App {
         live.followers.insert(
             id,
             Live::start(
-                self.engine.clone(),
+                self.launcher.clone(),
                 self.store.clone(),
                 &updated,
                 history,
@@ -743,11 +740,11 @@ impl App {
         reviewer: config::ReviewerPlan,
         timeout: Duration,
     ) -> Result<Control> {
-        let worker = reviewer.worker(target.cwd.as_deref().unwrap_or(&self.cwd))?;
+        config::validate_model(reviewer.model.as_deref())?;
         Ok(Control {
             settings,
             reviewer,
-            worker,
+            cwd: target.cwd.clone().unwrap_or_else(|| self.cwd.clone()),
             timeout,
             paused,
             has_target_cwd: target.cwd.is_some(),
@@ -1076,25 +1073,36 @@ impl App {
 
     async fn configure(&self, input: Configure) -> Result<Value> {
         let id = self.mutation_id(&input.id, AccessFollower::Restore).await?;
-        let live = self.live.lock().unwrap();
-        let mut control = None;
-        let response = self.update(id, |definition| {
-            let changed = self.patch_control(definition, &definition.target, input.patch)?;
-            definition.settings = changed.settings.clone();
-            if definition.reviewer != changed.reviewer {
-                definition.saved_session = None;
-                definition.reviewer_reviews = 0;
-            }
-            definition.reviewer = changed.reviewer.clone();
-            definition.reviewer_timeout = Some(changed.timeout);
-            control = Some(changed);
-            Ok(confirmation(
-                id,
-                if definition.paused { "paused" } else { "idle" },
-            ))
-        })?;
-        if let (Some(worker), Some(control)) = (live.followers.get(&id), control) {
-            worker.configure(control);
+        let (response, stopped) = {
+            let live = self.live.lock().unwrap();
+            let mut control = None;
+            let response = self.update(id, |definition| {
+                let changed = self.patch_control(definition, &definition.target, input.patch)?;
+                definition.settings = changed.settings.clone();
+                if definition.reviewer.provider != changed.reviewer.provider
+                    || definition.reviewer.model != changed.reviewer.model
+                    || definition.reviewer.effort != changed.reviewer.effort
+                {
+                    definition.saved_session = None;
+                    definition.reviewer_reviews = 0;
+                }
+                definition.reviewer = changed.reviewer.clone();
+                definition.reviewer_timeout = Some(changed.timeout);
+                control = Some(changed);
+                Ok(confirmation(
+                    id,
+                    if definition.paused { "paused" } else { "idle" },
+                ))
+            })?;
+            let stopped = live
+                .followers
+                .get(&id)
+                .zip(control)
+                .map(|(follower, control)| follower.configure(control));
+            (response, stopped)
+        };
+        if let Some(stopped) = stopped {
+            stopped.await;
         }
         Ok(response)
     }
@@ -1270,7 +1278,7 @@ impl App {
         for (_, definition) in saved {
             let id = definition.id;
             let key = &definition.target.key;
-            if !targets.insert((key.provider.as_str(), key.id.clone())) {
+            if !targets.insert((key.provider.name(), key.id.clone())) {
                 if attempts.logged_duplicates.insert(id) {
                     eprintln!("seguimi startup: left older duplicate {id} inactive");
                 }
@@ -1345,7 +1353,7 @@ impl App {
         let auto = &mut attempts.auto_follow;
         if self.config.auto_follow
             && !auto.exhausted()
-            && !targets.contains(&(current.key.provider.as_str(), current.key.id.clone()))
+            && !targets.contains(&(current.key.provider.name(), current.key.id.clone()))
             && self
                 .live_target(&self.live.lock().unwrap(), &owner, &current.key)
                 .is_none()
@@ -1453,15 +1461,11 @@ impl App {
         for follower in followers.into_values() {
             tasks.spawn(follower.stop());
         }
-        let stopping = async {
-            let mut result = Ok(());
-            while let Some(task) = tasks.join_next().await {
-                result = result.and(task.map_err(crate::Error::from).and_then(|result| result));
-            }
-            result
-        };
-        let (workers, engine) = tokio::join!(stopping, self.engine.shutdown());
-        workers.and(engine.map_err(Into::into))
+        let mut result = Ok(());
+        while let Some(task) = tasks.join_next().await {
+            result = result.and(task.map_err(crate::Error::from).and_then(|result| result));
+        }
+        result
     }
 }
 
@@ -1638,23 +1642,23 @@ fn missing_registration() -> crate::Error {
     "No session is registered for the nearest host. Pass the session ID in 'session'. Find it in Due's SessionStart context or with due session list.".into()
 }
 
-fn recovery_file(target: &Target) -> due_session::SessionFile {
+fn recovery_file(target: &Target) -> crate::session::SessionFile {
     let file = target.file();
     let missing = file
         .path
         .metadata()
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     let candidate = if missing {
-        let roots = due_session::Roots::from_env();
-        due_session::find_by_provider(&roots, file.provider, &file.id).ok()
-    } else if file.provider == due_session::Provider::Codex
-        && due_session::SessionFile::from_path(&file.path)
+        let roots = crate::session::Roots::from_env();
+        crate::session::find_by_provider(&roots, file.provider, &file.id).ok()
+    } else if file.provider == crate::session::Provider::Codex
+        && crate::session::SessionFile::from_path(&file.path)
             .is_some_and(|named| named.provider == file.provider && named.id == file.id)
     {
         // Codex can create a newer file for a reverted thread and keep the
         // original alongside it.
-        let roots = due_session::Roots::from_env();
-        due_session::find_active(&roots, file.provider, &file.id).ok()
+        let roots = crate::session::Roots::from_env();
+        crate::session::find_active(&roots, file.provider, &file.id).ok()
     } else {
         None
     };
@@ -1665,31 +1669,22 @@ fn recovery_file(target: &Target) -> due_session::SessionFile {
 
 fn explicit_target(
     id: &str,
-    provider: Option<due_session::Provider>,
+    provider: Option<crate::session::Provider>,
     initial_limit: usize,
 ) -> Result<Target> {
-    let roots = due_session::Roots::from_env();
+    let roots = crate::session::Roots::from_env();
     let file = match provider {
-        Some(provider) => due_session::find_by_provider(&roots, provider, id)?,
-        None => due_session::find(&roots, id)?,
+        Some(provider) => crate::session::find_by_provider(&roots, provider, id)?,
+        None => crate::session::find(&roots, id)?,
     };
     if !file.path.metadata()?.is_file() {
         return Err("session transcript must be a regular file".into());
     }
-    let cwd = match file.provider {
-        due_session::Provider::Codex => due_session::session_cwd(&file)?.map(PathBuf::from),
-        due_session::Provider::Claude => {
-            let (tail, _) = due_session::transcript_tail(&file, initial_limit)?;
-            tail.rsplit(|byte| *byte == b'\n').find_map(|line| {
-                let record: Value = serde_json::from_slice(line).ok()?;
-                Some(PathBuf::from(record.get("cwd")?.as_str()?))
-            })
-        }
-    }
-    .filter(|path| path.is_absolute());
+    let cwd = crate::session::session_cwd(&file, initial_limit)?;
+
     Ok(Target {
         key: SessionKey {
-            provider: file.provider.name().parse()?,
+            provider: file.provider,
             id: file.id,
         },
         transcript_path: file.path,
@@ -1720,7 +1715,7 @@ fn router(app: Arc<App>) -> McpRouter {
         .tools_list_changed(false)
         .mcp_logging(false)
         .instructions("Attach an independent reviewer with follow. Use followers for reviewer state and updates for findings. Use finding to read or update a finding by ID.")
-        .tool(ToolBuilder::new("follow").description("Follow a provider session with a resident reviewer, or adopt an inactive follower.")
+        .tool(ToolBuilder::new("follow").description("Follow a provider session with an independent reviewer, or adopt an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowInput>| async move {
                 response(app.follow(input).await)
@@ -1763,7 +1758,7 @@ fn router(app: Arc<App>) -> McpRouter {
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<Configure>| async move {
                 response(app.configure(input).await)
             }).build())
-        .tool(ToolBuilder::new("unfollow").description("Stop a follower, release its reviewer, and remove its saved findings.")
+        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and remove its saved findings.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app, |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
                 response(app.unfollow(input).await)
@@ -1776,7 +1771,7 @@ pub async fn serve() -> Result<()> {
     let depth = ancestor
         .as_ref()
         .map_or(0, |parent| parent.depth.saturating_add(1))
-        .max(due_core::worker_depth());
+        .max(crate::runtime::worker_depth());
     let (state_dir, config_path) = match &ancestor {
         Some(parent) => (parent.state_dir.clone(), parent.config_path.clone()),
         None => (
@@ -1822,19 +1817,9 @@ pub async fn serve() -> Result<()> {
         eprintln!("seguimi: server registry unavailable at depth {depth}, using breadcrumb and worker depth: {error}");
         None
     });
-    let mut limits = Limits::default();
-    limits.max_sessions = MAX_FOLLOWERS;
-    limits.settlement_timeout = Duration::from_secs(3);
     store.index_saved_followers()?;
-    let due_max_depth = due_core::max_worker_depth().max(max_depth.saturating_add(1));
     let app = Arc::new(App {
-        engine: Arc::new(Engine::with_depth_env(limits, move |name| match name {
-            "DUE_WORKER_DEPTH" => Some(depth.to_string().into()),
-            // Due compares the caller's depth strictly, and the deepest
-            // allowed server still gets to start its own reviewer.
-            "DUE_MAX_WORKER_DEPTH" => Some(due_max_depth.to_string().into()),
-            _ => None,
-        })?),
+        launcher: Arc::new(Launcher::new(config.max_concurrent_reviews)),
         depth,
         config,
         store,
@@ -1848,7 +1833,7 @@ pub async fn serve() -> Result<()> {
     let resource_app = app.clone();
     let mut transport = StdioTransport::new(router(app.clone()))
         .protocol_support(ProtocolSupport::stable())
-        .drain_timeout(SHUTDOWN_LIMIT)
+        .drain_timeout(STDIO_DRAIN_LIMIT)
         .pipes(StdioPipes::Shared)
         .layer(tower::layer::layer_fn(move |router| {
             resources::Service::new(router, resource_app.clone())
@@ -1858,18 +1843,14 @@ pub async fn serve() -> Result<()> {
         app.startup().await;
         std::future::pending::<()>().await;
     };
-    let cleanup = async {
-        tokio::time::timeout(SHUTDOWN_LIMIT, app.shutdown())
-            .await
-            .map_err(|_| -> crate::Error { "worker shutdown exceeded five seconds".into() })?
-    };
+    let cleanup = app.shutdown();
     let mut serving = std::pin::pin!(transport.run());
     let result = tokio::select! {
         biased;
         () = signal => Ok(()),
         result = &mut serving => result.map_err(Into::into),
         () = handle.stopping() => {
-            let (transport, shutdown) = tokio::join!(tokio::time::timeout(SHUTDOWN_LIMIT, serving), cleanup);
+            let (transport, shutdown) = tokio::join!(tokio::time::timeout(STDIO_DRAIN_LIMIT, serving), cleanup);
             return transport.map_err(|_| -> crate::Error { "stdio shutdown exceeded five seconds".into() })?
                 .map_err(Into::into).and(shutdown);
         }

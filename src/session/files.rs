@@ -13,11 +13,10 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::Provider;
+use crate::session::Provider;
 
 /// The directories each CLI keeps its session files in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,18 +29,11 @@ pub struct Roots {
     pub codex_sessions: PathBuf,
     /// Codex: the threads it has archived, in one directory.
     pub codex_archived: PathBuf,
-    /// Claude Code: a record for each of its processes, naming its session.
-    pub claude_records: PathBuf,
-    /// Codex: a lock for each session, held by the process that has it.
-    pub codex_locks: PathBuf,
-    /// `pilot`: a state directory for each TUI it runs.
-    pub pilot_state: PathBuf,
 }
 
 impl Roots {
-    /// `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `PILOT_STATE_DIR` where they
-    /// are set, and `.claude`, `.codex` and `.local/state/pilot` in the home
-    /// directory where they are not.
+    /// The CLI configuration directories, defaulting to .claude and .codex
+    /// in the user's home.
     pub fn from_env() -> Self {
         let home = env::home_dir().unwrap_or_default();
         let root = |variable: &str, default: &str| {
@@ -53,20 +45,16 @@ impl Roots {
         Self::new(
             &root("CLAUDE_CONFIG_DIR", ".claude"),
             &root("CODEX_HOME", ".codex"),
-            &root("PILOT_STATE_DIR", ".local/state/pilot"),
         )
     }
 
     /// The roots under a Claude Code configuration directory, a Codex home
-    /// and pilot's state directory.
-    pub fn new(claude_config: &Path, codex_home: &Path, pilot_state: &Path) -> Self {
+    /// directory.
+    pub fn new(claude_config: &Path, codex_home: &Path) -> Self {
         Roots {
             claude_projects: claude_config.join("projects"),
             codex_sessions: codex_home.join("sessions"),
             codex_archived: codex_home.join("archived_sessions"),
-            claude_records: claude_config.join("sessions"),
-            codex_locks: codex_home.join("thread-writer-locks"),
-            pilot_state: pilot_state.to_owned(),
         }
     }
 }
@@ -186,29 +174,9 @@ impl SessionFile {
         rank(self) > rank(other)
     }
 
-    /// When the file was last written. `None` when it cannot be read.
-    pub fn written(&self) -> Option<SystemTime> {
-        fs::metadata(&self.path).ok()?.modified().ok()
-    }
-
-    /// How many bytes of records the file holds. A compressed file is
-    /// counted after decompression, so the length means the same for both
-    /// copies of one session.
-    /// Returns an error if the file cannot be read.
-    pub fn content_len(&self) -> io::Result<u64> {
-        if self.compressed {
-            io::copy(
-                &mut zstd::Decoder::new(fs::File::open(&self.path)?)?,
-                &mut io::sink(),
-            )
-        } else {
-            Ok(fs::metadata(&self.path)?.len())
-        }
-    }
-
     /// Gives each line that starts at or after `start` bytes of records,
     /// first to last and without its line end, until `each` breaks. `start`
-    /// counts bytes as [`content_len`](Self::content_len) does. A line longer
+    /// counts bytes after decompressing the file. A line longer
     /// than `max` bytes is given as its first `max` bytes with `complete`
     /// false; the rest is read past, never held. One line is held at a time.
     /// Returns an error if the file cannot be read.
@@ -437,94 +405,35 @@ fn find_in(
     })
 }
 
-/// Find a new Codex TUI after it records its first prompt. Match the start
-/// time, working directory and full prompt to distinguish other rollouts.
-/// Without a prompt, return a possible match based on metadata alone.
-pub fn find_new_codex_tui(
-    roots: &Roots,
-    cwd: &Path,
-    started: SystemTime,
-    prompt: Option<&str>,
-) -> Option<SessionFile> {
-    let earliest = started.checked_sub(Duration::from_secs(2))?;
-    let since_epoch = earliest.duration_since(UNIX_EPOCH).ok()?.as_millis();
-    // Codex names its folders by local day. Include adjacent UTC days so
-    // a rollout started around midnight is visible in every time zone.
-    let day = Duration::from_secs(86_400);
-    let first = crate::json::iso(earliest.checked_sub(day)?);
-    let last = crate::json::iso(SystemTime::now().checked_add(day)?);
-    let mut newest = None;
-    for folder in codex_days(roots) {
-        let relative = folder.strip_prefix(&roots.codex_sessions).ok()?;
-        let date = relative.to_string_lossy().replace(['/', '\\'], "-");
-        if date.as_str() < &first[..10] || date.as_str() > &last[..10] {
-            continue;
-        }
-        let mut files = Vec::new();
-        collect(&folder, Provider::Codex, &mut files);
-        for file in files.into_iter().filter(|file| !file.compressed) {
-            let Some(written) = file.written() else {
-                continue;
-            };
-            if written >= earliest
-                && newest.as_ref().is_none_or(|(last, _)| written >= *last)
-                && matches_new_tui(&file, cwd, since_epoch, prompt)
-            {
-                newest = Some((written, file));
-            }
-        }
+/// Read the working directory from recent Claude records or Codex metadata.
+pub fn session_cwd(file: &SessionFile, tail_limit: usize) -> io::Result<Option<PathBuf>> {
+    if file.provider == Provider::Claude {
+        let (tail, _) = super::transcript_tail(file, tail_limit)?;
+        return Ok(tail
+            .rsplit(|byte| *byte == b'\n')
+            .find_map(|line| {
+                let record: Value = serde_json::from_slice(line).ok()?;
+                record["cwd"].as_str().map(PathBuf::from)
+            })
+            .filter(|path| path.is_absolute()));
     }
-    newest.map(|(_, file)| file)
-}
-
-fn matches_new_tui(file: &SessionFile, cwd: &Path, earliest: u128, prompt: Option<&str>) -> bool {
-    let Ok(source) = fs::File::open(&file.path) else {
-        return false;
-    };
-    let mut records = BufReader::new(source).lines().map_while(Result::ok);
-    let Some(meta) = records
-        .next()
-        .and_then(|line| serde_json::from_str::<Value>(&line).ok())
-    else {
-        return false;
-    };
-    let payload = &meta["payload"];
-    meta["type"] == "session_meta"
-        && payload["originator"] == "codex-tui"
-        && payload["timestamp"]
-            .as_str()
-            .and_then(crate::events::instant)
-            .and_then(|time| u128::try_from(time).ok())
-            .is_some_and(|time| time >= earliest)
-        && payload["cwd"].as_str().is_some_and(|dir| {
-            let path = Path::new(dir);
-            path == cwd || path.canonicalize().is_ok_and(|path| path == cwd)
-        })
-        && prompt.is_none_or(|prompt| {
-            records
-                .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-                .any(|item| {
-                    let payload = &item["payload"];
-                    item["type"] == "response_item"
-                        && payload["type"] == "message"
-                        && payload["role"] == "user"
-                        && payload["content"].as_array().is_some_and(|content| {
-                            let text = content
-                                .iter()
-                                .filter(|block| block["type"] == "input_text")
-                                .filter_map(|block| block["text"].as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            text.trim() == prompt.trim()
-                        })
-                })
-        })
+    let mut cwd = None;
+    file.lines_from(0, 64 * 1024, |line, complete| {
+        if complete
+            && let Ok(record) = serde_json::from_slice::<Value>(line)
+            && record["type"] == "session_meta"
+        {
+            cwd = record["payload"]["cwd"].as_str().map(PathBuf::from);
+        }
+        ControlFlow::Break(())
+    })?;
+    Ok(cwd.filter(|path| path.is_absolute()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
+    use crate::session::testdir::TestDir;
 
     const CLAUDE_ID: &str = "f9a6880b-48aa-4aa3-a81b-f6e7f07c8fb1";
     const CODEX_ID_1: &str = "01a22497-bb5c-75e3-848e-ac796bcf919b";
@@ -560,11 +469,7 @@ mod tests {
             ),
             b"",
         );
-        let roots = Roots::new(
-            &dir.path().join(".claude"),
-            &dir.path().join(".codex"),
-            &dir.path().join("pilot"),
-        );
+        let roots = Roots::new(&dir.path().join(".claude"), &dir.path().join(".codex"));
         (dir, roots)
     }
 
@@ -700,7 +605,6 @@ mod tests {
         ))
         .expect("a session file");
         for file in [&plain, &compressed] {
-            assert_eq!(file.content_len().expect("length"), text.len() as u64);
             let read = |start| {
                 let mut lines = Vec::new();
                 file.lines_from(start, 64, |line, complete| {
@@ -721,7 +625,6 @@ mod tests {
                 .join(format!("rollout-2026-11-28T15-57-33-{CODEX_ID_2}.jsonl")),
         )
         .expect("a session file name");
-        assert!(missing.content_len().is_err());
         assert!(
             missing
                 .lines_from(0, 64, |_, _| ControlFlow::Continue(()))
@@ -800,11 +703,7 @@ mod tests {
     #[test]
     fn missing_roots_hold_nothing() {
         let dir = TestDir::new();
-        let roots = Roots::new(
-            &dir.path().join("no-claude"),
-            &dir.path().join("no-codex"),
-            &dir.path().join("no-pilot"),
-        );
+        let roots = Roots::new(&dir.path().join("no-claude"), &dir.path().join("no-codex"));
         assert_eq!(all(&roots), []);
     }
 

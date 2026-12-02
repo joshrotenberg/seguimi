@@ -16,7 +16,7 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use crate::Provider;
+use crate::session::Provider;
 
 /// One thing that happened in a session. `at` is the time on the record, in
 /// milliseconds since 1970, when the record has one.
@@ -517,10 +517,6 @@ impl Steps {
         self.line(line, events);
     }
 
-    pub(crate) fn started_offset(&self) -> Option<u64> {
-        self.started_offset
-    }
-
     pub(crate) fn context_offset(&self) -> Option<u64> {
         if self.open.is_none()
             && let Some(pending) = &self.pending
@@ -856,7 +852,7 @@ const CODEX_OWN: [&str; 5] = [
 mod tests {
     use super::*;
 
-    include!("../tests/support/follow_events.rs");
+    include!("event_tests.rs");
 
     #[test]
     fn follow_samples_cover_every_event_variant() {

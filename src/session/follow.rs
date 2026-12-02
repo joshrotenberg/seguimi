@@ -1,37 +1,13 @@
-//! Following a session: its events as they are written, or a replay of what
-//! the file holds.
-//!
-//! [`Follow::next`] blocks, and for no longer than it is told to. With no
-//! event in that time it returns `None`, so a caller can stop, check a
-//! deadline, or ask again. Nothing here starts a thread.
+//! Follow new transcript events or replay a bounded suffix.
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::thread;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::events::Steps;
-use crate::{Counts, Event, SessionFile};
+use crate::session::events::Steps;
+use crate::session::{Counts, Event, SessionFile};
 
-/// What a follower hands back.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum Item {
-    /// A decoded event from the session file.
-    Event(Event),
-    /// A turn is open and nothing has been written for `idle`.
-    Quiet {
-        /// Time since the last observed activity.
-        idle: Duration,
-        /// Number of the turn that is still open.
-        turn: usize,
-    },
-}
-
-/// The whole lines of a file from `offset`, up to `limit` when one is given,
-/// and where the next read begins. A last line with no line end yet is left
-/// for the next read.
 fn read_from(file: &SessionFile, offset: u64, limit: Option<u64>) -> io::Result<(Vec<u8>, u64)> {
     let mut source = File::open(&file.path)?;
     let size = source.metadata()?.len();
@@ -193,85 +169,7 @@ fn tail(file: &SessionFile, limit: usize, at_turn: bool) -> io::Result<(Vec<u8>,
     Ok((bytes, from))
 }
 
-/// Everything a file holds, as events, and its counts. A turn whose end was
-/// still held at the end of the file is ended.
-///
-/// `from` reads from that byte on. A compressed file is read through and
-/// takes no `from`. A last line with no line end is left out, as a follower
-/// leaves it: it may still be being written.
-pub fn replay(file: &SessionFile, from: Option<u64>) -> io::Result<(Vec<Event>, Counts)> {
-    read_all(file, from, false)
-}
-
-/// As [`replay`], with a last line that has no line end read too. History
-/// is read this way: a record that is whole counts, and one that is cut
-/// short does not parse and says nothing.
-pub(crate) fn history(file: &SessionFile) -> io::Result<(Vec<Event>, Counts)> {
-    read_all(file, None, true)
-}
-
-fn read_all(
-    file: &SessionFile,
-    from: Option<u64>,
-    last_line: bool,
-) -> io::Result<(Vec<Event>, Counts)> {
-    let mut steps = Steps::new(file.provider);
-    let mut events = Vec::new();
-    if file.compressed {
-        if from.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "a compressed file has no byte positions to start from",
-            ));
-        }
-        let mut reader = BufReader::new(zstd::Decoder::new(File::open(&file.path)?)?);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
-            }
-            // Nothing is writing to a compressed file, so its last line is
-            // whole with or without a line end.
-            feed(&mut steps, &line, &mut events);
-        }
-    } else {
-        // What the file holds now, a piece at a time, so a large file is
-        // not held whole and a growing one is not chased.
-        let size = file.path.metadata()?.len();
-        let mut offset = from.unwrap_or(0);
-        while offset < size {
-            let (bytes, next) =
-                read_from(file, offset, Some(size.min(offset.saturating_add(PIECE))))?;
-            if next > offset {
-                feed(&mut steps, &bytes, &mut events);
-                offset = next;
-                continue;
-            }
-            // No line ends in this piece: one line is longer than a piece.
-            let (bytes, next) = read_from(file, offset, Some(size))?;
-            feed(&mut steps, &bytes, &mut events);
-            if next == offset {
-                break;
-            }
-            offset = next;
-        }
-        if last_line && offset < size {
-            let mut rest = vec![0; (size - offset) as usize];
-            let mut source = File::open(&file.path)?;
-            source.seek(SeekFrom::Start(offset))?;
-            source.read_exact(&mut rest)?;
-            feed(&mut steps, &rest, &mut events);
-        }
-    }
-    steps.flush(&mut events);
-    Ok((events, steps.counts()))
-}
-
 const PIECE: u64 = 8 * 1024 * 1024;
-
-/// How often a follower looks at the file.
-const LOOK: Duration = Duration::from_millis(200);
 
 /// How long after the last write a held end is taken as complete.
 const SETTLE: Duration = Duration::from_millis(400);
@@ -281,67 +179,12 @@ pub struct Follow {
     file: SessionFile,
     steps: Steps,
     offset: u64,
-    ready: VecDeque<Item>,
+    ready: VecDeque<Event>,
     /// When the file was last seen to grow.
     active: Instant,
-    /// How many times this silence has been reported.
-    noted: u32,
-    quiet_after: Duration,
 }
 
 impl Follow {
-    /// Starts following. What the file holds already is read without being
-    /// reported, so the state is right: whether a turn is open, and how
-    /// many came before.
-    ///
-    /// "Already" is the end of the file, or byte `from`. A caller that is
-    /// about to send a prompt notes the file's size first and passes it:
-    /// without that, a turn that ends before the follower starts is taken
-    /// for history and never reported.
-    ///
-    /// `quiet_after` is how long an open turn may write nothing before
-    /// [`Item::Quiet`] is given, and again after each further such time.
-    pub fn open(file: &SessionFile, from: Option<u64>, quiet_after: Duration) -> io::Result<Self> {
-        Self::open_with(file, from, quiet_after).map(|(follow, _)| follow)
-    }
-
-    /// As [`Follow::open`], with the events of what the file held already.
-    /// What the follower gives afterwards carries straight on from them.
-    pub fn open_with(
-        file: &SessionFile,
-        from: Option<u64>,
-        quiet_after: Duration,
-    ) -> io::Result<(Self, Vec<Event>)> {
-        if file.compressed {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "a compressed session is at rest: there is nothing to follow",
-            ));
-        }
-        // A pipe or a socket could be opened and never answer.
-        if !file.path.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "not a regular file",
-            ));
-        }
-        let mut steps = Steps::new(file.provider);
-        let mut history = Vec::new();
-        let (bytes, offset) = read_from(file, 0, from)?;
-        feed(&mut steps, &bytes, &mut history);
-        steps.flush(&mut history);
-        let follow = Follow {
-            file: file.clone(),
-            steps,
-            offset,
-            ready: VecDeque::new(),
-            active: Instant::now(),
-            noted: 0,
-            quiet_after,
-        };
-        Ok((follow, history))
-    }
-
     /// Follow new records after recovering context from a bounded suffix.
     /// Returns the replayed events and the byte offset where the suffix began.
     pub fn open_tail(file: &SessionFile, limit: usize) -> io::Result<(Self, Vec<Event>, u64)> {
@@ -404,8 +247,6 @@ impl Follow {
                 offset,
                 ready: VecDeque::new(),
                 active: Instant::now(),
-                noted: 0,
-                quiet_after: Duration::ZERO,
             },
             events,
             from,
@@ -441,24 +282,8 @@ impl Follow {
             feed(&mut self.steps, &bytes, &mut events);
             self.steps.mark_seen(seen);
             self.active = now;
-            self.noted = 0;
-        } else {
-            let idle = now.duration_since(self.active);
-            if self.steps.has_ending() && idle > SETTLE {
-                self.steps.flush(&mut events);
-            }
-            // A zero interval asks for no notices.
-            let due = (!self.quiet_after.is_zero())
-                .then(|| self.quiet_after.checked_mul(self.noted + 1))
-                .flatten();
-            if let (Some(turn), false, Some(due)) =
-                (self.steps.open_turn(), self.steps.has_ending(), due)
-                && events.is_empty()
-                && idle >= due
-            {
-                self.noted += 1;
-                self.ready.push_back(Item::Quiet { idle, turn });
-            }
+        } else if self.steps.has_ending() && now.duration_since(self.active) > SETTLE {
+            self.steps.flush(&mut events);
         }
         for mut event in events {
             // An end is seen when the read that brought it was made.
@@ -467,36 +292,24 @@ impl Follow {
             {
                 *when = Some(seen);
             }
-            self.ready.push_back(Item::Event(event));
+            self.ready.push_back(event);
         }
         Ok(())
     }
 
-    /// The next thing that happens, waiting no longer than `wait` for it.
-    /// `None` when nothing happened in that time.
-    pub fn next(&mut self, wait: Duration) -> io::Result<Option<Item>> {
-        let deadline = Instant::now() + wait;
-        loop {
-            if let Some(item) = self.ready.pop_front() {
-                return Ok(Some(item));
-            }
+    /// Return a queued event or look for new complete records once.
+    pub fn next(&mut self) -> io::Result<Option<Event>> {
+        if self.ready.is_empty() {
             self.look()?;
-            if let Some(item) = self.ready.pop_front() {
-                return Ok(Some(item));
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(None);
-            }
-            thread::sleep(left.min(LOOK));
         }
+        Ok(self.ready.pop_front())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
+    use crate::session::testdir::TestDir;
     use std::io::Write;
 
     const STARTED: &str = r#"{"type":"event_msg","timestamp":"2026-11-28T10:00:00.000Z","payload":{"type":"task_started"}}"#;
@@ -523,56 +336,18 @@ mod tests {
         out.write_all(text.as_bytes()).expect("written");
     }
 
-    const SHORT: Duration = Duration::from_millis(50);
-    const LONG: Duration = Duration::from_secs(5);
-
     #[test]
-    fn replay_gives_every_event_and_the_counts() {
+    fn bounded_replay_leaves_partial_records_out_and_flushes_a_held_claude_end() {
         let dir = TestDir::new();
         let file = write(&dir, NAME, &[STARTED, PROMPT, COMPLETE, STARTED]);
-        let (events, counts) = replay(&file, None).expect("read");
-        assert_eq!(events.len(), 4);
-        assert_eq!((counts.turns, counts.ended, counts.open), (2, 1, true));
-    }
-
-    #[test]
-    fn replay_leaves_a_last_line_with_no_end_and_can_start_part_way() {
-        let dir = TestDir::new();
-        let file = write(&dir, NAME, &[STARTED, COMPLETE]);
         append(&file, &STARTED[..40]);
-        let (_, counts) = replay(&file, None).expect("read");
-        assert_eq!((counts.turns, counts.open), (1, false));
-        // From after the first line: an end with no start is stray.
-        let (events, counts) = replay(&file, Some(STARTED.len() as u64 + 1)).expect("read");
-        assert!(events.is_empty());
-        assert_eq!((counts.turns, counts.stray), (0, 1));
-    }
-
-    #[test]
-    fn replay_reads_a_compressed_file_and_ends_a_held_claude_turn() {
-        let dir = TestDir::new();
-        let text = format!("{STARTED}\n{COMPLETE}\n");
-        let bytes = zstd::encode_all(text.as_bytes(), 3).expect("compressed");
-        let name = "rollout-2026-07-28T17-47-42-id.jsonl.zst";
-        let file = SessionFile::from_path(dir.write(name, &bytes)).expect("a session file");
-        assert_eq!(replay(&file, None).expect("read").1.ended, 1);
+        let (events, _, position) = replay_tail(&file, 4096).unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(position, file.path.metadata().unwrap().len() - 40);
 
         let claude = write(&dir, "s.jsonl", &[P1, END]);
-        let (events, counts) = replay(&claude, None).expect("read");
+        let (events, _, _) = replay_tail(&claude, 4096).unwrap();
         assert!(matches!(events.last(), Some(Event::Ended { .. })));
-        assert_eq!((counts.ended, counts.open), (1, false));
-    }
-
-    #[test]
-    fn history_reads_a_whole_last_line_that_has_no_line_end() {
-        let dir = TestDir::new();
-        let file = write(&dir, NAME, &[STARTED]);
-        append(&file, COMPLETE);
-        assert_eq!(replay(&file, None).expect("read").1.ended, 0);
-        assert_eq!(history(&file).expect("read").1.ended, 1);
-        // One that is cut short says nothing.
-        append(&file, &format!("\n{}", &STARTED[..40]));
-        assert_eq!(history(&file).expect("read").1.turns, 1);
     }
 
     #[test]
@@ -589,10 +364,7 @@ mod tests {
         assert_eq!(events.len(), 3);
         assert_eq!(live.position(), Some(start + last_turn.len() as u64));
         append(&file, &format!("{}\n", &STARTED[20..]));
-        assert!(matches!(
-            live.next(Duration::ZERO).unwrap(),
-            Some(Item::Event(Event::Started { .. }))
-        ));
+        assert!(matches!(live.next().unwrap(), Some(Event::Started { .. })));
 
         let text = format!("{old}\n{last_turn}");
         let archive = SessionFile::from_path(dir.write(
@@ -630,15 +402,15 @@ mod tests {
     fn position_waits_for_queued_items_and_excludes_partial_lines() {
         let dir = TestDir::new();
         let file = write(&dir, NAME, &[]);
-        let mut follow = Follow::open(&file, None, Duration::ZERO).expect("follow");
+        let (mut follow, _, _) = Follow::open_tail(&file, 8192).expect("follow");
         assert_eq!(follow.position(), Some(0));
         append(
             &file,
             &format!("{STARTED}\n{PROMPT}\n{COMPLETE}\n{}", &STARTED[..40]),
         );
-        assert!(follow.next(Duration::ZERO).unwrap().is_some());
+        assert!(follow.next().unwrap().is_some());
         assert_eq!(follow.position(), None);
-        while follow.next(Duration::ZERO).unwrap().is_some() {}
+        while follow.next().unwrap().is_some() {}
         let complete_bytes = STARTED.len() + PROMPT.len() + COMPLETE.len() + 3;
         assert_eq!(follow.position(), Some(complete_bytes as u64));
     }
@@ -647,22 +419,22 @@ mod tests {
     fn a_follower_reports_only_what_is_written_after_it_starts() {
         let dir = TestDir::new();
         let file = write(&dir, NAME, &[STARTED, COMPLETE]);
-        let mut follow = Follow::open(&file, None, LONG).expect("open");
+        let (mut follow, _, _) = Follow::open_tail(&file, 8192).expect("open");
         assert_eq!(follow.counts().turns, 1);
-        assert_eq!(follow.next(SHORT).expect("look"), None);
+        assert_eq!(follow.next().expect("look"), None);
 
         append(&file, &format!("{STARTED}\n{COMPLETE}\n"));
-        let first = follow.next(LONG).expect("look");
+        let first = follow.next().expect("look");
         assert!(
-            matches!(first, Some(Item::Event(Event::Started { n: 2, .. }))),
+            matches!(first, Some(Event::Started { n: 2, .. })),
             "{first:?}"
         );
-        let second = follow.next(LONG).expect("look");
+        let second = follow.next().expect("look");
         assert!(
-            matches!(&second, Some(Item::Event(Event::Ended { n: 2, text: Some(text), .. })) if text == "Done."),
+            matches!(&second, Some(Event::Ended { n: 2, text: Some(text), .. }) if text == "Done."),
             "{second:?}"
         );
-        assert_eq!(follow.next(SHORT).expect("look"), None);
+        assert_eq!(follow.next().expect("look"), None);
     }
 
     #[test]
@@ -672,10 +444,10 @@ mod tests {
         let size = file.path.metadata().expect("size").len();
         // The turn ended before the follower started.
         append(&file, &format!("{STARTED}\n{COMPLETE}\n"));
-        let mut follow = Follow::open(&file, Some(size), LONG).expect("open");
+        let (_, events, _) = Follow::open_tail_after(&file, 8192, size).expect("open");
         assert!(matches!(
-            follow.next(LONG).expect("look"),
-            Some(Item::Event(Event::Started { n: 2, .. }))
+            events.as_slice(),
+            [Event::Started { n: 2, .. }, Event::Ended { .. }]
         ));
     }
 
@@ -683,26 +455,29 @@ mod tests {
     fn a_line_is_reported_when_its_end_is_written() {
         let dir = TestDir::new();
         let file = write(&dir, NAME, &[]);
-        let mut follow = Follow::open(&file, None, LONG).expect("open");
+        let (mut follow, _, _) = Follow::open_tail(&file, 8192).expect("open");
         append(&file, &STARTED[..30]);
-        assert_eq!(follow.next(SHORT).expect("look"), None);
+        assert_eq!(follow.next().expect("look"), None);
         append(&file, &format!("{}\n", &STARTED[30..]));
-        assert!(follow.next(LONG).expect("look").is_some());
+        assert!(follow.next().expect("look").is_some());
     }
 
     #[test]
     fn claude_a_held_end_is_given_after_a_short_silence_with_when_it_was_seen() {
         let dir = TestDir::new();
         let file = write(&dir, "s.jsonl", &[]);
-        let mut follow = Follow::open(&file, None, LONG).expect("open");
+        let (mut follow, _, _) = Follow::open_tail(&file, 8192).expect("open");
         append(&file, &format!("{P1}\n{END}\n"));
-        let mut seen = Vec::new();
-        while let Some(item) = follow.next(Duration::from_secs(2)).expect("look") {
-            seen.push(item);
-        }
-        assert_eq!(seen.len(), 3, "{seen:?}");
-        match &seen[2] {
-            Item::Event(Event::Ended { text, seen, .. }) => {
+        assert!(matches!(follow.next().unwrap(), Some(Event::Prompt { .. })));
+        assert!(matches!(
+            follow.next().unwrap(),
+            Some(Event::Started { .. })
+        ));
+        assert!(follow.next().unwrap().is_none());
+        // Advance the observation time without blocking a test thread.
+        follow.active -= SETTLE + Duration::from_millis(1);
+        match follow.next().unwrap().expect("held end") {
+            Event::Ended { text, seen, .. } => {
                 assert_eq!(text.as_deref(), Some("Fixed."));
                 assert!(seen.is_some());
             }
@@ -711,47 +486,12 @@ mod tests {
     }
 
     #[test]
-    fn an_open_turn_that_writes_nothing_is_reported_as_quiet_again_and_again() {
-        let dir = TestDir::new();
-        let file = write(&dir, NAME, &[STARTED]);
-        let mut follow = Follow::open(&file, None, Duration::from_millis(300)).expect("open");
-        for _ in 0..2 {
-            match follow.next(LONG).expect("look") {
-                Some(Item::Quiet { turn: 1, idle }) => assert!(idle >= Duration::from_millis(300)),
-                other => panic!("{other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn next_returns_within_its_bound_when_nothing_happens() {
-        let dir = TestDir::new();
-        let file = write(&dir, NAME, &[STARTED, COMPLETE]);
-        let mut follow = Follow::open(&file, None, LONG).expect("open");
-        let begun = Instant::now();
-        assert_eq!(follow.next(Duration::from_millis(250)).expect("look"), None);
-        let took = begun.elapsed();
-        assert!(
-            took >= Duration::from_millis(250) && took < Duration::from_secs(2),
-            "{took:?}"
-        );
-    }
-
-    #[test]
     fn a_file_that_shrinks_ends_the_follow() {
         let dir = TestDir::new();
         let file = write(&dir, NAME, &[STARTED, COMPLETE]);
-        let mut follow = Follow::open(&file, None, LONG).expect("open");
+        let (mut follow, _, _) = Follow::open_tail(&file, 8192).expect("open");
         std::fs::write(&file.path, format!("{STARTED}\n")).expect("rewritten");
-        assert!(follow.next(SHORT).is_err());
-    }
-
-    #[test]
-    fn a_zero_quiet_interval_gives_no_notices() {
-        let dir = TestDir::new();
-        let file = write(&dir, NAME, &[STARTED]);
-        let mut follow = Follow::open(&file, None, Duration::ZERO).expect("open");
-        assert_eq!(follow.next(Duration::from_millis(500)).expect("look"), None);
+        assert!(follow.next().is_err());
     }
 
     #[test]
@@ -761,8 +501,9 @@ mod tests {
         let bytes = zstd::encode_all(text.as_bytes(), 3).expect("compressed");
         let name = "rollout-2026-07-28T17-47-42-id.jsonl.zst";
         let file = SessionFile::from_path(dir.write(name, &bytes)).expect("a session file");
-        assert_eq!(replay(&file, None).expect("read").1.ended, 1);
-        assert!(replay(&file, Some(10)).is_err());
+        let (events, _, position) = replay_tail(&file, 4096).unwrap();
+        assert!(matches!(events.last(), Some(Event::Ended { .. })));
+        assert_eq!(position, text.len() as u64);
     }
 
     #[test]
@@ -772,6 +513,6 @@ mod tests {
         let file =
             SessionFile::from_path(dir.write("rollout-2026-07-28T17-47-42-id.jsonl.zst", &bytes))
                 .expect("a session file");
-        assert!(Follow::open(&file, None, LONG).is_err());
+        assert!(Follow::open_tail(&file, 8192).is_err());
     }
 }

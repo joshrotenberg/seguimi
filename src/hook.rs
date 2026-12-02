@@ -3,8 +3,8 @@ use std::{
     path::PathBuf,
 };
 
+use crate::session::Provider;
 use clap::ValueEnum;
-use due_core::Provider;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -140,7 +140,8 @@ fn infer_provider(path: Option<&std::path::Path>) -> Result<Provider> {
     if path.components().any(|part| part.as_os_str() == ".codex") {
         return Ok(Provider::Codex);
     }
-    let file = due_session::SessionFile::from_path(path).ok_or("unrecognized transcript path")?;
+    let file =
+        crate::session::SessionFile::from_path(path).ok_or("unrecognized transcript path")?;
     Ok(file.provider.name().parse()?)
 }
 

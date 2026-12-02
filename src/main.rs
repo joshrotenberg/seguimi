@@ -5,7 +5,9 @@ mod follower;
 mod hook;
 mod mcp;
 mod process;
+mod reviewer;
 mod runtime;
+mod session;
 mod state;
 
 use std::process::ExitCode;
@@ -37,7 +39,7 @@ enum Command {
 }
 
 fn guarded() -> bool {
-    due_core::worker_depth() > 0 || runtime::ancestor().is_some()
+    runtime::worker_depth() > 0 || runtime::ancestor().is_some()
 }
 
 fn main() -> ExitCode {
@@ -59,7 +61,7 @@ fn main() -> ExitCode {
 }
 
 fn serve() -> Result<()> {
-    // Due's native launch thread must stay alive until engine shutdown.
+    // Keep the spawning thread alive for Linux parent-death signals.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

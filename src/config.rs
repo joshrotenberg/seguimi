@@ -1,17 +1,15 @@
 use std::{
-    collections::BTreeMap,
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use due_core::{Access, Effort, InteractionMode, Provider, WorkerOptions, types::parse_timeout};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::{Result, findings::Severity};
+use crate::{Result, findings::Severity, session::Provider};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,11 +33,8 @@ pub enum Reviewer {
 #[serde(default)]
 pub struct Settings {
     pub reviewer: Reviewer,
-    pub profile: Option<String>,
-    pub binary: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
-    pub native_args: Option<Vec<String>>,
     pub focus: String,
     pub delivery: Delivery,
     pub turn_end: bool,
@@ -50,7 +45,6 @@ pub struct Settings {
     pub reviews_per_hour: u32,
     pub notes_per_delivery: usize,
     pub timeout_seconds: Option<u32>,
-    pub ephemeral: Option<bool>,
     pub idle_seconds: u32,
     pub capture_diff: bool,
     pub initial_context_bytes: usize,
@@ -66,10 +60,10 @@ pub struct Config {
     pub auto_follow: bool,
     pub restore: bool,
     pub max_depth: u64,
+    pub max_concurrent_reviews: usize,
     pub hooks: Hooks,
     #[serde(deserialize_with = "strict_settings")]
     pub defaults: Settings,
-    profiles: BTreeMap<String, PathBuf>,
     reviewers: ProviderDefaults,
 }
 
@@ -79,9 +73,9 @@ impl Default for Config {
             auto_follow: false,
             restore: true,
             max_depth: 0,
+            max_concurrent_reviews: 2,
             hooks: Hooks::default(),
             defaults: Settings::default(),
-            profiles: BTreeMap::new(),
             reviewers: ProviderDefaults::default(),
         }
     }
@@ -102,7 +96,9 @@ impl Default for Hooks {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProviderDefaults {
+    #[serde(deserialize_with = "strict_reviewer_defaults")]
     claude: ReviewerDefaults,
+    #[serde(deserialize_with = "strict_reviewer_defaults")]
     codex: ReviewerDefaults,
 }
 
@@ -111,9 +107,29 @@ struct ProviderDefaults {
 pub struct ReviewerDefaults {
     model: Option<String>,
     effort: Option<Effort>,
-    native_args: Option<Vec<String>>,
-    profile: Option<String>,
     timeout_seconds: Option<u32>,
+}
+
+fn strict_reviewer_defaults<'de, D: Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<ReviewerDefaults, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Table {
+        model: Option<String>,
+        effort: Option<Effort>,
+        timeout_seconds: Option<u32>,
+    }
+    let Table {
+        model,
+        effort,
+        timeout_seconds,
+    } = Table::deserialize(input)?;
+    Ok(ReviewerDefaults {
+        model,
+        effort,
+        timeout_seconds,
+    })
 }
 
 impl ReviewerDefaults {
@@ -126,25 +142,12 @@ impl ReviewerDefaults {
 #[serde(rename_all = "snake_case")]
 pub enum ReviewerSource {
     #[default]
+    #[serde(alias = "profile")]
     Legacy,
     Arguments,
     ProviderConfig,
     Defaults,
-    Profile,
     ProviderDefault,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Profile {
-    schema_version: u32,
-    provider: Option<Provider>,
-    binary: Option<PathBuf>,
-    model: Option<String>,
-    effort: Option<Effort>,
-    native_args: Option<Vec<String>>,
-    ephemeral: Option<bool>,
-    timeout: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -152,52 +155,23 @@ pub struct ReviewerPlan {
     pub provider: Provider,
     #[serde(default)]
     pub selection: ReviewerSelection,
-    pub profile: Option<String>,
-    pub binary: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
     #[serde(default)]
     pub model_source: ReviewerSource,
     #[serde(default)]
     pub effort_source: ReviewerSource,
-    pub native_args: Vec<String>,
-    pub ephemeral: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewerSelection {
     #[default]
+    #[serde(alias = "profile")]
     Legacy,
     Explicit,
-    Profile,
     OtherProvider,
     TargetProviderFallback,
-}
-
-impl ReviewerPlan {
-    pub fn worker(&self, cwd: &Path) -> Result<WorkerOptions> {
-        let mut worker = WorkerOptions::new(self.provider, cwd);
-        worker.binary.clone_from(&self.binary);
-        worker.model.clone_from(&self.model);
-        worker.effort = self.effort;
-        worker.ephemeral = self.ephemeral;
-        worker.interaction_mode = InteractionMode::Reject;
-        worker.native_args.clone_from(&self.native_args);
-        // Codex reviewers always use the managed agent and MCP restrictions.
-        // Without native arguments the managed Claude policy also clears MCP.
-        if self.provider == Provider::Codex || worker.native_args.is_empty() {
-            worker.access = Some(Access::Read);
-        } else if self.provider == Provider::Claude
-            && !worker
-                .native_args
-                .iter()
-                .any(|arg| arg == "--strict-mcp-config")
-        {
-            worker.native_args.push("--strict-mcp-config".into());
-        }
-        Ok(worker.validate()?)
-    }
 }
 
 fn strict_settings<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<Settings, D::Error> {
@@ -221,16 +195,9 @@ where
 pub struct Patch {
     pub reviewer: Option<Reviewer>,
     #[serde(default, deserialize_with = "nullable")]
-    pub profile: Option<Option<String>>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub binary: Option<Option<PathBuf>>,
-    #[serde(default, deserialize_with = "nullable")]
     pub model: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable")]
-    #[schemars(with = "Option<EffortName>")]
     pub effort: Option<Option<Effort>>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub native_args: Option<Option<Vec<String>>>,
     pub focus: Option<String>,
     pub delivery: Option<Delivery>,
     pub turn_end: Option<bool>,
@@ -242,8 +209,6 @@ pub struct Patch {
     pub notes_per_delivery: Option<usize>,
     #[serde(default, deserialize_with = "nullable")]
     pub timeout_seconds: Option<Option<u32>>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub ephemeral: Option<Option<bool>>,
     pub idle_seconds: Option<u32>,
     pub capture_diff: Option<bool>,
     pub initial_context_bytes: Option<usize>,
@@ -254,34 +219,36 @@ pub struct Patch {
 impl Patch {
     pub fn changes_reviewer(&self) -> bool {
         self.reviewer.is_some()
-            || self.profile.is_some()
-            || self.binary.is_some()
             || self.model.is_some()
             || self.effort.is_some()
-            || self.native_args.is_some()
-            || self.ephemeral.is_some()
             || self.timeout_seconds.is_some()
     }
 }
 
-#[derive(JsonSchema)]
-#[schemars(rename_all = "lowercase")]
-#[allow(dead_code)]
-enum EffortName {
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
     Low,
     Medium,
     High,
+}
+
+impl Effort {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             reviewer: Reviewer::Auto,
-            profile: None,
-            binary: None,
             model: None,
             effort: None,
-            native_args: None,
             focus: String::new(),
             delivery: Delivery::Push,
             turn_end: true,
@@ -292,7 +259,6 @@ impl Default for Settings {
             reviews_per_hour: 6,
             notes_per_delivery: 3,
             timeout_seconds: None,
-            ephemeral: None,
             idle_seconds: 300,
             capture_diff: true,
             initial_context_bytes: 65_536,
@@ -314,11 +280,8 @@ impl Settings {
         }
         apply!(
             reviewer,
-            profile,
-            binary,
             model,
             effort,
-            native_args,
             focus,
             delivery,
             turn_end,
@@ -329,7 +292,6 @@ impl Settings {
             reviews_per_hour,
             notes_per_delivery,
             timeout_seconds,
-            ephemeral,
             idle_seconds,
             capture_diff,
             initial_context_bytes,
@@ -346,7 +308,7 @@ impl Settings {
                 self.tool_reviewer.$field = value;
             })+};
         }
-        apply!(model, effort, native_args, profile, timeout_seconds);
+        apply!(model, effort, timeout_seconds);
         self.patched(patch)
     }
 
@@ -381,10 +343,12 @@ impl Config {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error.into()),
         };
-        if let Some(parent) = path.and_then(Path::parent) {
-            for path in config.profiles.values_mut() {
-                *path = parent.join(&*path);
-            }
+        if use_env {
+            config.max_concurrent_reviews =
+                env_json("MAX_CONCURRENT_REVIEWS")?.unwrap_or(config.max_concurrent_reviews);
+        }
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&config.max_concurrent_reviews) {
+            return Err("max_concurrent_reviews must be a positive semaphore capacity".into());
         }
         if !use_env {
             return Ok(config);
@@ -412,8 +376,8 @@ impl Config {
                 .into_string()
                 .map_err(|_| "config override is not UTF-8")?;
             *value = match key.as_str() {
-                "reviewer" | "delivery" | "focus" | "profile" | "binary" | "model" | "effort"
-                | "min_severity" | "block_severity" => Value::String(raw),
+                "reviewer" | "delivery" | "focus" | "model" | "effort" | "min_severity"
+                | "block_severity" => Value::String(raw),
                 _ => serde_json::from_str(&raw)?,
             };
         }
@@ -427,200 +391,75 @@ impl Config {
         settings: &Settings,
         target: Provider,
     ) -> Result<(ReviewerPlan, Duration)> {
-        let arguments = &settings.tool_reviewer;
         let explicit = match settings.reviewer {
             Reviewer::Claude => Some(Provider::Claude),
             Reviewer::Codex => Some(Provider::Codex),
             Reviewer::Auto => None,
         };
-        let profile_provider = if explicit.is_none() {
-            arguments
-                .profile
-                .as_ref()
-                .or(settings.profile.as_ref())
-                .map(|name| self.profile(name))
-                .transpose()?
-                .and_then(|profile| profile.provider)
+        let (provider, selection) = if let Some(provider) = explicit {
+            (provider, ReviewerSelection::Explicit)
         } else {
-            None
-        };
-        if let Some(provider) = explicit.or(profile_provider) {
-            let selection = if explicit.is_some() {
-                ReviewerSelection::Explicit
-            } else {
-                ReviewerSelection::Profile
+            let other = match target {
+                Provider::Claude => Provider::Codex,
+                Provider::Codex => Provider::Claude,
             };
-            let plan = self.reviewer_plan(settings, provider, selection)?;
-            if explicit.is_none()
-                && !WorkerOptions::provider_available(provider, plan.0.binary.as_deref())
-            {
-                return Err(format!(
-                    "Reviewer executable for {provider} from the profile was not found."
-                )
-                .into());
+            if which::which(other.name()).is_ok() {
+                (other, ReviewerSelection::OtherProvider)
+            } else if which::which(target.name()).is_ok() {
+                (target, ReviewerSelection::TargetProviderFallback)
+            } else {
+                return Err("No reviewer executable found for either claude or codex.".into());
             }
-            return Ok(plan);
-        }
-        let other = match target {
-            Provider::Claude => Provider::Codex,
-            Provider::Codex => Provider::Claude,
         };
-        for (provider, selection) in [
-            (other, ReviewerSelection::OtherProvider),
-            (target, ReviewerSelection::TargetProviderFallback),
-        ] {
-            let plan = self.reviewer_plan(settings, provider, selection)?;
-            if WorkerOptions::provider_available(provider, plan.0.binary.as_deref()) {
-                return Ok(plan);
-            }
-        }
-        Err("No reviewer executable found for either claude or codex.".into())
-    }
-
-    fn reviewer_plan(
-        &self,
-        settings: &Settings,
-        provider: Provider,
-        selection: ReviewerSelection,
-    ) -> Result<(ReviewerPlan, Duration)> {
-        use ReviewerSource::{Defaults, ProviderConfig};
         let arguments = &settings.tool_reviewer;
         let table = match provider {
             Provider::Claude => &self.reviewers.claude,
             Provider::Codex => &self.reviewers.codex,
         };
-        let (profile_name, profile_layer) = reviewer_value(
-            [
-                arguments.profile.clone(),
-                table.profile.clone(),
-                settings.profile.clone(),
-            ],
-            None,
-            Defaults,
-        );
-        let profile = profile_name
-            .as_deref()
-            .map(|name| self.profile(name))
-            .transpose()?;
-        let (model, model_source) = reviewer_value(
-            [
-                arguments.model.clone(),
-                table.model.clone(),
-                settings.model.clone(),
-            ],
-            profile.as_ref().and_then(|profile| profile.model.clone()),
-            profile_layer,
-        );
-        let (effort, effort_source) = reviewer_value(
-            [arguments.effort, table.effort, settings.effort],
-            profile.as_ref().and_then(|profile| profile.effort),
-            profile_layer,
-        );
-        let (native_args, _) = reviewer_value(
-            [
-                arguments.native_args.clone(),
-                table.native_args.clone(),
-                settings.native_args.clone(),
-            ],
-            profile
-                .as_ref()
-                .and_then(|profile| profile.native_args.clone()),
-            profile_layer,
-        );
-        let timeout_from_profile = profile
-            .as_ref()
-            .and_then(|profile| profile.timeout.as_deref())
-            .map(parse_timeout)
-            .transpose()?;
-        let (timeout, _) = reviewer_value(
-            [
-                arguments.timeout_seconds,
-                table.timeout_seconds,
-                settings.timeout_seconds,
-            ]
-            .map(|seconds| seconds.map(|seconds| Duration::from_secs(u64::from(seconds)))),
-            timeout_from_profile,
-            profile_layer,
-        );
-        let timeout = timeout.unwrap_or(Duration::from_secs(120));
-        if timeout.is_zero() || timeout > Duration::from_secs(3600) {
-            return Err("review timeout must be positive and at most one hour".into());
+        let (model, model_source) = reviewer_value([
+            arguments.model.clone(),
+            table.model.clone(),
+            settings.model.clone(),
+        ]);
+        let (effort, effort_source) =
+            reviewer_value([arguments.effort, table.effort, settings.effort]);
+        let seconds = arguments
+            .timeout_seconds
+            .or(table.timeout_seconds)
+            .or(settings.timeout_seconds)
+            .unwrap_or(120);
+        if !(1..=3600).contains(&seconds) {
+            return Err("timeout_seconds must be 1 to 3600".into());
         }
-        let profile_binary = profile.as_ref().and_then(|profile| profile.binary.clone());
-        let binary = if selection == ReviewerSelection::TargetProviderFallback {
-            profile_binary.filter(|_| profile_layer == ProviderConfig)
-        } else {
-            settings.binary.clone().or(profile_binary)
-        };
+        validate_model(model.as_deref())?;
         Ok((
             ReviewerPlan {
                 provider,
                 selection,
-                binary,
-                profile: profile_name,
                 model,
                 effort,
                 model_source,
                 effort_source,
-                native_args: native_args.unwrap_or_default(),
-                ephemeral: settings
-                    .ephemeral
-                    .or_else(|| profile.as_ref()?.ephemeral)
-                    .unwrap_or(false),
             },
-            timeout,
+            Duration::from_secs(u64::from(seconds)),
         ))
-    }
-
-    fn profile(&self, name: &str) -> Result<Profile> {
-        if name.is_empty()
-            || name.len() > 64
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-        {
-            return Err("profile names must be 1 to 64 ASCII letters, digits, '-' or '_'".into());
-        }
-        let path = self
-            .profiles
-            .get(name)
-            .ok_or_else(|| format!("unknown reviewer profile {name:?}"))?;
-        let mut profile: Profile = serde_json::from_str(&read_text(path)?)?;
-        if profile.schema_version != 1 {
-            return Err("reviewer profile schema_version must be 1".into());
-        }
-        if let Some(binary) = &mut profile.binary
-            && !binary.is_absolute()
-            && binary.components().count() > 1
-        {
-            *binary = path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(&*binary);
-        }
-        Ok(profile)
     }
 }
 
-fn reviewer_value<T>(
-    values: [Option<T>; 3],
-    profile: Option<T>,
-    profile_layer: ReviewerSource,
-) -> (Option<T>, ReviewerSource) {
-    use ReviewerSource::{Arguments, Defaults, Profile, ProviderConfig, ProviderDefault};
-    let mut profile = profile;
-    for (value, layer) in values
+pub fn validate_model(model: Option<&str>) -> Result<()> {
+    if model.is_some_and(|name| name.is_empty() || name.starts_with('-') || name.contains('\0')) {
+        return Err("model must be a nonempty name and cannot start with '-'".into());
+    }
+    Ok(())
+}
+
+fn reviewer_value<T>(values: [Option<T>; 3]) -> (Option<T>, ReviewerSource) {
+    use ReviewerSource::{Arguments, Defaults, ProviderConfig, ProviderDefault};
+    values
         .into_iter()
         .zip([Arguments, ProviderConfig, Defaults])
-    {
-        if value.is_some() {
-            return (value, layer);
-        }
-        if layer == profile_layer && profile.is_some() {
-            return (profile.take(), Profile);
-        }
-    }
-    (None, ProviderDefault)
+        .find(|(value, _)| value.is_some())
+        .unwrap_or((None, ProviderDefault))
 }
 
 fn read_text(path: &Path) -> io::Result<String> {

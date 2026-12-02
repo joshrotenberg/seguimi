@@ -1,4 +1,3 @@
-// Shared by the exhaustive coverage check in due-session and the CLI rendering test.
 macro_rules! follow_event_samples {
     ($check:ident) => {
         $check! {
