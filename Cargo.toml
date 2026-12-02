@@ -1,0 +1,28 @@
+[package]
+name = "seguimi"
+version = "0.1.0"
+description = "Session reviewers for Claude Code and Codex"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+claude-wrapper = { version = "=0.14.14", default-features = false, features = ["async", "json"] }
+codex-wrapper = "=0.5.1"
+regex = "1"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "signal", "sync", "time"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+tower = { version = "0.5.3", default-features = false }
+tower-mcp = { version = "=0.30.0", default-features = false, features = ["stateless"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+which = "8"
+zstd = "0.14"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

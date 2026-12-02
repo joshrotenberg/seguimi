@@ -1,0 +1,357 @@
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Severity, Status},
+    follower::Budget,
+    state::{Review, SessionKey, UpdateEvent},
+};
+
+#[derive(Default)]
+pub struct View {
+    pub fields: Option<Vec<String>>,
+    pub max_chars: Option<usize>,
+    pub notes_limit: Option<usize>,
+    pub rechecks_limit: Option<usize>,
+}
+
+fn cut(value: &mut Value, limit: usize) -> Option<usize> {
+    let text = value.as_str()?;
+    let length = text.chars().count();
+    if length <= limit {
+        return None;
+    }
+    *value = text.chars().take(limit).collect::<String>().into();
+    Some(length)
+}
+
+impl View {
+    pub fn apply(&self, mut document: Value) -> Value {
+        let object = document.as_object_mut().expect("document is an object");
+        if let Some(fields) = &self.fields {
+            object.retain(|key, _| {
+                matches!(key.as_str(), "id" | "status" | "state")
+                    || fields.contains(key)
+                    || key
+                        .strip_suffix("_remaining")
+                        .is_some_and(|key| fields.iter().any(|field| field == key))
+            });
+        }
+        if let Some(limit) = self.max_chars {
+            let mut truncated = BTreeMap::new();
+            for key in ["detail", "evidence"] {
+                if let Some(length) = object.get_mut(key).and_then(|value| cut(value, limit)) {
+                    truncated.insert(key, length);
+                }
+            }
+            for (key, text) in [("notes", "text"), ("rechecks", "detail")] {
+                if let Some(entries) = object.get_mut(key).and_then(Value::as_array_mut) {
+                    for entry in entries {
+                        if let Some(length) =
+                            entry.get_mut(text).and_then(|value| cut(value, limit))
+                        {
+                            entry["truncated"] = true.into();
+                            entry["full_length"] = length.into();
+                        }
+                    }
+                }
+            }
+            if !truncated.is_empty() {
+                object.insert("truncated".into(), json!(truncated));
+            }
+        }
+        document
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FindingDocument<'a> {
+    /// Stable finding identifier.
+    pub id: String,
+    /// Follower that created this finding.
+    #[schemars(with = "String")]
+    pub follower: Uuid,
+    /// Session where the finding originated.
+    pub session: &'a SessionKey,
+    /// Reviewer-assigned severity.
+    pub severity: Severity,
+    /// Short description of the problem.
+    pub title: &'a str,
+    /// Explanation supplied by the reviewer.
+    pub detail: &'a str,
+    /// Supporting text or source locations.
+    pub evidence: &'a Evidence,
+    /// Deduplication key.
+    pub fingerprint: &'a str,
+    /// Current lifecycle status.
+    pub status: Status,
+    /// Creation time in Unix milliseconds.
+    pub created_at: Option<u64>,
+    /// Last change in Unix milliseconds.
+    pub updated_at: Option<u64>,
+    /// Review that first identified this finding.
+    pub review: Option<&'a Attribution>,
+    /// Transcript byte range reviewed.
+    pub range: Option<Range>,
+    /// Most recent notes, oldest first. Defaults to five.
+    pub notes: &'a [Note],
+    /// Number of earlier notes omitted.
+    pub notes_remaining: usize,
+    /// Most recent rechecks, oldest first. Defaults to five.
+    pub rechecks: Vec<&'a Recheck>,
+    /// Number of earlier rechecks omitted.
+    pub rechecks_remaining: usize,
+    /// Number of automatic reopenings since the last manual reopen.
+    pub reopens: u32,
+    /// Original character counts for truncated detail and text evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<BTreeMap<String, usize>>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Summary<'a> {
+    /// Stable finding identifier.
+    pub id: String,
+    /// Reviewer-assigned severity.
+    pub severity: Severity,
+    /// Current lifecycle status.
+    pub status: Status,
+    /// Short description of the problem.
+    pub title: &'a str,
+    /// Resource URI for the full finding.
+    pub uri: String,
+}
+
+impl<'a> Summary<'a> {
+    pub fn new(id: Id, record: &'a Record) -> Self {
+        Self {
+            id: id.to_string(),
+            severity: record.finding.severity,
+            status: record.status(),
+            title: &record.finding.title,
+            uri: id.uri(),
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct IndexEntry<'a> {
+    #[serde(flatten)]
+    pub summary: Summary<'a>,
+    /// Time of the most recent recheck verdict in Unix milliseconds.
+    pub last_recheck_at: Option<u64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FindingsIndex<'a> {
+    /// Owner of these findings.
+    #[schemars(with = "String")]
+    pub follower: Uuid,
+    /// Page of findings ordered by identifier.
+    pub findings: Vec<IndexEntry<'a>>,
+    /// Finding identifier to pass as after for the next page, if available.
+    pub next_after: Option<String>,
+    /// Latest update cursor, including recheck verdicts.
+    pub update_cursor: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Update<'a> {
+    #[serde(flatten)]
+    pub summary: Summary<'a>,
+    /// What changed since the selected cursor.
+    pub event: UpdateEvent,
+    /// Reviewer explanation, present when detail is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<&'a str>,
+    /// Supporting text or locations, present when detail is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<&'a Evidence>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct UpdatesPage<'a> {
+    /// Follower whose changes are reported.
+    #[schemars(with = "String")]
+    pub id: Uuid,
+    /// Pass this cursor to continue reading.
+    pub cursor: usize,
+    /// Number of updates after this page.
+    pub more: usize,
+    /// Page of finding change summaries.
+    pub updates: Vec<Update<'a>>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Counts {
+    /// Number of findings retained.
+    pub total: usize,
+    /// Findings awaiting delivery or action.
+    pub new: usize,
+    /// Findings delivered by a hook.
+    pub delivered: usize,
+    /// Findings acknowledged by the session.
+    pub acked: usize,
+    /// Findings intentionally dismissed.
+    pub dismissed: usize,
+    /// Findings marked fixed.
+    pub resolved: usize,
+    /// Findings whose fix has repeatedly failed recheck.
+    pub disputed: usize,
+    /// Findings in any status other than dismissed or resolved.
+    pub open: usize,
+    /// Distinct findings with events after the shared cursor.
+    pub unread: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ReviewSummary<'a> {
+    /// Trigger that started the last review.
+    pub reason: &'a str,
+    /// Completion time in Unix milliseconds, if finished.
+    pub completed_at: Option<u64>,
+    /// Whether the last review reported an error.
+    pub failed: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FollowerTarget<'a> {
+    #[serde(flatten)]
+    pub session: &'a SessionKey,
+    /// Working directory at session registration or discovery.
+    pub cwd: Option<&'a std::path::Path>,
+    /// Transcript path, present in the detailed view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<&'a std::path::Path>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FollowerDocument<'a> {
+    /// Stable follower identifier.
+    #[schemars(with = "String")]
+    pub id: Uuid,
+    /// Current follower state.
+    pub state: &'static str,
+    /// Reason the saved follower could not be restored, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_error: Option<&'a str>,
+    /// Whether another server holds the lease, omitted in compact output when false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leased_elsewhere: Option<bool>,
+    /// Target provider, session ID and working directory.
+    pub target: FollowerTarget<'a>,
+    /// Review focus limited to 120 characters in compact output.
+    pub focus: String,
+    /// Counts grouped by status and cursor.
+    pub findings: Counts,
+    /// Review limit, usage and next available time.
+    pub budget: Budget,
+    /// Last review summary, or its complete record in a detailed view.
+    pub last_review: LastReview<'a>,
+    /// Configuration, reviewer choices, ownership and runtime details.
+    #[serde(flatten)]
+    pub detail: Option<FollowerDetail>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum LastReview<'a> {
+    Detail(Option<PublicReview<'a>>),
+    Summary(Option<ReviewSummary<'a>>),
+}
+
+#[derive(JsonSchema)]
+#[schemars(transparent)]
+pub struct PublicReview<'a>(pub &'a Review);
+
+impl Serialize for PublicReview<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut document = serde_json::to_value(self.0).map_err(serde::ser::Error::custom)?;
+        document
+            .as_object_mut()
+            .expect("review object")
+            .remove("at");
+        document.serialize(serializer)
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FollowerDetail {
+    /// Session or host process that owns this follower.
+    pub owner: Value,
+    /// Distance from an ordinary session.
+    pub depth: u64,
+    /// Whether reviews are paused.
+    pub paused: bool,
+    /// Whether the local server holds an active lease.
+    pub active: bool,
+    /// Whether this activation restored the saved follower.
+    pub restored: bool,
+    /// Restoration time in Unix milliseconds.
+    pub restored_at: Option<u64>,
+    /// Completed reviews handled by the current reviewer conversation.
+    pub reviewer_reviews: u64,
+    /// Runtime failure, if present.
+    pub error: Option<String>,
+    /// Resolved reviewer provider and settings with their sources.
+    pub reviewer: Value,
+    /// Persisted follower settings.
+    pub settings: Value,
+    /// Server version and build commit.
+    pub build: Value,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FollowersPage<'a> {
+    /// Server version and build, as `seguimi --version` prints it.
+    pub version: &'static str,
+    /// Followers in scope for the requesting server.
+    pub followers: Vec<FollowerDocument<'a>>,
+    /// Server build, present in the detailed view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<Value>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Confirmation {
+    /// ID of the follower or finding changed.
+    pub id: String,
+    /// New follower state, when a follower changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// New finding status, when a finding changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+    /// Change time in Unix milliseconds.
+    pub updated_at: u64,
+    /// Candidates to adopt, when explicitly applicable to a new follow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<Value>,
+}
+
+pub const SCHEMAS: [&str; 5] = ["finding", "follower", "findings-index", "update", "review"];
+
+pub fn schema<T: JsonSchema>() -> Value {
+    serde_json::to_value(schemars::schema_for!(T)).expect("schema is JSON")
+}
+
+pub fn named_schema(name: &str) -> Value {
+    match name {
+        "finding" => schema::<FindingDocument<'static>>(),
+        "follower" => schema::<FollowerDocument<'static>>(),
+        "findings-index" => schema::<FindingsIndex<'static>>(),
+        "update" => schema::<Update<'static>>(),
+        "review" => schema::<Review>(),
+        _ => unreachable!("unknown schema resource"),
+    }
+}
+
+pub fn finding_tool_schema() -> Value {
+    let mut schema = named_schema("finding");
+    schema["required"] = json!(["id", "status"]);
+    schema
+}
