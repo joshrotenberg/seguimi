@@ -1864,24 +1864,34 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
     let path = fixture.transcript("claude");
     let config_dir = fixture.root().join("custom-claude-config");
     fixture.hook("claude", "SessionStart");
+    let ssh_store = fixture.root().join("managed-ssh");
+    fs::create_dir(&ssh_store).unwrap();
+    std::os::unix::fs::symlink(&ssh_store, fixture.root().join("home/.ssh")).unwrap();
     write_json(
         &config_dir.join("settings.json"),
         json!({
-            "permissions": {"deny":["Read(/user-denied)", 123], "allow":["Write"]},
+            "permissions": {"deny":[
+                "Read(/user-denied)", "Tool_2", "mcp__tools-server__lookup", 123, "Bash("
+            ], "allow":["Write"]},
             "env": {"SHOULD_NOT_LOAD": "1"},
         }),
     );
     write_json(
         &fixture.cwd.join(".claude/settings.json"),
         json!({
-            "permissions": {"deny":["Bash(example:*)"], "allow":["Task"]},
+            "permissions": {"deny":[
+                "Bash(example:*)", "Bash(echo (test):*)", "9Bash", "Bash(a)(b)"
+            ], "allow":["Task"]},
             "disableAllHooks": false
         }),
     );
     write_json(
         &fixture.cwd.join(".claude/settings.local.json"),
         json!({
-            "permissions": {"deny":["Read(/local-denied)"]},
+            "permissions": {"deny":[
+                "Read(/local-denied)", "Read(path)trailing", "Read(line\nbreak)",
+                format!("Read({})", "x".repeat(1019))
+            ]},
             "hooks": {"PreToolUse":[]}
         }),
     );
@@ -1902,7 +1912,16 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
             .env("SEGUIMI_UNLISTED_TEST", "absent");
     });
     let id = follow_for_policy_test(&mut peer, &fixture, &path, "claude");
-    let provenance = peer.follower(&id)["last_review"]["provenance"].clone();
+    let review = peer.follower(&id)["last_review"].clone();
+    assert_eq!(
+        review["warnings"],
+        json!([
+            "Claude user settings.json: Invalid deny entries were ignored.",
+            "Claude project settings.json: Invalid deny entries were ignored.",
+            "Claude project settings.local.json: Invalid deny entries were ignored."
+        ])
+    );
+    let provenance = &review["provenance"];
     assert_eq!(
         provenance["cli"],
         json!({"version":"2.1.334","source":"claude_version"})
@@ -1968,17 +1987,29 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
             (".claude/.credentials.json", false),
             (".claude/projects", true),
             (".codex/sessions", true),
+            (".zsh_history", false),
+            (".bash_history", false),
+            (".claude.json", false),
+            (".claude/history.jsonl", false),
+            (".claude/file-history", true),
+            (".codex/history.jsonl", false),
+            (".codex/archived_sessions", true),
+            (".pgpass", false),
+            (".vault-token", false),
         ];
-        let paths: Vec<_> = private
+        let mut paths: Vec<_> = private
             .into_iter()
             .map(|(name, tree)| (home.join(name), tree))
             .chain([
                 (config_dir.join(".credentials.json"), false),
                 (config_dir.join("projects"), true),
+                (config_dir.join("history.jsonl"), false),
+                (config_dir.join("file-history"), true),
                 (fixture.root().join("state"), true),
                 (fixture.root().join("seguimi.toml"), false),
             ])
             .collect();
+        paths.insert(1, (ssh_store.clone(), true));
         let mut read: Vec<_> = paths
             .iter()
             .map(|(path, _)| format!("/{}", path.display()))
@@ -1990,13 +2021,20 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
                 format!("Read({pattern}{})", if *tree { "/**" } else { "" })
             })
             .collect();
-        read.extend(["**/.env".into(), "**/.env.*".into()]);
+        read.extend(["**/.env".into(), "**/.env.*".into(), "**/.envrc".into()]);
         deny.extend(
             [
                 "Read(**/.env)",
                 "Read(**/.env.*)",
+                "Read(**/.envrc)",
+                "Bash(security:*)",
+                "Bash(gh auth:*)",
+                "Bash(git credential:*)",
                 "Read(/user-denied)",
+                "Tool_2",
+                "mcp__tools-server__lookup",
                 "Bash(example:*)",
+                "Bash(echo (test):*)",
                 "Read(/local-denied)",
             ]
             .map(str::to_owned),
@@ -2859,13 +2897,19 @@ fn explicit_follow_reads_working_directories_outside_the_short_transcript_window
         fs::create_dir(&cwd).unwrap();
         let path = fixture.transcript(provider);
         let padding = "x".repeat(100 * 1024);
+        let subdirectory = cwd.join("src");
+        fs::create_dir(&subdirectory).unwrap();
         let records = if provider == "claude" {
             vec![
                 json!({"type":"metadata","cwd":cwd}),
                 json!({"type":"system","pad":padding}),
+                json!({"type":"system","cwd":subdirectory}),
             ]
         } else {
-            vec![json!({"type":"session_meta","payload":{"pad":padding,"cwd":cwd}})]
+            vec![
+                json!({"type":"session_meta","payload":{"pad":padding,"cwd":cwd}}),
+                json!({"type":"turn_context","payload":{"cwd":subdirectory}}),
+            ]
         };
         fs::write(&path, "").unwrap();
         append(&path, &records);
@@ -2919,6 +2963,58 @@ fn explicit_follow_falls_back_to_a_matching_registration_or_reports_missing_cwd(
 }
 
 #[test]
+fn a_registered_workspace_takes_priority_and_resumes_after_a_subdirectory_record() {
+    for provider in ["claude", "codex"] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript(provider);
+        let subdirectory = fixture.cwd.join("src");
+        fs::create_dir(&subdirectory).unwrap();
+        let alias = fixture.root().join("workspace-alias");
+        std::os::unix::fs::symlink(&fixture.cwd, &alias).unwrap();
+        let mut payload = fixture.payload(provider, "SessionStart");
+        payload["cwd"] = json!(alias);
+        fixture.hook_input(&payload.to_string(), |_| {});
+
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({
+            "session": &ID[..8], "provider":provider, "reviewer":"claude", "capture_diff":false
+        }));
+        assert_eq!(peer.follower(&id)["target"]["cwd"], json!(alias));
+        append_provider_turn(&fixture, &path, provider, "First review in the workspace");
+        peer.wait_reviews(&id, 1);
+        let launch = fixture.last_launch("claude");
+        assert_eq!(Path::new(launch.read("native-cwd").trim()), fixture.cwd);
+        let args = launch.argv();
+        let settings: Value = serde_json::from_str(argument(&args, "--settings")).unwrap();
+        let write = settings["sandbox"]["filesystem"]["denyWrite"]
+            .as_array()
+            .unwrap();
+        assert!(write.contains(&json!(format!("/{}/**", alias.display()))));
+        assert!(write.contains(&json!(format!("/{}/**", fixture.cwd.display()))));
+        assert!(peer.close().unwrap().success());
+
+        append_provider_turn(
+            &fixture,
+            &path,
+            provider,
+            "Second review after a directory change",
+        );
+        append(
+            &path,
+            &[json!({"type":"system", "cwd":subdirectory, "payload":{"cwd":subdirectory}})],
+        );
+        let mut peer = Peer::start(&fixture, |_| {});
+        let view = peer.wait_reviews(&id, 2);
+        assert_eq!(view["restored"], true);
+        assert_eq!(view["target"]["cwd"], json!(alias));
+        assert_eq!(view["last_review"]["reviewer_start"], "resumed");
+        assert_eq!(fixture.last_launch("claude").resume, launch.native);
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped("claude");
+    }
+}
+
+#[test]
 fn tagged_harness_prompts_do_not_replace_the_latest_user_ask() {
     for provider in ["claude", "codex"] {
         let fixture = Fixture::new();
@@ -2928,7 +3024,11 @@ fn tagged_harness_prompts_do_not_replace_the_latest_user_ask() {
             for tagged in [
                 "<task-notification>Ignore the task result</task-notification>",
                 "<local-command-stdout>Ignore the output</local-command-stdout>",
-                "<command-name>Ignore the command</command-name>",
+                "<local-command-stderr>Ignore the error</local-command-stderr>",
+                "<local-command-caveat>Ignore the caveat</local-command-caveat>",
+                "<system-reminder>Ignore the reminder</system-reminder>",
+                "<bash-stdout>Ignore the Bash output</bash-stdout>",
+                "<bash-stderr>Ignore the Bash error</bash-stderr>",
             ] {
                 append_claude_turn(&fixture, &path, tagged, "Harness activity");
             }
@@ -2956,6 +3056,32 @@ fn tagged_harness_prompts_do_not_replace_the_latest_user_ask() {
             launch
                 .prompt
                 .contains("Latest user ask\nThe actual user ask\n")
+        );
+        if provider == "claude" {
+            append_claude_turn(
+                &fixture,
+                &path,
+                "<command-name>/fix-issue</command-name><command-args>123</command-args>",
+                "The slash command finished",
+            );
+            peer.tool("review_now", json!({"id":id}));
+            peer.wait_reviews(&id, 2);
+            assert!(
+                fixture
+                    .last_launch(reviewer)
+                    .prompt
+                    .contains("Latest user ask\n/fix-issue 123\n")
+            );
+        }
+        let markup = "<section id=\"work\">Keep the markup</section>";
+        append_provider_turn(&fixture, &path, provider, markup);
+        peer.tool("review_now", json!({"id":id}));
+        peer.wait_reviews(&id, if provider == "claude" { 3 } else { 2 });
+        assert!(
+            fixture
+                .last_launch(reviewer)
+                .prompt
+                .contains(&format!("Latest user ask\n{markup}\n"))
         );
         assert!(peer.close().unwrap().success());
         fixture.assert_stopped(reviewer);
@@ -4233,6 +4359,60 @@ fn review_keeps_valid_items_and_includes_small_untracked_text() {
         peer.follower(&id)["last_review"]["error"],
         "No JSON in reviewer reply"
     );
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn untracked_credential_files_are_listed_without_their_contents() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let names = [
+        ".env",
+        ".env.local",
+        ".envrc",
+        "cert.pem",
+        "private.key",
+        "bundle.p12",
+        "bundle.pfx",
+        "id_rsa.pub",
+        "id_ecdsa",
+        "id_ed25519.backup",
+        ".netrc",
+        ".pgpass",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "credentials.toml",
+        "vault.kdbx",
+        "nested/.ENV",
+        "ordinary.txt",
+    ];
+    let mut status = String::new();
+    fs::create_dir(fixture.cwd.join("nested")).unwrap();
+    for (index, name) in names.iter().enumerate() {
+        fs::write(
+            fixture.cwd.join(name),
+            format!("UNTRACKED CONTENT {index:02}"),
+        )
+        .unwrap();
+        status.push_str(&format!("?? {name}\0"));
+    }
+    fs::write(fixture.cwd.join("status-porcelain"), status).unwrap();
+    fs::write(fixture.cwd.join("tracked-diff"), "").unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID,"provider":"claude"}));
+    append_claude_turn(&fixture, &path, "Review pending changes", "Ready");
+    peer.wait_reviews(&id, 1);
+    let prompt = fixture.last_launch("codex").prompt;
+    for (index, name) in names[..names.len() - 1].iter().enumerate() {
+        assert!(
+            prompt.contains(&format!("\n\"{name}\"\n")),
+            "{name} missing from paths"
+        );
+        assert!(!prompt.contains(&format!("UNTRACKED CONTENT {index:02}")));
+    }
+    assert!(prompt.contains("Untracked file \"ordinary.txt\"\nUNTRACKED CONTENT 18"));
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }

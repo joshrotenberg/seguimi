@@ -569,14 +569,6 @@ fn claude_settings(
     config_path: Option<&Path>,
     env: &Environment,
 ) -> Result<(String, Vec<String>)> {
-    let directory = cwd
-        .to_str()
-        .ok_or("Claude requires a UTF-8 working directory path.")?;
-    if directory.contains(['*', '?', '[', ']', '{', '}', '\\', '(', ')']) {
-        return Err(
-            "Claude sandbox cannot quote pattern characters in the working directory.".into(),
-        );
-    }
     #[cfg(unix)]
     // SAFETY: getuid takes no arguments and cannot fail.
     let uid = unsafe { libc::getuid() };
@@ -596,21 +588,17 @@ fn claude_settings(
     let mut read = Vec::new();
     let mut deny = Vec::new();
     let mut add = |path: &Path, directory: bool| -> Result<()> {
-        let path = path
-            .to_str()
-            .and_then(|path| path.strip_prefix('/'))
-            .filter(|path| {
-                !path.is_empty() && !path.contains(['*', '?', '[', ']', '{', '}', '\\', '(', ')'])
-            })
-            .ok_or("Claude sandbox cannot quote a protected path.")?;
-        let path = format!("//{path}");
-        if !read.contains(&path) {
-            deny.push(if directory {
-                format!("Read({path}/**)")
-            } else {
-                format!("Read({path})")
-            });
-            read.push(path);
+        for path in literal_and_canonical(path) {
+            let path = claude_path_pattern(&path)?;
+            if !read.contains(&path) {
+                deny.push(if directory {
+                    let separator = if path == "//" { "" } else { "/" };
+                    format!("Read({path}{separator}**)")
+                } else {
+                    format!("Read({path})")
+                });
+                read.push(path);
+            }
         }
         Ok(())
     };
@@ -623,8 +611,12 @@ fn claude_settings(
     for (path, directory) in [
         (claude_home.join(".credentials.json"), false),
         (claude_home.join("projects"), true),
+        (claude_home.join("history.jsonl"), false),
+        (claude_home.join("file-history"), true),
         (codex_home.join("auth.json"), false),
         (codex_home.join("sessions"), true),
+        (codex_home.join("history.jsonl"), false),
+        (codex_home.join("archived_sessions"), true),
     ] {
         add(&path, directory)?;
     }
@@ -632,10 +624,18 @@ fn claude_settings(
     if let Some(path) = config_path {
         add(path, false)?;
     }
-    for pattern in ["**/.env", "**/.env.*"] {
+    for pattern in ["**/.env", "**/.env.*", "**/.envrc"] {
         read.push(pattern.to_owned());
         deny.push(format!("Read({pattern})"));
     }
+    deny.extend(
+        [
+            "Bash(security:*)",
+            "Bash(gh auth:*)",
+            "Bash(git credential:*)",
+        ]
+        .map(str::to_owned),
+    );
     let mut warnings = Vec::new();
     let mut budget = 64 * 1024;
     let mut remaining = 500;
@@ -653,17 +653,32 @@ fn claude_settings(
                     .pointer("/permissions/deny")
                     .and_then(Value::as_array)
                 {
-                    for rule in rules.iter().filter(|rule| rule.is_string()) {
-                        let bytes = rule.to_string().len() + 1;
-                        if remaining == 0 || bytes > budget {
-                            warnings.push(format!(
-                                "Claude {label}: deny rules exceeded the launch limit."
-                            ));
-                            break;
+                    let mut invalid = false;
+                    let mut limited = false;
+                    for entry in rules {
+                        let Some(rule) = entry.as_str().filter(|rule| valid_deny_rule(rule)) else {
+                            invalid = true;
+                            continue;
+                        };
+                        let bytes = entry.to_string().len() + 1;
+                        if limited || remaining == 0 || bytes > budget {
+                            limited = true;
+                            continue;
                         }
-                        deny.push(rule.as_str().unwrap_or_default().to_owned());
+                        deny.push(rule.to_owned());
                         remaining -= 1;
                         budget -= bytes;
+                    }
+                    let warning = match (invalid, limited) {
+                        (true, true) => {
+                            "Invalid deny entries were ignored and deny rules exceeded the launch limit."
+                        }
+                        (true, false) => "Invalid deny entries were ignored.",
+                        (false, true) => "Deny rules exceeded the launch limit.",
+                        (false, false) => "",
+                    };
+                    if !warning.is_empty() {
+                        warnings.push(format!("Claude {label}: {warning}"));
                     }
                 }
             }
@@ -671,6 +686,18 @@ fn claude_settings(
             Ok(None) => {}
         }
     }
+
+    let mut write = vec!["//**".to_owned()];
+    for directory in literal_and_canonical(cwd) {
+        let path = claude_path_pattern(&directory)?;
+        if path != "//" {
+            write.push(format!("{path}/**"));
+        }
+    }
+    write.extend([
+        format!("//tmp/claude-{uid}/-*"),
+        format!("//private/tmp/claude-{uid}/-*"),
+    ]);
 
     let settings = json!({
         "permissions": {"deny": deny},
@@ -681,12 +708,7 @@ fn claude_settings(
             "failIfUnavailable": true,
             "allowUnsandboxedCommands": false,
             "autoAllowBashIfSandboxed": true,
-            "filesystem": {"denyRead": read, "denyWrite": [
-                "//**",
-                format!("/{}/**", directory.trim_end_matches('/')),
-                format!("//tmp/claude-{uid}/-*"),
-                format!("//private/tmp/claude-{uid}/-*")
-            ]},
+            "filesystem": {"denyRead": read, "denyWrite": write},
             "network": {"allowedDomains": [], "allowUnixSockets": [], "allowLocalBinding": false}
         }
     })
@@ -695,6 +717,62 @@ fn claude_settings(
         return Err("Claude reviewer settings exceed the launch argument limit.".into());
     }
     Ok((settings, warnings))
+}
+
+fn literal_and_canonical(path: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let canonical = path.canonicalize().ok().filter(|resolved| resolved != path);
+    std::iter::once(path.to_owned()).chain(canonical)
+}
+
+fn claude_path_pattern(path: &Path) -> Result<String> {
+    let absolute = path
+        .to_str()
+        .and_then(|path| path.strip_prefix('/'))
+        .filter(|path| {
+            !path.contains(['*', '?', '[', ']', '{', '}', '\\', '(', ')'])
+                && !path.chars().any(char::is_control)
+        })
+        .ok_or("Claude sandbox cannot quote a protected path.")?;
+    Ok(format!("//{}", absolute.trim_end_matches('/')))
+}
+
+fn valid_deny_rule(rule: &str) -> bool {
+    if rule.len() > 1024 || rule.chars().any(char::is_control) {
+        return false;
+    }
+    let (name, pattern) = match rule.split_once('(') {
+        Some((name, pattern)) => (name, Some(pattern)),
+        None => (rule, None),
+    };
+    let valid_name = if let Some(name) = name.strip_prefix("mcp__") {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    } else {
+        name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    if !valid_name {
+        return false;
+    }
+    let Some(pattern) = pattern else { return true };
+    let mut depth = 1;
+    for (index, byte) in pattern.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 1 == pattern.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn read_deny_rules(path: &Path) -> std::result::Result<Option<Value>, &'static str> {
@@ -743,6 +821,15 @@ const CLAUDE_PRIVATE_PATHS: &[(&str, bool)] = &[
     (".claude/.credentials.json", false),
     (".claude/projects", true),
     (".codex/sessions", true),
+    (".zsh_history", false),
+    (".bash_history", false),
+    (".claude.json", false),
+    (".claude/history.jsonl", false),
+    (".claude/file-history", true),
+    (".codex/history.jsonl", false),
+    (".codex/archived_sessions", true),
+    (".pgpass", false),
+    (".vault-token", false),
 ];
 
 type Environment = BTreeMap<String, String>;

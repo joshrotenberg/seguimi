@@ -445,16 +445,25 @@ impl App {
                 Some(target) => target,
                 None => explicit_target(&id, provider)?,
             };
-            let cwd = crate::session::session_cwd(&target.file(), initial_limit.min(HISTORY_LIMIT))
-                .ok()
-                .flatten();
-            target.cwd = match cwd.or(target.cwd.filter(|cwd| cwd.is_absolute())) {
-                Some(cwd) => Some(cwd),
-                None => store.registered_cwd(&target.key)?,
-            };
+            if !target.cwd.as_ref().is_some_and(|cwd| cwd.is_absolute()) {
+                target.cwd = target_cwd(&store, &target.key, &target.file(), initial_limit)?;
+            }
             if target.cwd.is_none() {
                 return Err(missing_cwd(&target.key));
             }
+            Ok(target)
+        })
+        .await?
+    }
+
+    async fn recover_target_cwd(&self, mut target: Target, initial_limit: usize) -> Result<Target> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = recovery_file(&target);
+            // Older saved followers can retain their known directory if the
+            // transcript temporarily has no directory metadata.
+            let cwd = target_cwd(&store, &target.key, &file, initial_limit)?;
+            target.cwd = cwd.or(target.cwd);
             Ok(target)
         })
         .await?
@@ -589,7 +598,11 @@ impl App {
             if provider.is_some_and(|provider| provider != definition.target.key.provider) {
                 return Err("provider does not match the saved target session".into());
             }
-            definition.target.clone()
+            self.recover_target_cwd(
+                definition.target.clone(),
+                definition.settings.initial_context_bytes,
+            )
+            .await?
         };
         let Some(owner @ Owner::Session(_)) = self.owner_for(registrations, &target) else {
             Self::current(registrations)?.ok_or_else(missing_registration)?;
@@ -1454,10 +1467,21 @@ impl App {
         if self.reviewer_target(&definition.target)? {
             return Ok(RestoreOutcome::Skipped);
         }
-        let target = if definition.target.key == current.key {
+        let target = if definition.target.key == current.key
+            && current.cwd.as_ref().is_some_and(|cwd| cwd.is_absolute())
+        {
             current.clone()
         } else {
-            definition.target.clone()
+            let target = if definition.target.key == current.key {
+                Target {
+                    cwd: definition.target.cwd.clone(),
+                    ..current.clone()
+                }
+            } else {
+                definition.target.clone()
+            };
+            self.recover_target_cwd(target, definition.settings.initial_context_bytes)
+                .await?
         };
         let control = self.saved_control(&definition, &target, definition.settings.clone())?;
         let restored = self
@@ -1666,6 +1690,22 @@ fn server_router() -> McpRouter {
 
 fn missing_registration() -> crate::Error {
     "No session is registered for the nearest host. Pass the session ID in 'session'. Find it in the provider or in the transcript filename.".into()
+}
+
+fn target_cwd(
+    store: &Store,
+    key: &SessionKey,
+    file: &crate::session::SessionFile,
+    initial_limit: usize,
+) -> Result<Option<PathBuf>> {
+    if let Some(cwd) = store.registered_cwd(key)? {
+        return Ok(Some(cwd));
+    }
+    Ok(
+        crate::session::session_cwd(file, initial_limit.min(HISTORY_LIMIT))
+            .ok()
+            .flatten(),
+    )
 }
 
 fn missing_cwd(key: &SessionKey) -> crate::Error {

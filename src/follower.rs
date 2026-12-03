@@ -1362,8 +1362,24 @@ fn describe_untracked(
     output
 }
 
+fn private_untracked_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        ".env" | ".envrc" | ".netrc" | ".pgpass" | ".npmrc" | ".pypirc" | "credentials"
+    ) || [".env.", "credentials.", "id_rsa", "id_ecdsa", "id_ed25519"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || [".pem", ".key", ".p12", ".pfx", ".kdbx"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
 fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
     const MAX_FILE: u64 = 4096;
+    if private_untracked_name(relative.file_name()?.to_str()?) {
+        return None;
+    }
     if !relative
         .components()
         .all(|component| matches!(component, Component::Normal(_)))

@@ -211,39 +211,45 @@ pub(crate) fn cut(line: &str, units: usize) -> String {
     kept + "..."
 }
 
-/// Harness records share the user role with genuine prompts. Claude uses
-/// tags for task notifications and local commands. Codex uses
-/// `<user_shell_command>` for shell command activity.
-///
-/// Gives the name of the tag the text is wrapped in, and the text: as it
-/// is for plain text, the summary for tagged text that has one, and the
-/// text with its tags taken out otherwise.
-fn prompt_source(said: &str, details: bool) -> (Option<String>, String) {
-    // Without its system reminders.
-    let mut rest = said;
-    let mut plain = String::new();
-    while let Some(start) = rest.find("<system-reminder>") {
-        let Some(end) = rest[start..].find("</system-reminder>") else {
-            break;
-        };
-        plain.push_str(&rest[..start]);
-        rest = &rest[start + end + "</system-reminder>".len()..];
+/// Decode Claude's known harness records and slash commands. Other markup
+/// can be part of a user's prompt and is preserved.
+fn claude_prompt_source(said: &str, details: bool) -> (Option<String>, String) {
+    // Strip leading wrapper reminders while leaving markup in the user's
+    // own text and command arguments intact.
+    let mut plain = trim(said);
+    while let Some((_, rest)) = plain
+        .strip_prefix("<system-reminder>")
+        .and_then(|text| text.split_once("</system-reminder>"))
+    {
+        plain = trim(rest);
     }
-    plain.push_str(rest);
-    let plain = trim(&plain);
     if plain.is_empty() {
         return (Some("system-reminder".to_owned()), String::new());
     }
-    let tag: String = plain
+    if let Some((command, rest)) = plain
+        .strip_prefix("<command-name>")
+        .and_then(|text| text.split_once("</command-name>"))
+    {
+        let args = rest
+            .split_once("<command-args>")
+            .and_then(|(_, text)| text.split_once("</command-args>"))
+            .map_or("", |(args, _)| trim(args));
+        let command = trim(command);
+        let text = if !details {
+            String::new()
+        } else if args.is_empty() {
+            command.to_owned()
+        } else {
+            format!("{command} {args}")
+        };
+        return (None, text);
+    }
+    let tag = plain
         .strip_prefix('<')
-        .map(|after| {
-            after
-                .chars()
-                .take_while(|c| c.is_ascii_alphabetic() || *c == '_' || *c == '-')
-                .collect()
-        })
-        .unwrap_or_default();
-    if tag.is_empty() || tag == "pasted_content" {
+        .and_then(|opening| opening.split_once('>'))
+        .and_then(|(opening, _)| opening.split_ascii_whitespace().next())
+        .filter(|tag| CLAUDE_HARNESS.contains(tag));
+    let Some(tag) = tag else {
         return (
             None,
             if details {
@@ -252,9 +258,9 @@ fn prompt_source(said: &str, details: bool) -> (Option<String>, String) {
                 String::new()
             },
         );
-    }
+    };
     if !details {
-        return (Some(tag), String::new());
+        return (Some(tag.to_owned()), String::new());
     }
     let summary = plain.find("<summary>").and_then(|start| {
         let inner = &plain[start + "<summary>".len()..];
@@ -282,7 +288,7 @@ fn prompt_source(said: &str, details: bool) -> (Option<String>, String) {
         out.push_str(rest);
         out.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
     });
-    (Some(tag), text)
+    (Some(tag.to_owned()), text)
 }
 
 /// A text without the white space at its ends, as the scripts trim: a
@@ -683,7 +689,7 @@ impl Steps {
                 if self.open.is_some() {
                     self.steers += 1;
                 }
-                let (tag, plain) = prompt_source(&said, self.details);
+                let (tag, plain) = claude_prompt_source(&said, self.details);
                 events.push(Event::Prompt {
                     at,
                     head: if self.details {
@@ -773,7 +779,6 @@ impl Steps {
                     if start.is_empty() || CODEX_OWN.iter().any(|own| start.starts_with(own)) {
                         return;
                     }
-                    let (tag, plain) = prompt_source(&said, self.details);
                     events.push(Event::Prompt {
                         at,
                         head: if self.details {
@@ -782,8 +787,12 @@ impl Steps {
                             String::new()
                         },
                         during: None,
-                        text: plain,
-                        tag,
+                        text: if self.details {
+                            start.to_owned()
+                        } else {
+                            String::new()
+                        },
+                        tag: None,
                         entrypoint: None,
                     });
                 }
@@ -837,6 +846,16 @@ fn tool_value(value: Option<&Value>) -> Option<String> {
         other => Some(other.to_string()),
     }
 }
+
+const CLAUDE_HARNESS: &[&str] = &[
+    "task-notification",
+    "local-command-stdout",
+    "local-command-stderr",
+    "local-command-caveat",
+    "system-reminder",
+    "bash-stdout",
+    "bash-stderr",
+];
 
 /// How the user messages that Codex writes itself begin.
 const CODEX_OWN: [&str; 6] = [
@@ -1103,7 +1122,7 @@ mod tests {
 
     #[test]
     fn a_prompt_says_who_wrote_it() {
-        let by = |said: &str| prompt_source(said, true);
+        let by = |said: &str| claude_prompt_source(said, true);
         assert_eq!(by("  Fix it.  "), (None, "Fix it.".to_owned()));
         // A non-breaking space at the end stays, as in the script.
         assert_eq!(by("Fix it.\u{a0}\n"), (None, "Fix it.\u{a0}".to_owned()));
@@ -1126,17 +1145,24 @@ mod tests {
         );
         assert_eq!(
             by("<command-name>/model</command-name>\n  <command-args>opus</command-args>"),
-            (Some("command-name".to_owned()), "/model opus".to_owned())
+            (None, "/model opus".to_owned())
         );
-        // A `<` takes everything up to the next `>` with it, as in the
-        // script.
+        for tag in CLAUDE_HARNESS {
+            let record = format!("<{tag}>temporary output</{tag}>");
+            assert_eq!(by(&record).0.as_deref(), Some(*tag));
+        }
+        for markup in [
+            "<bash-input>a < b</bash-input>",
+            "<section class=\"example\">Please review this HTML.</section>",
+            "<local-command-stdout-preview>pasted XML</local-command-stdout-preview>",
+            "<?xml version=\"1.0\"?><item />",
+            "<item><system-reminder>literal example</system-reminder></item>",
+        ] {
+            assert_eq!(by(markup), (None, markup.to_owned()));
+        }
         assert_eq!(
-            by("<bash-input>a < b</bash-input>"),
-            (Some("bash-input".to_owned()), "a".to_owned())
-        );
-        assert_eq!(
-            by("<bash-input>a <</bash-input"),
-            (Some("bash-input".to_owned()), "a <</bash-input".to_owned())
+            by("<command-name>/fix-issue</command-name><command-args>123  <item /></command-args>"),
+            (None, "/fix-issue 123  <item />".to_owned())
         );
     }
 

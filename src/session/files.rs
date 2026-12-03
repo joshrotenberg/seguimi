@@ -405,7 +405,7 @@ fn find_in(
     })
 }
 
-/// Read the working directory from recent Claude records or Codex metadata.
+/// Read the original working directory, falling back to recent Claude records.
 pub fn session_cwd(file: &SessionFile, tail_limit: usize) -> io::Result<Option<PathBuf>> {
     const LIMIT: u64 = 4 * 1024 * 1024;
     if !file.path.metadata()?.is_file() {
@@ -419,16 +419,6 @@ pub fn session_cwd(file: &SessionFile, tail_limit: usize) -> io::Result<Option<P
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
     };
-    if file.provider == Provider::Claude {
-        let (tail, _) = super::transcript_tail(file, tail_limit)?;
-        let latest = tail.rsplit(|byte| *byte == b'\n').find_map(|line| {
-            let record: Value = serde_json::from_slice(line).ok()?;
-            absolute(&record["cwd"])
-        });
-        if latest.is_some() {
-            return Ok(latest);
-        }
-    }
     let source = fs::File::open(&file.path)?;
     let reader: Box<dyn Read> = if file.compressed {
         Box::new(zstd::Decoder::new(source)?)
@@ -443,7 +433,7 @@ pub fn session_cwd(file: &SessionFile, tail_limit: usize) -> io::Result<Option<P
         let size = reader.read_until(b'\n', &mut line)?;
         consumed += size as u64;
         if size == 0 || consumed > LIMIT {
-            return Ok(None);
+            break;
         }
         let record = serde_json::from_slice::<Value>(&line).ok();
         match file.provider {
@@ -459,6 +449,14 @@ pub fn session_cwd(file: &SessionFile, tail_limit: usize) -> io::Result<Option<P
             }
         }
     }
+    if file.provider == Provider::Codex {
+        return Ok(None);
+    }
+    let (tail, _) = super::transcript_tail(file, tail_limit)?;
+    Ok(tail.rsplit(|byte| *byte == b'\n').find_map(|line| {
+        let record: Value = serde_json::from_slice(line).ok()?;
+        absolute(&record["cwd"])
+    }))
 }
 
 #[cfg(test)]

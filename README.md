@@ -17,9 +17,11 @@ there, `follow {}` uses it. With several registrations, the error lists the
 candidate session IDs, providers, working directories and registration start
 times. Select one with `{"session":"SESSION_ID","provider":"codex"}`. With no
 registration, use the session ID from the provider or its transcript filename.
-Explicit follows require an absolute working directory from the transcript or
-a matching hook registration. Codex reads its first record up to 4 MiB.
-Claude checks the transcript tail first, then the first 4 MiB of records.
+Explicit follows prefer the absolute working directory from a matching
+hook registration. Otherwise Codex reads its first transcript record up
+to 4 MiB. Claude looks for the first recorded directory within 4 MiB,
+then checks the transcript tail. The follow fails if it cannot resolve
+an absolute directory.
 
 ## Build and try by hand
 
@@ -308,12 +310,16 @@ hooks.
   The sandbox still permits whole-disk reads.
 - Claude Code uses print mode with an empty strict MCP configuration, empty
   setting sources and `dontAsk` permissions. It requires the sandbox and
-  exposes Read, Glob, Grep and sandboxed Bash. The launcher imports up to
-  500 string deny rules from the user and project settings. It also denies
-  Read and sandboxed file access to common credential paths, `.env` and
-  `.env.*`, Claude projects and active Codex sessions, and seguimi state
-  and configuration.
-  Invalid or oversized settings files appear in the review's warnings.
+  exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The
+  launcher imports up to 500 valid deny rules from user and project
+  settings. Each file with malformed rules contributes a review warning,
+  as does invalid JSON or a file over 1 MiB. Fixed Read and sandbox rules
+  deny access to credential and history files, `.env`, `.env.*`,
+  `.envrc`, native transcript directories, and seguimi state and
+  configuration. The launcher denies both literal and canonical forms of
+  protected paths and covers both forms of the working directory in its
+  write rules. Bash permissions also deny `security`, `gh auth`, and
+  `git credential`.
   Claude returns compact JSON and reports the model when `modelUsage` has
   one entry. The launcher caches the CLI version probe for each provider.
 - The child environment uses an allowlist for operating system settings and
@@ -351,14 +357,19 @@ explicitly. These followers deliver through tools and resources only.
 
 Each review sends the latest user ask, bounded assistant text, tool calls
 and available results, the focus, and a bounded working-tree snapshot
-when it changes. Tagged harness prompts do not replace the user's ask. Calls without a result in the activity are marked still
+when it changes. Known harness records leave the user ask intact.
+Claude slash commands retain their arguments, and pasted HTML and XML
+remain user text. Calls without a result in the activity are marked still
 running. A new follower starts at the latest turn boundary available in
 its `initial_context_bytes` tail, which defaults to 65,536 bytes. Restart
 catch-up uses a separate 512 KiB limit.
 Seguimi strips `[seguimi]` hook lines and Stop reasons from the activity and
 redacts common secret patterns before sending it. The snapshot includes
 the tracked diff against HEAD, untracked paths, and the contents of small
-untracked UTF-8 text files. An unavailable diff leaves transcript review
+untracked UTF-8 text files. Credential file patterns, including `.env`,
+`.envrc`, private key extensions and password databases, are listed by
+path only. The [specification](SPEC.md#prompt) lists every pattern.
+An unavailable diff leaves transcript review
 available. Seguimi redacts the tracked diff before clipping it to the
 prompt budget and omits tracked diffs that exceed the 4 MiB capture limit. Structured replies include `findings` and `rechecks` arrays. If the provider
 returns plain text, seguimi reads bare JSON and fenced
