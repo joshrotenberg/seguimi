@@ -1700,7 +1700,7 @@ fn server_router() -> McpRouter {
 }
 
 fn missing_registration() -> crate::Error {
-    "No session is registered for the nearest host. Pass the session ID in 'session'. Find it in the provider or in the transcript filename.".into()
+    "No session is registered for this process, so seguimi's hooks have not run in it. Likely causes: the plugin is not installed (check with `seguimi plugin status`), Codex does not trust its hooks (see /hooks), or the session was opened before the install and needs a restart. You can pass the session ID in 'session', but without hooks no finding reaches the session on its own.".into()
 }
 
 fn target_cwd(

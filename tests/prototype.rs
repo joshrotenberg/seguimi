@@ -1959,7 +1959,7 @@ fn stdio_current_session_registration_and_delayed_auto_follow() {
     });
     let missing = peer.tool_reply("follow", json!({}));
     assert_eq!(missing["isError"], true);
-    assert!(missing.to_string().contains("Pass the session ID"));
+    assert!(missing.to_string().contains("seguimi plugin status"));
     let tools = peer.call("tools/list", json!({}));
     let tools = tools["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 9);
@@ -5777,12 +5777,45 @@ fn nested_host_fixture() {
     assert!(
         missing
             .to_string()
-            .contains("No session is registered for the nearest host")
+            .contains("No session is registered for this process")
     );
     fixture.hook("codex", "SessionStart");
     let id = peer.follow(json!({}));
     assert_eq!(peer.follower(&id)["target"]["provider"], "codex");
     assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn any_hook_registers_a_session_that_missed_its_start() {
+    let fixture = Fixture::new();
+    fixture.seed("push", 1);
+    let hosts = fixture.root().join("state/hosts");
+    fs::create_dir_all(&hosts).unwrap();
+    let busy = fs::File::create(hosts.join("registry.lock")).unwrap();
+    busy.lock().unwrap();
+    fixture.hook("claude", "SessionStart");
+    assert!(fixture.registered().is_empty());
+    // A busy registry does not hold back findings.
+    let mut prompt = fixture.payload("claude", "UserPromptSubmit");
+    // A main session started with --agent has a type and no id.
+    prompt["agent_type"] = json!("my-agent");
+    let pushed = fixture.hook_input(&prompt.to_string(), |_| {}).unwrap();
+    assert!(added_context(&pushed).contains("Marker 01"));
+    assert!(fixture.registered().is_empty());
+    drop(busy);
+    fixture.hook_input(&prompt.to_string(), |_| {});
+    assert_eq!(fixture.registered().len(), 1);
+
+    // The next session in the same process replaces one that missed its end.
+    prompt["session_id"] = json!(OTHER);
+    fixture.hook_input(&prompt.to_string(), |_| {});
+    let registered = fixture.registered();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(registered[0]["id"], OTHER);
+
+    // Sessions on another provider are left alone.
+    fixture.hook("codex", "UserPromptSubmit");
+    assert_eq!(fixture.registered().len(), 2);
 }
 
 #[test]
@@ -5799,13 +5832,13 @@ fn stop_and_subagent_hooks_only_mark_eligible_findings() {
     other["findings"][0]["severity"] = json!("critical");
     fs::write(fixture.state_file(OTHER), other.to_string()).unwrap();
 
-    for field in ["agent_id", "agent_type"] {
-        for event in ["PostToolUse", "UserPromptSubmit", "Stop"] {
-            let mut body = fixture.payload("claude", event);
-            body[field] = json!("subagent");
-            assert!(fixture.hook_input(&body.to_string(), |_| {}).is_none());
-        }
+    for event in ["PostToolUse", "UserPromptSubmit", "Stop"] {
+        let mut body = fixture.payload("claude", event);
+        body["agent_id"] = json!("subagent");
+        body["agent_type"] = json!("Explore");
+        assert!(fixture.hook_input(&body.to_string(), |_| {}).is_none());
     }
+    assert!(fixture.registered().is_empty());
     let mut active = fixture.payload("claude", "Stop");
     active["stop_hook_active"] = json!(true);
     assert!(fixture.hook_input(&active.to_string(), |_| {}).is_none());

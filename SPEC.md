@@ -262,7 +262,7 @@ host process, and a third turn.
 | A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
 | Before a tool call identifies its session on a shared Codex daemon, a server can restore or auto-follow for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
-| A Claude reviewer's successful commands can report exit 1 on macOS. After each command that succeeds, Claude Code writes the working directory to a file under `/tmp/claude-UID`, and the reviewer's sandbox denies the write. | The prompt tells the reviewer to ignore the error. Probe sandbox settings that allow only that directory (issue 91). |
+| A Claude reviewer's successful commands can report exit 1 on macOS. After each command that succeeds, Claude Code writes the working directory to a file under `/tmp/claude-UID`, and the reviewer's sandbox denies the write. | The prompt tells the reviewer to ignore the error. The sandbox stays as it is, because allowing the write would weaken the reviewer policy. |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
 | State and configuration are unversioned. | A `version` field in the follower files in round A4, then the journal (section 12, Design for the first release). |
 | Findings are scoped to one session. | After the first release (section 12). |
@@ -360,11 +360,14 @@ diff capture), `reviewer.rs` (one-shot launcher),
 ## 4. Session identity
 
 1. On SessionStart, the hook records a registration keyed by host identity
-   and session id. The host is the hook's nearest ancestor that is not a
-   shell (`sh`, `bash`, `zsh`, `dash`, `fish`). A busy registry lock is
-   retried briefly.
-2. SessionEnd removes that session's registration only. A SessionStart for a
-   host removes registrations whose host process is gone.
+   and session id. Any later hook except SessionEnd does the same when the
+   registration is missing. The host is the hook's nearest ancestor that is
+   not a shell (`sh`, `bash`, `zsh`, `dash`, `fish`). A busy registry lock is
+   retried briefly. A registration that fails does not hold back findings.
+2. SessionEnd removes that session's registration only. A new registration
+   removes those whose host process is gone. A Claude Code process has one
+   session at a time, so a new session there also replaces an earlier one.
+   A Codex process can have several.
 3. The MCP server resolves "current session" from its own nearest host
    ancestor only:
    - Codex names a session in `_meta.sessionId` or `_meta.threadId`. The server
@@ -932,7 +935,7 @@ Hook events and their behavior, identical for both hosts:
 
 | Event | Behavior |
 | --- | --- |
-| SessionStart | Register the session (section 4). |
+| SessionStart | Register the session (section 4). Every other event except SessionEnd does so too if the registration is missing. |
 | UserPromptSubmit, PostToolUse | Deliver for followers that target this session, by mode. |
 | Stop | In `push`, consider only leased, unpaused followers owned by the target session. Block once per event for up to five `new` or `delivered` findings at or above `block_severity`. The message asks the host to use `finding` with `ack`, `dismiss` or `resolve`. Hooks skip blocking when `stop_hook_active` is set. |
 | SessionEnd | Remove the registration. |
@@ -965,8 +968,9 @@ Hook rules:
 
 - Output never includes finding detail or other reviewer prose. Detail is read
   with `finding` `get` or the resource.
-- A payload with a non-empty `agent_id` or `agent_type` (a subagent) gets no
-  output and changes no state.
+- A payload with a non-empty `agent_id` (a subagent) gets no output and changes
+  no state. `agent_type` alone does not count, because a main session started
+  with `--agent` has one.
 - Any internal error prints nothing and exits 0. A hook never fails or delays
   the host's turn beyond its own short run (see the
   measured times under Status).
@@ -999,7 +1003,7 @@ State lives in `SEGUIMI_STATE_DIR`, else `$XDG_STATE_HOME/seguimi`, else
 
 A follower keeps at most 500 findings (section 8 gives the eviction order).
 Follower files stay until `unfollow`. Registrations of exited hosts are pruned
-at SessionStart, and reviewer records after 30 days.
+when a session registers, and reviewer records after 30 days.
 
 Writes are atomic renames of files with mode 0600. Unreadable files are
 logged and skipped. Fields that a build does not know stay in the follower

@@ -231,8 +231,6 @@ file is part of its activity and is sent, with the same secret removal.
   first one.
 - Work done inside subagents is not in the reviewed activity. Their file changes
   are.
-- Claude Code sessions started with `--agent` are not registered and get no
-  findings from hooks.
 - A new reviewer starts near the latest turn. It does not read the whole session.
 - Each review gets at most 24 KiB of activity and 32 KiB of changes.
   What was left out is marked.

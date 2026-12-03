@@ -970,11 +970,24 @@ impl Store {
             .map_or_else(now_ms, |registration| registration.started_at);
         let key = target.key.clone();
         write(&path, &Registration { target, started_at })?;
+        // A Claude Code process has one session at a time, so others missed
+        // their SessionEnd. A Codex process can have several.
+        if ordinary && key.provider == Provider::Claude {
+            for other in self.registered(identity)? {
+                if other.target.key.provider == key.provider && other.target.key != key {
+                    remove_file(&self.host_path(identity, &other.target.key))?;
+                }
+            }
+        }
         drop(guard);
         if ordinary {
             self.ordinary_session(&key)?;
         }
         Ok(())
+    }
+
+    pub fn has_registration(&self, identity: Identity, key: &SessionKey) -> bool {
+        self.host_path(identity, key).exists()
     }
 
     pub fn registered(&self, identity: Identity) -> Result<Vec<Registration>> {
