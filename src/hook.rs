@@ -219,7 +219,7 @@ fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>
                 return Ok(None);
             }
             let status = (!told)
-                .then(|| status_line(store, definition, key, &followers, remaining))
+                .then(|| status_line(store, definition, &followers, remaining))
                 .flatten();
             told |= status.is_some();
             let remaining =
@@ -245,19 +245,15 @@ fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>
     }))
 }
 
-/// The line about a follower that no longer works, for the session that owns
-/// it. `quiet` delivery gets it too, because nothing else would report it.
+/// The line about a follower that no longer works. `quiet` delivery gets it
+/// too, because nothing else would report it.
 fn status_line(
     store: &Store,
     definition: &mut Definition,
-    session: &SessionKey,
     followers: &[Uuid],
     limit: usize,
 ) -> Option<String> {
     const PER_HOUR: usize = 4;
-    if !matches!(&definition.owner, Some(Owner::Session(owner)) if owner == session) {
-        return None;
-    }
     let now = crate::state::now_ms();
     let (id, paused) = (definition.id, definition.paused);
     let own = definition.health.told_within_hour(now);

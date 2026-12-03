@@ -171,18 +171,17 @@ pub struct Failures {
     pub class: ErrorClass,
     /// Time of the last failure in Unix milliseconds.
     pub at: u64,
+    /// Two errors in a row that retrying does not fix. The follower waits for
+    /// `configure`, `resume` or `review_now`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 impl Failures {
-    /// Whether the follower waits for `configure`, `resume` or `review_now`.
-    pub fn stopped(self) -> bool {
-        self.count > 1 && self.class.permanent()
-    }
-
     /// Whether automatic reviews wait. A manual review never does.
     pub fn held(self, now: u64) -> bool {
         if self.class.permanent() {
-            return self.stopped();
+            return self.stopped;
         }
         let delay = match self.count {
             1 => 5,
@@ -251,6 +250,8 @@ pub struct Health {
     #[serde(default)]
     failing: Condition,
     #[serde(default)]
+    stopped: Condition,
+    #[serde(default)]
     ended: Condition,
     #[serde(flatten)]
     unknown: Unknown,
@@ -263,16 +264,28 @@ impl Health {
 
     pub fn failed(&mut self, class: ErrorClass, at: u64) {
         self.record(Outcome::Failed, at);
-        let count = self.failures.map_or(0, |failures| failures.count) + 1;
-        self.failures = Some(Failures { count, class, at });
-        if count > 1 {
-            self.failing.active = true;
+        let previous = self.failures;
+        let count = previous.map_or(0, |failures| failures.count) + 1;
+        let stopped =
+            class.permanent() && previous.is_some_and(|failures| failures.class.permanent());
+        self.failures = Some(Failures {
+            count,
+            class,
+            at,
+            stopped,
+        });
+        self.failing.active = count > 1;
+        if stopped {
+            self.stopped.active = true;
+        } else {
+            self.stopped.clear(at);
         }
     }
 
     pub fn clear_failures(&mut self, now: u64) {
         self.failures = None;
         self.failing.clear(now);
+        self.stopped.clear(now);
     }
 
     pub fn task_ended(&mut self) {
@@ -285,7 +298,7 @@ impl Health {
 
     /// How many status lines about this follower went out in the last hour.
     pub fn told_within_hour(&self, now: u64) -> usize {
-        [&self.failing, &self.ended]
+        [&self.failing, &self.stopped, &self.ended]
             .into_iter()
             .filter(|condition| condition.told_at.is_some_and(|at| within_hour(at, now)))
             .count()
@@ -296,17 +309,16 @@ impl Health {
         let (text, condition) = if self.ended.due(now) {
             ("ended unexpectedly".to_owned(), &mut self.ended)
         } else {
-            let failures = self.failures?;
-            if paused || !self.failing.due(now) {
+            let failures = self.failures.filter(|_| !paused)?;
+            let (state, condition) = if failures.stopped {
+                ("stopped after failed reviews", &mut self.stopped)
+            } else {
+                ("keeps failing its reviews", &mut self.failing)
+            };
+            if !condition.due(now) {
                 return None;
             }
-            let state = if failures.stopped() {
-                "stopped after failed reviews"
-            } else {
-                "keeps failing its reviews"
-            };
-            let text = format!("{state} ({})", failures.class.label());
-            (text, &mut self.failing)
+            (format!("{state} ({})", failures.class.label()), condition)
         };
         let line =
             format!("[seguimi] status, not a review item. Follower {id} {text}. Tell the user.");
@@ -392,18 +404,43 @@ mod tests {
             count,
             class,
             at: 1000,
+            stopped: false,
         };
         for (count, minutes) in [(1, 5), (2, 15), (3, 60), (9, 60)] {
             let failures = failed(count, ErrorClass::Timeout);
             assert!(failures.held(1000 + minutes * MINUTE - 1));
             assert!(!failures.held(1000 + minutes * MINUTE));
-            assert!(!failures.stopped());
         }
         assert!(!failed(1, ErrorClass::SignIn).held(1000));
-        assert!(failed(2, ErrorClass::SignIn).held(1000 + 24 * HOUR));
-        assert!(failed(2, ErrorClass::SignIn).stopped());
+        let mut health = Health::default();
+        for (class, stopped) in [
+            (ErrorClass::Network, false),
+            (ErrorClass::Network, false),
+            (ErrorClass::SignIn, false),
+            (ErrorClass::Cli, true),
+            (ErrorClass::Limit, false),
+        ] {
+            health.failed(class, 1000);
+            let failures = health.failures.unwrap();
+            assert_eq!(failures.stopped, stopped);
+            assert_eq!(failures.held(1000 + 24 * HOUR), stopped);
+        }
         // The clock was set back.
         assert!(!failed(3, ErrorClass::Network).held(0));
+    }
+
+    #[test]
+    fn stopping_is_told_after_failing() {
+        let mut health = Health::default();
+        let mut tell = |class| {
+            health.failed(class, 1);
+            health.tell(Uuid::nil(), false, 2, |_| true)
+        };
+        assert!(tell(ErrorClass::Network).is_none());
+        assert!(tell(ErrorClass::Network).unwrap().contains("keeps failing"));
+        assert!(tell(ErrorClass::SignIn).is_none());
+        assert!(tell(ErrorClass::SignIn).unwrap().contains("stopped after"));
+        assert!(tell(ErrorClass::SignIn).is_none());
     }
 
     #[test]
@@ -423,14 +460,14 @@ mod tests {
         assert_eq!(health.told_within_hour(6), 1);
 
         health.clear_failures(10);
-        health.failed(ErrorClass::Timeout, 11);
-        health.failed(ErrorClass::Timeout, 12);
+        health.failed(ErrorClass::Path, 11);
+        health.failed(ErrorClass::Path, 12);
         assert!(health.tell(id, false, 10 + HOUR - 1, |_| true).is_none());
         assert!(
             health
                 .tell(id, false, 10 + HOUR, |_| true)
                 .unwrap()
-                .contains("keeps failing its reviews (timeout)")
+                .contains("(unsafe path)")
         );
 
         health.task_ended();

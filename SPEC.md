@@ -577,13 +577,13 @@ uses no budget slot. Its error has a class:
 
 | Kind | Classes | What happens |
 | --- | --- | --- |
-| Permanent | `sign_in`, `cli` (missing, or it rejected an option), `sandbox`, `path` | The next trigger tries once more. After two failures in a row the follower is in `error` until `configure`, `resume` or `adopt`, or a `review_now` that works. |
+| Permanent | `sign_in`, `cli` (missing, or it rejected an option), `sandbox`, `path` | The next trigger tries again. After two permanent errors in a row the follower is in `error` until `configure`, `resume` or `adopt`, or a `review_now` that works. |
 | Transient | `timeout`, `limit` (rate or usage), `network`, `other` | Triggers wait 5 minutes after the first failure, 15 after the second and 60 after each later one. |
 
 `review_now` runs at once in both cases. A successful review clears the
 count. The class comes from the error text of the reviewer's CLI. Events in
 its JSON output count only where they report an error, so text the reviewer
-read cannot set the class. The count is saved, so it holds after a restart.
+read does not set the class there. Everything on stderr counts. The count is saved, so it holds after a restart.
 
 ### Prompt
 
@@ -895,13 +895,14 @@ Hook events and their behavior, identical for both hosts:
 | `offer` | One line announcing new findings and pointing to `updates`. |
 | `quiet` | Status lines only. |
 
-A status line tells the session that a follower it owns stopped working:
+A status line tells the followed session that a follower stopped working:
 
 `[seguimi] status, not a review item. Follower {id} {condition}. Tell the user.`
 
 | Condition | Text |
 | --- | --- |
-| Two reviews in a row failed | `keeps failing its reviews ({class})`, or `stopped after failed reviews ({class})` after permanent errors |
+| Two reviews in a row failed | `keeps failing its reviews ({class})` |
+| Two permanent errors in a row | `stopped after failed reviews ({class})` |
 | The follower task ended | `ended unexpectedly` |
 
 Status lines come with a user prompt, never after a tool call, at most one per

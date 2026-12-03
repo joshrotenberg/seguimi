@@ -543,11 +543,18 @@ async fn claude(
                 ),
                 // The wrapper's own text starts with the command line.
                 claude_wrapper::Error::Auth {
-                    exit_code, message, ..
-                } => (
-                    command_failure("claude", *exit_code, "", message),
-                    message.as_str(),
-                ),
+                    kind,
+                    exit_code,
+                    message,
+                    ..
+                } => {
+                    let mut text = command_failure("claude", *exit_code, "", message);
+                    // It also leaves out stdout, which can hold this reason.
+                    if *kind == claude_wrapper::auth::AuthErrorKind::NotAuthenticated {
+                        text = format!("Claude is not logged in. {text}");
+                    }
+                    (text, message.as_str())
+                }
                 _ => (error.to_string(), ""),
             };
             return Ok(Reply {

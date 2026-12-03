@@ -29,7 +29,6 @@ use crate::{
     },
     findings::{Id, Status, bounded_redaction},
     follower::{Control, HISTORY_LIMIT, History, Live},
-    health::Failures,
     process,
     reviewer::Launcher,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target},
@@ -1601,7 +1600,7 @@ fn follower_document(
     let state = if worker.is_some_and(Live::reviewing) {
         "reviewing"
     } else if worker.is_some() && definition.error.is_some()
-        || active && failures.is_some_and(Failures::stopped)
+        || active && failures.is_some_and(|failures| failures.stopped)
     {
         "error"
     } else if !active {

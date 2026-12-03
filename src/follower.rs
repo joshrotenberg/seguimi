@@ -1547,7 +1547,10 @@ async fn capture_diff(cwd: &Path) -> Option<Captured> {
     let paths = status
         .as_ref()
         .map_or_else(Vec::new, |(bytes, _)| untracked_paths(bytes));
-    let tracked_limit = if paths.is_empty() {
+    // Git lists untracked paths last, so a long status can end before them.
+    let status_truncated = status.as_ref().is_some_and(|(_, truncated)| *truncated);
+    let untracked = !paths.is_empty() || status_truncated;
+    let tracked_limit = if !untracked {
         DIFF_LIMIT
     } else {
         DIFF_LIMIT - UNTRACKED_LIMIT
@@ -1578,14 +1581,13 @@ async fn capture_diff(cwd: &Path) -> Option<Captured> {
             redact_working_tree_diff(bytes, tracked_limit).await?
         };
     }
-    if !paths.is_empty() {
+    if untracked {
         let root = git_output(cwd, &["rev-parse", "--show-toplevel"], 4096, deadline)
             .await
             .filter(|(_, truncated)| !truncated)
             .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
             .map(|root| PathBuf::from(root.trim_end_matches('\n')))
             .filter(|root| root.is_absolute());
-        let status_truncated = status.is_some_and(|(_, truncated)| truncated);
         let untracked = tokio::task::spawn_blocking(move || {
             describe_untracked(root.as_deref(), &paths, UNTRACKED_LIMIT, status_truncated)
         })
