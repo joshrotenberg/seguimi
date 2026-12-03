@@ -2096,7 +2096,7 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
             "permissions": {"deny":[
                 "Read(/project-denied/**)", "Read( !**/.env.* )", "Read ( !.envrc )",
                 "Read(//already-absolute/**)", "Read(~/home-relative/**)", "Read(./cwd-relative/**)",
-                "Read(relative/**)", "Edit(!allowed)", "Edit(\u{a0}!allowed)", "Read(\u{feff}!.env)",
+                "Read(relative/**)", "Read(./!.env)", "Edit(!allowed)", "Edit(\u{a0}!allowed)", "Read(\u{feff}!.env)",
                 "Glob( !allowed)", "Grep(!allowed)", "Write(!allowed)", "NotebookEdit(!allowed)",
                 "MultiEdit(!allowed)", "Bash(example:*)", "Bash(echo (test):*)", "Bash(/usr/bin/x)",
                 "Bash(!command)", "9Bash", "Bash(a)(b)"

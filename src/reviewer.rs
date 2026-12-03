@@ -915,7 +915,8 @@ fn import_deny_rule<'a>(rule: &'a str, root: &Path) -> Result<Option<Cow<'a, str
         && let Some(pattern) = pattern.strip_suffix(')')
     {
         let pattern = pattern.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-        if pattern.starts_with('!') {
+        // Claude also reads `./!path` as a negation.
+        if pattern.trim_start_matches("./").starts_with('!') {
             return Ok(None);
         }
         if let Some(relative) = pattern

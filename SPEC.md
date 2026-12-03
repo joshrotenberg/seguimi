@@ -530,8 +530,8 @@ reviewer uses activity already in memory and the review records a note.
   `//` patterns rooted at the Claude configuration directory for user
   settings and the working directory for project and local settings.
   Command patterns such as `Bash(/usr/bin/x)` pass through as written.
-  Imported path negations are dropped, which can make the reviewer's
-  permissions stricter. The fixed permission rules follow the imported
+  Imported path negations (`!path` and `./!path`) are dropped, which can make
+  the reviewer's permissions stricter. The fixed permission rules follow the imported
   rules. Claude Code 2.1.335 applies absolute Read denials from
   `permissions.deny` to sandboxed `cat`, so the launcher relies on those
   imported rules for their own paths. Each file with dropped entries
