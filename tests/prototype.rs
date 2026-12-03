@@ -5053,7 +5053,7 @@ fn stdio_resources_status_actions_and_review_recheck() {
             .as_array()
             .unwrap()
             .len(),
-        5
+        8
     );
     assert!(peer.close().unwrap().success());
     peer.notifications.extend(peer.output.try_iter());
