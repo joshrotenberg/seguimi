@@ -6264,7 +6264,6 @@ fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
     let root = |path: &Path| format!("/{}", path.display());
     let anchored = [
         format!("Read({}/secrets/**)", root(&fixture.cwd)),
-        format!("Read({}/**/notes.key)", root(&fixture.cwd)),
         format!("Read({}/shared/**)", root(fixture.root())),
     ];
     write_json(
@@ -6305,6 +6304,13 @@ fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
         let deny = settings["permissions"]["deny"].as_array().unwrap();
         for rule in relative.iter().chain([&rule]) {
             assert!(deny.contains(&json!(rule)), "visit {index}");
+        }
+        // A name on its own applies at any depth, also for the shell.
+        for copy in ["notes.key", "notes.key/**"] {
+            for directory in [&fixture.cwd, reviewed] {
+                let copy = format!("Read({}/**/{copy})", root(directory));
+                assert!(deny.contains(&json!(copy)), "visit {index}: {copy}");
+            }
         }
         for rule in &anchored {
             let moved = *reviewed != fixture.cwd;
@@ -6477,6 +6483,67 @@ fn uncommitted_changes_to_tracked_credential_files_are_withheld() {
     assert!(prompt.contains("server.key"));
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
+}
+
+#[test]
+fn files_that_claude_deny_rules_block_are_withheld() {
+    let fixture = Fixture::new();
+    // This test needs a real repository, so drop the stand-in for Git.
+    fs::remove_file(fixture.root().join("bin/git")).unwrap();
+    let git = |args: &[&str]| snapshot_git(&fixture, args, None);
+    let write = |name: &str, text: &str| {
+        let path = fixture.cwd.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let path = fixture.transcript("claude");
+    git(&["init", "-q"]);
+    write_json(
+        &fixture.cwd.join(".claude/settings.json"),
+        json!({"permissions":{"deny":["Read(./secrets/**)", "Read(plan.txt)", "Read(/ünder \"x/*.md)", "Edit(open.txt)"]}}),
+    );
+    let old = "PRIVATE OLD LINE\n".repeat(8);
+    for name in [
+        "secrets/old.txt",
+        "sub/plan.txt",
+        "ünder \"x/a.md",
+        "open.txt",
+    ] {
+        write(name, if name == "open.txt" { "" } else { &old });
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "start"]);
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID,"reviewer":"claude"}));
+    append_claude_turn(&fixture, &path, "First", "Ready");
+    peer.wait_reviews(&id, 1);
+
+    write("secrets/committed.txt", "PRIVATE COMMITTED LINE\n");
+    write("open.txt", "OPEN COMMITTED LINE\n");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "more"]);
+    git(&["mv", "secrets/old.txt", "moved.txt"]);
+    for name in ["moved.txt", "sub/plan.txt", "ünder \"x/a.md"] {
+        write(name, &format!("{old}PRIVATE NEW LINE\n"));
+    }
+    write("secrets/new.txt", "PRIVATE UNTRACKED LINE\n");
+    write("other/new.txt", "OPEN UNTRACKED LINE\n");
+    append_claude_turn(&fixture, &path, "Second", "Ready");
+    peer.wait_reviews(&id, 2);
+    let prompt = fixture.last_launch("claude").prompt;
+    assert!(!prompt.contains("PRIVATE"), "{prompt}");
+    for text in [
+        "OPEN COMMITTED LINE",
+        "OPEN UNTRACKED LINE",
+        "secrets/new.txt",
+        "secrets/committed.txt",
+        "sub/plan.txt",
+        "moved.txt",
+    ] {
+        assert!(prompt.contains(text), "{text} missing");
+    }
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("claude");
 }
 
 #[test]

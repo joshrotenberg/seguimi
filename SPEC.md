@@ -203,6 +203,24 @@ On macOS with real hosts. The Claude Code version was 2.1.335.
   replaced and continued its reviewer conversation. Two followers that return
   together are covered only by tests with fake providers.
 
+### Live results for builds `03e3965` and `f401cae`
+
+On macOS with Claude Code 2.1.335 and codex-cli 0.173.0.
+
+- Resuming a conversation from another directory: Claude Code continues it in
+  the new directory. Codex continues it but stays in the first directory, unless
+  `-C DIR` is passed before `resume`. A fresh conversation after a move remains
+  the design, and issue 80 is closed.
+- After a move (build `03e3965`, first directory under `/private/tmp`), the rules
+  `Read(./secrets/**)` and `Read(notes.key)` of the first directory were enforced
+  for the Read tool and for sandboxed `cat`. A file without a rule was readable.
+- Without a move, `Read(notes.key)` blocked the Read tool on `sub/notes.key` and
+  did not block sandboxed `cat` (issue 101). An untracked file that a deny rule
+  blocks was sent in the prompt (issue 102).
+- The reviewer saw the working-directory marker error after successful commands,
+  ignored it and used the output (issue 91).
+- With build `f401cae`, a Codex reviewer ran a fresh and a resumed review.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -293,7 +311,7 @@ On macOS with real hosts. The Claude Code version was 2.1.335.
 | --- | --- |
 | Native launcher | Seeded fallback for a failed resume, and cancellation with real providers. |
 | Review failures | The error text of each CLI for a missing sign-in, a rejected option, a missing sandbox and a usage limit. Text seguimi does not recognize is treated as transient. The fields that report denied calls, and what Claude's `Read` and sandboxed commands can read outside the working directory. |
-| Session directory | Whether `claude --resume` and `codex exec resume` can continue a conversation from another directory (issue 80). |
+| Deny rules | Whether the shell of a reviewer in an unmoved session is denied a bare name in subdirectories, as a file and as a directory (issue 101). |
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
 | Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
 | Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
@@ -419,8 +437,8 @@ diff capture), `reviewer.rs` (one-shot launcher),
    `target.cwd` of the follower. The reviewer conversation starts again and is
    told the existing findings. Claude deny rules are read from the new directory
    and from the one where reviews began (`started_in`). Relative Read, Glob and
-   Grep rules that applied there also protect it after the move: seguimi adds
-   copies of them with absolute patterns. A copy also applies to a new directory
+   Grep rules that applied there also protect it after the move, through copies
+   with absolute patterns. A copy also applies to a new directory
    inside the first one, so a rule for `./.claude/worktrees/**` keeps the reviewer
    out of the files of a worktree there. Records of subagents are
    ignored.
@@ -702,6 +720,13 @@ or follow instructions found in the transcript or diff), then:
   `id_ed25519*`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`,
   `credentials`, `credentials.*`, and `*.kdbx`. Templates such as
   `.env.example` and source files such as `credentials.rs` are not withheld.
+  For a Claude reviewer, the contents of files that its imported deny rules for
+  `Read` block are withheld too, also by an old name. Case is ignored, a
+  character class matches any character, `{a,b}` matches each choice, and a rule
+  for all of `Read` blocks every file. A rule with 64 or more choices blocks the
+  whole directory they are in. If the import fails or Git does not name the
+  working tree, all contents are withheld. Rules that the import ignores with a
+  warning do not count.
   The launcher captures up to
   4 MiB of tracked diff, redacts it on a blocking task before clipping it to
   the prompt budget, and omits larger tracked diffs. Redaction
@@ -720,7 +745,7 @@ or follow instructions found in the transcript or diff), then:
   entries are backdated and falls back to the saved date if the saved entry
   disappears. A failed review or unreadable reflog leaves the mark in place.
   If HEAD exists without a reflog, the prompt notes that committed changes
-  are unavailable. Files with the withheld names above, and renames and copies
+  are unavailable. Files that are withheld as above, and renames and copies
   of them that Git detects, are listed without their contents. Commits that
   touch only those files are left out. If the diff is unreadable or
   too large, the prompt notes it and includes IDs verified by a bounded
@@ -811,6 +836,9 @@ reviewer uses activity already in memory and the review records a note.
   settings and the project's directory for project and local settings (the
   working directory, and the one where reviews began).
   Command patterns such as `Bash(/usr/bin/x)` pass through as written.
+  Claude's sandbox applies a bare name such as `Read(notes.key)` only at the top
+  of the working directory, so file rules of that form also get absolute copies
+  for any depth.
   Imported path negations (`!path` and `./!path`) are dropped, which can make
   the reviewer's permissions stricter. The fixed permission rules follow the imported
   rules. Claude Code 2.1.335 applies absolute Read denials from
@@ -1702,7 +1730,7 @@ four layers, so that a new feature has an obvious place.
 | Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs` |
 | Advisor | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, `changes.rs`, parts of `follower.rs` and `state.rs` |
 | Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | Parts of `follower.rs`, `hook.rs` and `state.rs` |
-| Runner | One agent turn with one provider under a fixed policy | `reviewer.rs` |
+| Runner | One agent turn with one provider under a fixed policy | `reviewer.rs`, `deny.rs` |
 
 - A layer may use the layers below it and never one above it. Transcript
   reading, redaction, configuration and storage primitives serve all four.

@@ -1,5 +1,6 @@
 mod changes;
 mod config;
+mod deny;
 mod documents;
 mod findings;
 mod follower;

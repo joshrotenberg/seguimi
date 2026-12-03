@@ -324,10 +324,11 @@ the prompt and noted in the review's `warnings`. The snapshot includes
 the tracked diff against HEAD, untracked paths, and the contents of small
 untracked UTF-8 text files. Files with credential names, including `.env`,
 `.envrc`, private key extensions and password databases, are listed by path
-only, whether they are tracked, staged or untracked. The [specification](../SPEC.md#prompt) lists every
+only, whether they are tracked, staged or untracked. For a Claude reviewer, so are
+files that its imported deny rules block. The [specification](../SPEC.md#prompt) lists every
 pattern. Changes
 since the last successful review that were committed in the session's worktree
-are included from the HEAD reflog. Committed changes to files with these names are
+are included from the HEAD reflog. Committed changes to these files are
 listed the same way, and commits that touch only those files are left out. If HEAD exists without a
 reflog, the review notes that committed changes are unavailable.
 An unavailable diff leaves transcript review
