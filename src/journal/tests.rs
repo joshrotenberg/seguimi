@@ -93,6 +93,7 @@ both_stores!(
     followers_are_listed_by_id_and_by_target_session,
     a_removed_follower_is_gone_from_every_read,
     an_invalid_target_session_is_refused,
+    a_store_call_inside_a_change_reads_the_last_commit,
     concurrent_changes_are_not_lost,
 );
 
@@ -123,10 +124,24 @@ fn definition(session: &str, findings: &[&str]) -> Definition {
         "target": {"provider": "claude", "id": session, "transcript_path": "/t.jsonl", "cwd": "/w"},
         "settings": {},
         "reviewer": {"provider": "codex", "native_args": [], "ephemeral": true},
+        "saved_session": {"native_id": "n", "provider": "codex", "cwd": "/w"},
+        "activated_at": 1000,
+        "transcript": {
+            "position": 10,
+            "file": {"size": 10, "modified_at": null, "device": 1, "inode": 2},
+            "prefix_hash": u64::MAX,
+            "first_record_hash": u64::MAX - 1,
+        },
+        "commit_mark": {"at": 1, "commit": "c", "reflog_entry": 2},
+        "attempted_rechecks": [Uuid::new_v4()],
         "paused": false,
-        "cursor": 0,
+        "cursor": 1,
         "findings": findings,
-        "last_review": {"started_at": 5000, "reason": "manual", "warnings": ["w"]},
+        "next_finding": 7,
+        "update_base": 3,
+        "update_log": [0, 1, 0],
+        "update_events": {"4": "reopened"},
+        "last_review": {"id": Uuid::new_v4(), "started_at": 5000, "reason": "manual", "warnings": ["w"]},
     }))
     .unwrap()
 }
@@ -260,6 +275,38 @@ fn an_invalid_target_session_is_refused<S: Followers>() {
         "invalid target session ID"
     );
     assert!(store.ids().unwrap().is_empty());
+    let definition = self::definition("a", &[]);
+    store.create(&definition).unwrap();
+    let error = store.update(definition.id, |definition| {
+        definition.target.key = key("../a");
+        Ok(Some(()))
+    });
+    assert_eq!(error.unwrap_err().to_string(), "invalid target session ID");
+    assert_eq!(store.session_followers(&key("a")).unwrap(), [definition.id]);
+}
+
+fn a_store_call_inside_a_change_reads_the_last_commit<S: Followers>() {
+    let root = tempfile::tempdir().unwrap();
+    let store = S::open(root.path());
+    let written = definition("a", &[]);
+    store.create(&written).unwrap();
+    let seen = store.update(written.id, |definition| {
+        definition.paused = true;
+        Ok(store.get(written.id)?.map(|saved| saved.paused))
+    });
+    assert_eq!(seen.unwrap(), Some(false));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.update(written.id, |_| -> Result<Option<()>> {
+            panic!("in a change")
+        })
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        store
+            .update(written.id, |_| Ok(Some(())))
+            .unwrap()
+            .is_some()
+    );
 }
 
 fn concurrent_changes_are_not_lost<S: Followers>() {
@@ -284,7 +331,7 @@ fn concurrent_changes_are_not_lost<S: Followers>() {
         }
     });
     let store = S::open(root.path());
-    assert_eq!(store.get(definition.id).unwrap().unwrap().cursor, 40);
+    assert_eq!(store.get(definition.id).unwrap().unwrap().cursor, 41);
 }
 
 fn journal() -> (TempDir, PathBuf, Journal) {
@@ -310,7 +357,9 @@ fn servers_starting_together_create_one_journal() {
         }
     });
     let journal = <Journal as Followers>::open(root.path());
-    let version = version(&journal.connection.lock().unwrap()).unwrap();
+    let version = journal
+        .with(WAIT, |connection| Ok(version(connection)?))
+        .unwrap();
     assert_eq!(version, VERSION);
 }
 
@@ -377,35 +426,71 @@ fn a_busy_journal_is_skipped_without_blocking_and_reported_with_it() {
     assert!(journal.exists(definition.id).unwrap());
 }
 
+fn count(journal: &Journal, table: &str) -> i64 {
+    let query = format!("SELECT count(*) FROM {table}");
+    journal
+        .read(|transaction| Ok(transaction.query_row(&query, [], |row| row.get(0))?))
+        .unwrap()
+}
+
 #[test]
-fn each_new_last_review_is_kept_as_history() {
+fn each_review_is_kept_once() {
     let (_root, _, journal) = journal();
     let definition = definition("a", &[]);
     journal.create(&definition).unwrap();
-    for paused in [true, false] {
+    let edit = |change: &dyn Fn(&mut crate::state::Review)| {
         journal
             .update(definition.id, true, |definition| {
-                definition.paused = paused;
+                change(definition.last_review.as_mut().unwrap());
                 Ok(Some(()))
             })
             .unwrap();
-    }
-    let count = || -> i64 {
-        let connection = journal.connection.lock().unwrap();
-        connection
-            .query_row("SELECT count(*) FROM reviews", [], |row| row.get(0))
-            .unwrap()
+        let saved = journal.get(definition.id).unwrap().unwrap();
+        saved.last_review.unwrap().warnings
     };
-    assert_eq!(count(), 1);
-    journal
-        .update(definition.id, true, |definition| {
-            definition.last_review.as_mut().unwrap().start.started_at = 9000;
-            Ok(Some(()))
-        })
+    // The same review with other fields, as another build would write it.
+    assert_eq!(edit(&|review| review.warnings = vec!["x".into()]), ["x"]);
+    assert_eq!(count(&journal, "reviews"), 1);
+    let next = |review: &mut crate::state::Review| {
+        review.id = Some(Uuid::new_v4());
+        review.warnings = vec!["next".into()];
+    };
+    assert_eq!(edit(&next), ["next"]);
+    assert_eq!(count(&journal, "reviews"), 2);
+}
+
+#[test]
+fn a_removed_follower_keeps_its_history() {
+    let (_root, _, journal) = journal();
+    let definition = definition("a", &["one"]);
+    journal.create(&definition).unwrap();
+    assert!(journal.exists(definition.id).unwrap());
+    journal.remove(definition.id).unwrap();
+    assert!(!journal.exists(definition.id).unwrap());
+    assert_eq!(count(&journal, "items"), 1);
+    assert_eq!(count(&journal, "reviews"), 1);
+}
+
+#[test]
+fn a_hook_skips_an_unreadable_follower() {
+    let (_root, path, journal) = journal();
+    let definition = definition("a", &[]);
+    journal.create(&definition).unwrap();
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE followers SET doc = json_remove(doc, '$.reviewer')",
+            [],
+        )
         .unwrap();
-    assert_eq!(count(), 2);
-    let read = journal.get(definition.id).unwrap().unwrap();
-    assert_eq!(read.last_review.unwrap().start.started_at, 9000);
+    let change = |_: &mut Definition| Ok(Some(()));
+    assert!(
+        journal
+            .update(definition.id, false, change)
+            .unwrap()
+            .is_none()
+    );
+    assert!(journal.update(definition.id, true, change).is_err());
 }
 
 #[test]

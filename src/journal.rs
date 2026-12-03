@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     Result,
+    findings::bounded_redaction,
     state::{Definition, SessionKey, now_ms},
 };
 
@@ -28,18 +29,21 @@ const MIGRATIONS: &[&str] = &[include_str!("journal/v1.sql")];
 const VERSION: i64 = MIGRATIONS.len() as i64;
 
 const OPEN_WAIT: Duration = Duration::from_secs(5);
-const WRITE_WAIT: Duration = Duration::from_millis(100);
+const WAIT: Duration = Duration::from_millis(100);
+const HOOK_WAIT: Duration = Duration::from_millis(50);
 
 pub struct Journal {
     path: PathBuf,
-    connection: Mutex<Connection>,
+    /// Each operation takes a connection, so a store call made inside an
+    /// update reads the last commit instead of waiting for itself.
+    idle: Mutex<Vec<Connection>>,
 }
 
 /// The rows a definition was read from, to write back only what changed.
 #[derive(Default)]
 struct Stored {
     items: BTreeMap<usize, String>,
-    review: Option<String>,
+    review: Option<(i64, Value)>,
 }
 
 impl Journal {
@@ -51,8 +55,6 @@ impl Journal {
         create_private(&path)?;
         let deadline = Instant::now() + OPEN_WAIT;
         let connection = loop {
-            // Switching to write-ahead logging can report a busy database
-            // without waiting for it.
             match connect(&path) {
                 Err(error)
                     if code(&error) == Some(ErrorCode::DatabaseBusy)
@@ -65,14 +67,12 @@ impl Journal {
         };
         Ok(Self {
             path,
-            connection: Mutex::new(connection),
+            idle: Mutex::new(vec![connection]),
         })
     }
 
     pub fn create(&self, definition: &Definition) -> Result<()> {
-        if !SessionKey::valid_id(&definition.target.key.id) {
-            return Err("invalid target session ID".into());
-        }
+        check_target(definition)?;
         self.write(true, |transaction| {
             transaction.execute(
                 "INSERT INTO followers (id, doc, updated_at, schema_seen) VALUES (?1, '{}', 0, ?2)",
@@ -117,7 +117,7 @@ impl Journal {
     }
 
     /// Changes a follower when `change` returns a value. Without `blocking` a
-    /// busy journal is left alone, like a missing follower.
+    /// busy journal and an unreadable follower are skipped, like a missing one.
     pub fn update<T>(
         &self,
         id: Uuid,
@@ -125,11 +125,24 @@ impl Journal {
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         self.write(blocking, |transaction| {
-            let Some((mut definition, stored)) = load(transaction, id)? else {
-                return Ok(None);
+            let (mut definition, stored) = match load(transaction, id) {
+                Ok(Some(loaded)) => loaded,
+                Ok(None) => return Ok(None),
+                Err(error) if !blocking => {
+                    eprintln!(
+                        "seguimi: skipping unreadable follower {id} ({})",
+                        bounded_redaction(&error.to_string(), 256)
+                    );
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
             };
+            let target = definition.target.key.clone();
             let result = change(&mut definition)?;
             if result.is_some() {
+                if definition.target.key != target {
+                    check_target(&definition)?;
+                }
                 save(transaction, &definition, &stored)?;
             }
             Ok(result)
@@ -148,13 +161,26 @@ impl Journal {
         .ok_or_else(|| "unknown follower ID".into())
     }
 
+    fn with<T>(
+        &self,
+        wait: Duration,
+        work: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        let idle = self.idle.lock().unwrap().pop();
+        let mut connection = match idle {
+            Some(connection) => connection,
+            None => connect(&self.path)?,
+        };
+        connection.busy_timeout(wait)?;
+        let result = work(&mut connection);
+        self.idle.lock().unwrap().push(connection);
+        result
+    }
+
     fn read<T>(&self, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
-        let mut connection = self.connection.lock().unwrap();
         // One transaction, so a follower and its items are from the same commit.
-        let transaction = connection
-            .transaction()
-            .map_err(|error| explain(&self.path, error.into()))?;
-        work(&transaction).map_err(|error| explain(&self.path, error))
+        self.with(WAIT, |connection| work(&connection.transaction()?))
+            .map_err(|error| explain(&self.path, error))
     }
 
     /// Commits when `work` returns a value and rolls back otherwise.
@@ -163,10 +189,8 @@ impl Journal {
         blocking: bool,
         work: impl FnOnce(&Transaction) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        let mut connection = self.connection.lock().unwrap();
-        let wait = if blocking { WRITE_WAIT } else { Duration::ZERO };
-        let result = (|| {
-            connection.busy_timeout(wait)?;
+        let wait = if blocking { WAIT } else { HOOK_WAIT };
+        let result = self.with(wait, |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // Another server can migrate the journal while this one runs.
@@ -179,7 +203,7 @@ impl Journal {
                 transaction.commit()?;
             }
             Ok(result)
-        })();
+        });
         match result {
             Err(error) if !blocking && code(&error) == Some(ErrorCode::DatabaseBusy) => Ok(None),
             result => result.map_err(|error| explain(&self.path, error)),
@@ -187,16 +211,28 @@ impl Journal {
     }
 }
 
+fn check_target(definition: &Definition) -> Result<()> {
+    if !SessionKey::valid_id(&definition.target.key.id) {
+        return Err("invalid target session ID".into());
+    }
+    Ok(())
+}
+
 /// SQLite gives the `-wal` and `-shm` files the mode of the database file.
+/// An existing file is not opened: closing it would drop this process's locks
+/// on a journal it already uses.
 fn create_private(path: &Path) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(false).write(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options.mode(0o600);
     }
-    options.open(path).map(drop)
+    match options.open(path) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
 }
 
 fn connect(path: &Path) -> Result<Connection> {
@@ -204,7 +240,7 @@ fn connect(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    connection.busy_timeout(OPEN_WAIT)?;
+    connection.busy_timeout(WAIT)?;
     let mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     if mode != "wal" {
         return Err(format!(
@@ -298,15 +334,17 @@ fn load(transaction: &Transaction, id: Uuid) -> Result<Option<(Definition, Store
     }
     stored.review = transaction
         .query_row(
-            "SELECT doc FROM reviews WHERE follower = ?1 ORDER BY id DESC LIMIT 1",
+            "SELECT id, doc FROM reviews WHERE follower = ?1 ORDER BY id DESC LIMIT 1",
             [&id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
         )
-        .optional()?;
+        .optional()?
+        .map(|(row, doc)| Ok::<_, crate::Error>((row, serde_json::from_str(&doc)?)))
+        .transpose()?;
     let mut doc: Map<String, Value> = serde_json::from_str(&doc)?;
     doc.insert("findings".into(), items.into());
-    if let Some(review) = &stored.review {
-        doc.insert("last_review".into(), serde_json::from_str(review)?);
+    if let Some((_, review)) = &stored.review {
+        doc.insert("last_review".into(), review.clone());
     }
     Ok(Some((serde_json::from_value(doc.into())?, stored)))
 }
@@ -351,13 +389,27 @@ fn save(transaction: &Transaction, definition: &Definition, stored: &Stored) -> 
             )?;
         }
     }
-    if let Some(review) = review.map(|review| review.to_string())
-        && stored.review.as_ref() != Some(&review)
-    {
-        transaction.execute(
-            "INSERT INTO reviews (follower, doc) VALUES (?1, ?2)",
-            params![id, review],
-        )?;
+    let Some(review) = review else {
+        return Ok(());
+    };
+    match &stored.review {
+        // A build that writes other fields must not add a second row.
+        Some((row, last))
+            if last["id"] == review["id"] && last["started_at"] == review["started_at"] =>
+        {
+            if *last != review {
+                transaction.execute(
+                    "UPDATE reviews SET doc = ?2 WHERE id = ?1",
+                    params![row, review.to_string()],
+                )?;
+            }
+        }
+        _ => {
+            transaction.execute(
+                "INSERT INTO reviews (follower, doc) VALUES (?1, ?2)",
+                params![id, review.to_string()],
+            )?;
+        }
     }
     Ok(())
 }

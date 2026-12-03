@@ -1471,8 +1471,8 @@ JSON documents with generated columns for what is queried.
   of 500 findings. `unfollow` hides the follower from every read, and
   retention deletes its rows, so the report keeps its figures.
 - **Report.** `seguimi report` reads the journal instead of the follower
-  files, and the review log only for lines older than the journal. The log is
-  not imported. Its figures do not change.
+  files. It also reads the review log, which only servers without the journal
+  still write. The log is not imported. Its figures do not change.
 - **What stays in files.** Registrations, breadcrumbs, `servers/`,
   `reviewer-sessions/`, review-process records, the auto-follow lock and
   leases. `followers/leases/` and its lock files
@@ -1525,8 +1525,10 @@ JSON documents with generated columns for what is queried.
   `dev/migrate.py` asserts each row with state written by the last build
   before the journal.
 - **Rollback.** An older build does not see imported followers. Close every
-  session that uses seguimi, install the older build, and move the files in
-  `followers/imported/` back to `followers/`. The followers return as they
+  session that uses seguimi, move `journal.db` and its `-wal` and `-shm` files
+  to another folder, install the older build, and move the files in
+  `followers/imported/` back to `followers/`. A later upgrade then imports
+  them again instead of using the old journal. The followers return as they
   were at the import. Later changes are lost. `dev/migrate.py` tests this once.
 
 #### Trustworthy silence
