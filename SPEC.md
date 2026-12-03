@@ -96,9 +96,8 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
   finding actions and rechecks, resources and schemas, restore and adoption,
   legacy state, depth guards, retry, and token- and timeout-based rotation.
 - Tests cover cached context size and missing usage for both reviewers,
-  per-review Codex output usage, a shared deadline for resume and fallback,
-  reviewer-record locking during removal, bounded prefix diagnostics, and
-  Codex steer replay.
+  per-review Codex output usage, the deadline after a late resume failure,
+  bounded prefix diagnostics, and Codex steer replay.
 - The fix round pins the complete provider argument order and environment
   names and exercises invalid resume IDs, legacy TOML, late replies during
   configure, transcript working directories, tagged prompts and redaction.
@@ -289,9 +288,8 @@ An over-limit server initializes normally with empty tools and resources,
 and performs no registry writes, lock waits, auto-follow or restore.
 
 Seguimi records reviewer sessions by provider and native ID at the
-follower's depth plus one. Writes use the same follower lock as removal.
-Seguimi prunes records after 30 days and when their followers are removed.
-Failures to record a reviewer are logged and retried
+follower's depth plus one. It prunes records after 30 days and when their
+followers are removed. Failures to record a reviewer are logged and retried
 on a later review. A first review that times out, or whose server is
 killed, returns no session ID, so its session gets no record and only the prompt prefix applies to it. A live reviewer record excludes the session from hook
 finding delivery, current-session resolution, auto-follow, restore and adoption
@@ -621,7 +619,8 @@ reviewer uses activity already in memory and the review records a note.
   the reviewer depth marker.
 - Subsequent reviews resume a saved native ID with UUID shape. An invalid
   ID or a provider refusal records `resume_error` and starts a fresh
-  attempt seeded with existing findings within the same review deadline.
+  attempt seeded with existing findings. That attempt gets the rest of the
+  review's timeout, or half of the timeout if less is left.
   Rotation also starts a fresh seeded conversation after a timeout or when
   the previous review's last model call exceeded `rotate_after_input_tokens`
   (200,000 by default). Zero disables token rotation. The seed covers up to

@@ -338,7 +338,7 @@ impl Launcher {
             let resumed = turn.resume.is_some();
             let lookup = tokio::task::spawn_blocking(move || codex_rollout(&id, resumed));
             if let Ok(Ok(Some((model, input, output)))) =
-                tokio::time::timeout(Duration::from_millis(250), lookup).await
+                tokio::time::timeout(Duration::from_secs(2), lookup).await
             {
                 reply.model = reply.model.or(model);
                 reply.input_tokens = input;

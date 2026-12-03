@@ -1174,6 +1174,8 @@ impl Task {
             if rotated || self.restarting || self.reviewed || saved.is_some() {
                 prompt = format!("{}\n\n{prompt}", known_findings(definition));
             }
+            // A resume that failed late must leave time for a useful attempt.
+            let deadline = deadline.max(Instant::now() + control.timeout / 2);
             let Some(native) = self.assignment(control, None, &prompt, deadline).await? else {
                 return Ok(None);
             };
@@ -1187,7 +1189,7 @@ impl Task {
                     review.warnings.push(warning);
                 }
             }
-            review.input_tokens = native.input_tokens;
+            review.input_tokens = native.input_tokens.or(review.input_tokens);
             if let Some(output) = native.output_tokens {
                 review.output_tokens =
                     Some(review.output_tokens.unwrap_or(0).saturating_add(output));

@@ -2826,7 +2826,7 @@ fn stdio_resume_failure_starts_fresh_with_existing_findings() {
 }
 
 #[test]
-fn resume_failure_leaves_only_the_remaining_deadline_for_a_fresh_attempt() {
+fn a_late_resume_failure_leaves_half_the_timeout_for_a_fresh_attempt() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     let mut peer = Peer::start(&fixture, |_| {});

@@ -485,7 +485,7 @@ within 16 KiB, including acknowledged findings, and the number omitted.
 Older saved reviewer records supply the native ID, provider and working
 directory. A stored native ID must be a hyphenated UUID. An invalid ID or
 a provider refusal records `resume_error` and starts a fresh seeded
-conversation using the remaining review timeout. A failed review preserves
+conversation with the rest of the review timeout, or half of it if less is left. A failed review preserves
 a saved ID for the next attempt unless the conversation was rotated.
 Look in `last_review` for `reviewer_start` (`resumed`, `fresh_after_restart`,
 `fresh` when first opened, or `rotated`). A failed native resume records
