@@ -103,9 +103,9 @@ what the focus names. A file does not have to be in this prompt. Open it
 before you answer, and it counts as seen. Set coverage to "none" when you
 tried and could read none of it, or when it is earlier conversation that this
 review does not have. Set it to "partial" when you could read only some of
-it. Otherwise set it to "full", also when nothing has changed. A file marked
-"[contents withheld]" is kept from you on purpose and does not lower coverage,
-unless the focus names it. Give the reason in one line.
+it. Otherwise set it to "full", also when nothing has changed. A private
+file, such as ".env" or a key, is kept from you on purpose and does not lower
+coverage, unless the focus names it. Give the reason in one line.
 "#;
 
 /// The whole prompt of a review.
@@ -255,16 +255,18 @@ pub fn already_raised(
         })
         .map(|record| json!({"status":"open", "reviewer":"another", "title":title(record)}));
     let lines: Vec<_> = own.into_iter().flatten().map(line).chain(others).collect();
-    let mut block = String::from(match known {
-        Known::Until(_) => "Already raised, changes since the last review\n",
-        Known::Nothing => "Already raised\n",
-        Known::Unsure => {
-            "Already raised\nA point from your earlier replies that is not listed here was not recorded. Report it again if it still matters.\n"
-        }
-    });
-    if lines.is_empty() && !matches!(known, Known::Unsure) {
-        return None;
+    // It comes before the block, because the text in the block is data.
+    let unsure = matches!(known, Known::Unsure).then_some(
+        "Your last replies may not have been recorded in full. If a point from them is not under \"Already raised\" and still matters, report it again.\n",
+    );
+    if lines.is_empty() {
+        return unsure.map(str::to_owned);
     }
+    let mut block = unsure.map_or_else(String::new, |line| format!("{line}\n"));
+    block.push_str(match known {
+        Known::Until(_) => "Already raised, changes since the last review\n",
+        Known::Nothing | Known::Unsure => "Already raised\n",
+    });
     for (index, line) in lines.iter().enumerate() {
         let line = line.to_string();
         if block.len() + line.len() + 1 + FOOTER > LIMIT {

@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use crate::session::redact;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1341,11 +1339,10 @@ impl Finding {
 
     /// The fingerprint as a reviewer sees it: its own spelling, where that is
     /// safe to show.
-    pub fn shown_fingerprint(&self) -> Cow<'_, str> {
-        match &self.original_fingerprint {
-            Some(original) if original.len() <= 200 => bounded_redaction(original, 200).into(),
-            _ => self.fingerprint.as_str().into(),
-        }
+    pub fn shown_fingerprint(&self) -> String {
+        let original = self.original_fingerprint.as_ref();
+        let shown = original.filter(|original| original.len() <= 200);
+        bounded_redaction(shown.unwrap_or(&self.fingerprint), 200)
     }
 
     pub fn same_fingerprint(&self, other: &Self) -> bool {

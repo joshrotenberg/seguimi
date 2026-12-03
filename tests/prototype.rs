@@ -8838,8 +8838,8 @@ fn a_review_keeps_max_items_and_a_delivered_note_is_closed() {
     append_claude_turn(&fixture, &path, "Go on", "Done");
     wait_until(|| fixture.launches("codex").len() == 2);
     let prompt = fixture.last_launch("codex").prompt;
-    let (_, block) = prompt.split_once("\n\nAlready raised\n").unwrap();
-    assert!(block.starts_with("A point from your earlier replies that is not listed"));
+    let (start, block) = prompt.split_once("\n\nAlready raised\n").unwrap();
+    assert!(start.contains("Your last replies may not have been recorded in full."));
     assert!(block.contains(r#""status":"delivered","title":"Fact""#));
     assert!(!block.contains(r#""title":"Third""#));
     assert!(peer.close().unwrap().success());

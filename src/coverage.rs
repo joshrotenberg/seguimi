@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{changes::WITHHELD, findings::shortened};
+use crate::{changes::private_name, findings::shortened};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -107,20 +107,17 @@ pub fn needed<'a>(
 }
 
 /// The files that a captured diff names, tracked and untracked, without those
-/// that no reviewer gets to see.
+/// that no reviewer gets to see because of their names.
 fn changed_files(diff: &str) -> impl Iterator<Item = &str> {
-    let next = diff.lines().skip(1).chain([""]);
-    diff.lines().zip(next).filter_map(|(line, next)| {
-        if next == WITHHELD || line.ends_with(WITHHELD) {
-            return None;
-        }
+    let files = diff.lines().filter_map(|line| {
         if let Some(names) = line.strip_prefix("diff --git ") {
             names.rsplit_once(" b/").map(|(_, name)| name)
         } else {
             let name = line.strip_prefix('"')?;
             name.split_once('"').map(|(name, _)| name)
         }
-    })
+    });
+    files.filter(|file| !private_name(file.rsplit('/').next().unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -155,16 +152,19 @@ mod tests {
     }
 
     #[test]
-    fn a_withheld_file_counts_only_when_the_focus_names_it() {
+    fn a_private_file_counts_only_when_the_focus_names_it() {
+        const WITHHELD: &str = "[contents withheld]";
         let dir = tempfile::tempdir().unwrap();
         let diff = format!(
-            "diff --git a/id.pem b/id.pem\n{WITHHELD}\n\nUntracked paths\n\".env\" {WITHHELD}\n"
+            "diff --git a/id.pem b/id.pem\n{WITHHELD}\ndiff --git a/a.rs b/a.rs\n{WITHHELD}\n\nUntracked paths\n\".env\" {WITHHELD}\n"
         );
         std::fs::write(dir.path().join(".env"), "").unwrap();
         for (path, focus, expected) in [
             ("id.pem", "", false),
             (".env", "", false),
             (".env", "Check .env", true),
+            // A deny rule of the user withholds this one.
+            ("a.rs", "", true),
         ] {
             let path = [path.into()];
             let needed = needed(&path, dir.path(), focus, &[&diff]);

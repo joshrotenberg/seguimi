@@ -1799,7 +1799,7 @@ mod tests {
             first.original_fingerprint = Some((*original).to_owned());
             first.fingerprint = format!("clean-{number}");
             let mut again = finding("again");
-            again.original_fingerprint = Some(first.shown_fingerprint().into_owned());
+            again.original_fingerprint = Some(first.shown_fingerprint());
             assert_ne!(again.original_fingerprint, first.original_fingerprint);
             definition.add(vec![first, again], &review, RANGE, 1000);
             assert_eq!(definition.findings.len(), number + 1);

@@ -405,7 +405,7 @@ fn format_committed_diff(
 }
 
 /// Marks a file that reviewers do not get to see.
-pub const WITHHELD: &str = "[contents withheld]";
+const WITHHELD: &str = "[contents withheld]";
 
 /// Keeps only the first line of each file section whose old or new name is
 /// withheld, and says whether that was every section. A Git pathspec would show
@@ -609,7 +609,7 @@ const SOURCES: [&str; 35] = [
     "svelte", "swift", "ts", "tsx", "vue", "zig",
 ];
 
-fn private_name(name: &str) -> bool {
+pub fn private_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let extension = name.rsplit('.').next().unwrap_or_default();
     let credentials = name.starts_with("credentials.");

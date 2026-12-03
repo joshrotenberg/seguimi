@@ -1070,7 +1070,9 @@ impl Task {
         entry.dropped = completed.review.dropped;
         let succeeded = completed.failure.is_none();
         // The conversation holds these items, and nothing else does.
-        let lost = completed.reply.skipped > 0 || completed.review.dropped > 0;
+        let lost = completed.reply.skipped > 0
+            || completed.review.dropped > 0
+            || !completed.reply.warnings.is_empty();
         // With nothing saved yet, a restart repeats the activity of a failed
         // review. An archive can only be resumed at its end.
         let checkpoint = if succeeded || self.history.file.compressed {
@@ -1231,6 +1233,8 @@ impl Task {
         entry.outcome = Outcome::Cancelled;
         entry.findings.clear();
         let recorded = self.store.update(self.id, true, |definition| {
+            // The conversation can hold a reply that was not recorded.
+            definition.raised = None;
             definition
                 .health
                 .record(Outcome::Cancelled, state::now_ms());

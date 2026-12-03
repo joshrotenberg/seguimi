@@ -758,8 +758,8 @@ default follower), also in a resumed conversation. Then come:
   from the session's other followers follow. A fresh conversation gets all of it.
   A resumed one gets the items that were closed, and the other followers' new
   items, since it was last told. After a failed review, or one with items that
-  were dropped or unreadable, it gets all of it again, with a line that says what is
-  not listed was not recorded;
+  were dropped or unreadable, it gets all of it again. A line before the block then
+  says that its last replies may not have been recorded in full;
 - the trigger, and whether the turn is still running;
 - the follower's focus;
 - the latest user ask. Claude skips the harness tags `<task-notification>`,
@@ -1704,8 +1704,9 @@ A3 holds the numbers per review, per hook output and per tool result, and
   about: the changed files and the paths named in the focus. A path is
   named in the focus when the focus text contains it and it exists under the
   working directory. A file counts as seen when the reviewer could open it,
-  whether or not the prompt shows it. A changed file whose contents are withheld
-  (section 7, Prompt) counts only when the focus names it. seguimi marks every cut, so the reviewer can read a
+  whether or not the prompt shows it. A changed file with a private name
+  (section 7, Prompt) counts only when the focus names it. One that a deny rule of
+  the user blocks does count. seguimi marks every cut, so the reviewer can read a
   shortened file back and knows what it did not see. A cut the reviewer
   could read back and a denied call on any other path are warnings and
   leave coverage alone. seguimi lowers coverage itself in two cases: to
