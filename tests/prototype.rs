@@ -6258,7 +6258,7 @@ fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
     let rule = "Read(//private/clients/**)";
     let relative = [
         "Read(./secrets/**)",
-        "Read(notes.key)",
+        "Read(./notes.key)",
         "Read(../shared/**)",
     ];
     let root = |path: &Path| format!("/{}", path.display());
