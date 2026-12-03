@@ -975,7 +975,7 @@ impl Store {
         if ordinary && key.provider == Provider::Claude {
             for other in self.registered(identity)? {
                 if other.target.key.provider == key.provider && other.target.key != key {
-                    remove_file(&self.host_path(identity, &other.target.key))?;
+                    self.remove_registration(identity, &other.target.key)?;
                 }
             }
         }
@@ -1042,8 +1042,15 @@ impl Store {
             return Ok(());
         }
         let _lock = lock_briefly(&hosts.join("registry.lock"))?;
+        self.remove_registration(identity, key)
+    }
+
+    /// The caller holds the registry lock.
+    fn remove_registration(&self, identity: Identity, key: &SessionKey) -> Result<()> {
         remove_file(&self.host_path(identity, key))?;
-        let legacy = hosts.join(format!("{}.json", Self::host_prefix(identity)));
+        let legacy = self
+            .hosts()
+            .join(format!("{}.json", Self::host_prefix(identity)));
         if read_logged::<Registration>(&legacy).is_some_and(|record| record.target.key == *key) {
             remove_file(&legacy)?;
         }

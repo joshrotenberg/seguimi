@@ -505,9 +505,7 @@ or before the shared read cursor advances it when there is progress.
 
 At most 16 live followers per server. With restore enabled, `resume`,
 `review_now`, `configure` and `pause` can activate an owned inactive follower
-if its lease is free. If a live follower already has the same owner and
-target, the error names it and points to `follow` with `adopt` or to
-`unfollow`. With `restore = false`, activation of an existing inactive
+if its lease is free, also next to a live one of the same session. With `restore = false`, activation of an existing inactive
 follower requires an explicit `resume` or `follow` with `adopt`.
 Both commands try the restore again after an automatic failure and return
 the current reason if it still fails. `adopt` immediately reports a held

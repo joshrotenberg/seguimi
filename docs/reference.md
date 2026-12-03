@@ -381,9 +381,7 @@ target registered, provided no caller had been identified or the caller was
 the target session.
 
 With restore enabled, `resume`, `review_now`, `configure` and `pause`
-can reactivate an owned inactive follower. If another follower is live for
-the same owner and target, the error names it and points to `follow` with
-`adopt` or to `unfollow`. Each live follower holds an exclusive lease.
+can reactivate an owned inactive follower. Each live follower holds an exclusive lease.
 If another server holds it, `adopt` fails immediately and reports that the
 lease is held. The server releases the lease after any running review
 process has stopped. On macOS and Linux, if the old server is killed during

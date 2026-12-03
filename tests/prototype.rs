@@ -5879,6 +5879,18 @@ fn any_hook_registers_a_session_that_missed_its_start() {
     assert_eq!(fixture.registered().len(), 1);
 
     // The next session in the same process replaces one that missed its end.
+    // Earlier builds kept one file per process.
+    let file = fs::read_dir(&hosts)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .unwrap();
+    let name = file.file_name().unwrap().to_str().unwrap();
+    let process: Vec<_> = name.split('-').take(2).collect();
+    fs::rename(&file, hosts.join(format!("{}.json", process.join("-")))).unwrap();
     prompt["session_id"] = json!(OTHER);
     fixture.hook_input(&prompt.to_string(), |_| {});
     let registered = fixture.registered();

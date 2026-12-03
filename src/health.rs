@@ -409,6 +409,20 @@ mod tests {
     }
 
     #[test]
+    fn a_follower_that_came_back_can_be_reported_again_after_an_hour() {
+        let id = Uuid::new_v4();
+        let mut health = Health::default();
+        health.not_restored();
+        assert!(health.tell(id, false, HOUR, |_| true).is_some());
+        assert!(health.tell(id, false, 9 * HOUR, |_| true).is_none());
+        health.task_started(9 * HOUR);
+        assert!(!health.is_unrestored());
+        health.not_restored();
+        assert!(health.tell(id, false, 10 * HOUR - 1, |_| true).is_none());
+        assert!(health.tell(id, false, 10 * HOUR, |_| true).is_some());
+    }
+
+    #[test]
     fn a_class_from_another_build_is_readable() {
         let class: ErrorClass = serde_json::from_str(r#""later""#).unwrap();
         assert_eq!(class, ErrorClass::Other);
