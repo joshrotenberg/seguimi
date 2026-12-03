@@ -213,7 +213,6 @@ failed with the candidate list.
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
 | Before a tool call identifies its session on a shared Codex daemon, a server can restore or auto-follow for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
-| Workers outside seguimi ancestry can register as ordinary sessions if the hook environment omits their depth marker. | Open |
 | Installation uses manual Codex setup or Claude Code's `--plugin-dir`. | Open |
 | State and configuration are unversioned. Findings are scoped to one session. | Round 6 |
 | Only the review assignment exists. | Round 7 |
@@ -375,6 +374,11 @@ An interactive SessionStart skips registration when both a live reviewer record
 and the full prefix are present. If the prefix is absent, SessionStart registers
 the session and clears any reviewer record. A live host registration prevents
 writing a reviewer record unless the registered transcript has the full prefix.
+
+A worker that another tool starts with `codex exec` registers as an ordinary
+session, because Codex does not pass the tool's depth marker to hooks or MCP
+servers. This is intended: reviewers can follow such workers, and `auto_follow`
+applies to them.
 
 An explicit `follow` or `adopt` retarget can select a reviewer if its
 depth and the server's depth fit `max_depth`. The tool explains how to
