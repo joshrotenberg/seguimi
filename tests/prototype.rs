@@ -6257,6 +6257,38 @@ fn a_turn_that_only_handles_findings_waits_for_the_next_review() {
 }
 
 #[test]
+fn a_codex_turn_that_only_handles_findings_waits_for_the_next_review() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("codex");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(
+        json!({"session":ID, "provider":"codex", "reviewer":"codex", "capture_diff":false}),
+    );
+    let turn = |ask: &str, call: Value| {
+        append(
+            &path,
+            &[
+                json!({"type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":ask}]}}),
+                json!({"type":"response_item","payload":call}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done"}}),
+            ],
+        );
+    };
+    let call = |space: &str, name: &str| json!({"type":"function_call","name":name,"namespace":space,"call_id":name,"arguments":"{}"});
+    turn("Ack it", call("mcp__seguimi__", "finding"));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(fixture.launches("codex").is_empty());
+    turn("Look it up", call("mcp__docs", "search"));
+    peer.wait_reviews(&id, 1);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("Tool mcp__seguimi__finding"));
+    assert!(prompt.contains("Tool mcp__docs__search"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn uncommitted_changes_to_tracked_credential_files_are_withheld() {
     let fixture = Fixture::new();
     // This test needs a real repository, so drop the stand-in for Git.
