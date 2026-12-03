@@ -33,6 +33,7 @@ impl ImportedRules {
             false,
         )];
         let moved = cwd != started_in;
+        let resolved_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
         let projects = [Some((started_in, false)), moved.then_some((cwd, true))];
         for (root, new) in projects.into_iter().flatten() {
             for (label, name) in [
@@ -71,9 +72,8 @@ impl ImportedRules {
                     continue;
                 }
                 let mut copies = Vec::new();
-                for directory in literal_and_canonical(cwd) {
-                    copies.extend(absolute_copies(&rule, &directory, false)?);
-                }
+                // For the sandbox, which goes by resolved paths.
+                copies.extend(absolute_copies(&rule, &resolved_cwd, false)?);
                 if moved && !new {
                     for directory in literal_and_canonical(started_in) {
                         copies.extend(absolute_copies(&rule, &directory, true)?);
@@ -156,6 +156,7 @@ impl DeniedFiles {
     /// Adds an absolute pattern, also with the symbolic links before its first
     /// wildcard resolved, because Git names files by their resolved path.
     fn add(&mut self, pattern: &str) {
+        let pattern = &without_braces(pattern);
         let literal = pattern.find(['*', '?', '[', '\\']).unwrap_or(pattern.len());
         let literal = &pattern[..pattern[..literal].rfind('/').unwrap_or(0)];
         let resolved = Path::new(literal).ancestors().find_map(|known| {
@@ -165,8 +166,9 @@ impl DeniedFiles {
         let resolved = resolved
             .filter(|resolved| resolved != Path::new(literal))
             .map(|resolved| format!("{}{}", resolved.display(), &pattern[literal.len()..]));
-        for pattern in resolved.as_deref().into_iter().chain([pattern]) {
-            let names = names(pattern).map(str::to_lowercase).collect();
+        for pattern in resolved.iter().chain([pattern]) {
+            let mut names: Vec<_> = names(pattern).map(str::to_lowercase).collect();
+            while names.pop_if(|name| name == "**").is_some() {}
             if !self.patterns.contains(&names) {
                 self.patterns.push(names);
             }
@@ -181,14 +183,15 @@ impl DeniedFiles {
     pub fn contains(&self, path: &Path) -> bool {
         let path = path.to_string_lossy().to_lowercase();
         let path: Vec<_> = names(&path).collect();
+        let mut reached = Vec::new();
         self.patterns.iter().any(|pattern| {
-            let mut reached = start(path.len());
+            start(&mut reached, path.len());
             for name in pattern {
-                reached = if name == "**" {
-                    skip_any(&reached)
+                if name == "**" {
+                    skip_any(&mut reached);
                 } else {
-                    take_one(&reached, |index| name_matches(name, path[index]))
-                };
+                    take_one(&mut reached, |index| name_matches(name, path[index]));
+                }
             }
             reached.contains(&true)
         })
@@ -199,52 +202,89 @@ fn names(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|name| !name.is_empty())
 }
 
+/// Widens `{a,b}` to `*`. When a slash is inside, the pattern ends before that
+/// name and covers everything there.
+fn without_braces(pattern: &str) -> String {
+    let mut output = String::with_capacity(pattern.len());
+    let mut depth = 0;
+    let mut characters = pattern.chars();
+    while let Some(next) = characters.next() {
+        match next {
+            '{' => {
+                if depth == 0 {
+                    output.push('*');
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => depth -= 1,
+            '/' if depth > 0 => {
+                output.truncate(output.rfind('/').unwrap_or(0));
+                break;
+            }
+            '\\' if depth == 0 => {
+                output.push(next);
+                output.extend(characters.next());
+            }
+            '\\' => drop(characters.next()),
+            _ if depth == 0 => output.push(next),
+            _ => {}
+        }
+    }
+    output
+}
+
 /// Character classes match any character, so they can block too much.
 fn name_matches(pattern: &str, name: &str) -> bool {
+    if !pattern.contains(['*', '?', '[', '\\']) {
+        return pattern == name;
+    }
     let name: Vec<_> = name.chars().collect();
-    let mut reached = start(name.len());
+    let mut reached = Vec::new();
+    start(&mut reached, name.len());
     let mut pattern = pattern.chars();
     while let Some(next) = pattern.next() {
-        reached = match next {
-            '*' => skip_any(&reached),
-            '?' => take_one(&reached, |_| true),
+        match next {
+            '*' => skip_any(&mut reached),
+            '?' => take_one(&mut reached, |_| true),
             '[' => {
                 // A closing bracket that comes first is a member of the class.
                 let members = pattern.as_str().trim_start_matches(['!', '^']);
                 let end = members.char_indices().skip(1).find(|(_, c)| *c == ']');
                 if let Some((end, _)) = end {
                     pattern = members[end + 1..].chars();
-                    take_one(&reached, |_| true)
+                    take_one(&mut reached, |_| true);
                 } else {
-                    take_one(&reached, |index| name[index] == '[')
+                    take_one(&mut reached, |index| name[index] == '[');
                 }
             }
             '\\' => {
                 let escaped = pattern.next().unwrap_or('\\');
-                take_one(&reached, |index| name[index] == escaped)
+                take_one(&mut reached, |index| name[index] == escaped);
             }
-            literal => take_one(&reached, |index| name[index] == literal),
-        };
+            literal => take_one(&mut reached, |index| name[index] == literal),
+        }
     }
     reached.last() == Some(&true)
 }
 
-/// How far a pattern can have come, for each number of items matched.
-fn start(length: usize) -> Vec<bool> {
-    (0..=length).map(|index| index == 0).collect()
+/// `reached[n]` says whether the pattern so far can match the first `n` items.
+fn start(reached: &mut Vec<bool>, length: usize) {
+    reached.clear();
+    reached.resize(length + 1, false);
+    reached[0] = true;
 }
 
-fn take_one(reached: &[bool], matches: impl Fn(usize) -> bool) -> Vec<bool> {
-    (0..reached.len())
-        .map(|index| index > 0 && reached[index - 1] && matches(index - 1))
-        .collect()
+fn take_one(reached: &mut [bool], matches: impl Fn(usize) -> bool) {
+    for index in (1..reached.len()).rev() {
+        reached[index] = reached[index - 1] && matches(index - 1);
+    }
+    reached[0] = false;
 }
 
-fn skip_any(reached: &[bool]) -> Vec<bool> {
-    let first = reached.iter().position(|reached| *reached);
-    (0..reached.len())
-        .map(|index| first.is_some_and(|first| index >= first))
-        .collect()
+fn skip_any(reached: &mut [bool]) {
+    for index in 1..reached.len() {
+        reached[index] |= reached[index - 1];
+    }
 }
 
 /// The tool and the pattern of a rule about reading files.
@@ -411,6 +451,8 @@ mod tests {
             ("Read(./a/**)", "/nowhere/repo/a/b/c"),
             ("Read(a/**/z.md)", "/nowhere/repo/a/z.md"),
             ("Read(a/**/z.md)", "/nowhere/repo/a/b/c/z.md"),
+            ("Read(./{prod,\\{x}.json)", "/nowhere/repo/prod.json"),
+            ("Read(./a/{b/c,d}/x)", "/nowhere/repo/a/d/x"),
             ("Read(*.[mt][!a]?)", "/nowhere/repo/x.txt"),
             ("Read(a[]]b)", "/nowhere/repo/a]b"),
             ("Read(a\\*b)", "/nowhere/repo/a*b"),
@@ -426,6 +468,8 @@ mod tests {
             ("Read(notes.txt)", "/nowhere/notes.txt"),
             ("Read(./a/**)", "/nowhere/repo/b/a/c"),
             ("Read(a/*.md)", "/nowhere/repo/a/b/c.md"),
+            ("Read(./{a,b}.json)", "/nowhere/repo/a.txt"),
+            ("Read(./a/{b/c,d}/x)", "/nowhere/repo/e/x"),
             ("Read(a\\*b)", "/nowhere/repo/axb"),
         ] {
             assert!(!denied(rule, path), "{rule} {path}");

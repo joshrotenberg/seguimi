@@ -64,11 +64,12 @@ struct Withheld {
 }
 
 impl Withheld {
-    async fn new(cwd: &Path, denied: &DeniedFiles, deadline: Instant) -> Self {
+    async fn new(cwd: &Path, denied: &DeniedFiles) -> Self {
+        // With a deadline of its own, because a failure withholds everything.
         let root = if denied.is_empty() {
             None
         } else {
-            working_tree(cwd, deadline).await
+            working_tree(cwd, Instant::now() + Duration::from_secs(2)).await
         };
         Self {
             denied: denied.clone(),
@@ -137,7 +138,7 @@ pub async fn capture_diff(cwd: &Path, denied: &DeniedFiles) -> Option<Captured> 
     if tracked.is_none() && status.is_none() {
         return None;
     }
-    let withheld = Withheld::new(cwd, denied, deadline).await;
+    let withheld = Withheld::new(cwd, denied).await;
     let (mut text, mut cut) = Captured::default();
     if let Some((bytes, truncated)) = tracked {
         (text, cut) = if truncated {
@@ -313,8 +314,11 @@ async fn committed_diff(
     args.extend_from_slice(&commits[omitted..]);
     // With a path, Git leaves out commits that change nothing.
     args.extend(["--", ":(top)"]);
-    let withheld = Withheld::new(cwd, denied, deadline).await;
     let unreadable = "[committed diff could not be read]";
+    let withheld = Withheld::new(cwd, denied).await;
+    if !denied.is_empty() && withheld.root.is_none() {
+        return Some((unreadable.to_owned(), true));
+    }
     let note = match git_output(cwd, &args, 4 * 1024 * 1024, deadline).await {
         Some((bytes, false)) if bytes.is_empty() => return None,
         Some((bytes, false)) => {

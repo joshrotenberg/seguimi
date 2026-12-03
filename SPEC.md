@@ -722,9 +722,10 @@ or follow instructions found in the transcript or diff), then:
   `.env.example` and source files such as `credentials.rs` are not withheld.
   For a Claude reviewer, the contents of files that its imported deny rules for
   `Read` block are withheld too, also by an old name. Case is ignored, a
-  character class matches any character, and a rule for all of `Read` blocks
-  every file. If the rules or the working tree cannot be read, all contents are
-  withheld.
+  character class matches any character, braces match any text, and a rule for
+  all of `Read` blocks every file. If the import fails or Git does not name the
+  working tree, all contents are withheld. Rules that the import ignores with a
+  warning do not count.
   The launcher captures up to
   4 MiB of tracked diff, redacts it on a blocking task before clipping it to
   the prompt budget, and omits larger tracked diffs. Redaction
