@@ -232,7 +232,7 @@ failed with the candidate list.
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
 | Before a tool call identifies its session on a shared Codex daemon, a server can restore or auto-follow for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
-| State and configuration are unversioned. | The journal (section 12, Design for the first release). |
+| State and configuration are unversioned. | A `version` field in the follower files in round A4, then the journal (section 12, Design for the first release). |
 | Findings are scoped to one session. | After the first release (section 12). |
 | Only the review assignment exists. | After the first release (section 12). |
 | Catch-up skips activity older than the 512 KiB tail and reports the gap. An in-place rewrite that leaves both checkpoint samples unchanged can go undetected. | Known limit |
@@ -1007,9 +1007,9 @@ follower reads and reports, and never acts for the session.
 Three rules come first, in this order. Where two rules conflict, the earlier
 one wins.
 
-1. **A follower must not fill the session's context.** Everything seguimi
-   adds to the followed session is bounded per delivery and per hour, and is
-   counted.
+1. **A follower must not fill the session's context.** What hooks push into
+   the followed session is bounded per delivery and per hour. What a tool
+   returns is bounded per call. Both are counted.
 2. **Simple and focused.** Unless a focus says otherwise, each thing seguimi
    says is one short point.
 3. **A tool, not a conversation.** Lines have fixed formats and fixed text
@@ -1086,21 +1086,25 @@ goes to a feature branch (see Work streams).
 | Memory of what was raised and how it ended, and back-off when reviews are rejected. Built on the follower files. | The default follower |
 | Recorded outcomes, error classes with retry, marked cuts and coverage. | Trustworthy silence |
 | Every follower of a session returns after a reload. Registration does not depend on one hook. | Sessions and followers |
-| A focus, live tuning with `configure`, two or three followers, both hosts. | Built |
-| A review log, `seguimi report`, a `review_now` that can wait, and closing several items in one call. | Work streams, Trustworthy silence, Items |
+| A focus, live tuning with `configure`, two or three followers, both hosts. | Built, except the reload of every follower |
+| A review log, `seguimi report`, a `review_now` that can wait, and closing several items in one call. | Measurement, Trustworthy silence, Items |
 | The item envelope and its names. A version field in the follower files. | Items |
 
-Parked features keep their code and their tests. They are off by default
-and the guides do not mention them. Each returns by its own decision.
+Parked features keep their code and their tests. Each is off by default or
+left out of the guides, as its row says. Each returns by its own decision.
 
 | Parked | State | Reason |
 | --- | --- | --- |
 | Stop block | `stop_block` (new) defaults to off. | The plugin never blocks. It is the one place where seguimi forces a turn. |
-| Rechecks, the reopen limit and `disputed` | `rechecks` (new) defaults to off. A point raised again after `resolved` reopens its item. | A recheck is the review, fix, review loop that the design avoids. |
-| `offer` delivery | Still accepted. | The "N items waiting" line does the same job. |
-| Following a session other than the caller's, and `adopt` | Still work. | Not what the baseline is tested for. |
-| Resources and subscriptions | Still served. | Not verified in either host (issue 7). Tools and hook lines are the interface. |
-| A follower that moves on `/clear` | Not built. | Needs a live probe of what the host sends. |
+| Rechecks and `disputed` | `rechecks` (new) defaults to off. `resolve` then creates no pending recheck. A point raised again after `resolved` reopens its item, at most `max_reopens` times (default 2). A later repeat is dropped and recorded. A stored `disputed` item counts as closed and is not pushed. | A recheck is a review of the fix, and the design avoids the review, fix, review loop. |
+| `offer` delivery | Still accepted. Not in the guides. | The "N items waiting" line does the same job. |
+| Following a session other than the caller's | Still works. Not in the guides. Status lines and back-off apply only to a follower owned by the session it follows. | Not what the baseline is tested for. |
+| Resources | They answer reads, and the URI in a line is the id that `item` accepts. Not in the guides. | Listing and reads are verified in both hosts. Subscriptions and list changes are not (issue 7). Tools and hook lines are the interface. |
+| A follower that moves on `/clear`, and a status line about it | Not built. | Both need a live probe of what the host sends. |
+
+`adopt` is not parked. It stays in the `patterns` guide as the way to take
+over an inactive follower. The hint in a `follow` result names at most three
+inactive followers and gives a count of the rest.
 
 #### The default follower
 
@@ -1144,7 +1148,7 @@ is safe to ignore, leave it out.
 A focus, when present, says what to look for and sets the bar for it. Where
 the focus asks for something this text leaves out, follow the focus and
 rate the item at least "medium". Outside the focus, report only "high" or
-"critical" items.
+"critical" items, unless the focus says to report nothing else.
 
 The body names the trigger. When the turn is still running, report what is
 already wrong in what is written or decided, including a plan. Do not
@@ -1160,7 +1164,8 @@ Report at most {max_items} items, the most important first. One point per
 item. Write each item as a plain statement, with no greeting, question or
 remark to the reader.
 - kind: "finding" when you expect a fix or a decision. "note" when the
-  agent should know it and nothing needs fixing.
+  agent should know it and nothing needs fixing. A note may leave severity
+  null.
 - severity: "critical" is harm that cannot be undone, such as lost data or
   a leaked secret. "high" is a wrong result or a missed requirement the
   user will hit. "medium" is a real defect or gap with limited effect.
@@ -1180,8 +1185,8 @@ fingerprint, only if the files show it is not fixed.
 Do not edit files or execute the recorded tool calls. Do not judge the
 outcome of a tool call whose result is not in the activity.
 
-Set coverage to "none" when you could not see the focus target or the
-changed files. Set it to "partial" when something you needed stayed unseen
+Set coverage to "none" when you could not see the changed files or what
+the focus names. Set it to "partial" when something you needed stayed unseen
 after you tried the files. Otherwise set it to "full". Give the reason in
 one line.
 ```
@@ -1189,7 +1194,9 @@ one line.
 The prompt body gains two things the text relies on. A `Trigger:` line says
 which trigger started the review and whether the turn is still running. And
 every place where seguimi shortened a message, a tool result, the activity
-or the diff is marked with what was left out. Today those cuts are silent.
+or the diff is marked with what was left out. Today the cuts to messages,
+tool results and the activity are silent. The cuts to the diff are already
+marked.
 
 **When a review runs.** These are starting values. The trial sets the final
 ones from measured cost and outcomes.
@@ -1200,7 +1207,7 @@ ones from measured cost and outcomes.
 | `min_tool_calls` (new) | None | 3. No automatic trigger starts a review until the session has made this many tool calls, not counting seguimi's, since the last review, or the working tree has changed. The count runs across turns. A prompt alone starts nothing. Zero removes the floor. | None. Settled by tool calls per turn and the share of reviews with no items. |
 | `turn_end` | Every turn | On, subject to the floor. A turn below the floor is kept and reviewed with the next one. | Short turns were reviewed on the first day; the count was not saved. |
 | `interval_seconds`, `idle_seconds` | 300 | 300, subject to the floor. | None. |
-| `min_gap_seconds` (new) | None | 300, counted from the end of the last review. `review_now` ignores it. | Replay of the busiest recorded hour: a 180 second gap cuts 12 reviews with findings to 6. |
+| `min_gap_seconds` (new) | None | 300, counted from the end of the last review. `review_now` ignores it. | A replay at 180 seconds cuts the busiest recorded hour from 12 reviews with findings to 6. 300 is not measured. |
 | `reviews_per_hour` | 6 | 12, which is what the gap admits. It is a backstop, not the pacing. | None. The cost of a review is measured in round A3 before this default changes. |
 | seguimi's own tool calls | Count as activity | Do not count toward any trigger. Their activity stays for the next review. | Issue 56. |
 
@@ -1211,57 +1218,69 @@ ones from measured cost and outcomes.
 - Gap and budget are computed from saved review times, so a reload does not
   reset them.
 - With every automatic trigger off, a follower runs only on `review_now`.
+- A failed review does not use a budget slot. The retry delay bounds
+  failures (Trustworthy silence).
 - A restored follower takes a new default for each setting it still holds at
   the old default.
 
 **Back-off.** A follower slows down when its reviews are rejected. A review
 is rejected when every item it produced was dismissed, was dropped as a
-repeat of a dismissed item, or was pushed and left untouched through two
-later user prompts. Let `n` be the number of rejected reviews in a row. For
-`n` up to 2 nothing changes. From 3, the follower skips `min(16, 2^(n-3))`
-triggers before each review. An item that is resolved or acked, a
-`configure` with a new focus and a `resume` set `n` to 0. A review that
-returns no items lowers `n` by one, so a follower at the limit can recover.
-`review_now` ignores back-off. When back-off starts, the session gets one
-status line. The rule is copied from the plugin, adapted to count reviews.
-The saved findings cannot test it: 2 of 77 items were dismissed. The trial
-includes a follower that is ignored on purpose.
+repeat, or was a finding that was pushed and left untouched through two
+later user prompts. A note needs no action, so an untouched note does not
+count. Let `n` be the number of rejected reviews in a row, up to 7. For `n`
+up to 2 nothing changes. From 3, the follower skips `2^(n-3)` triggers
+before each review, which is 16 at most. Only triggers that pass the floor
+count. An item that is resolved or acked, a `configure` with a new focus
+and a `resume` set `n` to 0. A review that returns no items lowers `n` by
+one, so a follower at the limit can recover. `review_now` ignores back-off.
+When back-off starts, the session gets one status line. The rule is copied
+from the plugin, adapted to count reviews. The saved findings cannot test
+it: 2 of 77 items were dismissed. The trial includes a follower that is
+ignored on purpose.
 
 **Memory.** Each review's prompt has an "Already raised" block, in this
-order: the follower's open items that were pushed; its dismissed items
-within retention, up to 20, each with its fingerprint and a reason cut to
-160 bytes; its acked items; and the titles of open items from the session's
+order: the follower's open items that were pushed; its most recent
+dismissed items, up to 20, each with its fingerprint and a reason cut to
+160 bytes; its acked items; its most recent resolved items, up to 10, as
+fingerprint and title only; and the titles of open items from the session's
 other followers. The block is about 8 KiB at most. A reviewer conversation
 that starts fresh (after a rotation, a change of provider, model or effort,
 a change of directory or a failed resume) gets it whole, and a resumed one
 gets only the changes. It replaces today's seed and is how a follower
-learns what was dismissed. In the baseline it is built from the follower
-files.
+learns what was dismissed and what was fixed. In the baseline it is built
+from the follower files, which keep today's cap of 500 items. The reason of
+a closing action is stored on the item.
 
 **Delivery.**
 
 | Setting | Today | Design | Evidence |
 | --- | --- | --- | --- |
+| `max_items` (new) | Up to 32 findings are kept per reply | 3. The follower keeps the first three and records how many it dropped. | The plugin allows one topic per check. Three is not measured. |
 | `min_severity` | `low` | `medium`. Lower items are stored and listed by `updates`, and are not pushed. | 42 of 77 saved items were low, under levels that were not defined. The trial counts how many such points are still reported. |
 | Push order | Oldest first | Highest severity first, then oldest. Items without a severity come last. | None. |
 | After a tool call | Every pushed item can arrive | Unchanged. Holding items below `high` until the next prompt is an option for the trial, judged by the number of items that arrive after the agent's report. | 30 of the 35 saved items at `medium` or above were `medium`. |
-| `lines_per_delivery` (today `notes_per_delivery`) | 3 per follower per hook | 3 per follower and 5 per hook across followers, then one line: "N more waiting". | None. |
-| `lines_per_hour` (new) | None | 12 per follower, Stop blocks included. Past it, hooks add one "N items waiting" line an hour for that follower and nothing else. | None. Settled by the bytes seguimi adds per session hour. |
+| `lines_per_delivery` (today `notes_per_delivery`) | 3 per follower per hook | 3 per follower. A server-wide `lines_per_hook` (new, default 5) limits the item lines of one hook across followers. Past either limit, one waiting line follows. | None. |
+| `lines_per_hour` (new) | None | 12 item lines per follower, Stop blocks included. Past it, that follower's item lines stop and one waiting line an hour replaces them. | None. Settled by the bytes seguimi adds per session hour. |
 | Stop block | Every turn end while a finding at or above `block_severity` is open | Parked: `stop_block` (new) defaults to off. When on, it blocks once per finding and once more after each reopen. Only findings block. | None. 5 of 77 saved items were `high`. |
-| Item line | `[seguimi] reviewer finding, verify before acting. {severity}: {title} ({uri})` | `[seguimi] reviewer {kind}, verify before acting. {severity}: {title} ({uri})` | |
+| Item line | `[seguimi] reviewer finding, verify before acting. {severity}: {title} ({uri})` | `[seguimi] reviewer {kind}, verify before acting. {severity}: {title} ({uri})`. An item with no severity leaves out `{severity}:`. | |
+| Waiting line | None | `[seguimi] status, not a review item. {n} items waiting. Call updates.` | |
 | Status line | None | `[seguimi] status, not a review item. Follower {id} {condition}. {action}` | |
 
-An item line stays a headline with the detail on request. A status line has
-fixed text only, with no reviewer or provider prose. Status lines arrive
-with a user prompt, never after a tool call, and at most one per prompt for
-all of a session's followers.
+An item line stays a headline with the detail on request. An item with no
+severity is treated as `medium` for `min_severity` and for the push order.
+A status line has fixed text only, with no reviewer or provider prose.
+Status lines arrive with a user prompt, never after a tool call, at most
+one per prompt and four an hour for all of a session's followers. A
+condition that returns within an hour of clearing is not announced again.
+Status lines and waiting lines do not count toward the item line limits.
 
 The `items` guide tells the agent what to do with an item: check it first.
 Then reject it with a reason, fix it quietly when the fix is small and
 inside the ask, fix it and tell the user when it changes behaviour or
-corrects something they were told, or ask the user with options. A flag set
-by the reviewer to mark an item for the user was considered and left out:
-the agent decides.
+corrects something they were told, or ask the user with options. A note
+needs no action: the guide asks for `ack` when it was useful and `dismiss`
+when it was not. A flag set by the reviewer to mark an item for the user was
+considered and left out: the agent decides.
 
 The `patterns` guide gets a table for tuning a live follower. Status lines
 about back-off and a spent budget point to it.
@@ -1272,7 +1291,10 @@ about back-off and a spent budget point to it.
 | Too many reviews for the work done | Raise `min_gap_seconds` or `min_tool_calls`. Turn off `turn_end`. |
 | Items arrive after the work is reported | Lower `tool_calls` or `min_gap_seconds`. |
 | Reviews wanted only at chosen points | Turn off every automatic trigger and call `review_now`. |
-| A problem was missed | Check `followers` for coverage, held triggers and failures first. Then widen the focus or lower `min_severity`. |
+| A problem was missed | Check `followers` for coverage, held triggers and failures first. Then widen the focus. |
+| The budget is spent | Raise `reviews_per_hour`, or raise `min_gap_seconds` so that it lasts the hour. |
+| The line limit is spent | Narrow the focus, or raise `lines_per_hour`. |
+| Back-off started | Change the focus, or call `resume` to clear it. |
 
 The agent may change these settings on its own. It tells the user when it
 pauses or removes a follower.
@@ -1293,15 +1315,16 @@ title and Markdown prose, with three optional fields.
 
 The length limits are in the instructions. Storage keeps its own bounds
 (200 characters for the title, 1,600 bytes for the detail) and marks what it
-cut, as today.
+cut. The mark is new: today the cut is silent.
 
-Every kind has the same statuses: `new`, `delivered`, `acked`, `dismissed`,
-`resolved` and `expired`. `disputed` exists only with the parked rechecks.
-One rule depends on the kind: only a `finding` stays open after delivery,
-and only a `finding` is subject to the parked Stop block and rechecks. An
-item is open while it is `new`, and a finding also while it is `delivered`.
-For any other kind `delivered` is closed. `acked` is closed and is still
-shown to the reviewer.
+Every kind has the same statuses: `new`, `delivered`, `acked`, `dismissed`
+and `resolved`. Two more exist outside the baseline: `disputed`, with the
+parked rechecks, and `expired`, which the journal's retention sets. One
+rule depends on the kind: only a `finding` stays open after delivery, and
+only a `finding` is subject to the parked Stop block and rechecks. An item
+is open while it is `new`, and a finding also while it is `delivered`. For
+any other kind `delivered` is closed. `acked` is closed and is still shown
+to the reviewer.
 
 The kinds planned for later fit the envelope unchanged:
 
@@ -1320,13 +1343,16 @@ The parser stays tolerant: it accepts `findings` in place of `items`,
 treats a missing kind as `finding`, records a missing coverage as `unknown`
 and accepts `low` and `rechecks`. The follower keeps the first `max_items`
 items and records how many it dropped. A new item whose fingerprint matches
-a resolved item reopens it. One that matches a dismissed item is dropped,
-and the drop is recorded.
+a resolved item reopens it, up to `max_reopens` times. Today such a repeat
+is dropped without a trace, so the reopen is new code. One that matches a
+dismissed item, or a resolved item at the limit, is dropped, and the drop
+is recorded.
 
 Names. A generic envelope under the name "finding" would mislead, and the
 kind `note` collides with names that mean other things today. The renames
-land together in round A4, while there are few users. The old names are
-accepted until the first release and removed before it.
+land together in round A4, while there are few users, except the reply key,
+which changes with the schema in round A5. The old names are accepted until
+the first release and removed before it.
 
 | Today | Design |
 | --- | --- |
@@ -1344,6 +1370,36 @@ accepted until the first release and removed before it.
 Every setting has a one-line description in the settings schema. The
 follower files gain a `version` field in round A4, so a later build can
 tell their format.
+
+#### Measurement
+
+Round A3 adds a review log and a report. They are the record for the trial,
+for the first principle and for the release checklist.
+
+The review log is an append-only file in the state directory, with one JSON
+line per event:
+
+| Line | Fields |
+| --- | --- |
+| `review` | Time, follower, directory, trigger, tool calls since the last review, whether the trigger was held and why, start and end, outcome, error class, coverage, tokens, prompt size, item count. |
+| `delivery` | Time, follower, hook event, lines, bytes. |
+| `tool` | Time, tool, bytes of the result. |
+| `configure` | Time, follower, the keys that changed. |
+
+`seguimi report [--days N] [--json]` prints counts only. The default is 7
+days and at most ten followers, the busiest first, with totals for the rest.
+Per follower and per session it gives: reviews by outcome, trigger and error
+class; held triggers; tool calls per review; tokens and prompt size per
+review; the share of reviews without full coverage; items by kind, severity
+and status; rejected reviews and back-off; the time from the start of a
+review to the push of its items, per severity and per trigger; and the lines
+and bytes added to the session per hour, by hooks and by tool results.
+Coverage, kinds, push times and back-off appear as their rounds land.
+
+Tool results are bounded per call. `updates` and item reads are paged and
+bounded today. `followers` lists live followers and at most ten inactive
+ones, with a count of the rest. `review_now` with `wait_seconds` returns the
+outcome and counts.
 
 #### Journal
 
@@ -1380,34 +1436,30 @@ reads that log and the follower files.
   follower with no activity for `retention_days` is removed with its
   history. `unfollow` removes an inactive follower directly. These replace
   the cap of 500 findings.
-- **Report.** `seguimi report [--days N] [--json]` prints counts only, per
-  follower and per session: reviews by outcome, trigger and error class; the
-  share of reviews without full coverage; items by kind, severity and final
-  status; rejected reviews and back-off; held triggers; the time from the
-  start of a review to delivery, per severity and per trigger; whether an
-  item arrived before its turn ended; Stop blocks; repeated titles between
-  followers; tokens and prompt size per review; and the lines and bytes
-  seguimi added to the session per hour. It is the record for the trial and
-  for the release checklist.
+- **Report.** `seguimi report` reads the journal instead of the review log
+  and the follower files. Its figures do not change.
 - **What stays in files.** Registrations, breadcrumbs, `servers/`,
-  review-process records and leases. `followers/leases/` and its lock files
+  `reviewer-sessions/`, review-process records, the auto-follow lock and
+  leases. `followers/leases/` and its lock files
   keep their paths, so a lease held by an older server still excludes a new
   one. The per-session index and the stripe locks go: a query and the
-  store's own locking replace them. The three places that test whether a
-  follower file exists, including one on the hook path, become journal
-  lookups. Session identity is the class of defect that has returned most
+  store's own locking replace them. The four places that test whether a
+  follower file exists become journal lookups: three for reviewer records,
+  one of them on the hook path, and one in `try_lease`. Session identity is the class of defect that has returned most
   often, so registrations do not move in the same change.
 - **Hooks.** A hook opens the journal without creating or migrating it. It
   writes only when it has lines to mark as delivered, in one `BEGIN
   IMMEDIATE` transaction with a 50 ms busy timeout. If the journal is
-  absent, newer or busy, the hook prints nothing and exits 0. A server waits
+  absent, newer or busy, the hook prints no item lines and exits 0. The
+  reload line of the upgrade table is the one exception: a breadcrumb file
+  records that it was sent, and it is sent at most once an hour per session. A server waits
   up to 5 seconds for the store and retries a failed commit instead of
   ending the follower task. The import and the retention pass commit one
   follower at a time. Hook time under a held write lock is measured and
   recorded under Status.
-- **Upgrade.** The first server started by a build with the journal imports
-  the follower files under an exclusive lock, one follower per transaction,
-  holding that follower's lease. It moves each imported file to
+- **Upgrade.** A server started by a build with the journal imports every
+  follower file the journal does not know, under an exclusive lock, one
+  follower per transaction, holding that follower's lease. It moves each imported file to
   `followers/imported/`. An imported follower is marked as not yet activated
   since the import. Hooks run the installed binary, so they read the journal
   from the moment of the install. The intended results:
@@ -1424,17 +1476,19 @@ reads that log and the follower files.
 
 #### Trustworthy silence
 
-- Every review ends in a recorded outcome. `followers` shows the last
-  outcome, its coverage and the time, so "nothing to report" can be told
-  from "did not look".
-- Coverage is the reviewer's judgement against its target, as the
-  instructions define it. seguimi marks every cut, so the reviewer can read
-  a shortened file back and knows what it did not see. A cut the reviewer
-  could read back and a denied call on a path outside the target are
-  warnings and leave coverage alone. seguimi lowers coverage itself in two
-  cases: to `partial` when a read of a file in the diff or in the focus was
-  denied, and to `none` when the review had no activity and no diff. A reply
-  without coverage is recorded as `unknown`.
+- Every review ends in a recorded outcome: `items`, `nothing`, `failed` or
+  `cancelled`. `followers` shows the last outcome, its coverage and the
+  time, so "nothing to report" can be told from "did not look".
+- Coverage is the reviewer's judgement of whether it saw what the review is
+  about: the changed files and the paths named in the focus. A path is
+  named in the focus when the focus text contains it and it exists under the
+  working directory. seguimi marks every cut, so the reviewer can read a
+  shortened file back and knows what it did not see. A cut the reviewer
+  could read back and a denied call on any other path are warnings and
+  leave coverage alone. seguimi lowers coverage itself in two cases: to
+  `partial` when a read of a changed file or of a path named in the focus
+  was denied, and to `none` when the review had no activity and no diff. A
+  reply without coverage is recorded as `unknown`.
 - Tool calls that the reviewer's CLI denied are read from its result and
   stored as review warnings (issues 64 and 65). The guides state what a
   reviewer can read for each provider.
@@ -1443,10 +1497,10 @@ reads that log and the follower files.
 
   | Condition | Line ends with |
   | --- | --- |
-  | Reviews keep failing, with the class of error | Tell the user. |
-  | The follower task stopped | Tell the user. |
+  | Two reviews in a row failed, with the class of error | Tell the user. |
+  | The follower task ended unexpectedly | Tell the user. |
   | A follower was not restored after a reload, or the session needs a reload | Tell the user. |
-  | A review had coverage `none`, or the same `partial` reason twice running | Check `followers`. |
+  | A review had coverage `none`, or two reviews running had `partial` | Check `followers`. |
   | The budget or the hourly line limit is spent, with the time it returns | See the tuning table. |
   | Back-off started | See the tuning table. |
 
@@ -1455,12 +1509,15 @@ reads that log and the follower files.
   `followers` shows every condition.
 - A new follower's first completed review is reported in one status line
   with its outcome, so the agent can confirm that following works.
-- A failed review does not mark its inputs as seen, and its error has a
-  class. Permanent errors (sign-in, CLI flags, a missing sandbox, an unsafe
-  path) stop the follower after two in a row, with a status line. Transient
-  errors (a timeout, the network, a rate or usage limit) keep the follower:
-  it retries on the next trigger no sooner than 5, 15 and then 60 minutes
-  after the last failure, and a success clears the count.
+- A failed review does not mark its inputs as seen and does not use a
+  budget slot, and its error has a class. After two failures in a row of
+  either class the session gets the failing line. A permanent class
+  (sign-in, CLI flags, a missing sandbox, an unsafe path) also puts the
+  follower in `error` until `configure`, `resume` or `review_now`. A
+  transient class (a timeout, the network, a rate or usage limit) keeps the
+  follower running: it retries on the next trigger no sooner than 5, 15 and
+  then 60 minutes after the last failure, and a success clears the count.
+  `review_now` ignores the retry delay.
 - `follow` and `configure` return the reviewer's provider and how it was
   selected, so the agent can say who will see the session's content before
   the first review. `review_now` takes `wait_seconds` and returns the
@@ -1470,21 +1527,30 @@ reads that log and the follower files.
 #### Sessions and followers
 
 - **Reload.** Every follower a session owns comes back after a reload, not
-  only the most recently active one.
+  only the most recently active one. One that cannot come back records the
+  reason and is reported in a status line.
+- **Registration.** Any hook event registers its session when the
+  registration is missing, so one missed SessionStart hook does not leave a
+  session unknown. A main session started with `--agent` is registered and
+  gets its lines. Only a real subagent stays silent, after a live probe of
+  what tells the two apart. The error from `follow {}` in an unregistered
+  session names the likely causes (issues 75 and 76).
+- **Inactive followers.** `unfollow` accepts an inactive follower whose
+  lease is free.
 - **Session change inside one host process.** Claude Code can start a new
   session in the same process, for example with `/clear`. A follower does
-  not move to the new session. After a live probe of what the host sends,
-  the new session is told in one status line that the earlier session had a
-  follower. Moving the follower is parked.
+  not move to the new session. Telling the new session that the earlier one
+  had a follower, and moving the follower, both wait for a live probe of
+  what the host sends. Both are parked.
 - **Outside a Git repository.** A review uses the transcript activity alone.
   This works today and gets a test and a line in the setup guide.
 - **Directories.** One directory does three jobs today: the working-tree
   snapshot, the reviewer's working directory and sandbox root, and the key
   of the saved reviewer conversation. All three follow the directory of the
   session's most recent transcript record that names one. A change of
-  directory starts a fresh reviewer conversation with the catch-up block,
-  and `followers` shows the change. Each `reviews` row records its
-  directory. If the trial shows sessions that alternate between directories,
+  directory starts a fresh reviewer conversation with the whole "Already
+  raised" block, and `followers` shows the change. Each review log line
+  records its directory. If the trial shows sessions that alternate between directories,
   one saved conversation is kept per directory. Resume after a change of
   directory is probed on both CLIs first.
 - **Subagents.** Work done by a session's subagents is not in the activity.
@@ -1500,17 +1566,24 @@ progress.
 
 | Round | Content |
 | --- | --- |
-| A1. Silent failures | Issues 72, 74, 73 and 65: error classes and retry, the status lines for failing, stopped and not restored followers, marks on every cut, unknown keys, denied calls as warnings. |
-| A2. Sessions | Issues 71, 75, 76, 56, 69 and 67. |
-| A3. Measurement | The review log: one appended line per review (trigger, outcome, error class, duration, tokens, prompt size, item count) and per hook output (lines, bytes). `seguimi report`. Issue 66. A baseline with today's defaults is recorded under Status. |
-| A4. Names and parking | The rename, the `version` field, issue 68, and the parked defaults for the Stop block, rechecks and `offer`. |
-| A5. The default follower | The fixed head and the guard. The instructions and the `Trigger:` line. The reply schema, changed once after a live probe with both CLIs (issue 64). `max_items`. The floor, the gap and the budget. The delivery limits. The first-review line. The guides. |
-| A6. Memory | The "Already raised" block and back-off. |
+| A1. Silent failures | Error classes, retry and the status lines for failing and ended followers (issue 72). Marks on every cut (issue 74). Unknown keys rejected (issue 73). Denied reviewer calls as warnings, and the read boundary in the guides (issue 65). The follower definition keeps unknown fields through a rewrite. |
+| A2. Sessions | Every follower returns after a reload, and one that cannot says so (issue 71). Registration by any hook, the `follow` error text and `--agent` sessions (issues 75 and 76). `unfollow` of an inactive follower, the bounded `followers` list and the bounded `follow` hint. The test and guide line for a session outside Git. Directories, after its probe. Small fixes: issues 56, 69 and 67. |
+| A3. Measurement | The review log and `seguimi report` (Measurement). `review_now` with `wait_seconds` and the provider in `follow` results (issue 66). A baseline with today's defaults is recorded under Status. |
+| A4. Names and parking | The rename. The `version` field. `text` and `ids` on closing actions (issue 68). The Stop block and rechecks off by default, with the reopen by fingerprint and its limit. |
+| A5. What a follower says | The fixed head and the guard. The instructions and the `Trigger:` line. The reply schema, changed once after a live probe with both CLIs (issue 64). `max_items`. Coverage. The "Already raised" block and the record of dropped repeats. The `items` guide. |
+| A6. When it runs and what arrives | The floor, the gap, the budget and held triggers. The line limits and the waiting line. The first-review line. Back-off. The tuning table in the guides. |
 
-New stored fields are optional additions to the follower files that an
-older build ignores: the last outcome, the failure count and class,
-condition flags, `kind`, coverage, review times, a review number on each
-item and the count of rejected reviews.
+New stored fields are additions to the follower files: the last outcome,
+the failure count and class, condition flags, the reason of a closing
+action, `kind`, coverage, review times, the push time and hook event of each
+item, the number of user prompts since the push, the time of the last
+waiting line, a review number on each item, the count of rejected reviews,
+and the review at which the saved reviewer conversation last received the
+block. A build ignores a field it does not know when it reads a file. Before
+round A1 it also drops that field when it rewrites the file, so sessions
+reload after each install, as the install procedure requires. From round A1
+the definition keeps unknown fields through a rewrite, and each round states
+what a build does when a field it wrote is missing.
 
 **B. Journal.** One branch, `feat/journal`, with a draft pull request.
 `main` is merged into it and it is never rebased. The order on the branch:
@@ -1560,19 +1633,35 @@ Issue 60 maps to this plan as follows.
 
 Decided by the owner on 2026-12-03:
 
-- The baseline and the parked list above.
-- The journal (issue 21) is not in the baseline. It is built on a feature
-  branch, and the follower files get a version field now.
+- The three rules and the principles that follow from them: the agent
+  decides and there is no separate channel to the user, a follower can be
+  tuned after creation, a follower belongs to a session, tasks unrelated to
+  the session are not forced in, two or three followers is the case to plan
+  for, and the journal points at transcripts and does not copy them.
+- The first release is the reviewer only.
+- The baseline and the parked list above. The Stop block, rechecks with
+  `disputed`, and `offer` delivery are parked.
+- Stream A: fixes and baseline rounds on `main`, with defects from use
+  first. Stream B: the journal (issue 21) on a long-lived branch that takes
+  merges from `main` and is never rebased. Stream C: live verification.
+  Later large features each get a branch of their own.
+- The journal is not in the baseline. The follower files get a version
+  field now.
 - `seguimi report` and issues 66 and 68 are in the baseline.
 - `finding` is renamed to `item` now. The old names are accepted until the
   first release.
-- The Stop block, rechecks with `disputed`, and `offer` delivery are
-  parked.
 - A follower does not move on `/clear`. Moving it needs a live probe and its
   own decision.
 - A list of supported CLI versions is release work.
-- `min_severity` is `medium`. A note may have no severity. Registrations
-  stay in files.
+
+Design choices made in this document, confirmed with it:
+
+- `min_severity` is `medium`, and a note may have no severity.
+- Registrations stay in files.
+- With rechecks parked, a resolved item reopens by fingerprint up to
+  `max_reopens` times.
+- Retention and `expired` arrive with the journal. Until then the follower
+  files keep the cap of 500 items.
 
 Still open:
 
@@ -1580,8 +1669,8 @@ Still open:
   branch is ready to merge.
 - Whether a session needs a shared hourly limit across its followers. This
   is decided from the trial's numbers.
-- The final value of every default marked "None" under Evidence. The trial
-  sets them.
+- The final value of every default marked "None" or "not measured" under
+  Evidence. The trial sets them.
 
 ### After the first release
 
