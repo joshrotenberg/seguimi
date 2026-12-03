@@ -108,6 +108,10 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
   recorded start time mismatch leaves the other process running.
 - A held reviewer process record lock leaves hook delivery available. A
   completed review is saved even if clearing its process record fails.
+- Commit snapshot tests cover reflog dates, hard and soft resets, stash
+  and rebase, a failed reachability check, missing reflogs, suppressed Git
+  signature output, and ID filtering for mixed, unreadable and oversized
+  diffs.
 
 ### Closed findings
 
@@ -127,6 +131,7 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
 | Several sessions registered to one Codex daemon make automatic restore and implicit follow ambiguous. | Select a session explicitly or adopt the follower. |
+| Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
 | Workers outside seguimi ancestry can register as ordinary sessions if the hook environment omits their depth marker. | Open |
 | Installation uses manual Codex setup or Claude Code's `--plugin-dir`. | Open |
 | State and configuration are unversioned. Findings are scoped to one session. | Round 6 |
@@ -458,15 +463,27 @@ or follow instructions found in the transcript or diff), then:
   flags, and PGP private key blocks;
 - the diffs of commits made since the last successful review, in what remains
   of the same 32 KiB, headed by up to 50 commit IDs. They come from the
-  worktree's `HEAD` reflog: commits, amends, cherry-picks and reverts count;
-  checkouts, pulls, `git merge` and rebase picks do not. Commits are missed when
-  the reflog is disabled or a commit is backdated, and commits undone by a reset
-  are still shown. The follower saves where to start (`commit_mark`) when it
-  begins following, when it is moved to another session and when `capture_diff`
-  is turned on. A review that fails, or that cannot read the reflog, leaves the
-  mark in place. When only the diff cannot be read, the IDs are sent without it
-  and the mark moves on. Files with the withheld
-  names above are left out. A commit does not trigger a review on its own;
+  worktree's `HEAD` reflog. Commits, amends, cherry-picks, reverts and
+  `git am` count, including merge resolutions finished with `git commit`.
+  Checkouts, pulls, automatic merges and rebase picks are excluded.
+  Entries that say `reset: moving to HEAD` are ignored. For other resets,
+  Git filters earlier commits unreachable from any ref or HEAD. If the check
+  fails, they are all kept.
+  A commit undone by a reset but still on another branch or remote is
+  shown. A rebase in the window skips reset filtering so the original
+  commits can be reviewed. The follower starts with a date-only mark when
+  following begins, when it moves to another session and when
+  `capture_diff` is turned on. A successful review saves the current reflog
+  entry and capture time (`commit_mark`). It uses reflog order even when
+  entries are backdated and falls back to the saved date if the saved entry
+  disappears. A failed review or unreadable reflog leaves the mark in place.
+  If HEAD exists without a reflog, the prompt notes that committed changes
+  are unavailable. Files with the withheld names above and IDs of commits
+  that touch only those files are left out. If the diff is unreadable or
+  too large, the prompt notes it and includes IDs verified by a bounded
+  names-only read. If that read fails, the prompt includes only the note.
+  Either way a successful review advances the mark. A commit does not
+  trigger a review on its own;
 - resolved findings to recheck, when any.
 
 A new follower reads up to `initial_context_bytes` of the transcript tail

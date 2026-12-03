@@ -297,13 +297,21 @@ impl SavedReviewer {
     }
 }
 
-/// A point in a worktree's `HEAD` history. The commit separates entries made
-/// within the same second. Without one, that whole second counts as before.
+/// A point in a worktree's `HEAD` history, with a timestamp for fallback.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CommitMark {
     /// Unix seconds, the resolution of the reflog.
     pub at: u64,
     pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflog_entry: Option<u64>,
+}
+
+pub(crate) fn content_hash(bytes: &[u8]) -> u64 {
+    // FNV-1a is stable across Rust and seguimi releases.
+    bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -365,7 +373,7 @@ impl Checkpoint {
         Ok(Self {
             position,
             file: identity,
-            prefix_hash: Some(Self::hash(&bytes)),
+            prefix_hash: Some(content_hash(&bytes)),
             first_record_hash,
         })
     }
@@ -375,15 +383,7 @@ impl Checkpoint {
         let mut bytes = Vec::new();
         BufReader::new(source.take(position.min(FIRST_RECORD_LIMIT)))
             .read_until(b'\n', &mut bytes)?;
-        Ok((!bytes.is_empty()).then(|| Self::hash(&bytes)))
-    }
-
-    fn hash(bytes: &[u8]) -> u64 {
-        // FNV-1a is stable across Rust and seguimi releases. This detects edits,
-        // and is not intended to authenticate transcript contents.
-        bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-        })
+        Ok((!bytes.is_empty()).then(|| content_hash(&bytes)))
     }
 
     pub fn same_samples(&self, file: &crate::session::SessionFile) -> io::Result<bool> {
@@ -525,6 +525,7 @@ impl Definition {
             self.commit_mark = Some(CommitMark {
                 at: now_ms() / 1000,
                 commit: None,
+                reflog_entry: None,
             });
         }
     }
