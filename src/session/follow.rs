@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::session::events::Steps;
@@ -266,6 +267,11 @@ impl Follow {
     /// What the file has held so far.
     pub fn counts(&self) -> Counts {
         self.steps.counts()
+    }
+
+    /// The directory in the latest record that names one.
+    pub fn cwd(&self) -> Option<&Path> {
+        self.steps.cwd()
     }
 
     /// The byte offset after the complete lines read so far. Returns `None`

@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff},
+    changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, has_moved},
     config::{ReviewerPlan, Settings},
     findings::{self, Attribution, Range, ReviewReply, bounded_redaction},
     health::{ErrorClass, Failures, Outcome},
@@ -183,6 +183,7 @@ impl Live {
             attempted_rechecks: definition.attempted_rechecks.clone(),
             last_check: Instant::now(),
             last_diff: None,
+            cwd: control.borrow().cwd.clone(),
             reviewed: definition.last_review.is_some(),
             restarting: restored_at.is_some(),
             last_position,
@@ -303,12 +304,22 @@ pub struct History {
     dirty: bool,
     ended: bool,
     tools: u32,
+    turn: TurnWork,
     last_activity: Option<Instant>,
     archive_position: Option<u64>,
     start: u64,
     transcript_note: Option<TranscriptNote>,
     baseline: bool,
     initial_limit: Option<usize>,
+}
+
+/// What the current turn did, to tell when it only handled findings.
+#[derive(Default)]
+struct TurnWork {
+    worked: bool,
+    handled: bool,
+    /// Whether there was something to review before it.
+    dirty: bool,
 }
 
 enum TranscriptNote {
@@ -426,6 +437,7 @@ impl History {
             dirty: false,
             ended: false,
             tools: 0,
+            turn: TurnWork::default(),
             last_activity: None,
             archive_position: None,
             start: 0,
@@ -514,6 +526,7 @@ impl History {
         }
         if self.baseline {
             self.dirty = false;
+            self.turn.dirty = false;
             self.ended = false;
             self.tools = 0;
             if self.transcript_note.is_some() {
@@ -548,6 +561,10 @@ impl History {
         Ok(())
     }
 
+    fn cwd(&self) -> Option<&Path> {
+        self.follow.as_ref().and_then(Follow::cwd)
+    }
+
     fn position(&self) -> Option<u64> {
         self.follow
             .as_ref()
@@ -564,6 +581,7 @@ impl History {
     fn record(&mut self, event: Event) {
         let mut call_id = None;
         let mut waiting = false;
+        let mut turn_ended = false;
         let (label, (text, cut)) = match event {
             Event::Prompt {
                 text, tag: None, ..
@@ -579,7 +597,13 @@ impl History {
             Event::Tool {
                 name, input, id, ..
             } => {
-                self.tools = self.tools.saturating_add(1);
+                if is_own_call(&name, input.as_deref()) {
+                    self.turn.handled = true;
+                } else {
+                    // Claude Code searches for a tool before its first use.
+                    self.turn.worked |= name != "ToolSearch";
+                    self.tools = self.tools.saturating_add(1);
+                }
                 let args = input.as_deref().map(shorten_tool).unwrap_or_default();
                 let name = bounded_redaction(&name, 128);
                 if let Some(id) = &id {
@@ -622,12 +646,12 @@ impl History {
                 ("Assistant".to_owned(), shorten(&text, 4096))
             }
             Event::Ended { text, .. } => {
-                self.ended = true;
+                turn_ended = true;
                 let text = without_hook_lines(text.as_deref().unwrap_or_default());
                 ("Turn ended".to_owned(), shorten(&text, 4096))
             }
             Event::Interrupted { reason, .. } => {
-                self.ended = true;
+                turn_ended = true;
                 (
                     "Turn interrupted".to_owned(),
                     shorten(&without_hook_lines(&reason), 256),
@@ -642,6 +666,16 @@ impl History {
             waiting,
         };
         self.dirty = true;
+        if turn_ended {
+            let turn = std::mem::take(&mut self.turn);
+            if turn.handled && !turn.worked {
+                // Its activity goes with the next review.
+                self.dirty = turn.dirty;
+            } else {
+                self.ended = true;
+            }
+            self.turn.dirty = self.dirty;
+        }
         self.bytes += entry.bytes();
         self.activity.push_back(entry);
         while self.bytes > ACTIVITY_LIMIT {
@@ -649,6 +683,16 @@ impl History {
             self.dropped += 1;
         }
     }
+}
+
+/// A call of seguimi's own tools or a read of its resources.
+fn is_own_call(name: &str, input: Option<&str>) -> bool {
+    let mut parts = name.split("__");
+    parts.next() == Some("mcp")
+        && parts
+            .next()
+            .is_some_and(|server| server == "seguimi" || server.ends_with("_seguimi"))
+        || input.is_some_and(|input| input.contains(r#""uri":"seguimi://"#))
 }
 
 fn without_hook_lines(text: &str) -> Cow<'_, str> {
@@ -715,6 +759,8 @@ struct Task {
     attempted_rechecks: HashSet<Uuid>,
     last_check: Instant,
     last_diff: Option<String>,
+    /// The directory under review. It replaces the one in the settings.
+    cwd: PathBuf,
     reviewed: bool,
     restarting: bool,
     last_position: u64,
@@ -762,7 +808,7 @@ impl Task {
                 _ = self.manual_requested.notified() => {}
                 changed = self.settings.changed() => { if changed.is_err() { return Ok(()) } }
             }
-            let control = self.settings.borrow_and_update().clone();
+            let mut control = self.settings.borrow_and_update().clone();
             if let Err(error) = self.history.poll()
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -771,9 +817,32 @@ impl Task {
             if let Some(position) = self.history.position()
                 && let Some(reason) = self.trigger(&control)
             {
+                self.follow_directory().await?;
+                control.cwd.clone_from(&self.cwd);
                 self.check(&control, reason, position).await?;
             }
         }
+    }
+
+    /// Reviews cover the directory that the session is working in.
+    async fn follow_directory(&mut self) -> Result<()> {
+        let Some(named) = self.history.cwd().filter(|named| *named != self.cwd) else {
+            return Ok(());
+        };
+        let moved = tokio::select! {
+            biased;
+            _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
+            moved = has_moved(&self.cwd, named) => moved,
+        };
+        if moved {
+            self.cwd = named.to_owned();
+            self.last_diff = None;
+            self.store.update(self.id, true, |definition| {
+                definition.target.cwd = Some(self.cwd.clone());
+                Ok(Some(()))
+            })?;
+        }
+        Ok(())
     }
 
     fn trigger(&mut self, control: &Control) -> Option<&'static str> {
@@ -1035,6 +1104,7 @@ impl Task {
         self.restarting = false;
         self.history.transcript_note = None;
         self.history.dirty = false;
+        self.history.turn.dirty = false;
         Ok(())
     }
 

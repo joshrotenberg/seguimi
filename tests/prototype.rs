@@ -2043,9 +2043,13 @@ fn stdio_current_session_registration_and_delayed_auto_follow() {
 }
 
 fn append_claude_turn(fixture: &Fixture, path: &Path, ask: &str, text: &str) {
+    append_claude_turn_in(&fixture.cwd, path, ask, text);
+}
+
+fn append_claude_turn_in(cwd: &Path, path: &Path, ask: &str, text: &str) {
     let mut end = claude_end(ask);
     end["message"]["content"][0]["text"] = json!(text);
-    append(path, &[claude_prompt(&fixture.cwd, ask), end]);
+    append(path, &[claude_prompt(cwd, ask), end]);
 }
 
 fn start_reviewed_follower(fixture: &Fixture) -> (Peer, String, PathBuf) {
@@ -3541,6 +3545,8 @@ native_args = ["--last"]
 fn explicit_follow_reads_working_directories_outside_the_short_transcript_window() {
     for provider in ["claude", "codex"] {
         let fixture = Fixture::new();
+        // The real Git says that neither directory is a repository.
+        fs::remove_file(fixture.root().join("bin/git")).unwrap();
         let cwd = fixture.root().join("actual-project");
         fs::create_dir(&cwd).unwrap();
         let path = fixture.transcript(provider);
@@ -3564,12 +3570,13 @@ fn explicit_follow_reads_working_directories_outside_the_short_transcript_window
         let mut peer = Peer::start(&fixture, |_| {});
         let id = peer.follow(json!({"session":ID, "provider":provider, "capture_diff":false}));
         assert_eq!(peer.follower(&id)["target"]["cwd"], json!(cwd));
-        append_provider_turn(
-            &fixture,
-            &path,
-            provider,
-            "Review in the recovered directory",
-        );
+        // A subdirectory is part of what is already reviewed.
+        let ask = "Review in the recovered directory";
+        if provider == "claude" {
+            append_claude_turn_in(&subdirectory, &path, ask, "Done");
+        } else {
+            append_provider_turn(&fixture, &path, provider, ask);
+        }
         peer.wait_reviews(&id, 1);
         let reviewer = if provider == "claude" {
             "codex"
@@ -3614,6 +3621,8 @@ fn explicit_follow_falls_back_to_a_matching_registration_or_reports_missing_cwd(
 fn a_registered_workspace_takes_priority_and_resumes_after_a_subdirectory_record() {
     for provider in ["claude", "codex"] {
         let fixture = Fixture::new();
+        // The real Git says that neither directory is a repository.
+        fs::remove_file(fixture.root().join("bin/git")).unwrap();
         let path = fixture.transcript(provider);
         let subdirectory = fixture.cwd.join("src");
         fs::create_dir(&subdirectory).unwrap();
@@ -4002,7 +4011,7 @@ fn stdio_retarget_to_another_workspace_starts_a_seeded_reviewer() {
     assert_eq!(restarted.follow(json!({"adopt":id,"session":OTHER})), id);
     assert!(fixture.state(&id)["saved_session"].is_null());
     new_finding_reply(&fixture);
-    append_claude_turn(&fixture, &path, "New workspace", "New workspace activity");
+    append_claude_turn_in(&cwd, &path, "New workspace", "New workspace activity");
     let follower = restarted.wait_reviews(&id, 2);
     assert_eq!(
         follower["last_review"]["reviewer_start"],
@@ -5511,9 +5520,13 @@ fn stdio_resources_status_actions_and_review_recheck() {
     };
     let before = inode(&disk);
     let history = peer.tool("updates", json!({"id":follower, "after":0}));
-    assert_eq!(history["updates"].as_array().unwrap().len(), 1);
-    assert_eq!(history["cursor"], 1);
-    assert_eq!(history["more"], 2);
+    // Each event has its own row, also when all belong to one finding.
+    assert_eq!(history["updates"].as_array().unwrap().len(), 3);
+    assert_eq!(history["cursor"], 3);
+    assert_eq!(history["more"], 0);
+    let page = peer.tool("updates", json!({"id":follower, "after":0, "limit":2}));
+    assert_eq!(page["cursor"], 2);
+    assert_eq!(page["more"], 1);
     assert_eq!(inode(&disk), before, "unchanged cursor rewrote the store");
 
     peer.call("resources/unsubscribe", json!({"uri":uri}));
@@ -6134,6 +6147,113 @@ fn snapshot_git(fixture: &Fixture, args: &[&str], date: Option<&str>) -> String 
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn reviews_follow_a_session_into_another_worktree_and_back() {
+    for provider in ["claude", "codex"] {
+        let fixture = Fixture::new();
+        // This test needs a real repository, so drop the stand-in for Git.
+        fs::remove_file(fixture.root().join("bin/git")).unwrap();
+        let git = |args: &[&str]| snapshot_git(&fixture, args, None);
+        git(&["init", "-q"]);
+        fs::write(fixture.cwd.join("file.txt"), "start\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "start"]);
+        git(&["worktree", "add", "-q", "trees/other"]);
+        let worktree = fixture.cwd.join("trees/other");
+        fs::write(worktree.join("file.txt"), "WORKTREE CHANGE\n").unwrap();
+
+        let path = fixture.transcript(provider);
+        fixture.hook(provider, "SessionStart");
+        let turn = |cwd: &Path, ask: &str| {
+            if provider == "claude" {
+                append_claude_turn_in(cwd, &path, ask, "Done");
+            } else {
+                append(
+                    &path,
+                    &[json!({"type":"turn_context","payload":{"cwd":cwd}})],
+                );
+                append_provider_turn(&fixture, &path, provider, ask);
+            }
+        };
+        let native_cwd = || {
+            let launch = fixture.last_launch("codex");
+            (launch.read("native-cwd").trim().to_owned(), launch.prompt)
+        };
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"reviewer":"codex"}));
+        turn(&fixture.cwd, "In the main tree");
+        let view = peer.wait_reviews(&id, 1);
+        assert_eq!(view["target"]["cwd"], json!(fixture.cwd));
+        assert!(!native_cwd().1.contains("WORKTREE CHANGE"));
+
+        turn(&worktree, "In the worktree");
+        let view = peer.wait_reviews(&id, 2);
+        assert_eq!(view["target"]["cwd"], json!(worktree));
+        assert_eq!(view["last_review"]["reviewer_start"], "fresh");
+        let (cwd, prompt) = native_cwd();
+        assert_eq!(Path::new(&cwd), worktree);
+        assert!(prompt.contains("WORKTREE CHANGE"));
+        assert!(prompt.contains("Existing findings"));
+        assert!(peer.close().unwrap().success());
+
+        // The session still counts as started in the main tree.
+        let mut peer = Peer::start(&fixture, |_| {});
+        wait_until(|| peer.follower(&id)["restored"] == true);
+        turn(&worktree, "After a reload");
+        let view = peer.wait_reviews(&id, 3);
+        assert_eq!(view["target"]["cwd"], json!(worktree));
+        assert_eq!(view["last_review"]["reviewer_start"], "resumed");
+
+        // A directory that is gone is not followed.
+        turn(&fixture.root().join("gone"), "Somewhere else");
+        let view = peer.wait_reviews(&id, 4);
+        assert_eq!(view["target"]["cwd"], json!(worktree));
+        turn(&fixture.cwd, "Back in the main tree");
+        let view = peer.wait_reviews(&id, 5);
+        assert_eq!(view["target"]["cwd"], json!(fixture.cwd));
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped("codex");
+    }
+}
+
+#[test]
+fn a_turn_that_only_handles_findings_waits_for_the_next_review() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID, "capture_diff":false}));
+    let turn = |ask: &str, tools: &[&str]| {
+        let calls: Vec<_> = tools
+            .iter()
+            .map(|name| json!({"type":"tool_use","id":format!("{ask}-{name}"),"name":name,"input":{}}))
+            .collect();
+        append(
+            &path,
+            &[
+                claude_prompt(&fixture.cwd, ask),
+                json!({"type":"assistant","message":{"id":format!("{ask}-calls"),"stop_reason":"tool_use","content":calls}}),
+                claude_end(ask),
+            ],
+        );
+    };
+    turn("Do the work", &["Edit"]);
+    peer.wait_reviews(&id, 1);
+    turn("Dismiss them", &["ToolSearch", "mcp__seguimi__finding"]);
+    turn("And ack this", &["mcp__plugin_seguimi_seguimi__finding"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(fixture.launches("codex").len(), 1);
+    let skipped = peer.tool("review_now", json!({"id":id}));
+    assert_eq!(skipped["state"], "nothing_new", "{skipped}");
+
+    turn("More work", &["mcp__seguimi__finding", "Edit"]);
+    peer.wait_reviews(&id, 2);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("Tool mcp__plugin_seguimi_seguimi__finding"));
+    assert!(prompt.contains("More work"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
 }
 
 #[test]

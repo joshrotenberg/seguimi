@@ -23,6 +23,31 @@ const REFLOG_LIMIT: usize = 256 * 1024;
 /// Text for the prompt, and whether part of it was left out.
 pub type Captured = (String, bool);
 
+async fn working_tree(cwd: &Path, deadline: Instant) -> Option<PathBuf> {
+    git_output(cwd, &["rev-parse", "--show-toplevel"], 4096, deadline)
+        .await
+        .filter(|(_, truncated)| !truncated)
+        .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+        .map(|root| PathBuf::from(root.trim_end_matches('\n')))
+        .filter(|root| root.is_absolute())
+}
+
+/// Whether a session that went from one directory to another needs its reviews
+/// to follow. A subdirectory of the same working tree is already covered.
+pub async fn has_moved(from: &Path, to: &Path) -> bool {
+    let Some(to) = to.canonicalize().ok().filter(|to| to.is_dir()) else {
+        return false;
+    };
+    let Ok(from) = from.canonicalize() else {
+        return true;
+    };
+    if !to.starts_with(&from) {
+        return true;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    to != from && working_tree(&to, deadline).await != working_tree(&from, deadline).await
+}
+
 pub async fn capture_diff(cwd: &Path) -> Option<Captured> {
     const UNTRACKED_LIMIT: usize = 8 * 1024;
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -74,12 +99,7 @@ pub async fn capture_diff(cwd: &Path) -> Option<Captured> {
         };
     }
     if untracked {
-        let root = git_output(cwd, &["rev-parse", "--show-toplevel"], 4096, deadline)
-            .await
-            .filter(|(_, truncated)| !truncated)
-            .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
-            .map(|root| PathBuf::from(root.trim_end_matches('\n')))
-            .filter(|root| root.is_absolute());
+        let root = working_tree(cwd, deadline).await;
         let untracked = tokio::task::spawn_blocking(move || {
             describe_untracked(root.as_deref(), &paths, UNTRACKED_LIMIT, status_truncated)
         })
