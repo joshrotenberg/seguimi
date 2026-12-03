@@ -1647,7 +1647,7 @@ four layers, so that a new feature has an obvious place.
 | Layer | Responsibility | Today |
 | --- | --- | --- |
 | Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs` |
-| Role | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, parts of `follower.rs` and `state.rs` |
+| Role | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, `changes.rs`, parts of `follower.rs` and `state.rs` |
 | Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | Parts of `follower.rs`, `hook.rs` and `state.rs` |
 | Runner | One agent turn with one provider under a fixed policy | `reviewer.rs` |
 
