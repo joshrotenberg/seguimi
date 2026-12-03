@@ -22,7 +22,7 @@ use crate::{
     config::{ReviewerPlan, Settings},
     findings::{self, Attribution, Range, ReviewReply, bounded_redaction},
     health::{ErrorClass, Failures, Outcome},
-    reviewer::{Launcher, Turn},
+    reviewer::{self, Launcher, Turn},
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
         self, Checkpoint, Definition, FileIdentity, Lease, PendingRecheck, Review, ReviewerStart,
@@ -1137,6 +1137,7 @@ impl Task {
         if cuts.is_some() {
             prompt.push_str(" Some text above was shortened and is marked where it was cut. Do not report something as missing from a message, result or diff that is marked as shortened.");
         }
+        prompt.push_str(reviewer::shell_note(control.reviewer.provider));
         prompt.push_str("\n\nReturn only a JSON object with findings and rechecks arrays. Use empty arrays when there are no findings or rechecks. Use null for an unspecified evidence line.");
         if !rechecks.is_empty() {
             prompt.push_str(concat!(

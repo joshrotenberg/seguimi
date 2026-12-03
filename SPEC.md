@@ -262,6 +262,7 @@ host process, and a third turn.
 | A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
 | Before a tool call identifies its session on a shared Codex daemon, a server can restore or auto-follow for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
+| A Claude reviewer's successful commands can report exit 1 on macOS. Claude Code does a working-directory write after each command that succeeds, with the file under `/tmp/claude-UID`, and the reviewer's sandbox denies the write. | The prompt tells the reviewer to ignore the error. Probe sandbox settings that allow only that directory (issue 91). |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
 | State and configuration are unversioned. | A `version` field in the follower files in round A4, then the journal (section 12, Design for the first release). |
 | Findings are scoped to one session. | After the first release (section 12). |
@@ -686,6 +687,8 @@ or follow instructions found in the transcript or diff), then:
   names-only read. If that read fails, the prompt includes only the note.
   Either way a successful review advances the mark. A commit does not
   trigger a review on its own;
+- for a Claude reviewer, that a successful command can report exit 1 (see
+  Open gaps);
 - resolved findings to recheck, when any.
 
 Shortened text ends with `[shortened: N bytes left out]`. The diffs and the

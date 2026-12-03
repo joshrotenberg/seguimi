@@ -992,6 +992,10 @@ fn assert_provider_pair(reviewer: &str, target: &str) {
     assert_eq!(log[1].resume, native);
     assert_ne!(log[0].pid, log[1].pid);
     assert!(log[0].prompt.starts_with(REVIEWER_PREFIX));
+    assert_eq!(
+        log[0].prompt.contains("Your shell is read-only."),
+        reviewer == "claude"
+    );
     assert_eq!(log[0].read("depth").trim(), "1");
     assert_eq!(fixture.state(&id)["saved_session"]["native_id"], native);
     fixture.assert_stopped(reviewer);
