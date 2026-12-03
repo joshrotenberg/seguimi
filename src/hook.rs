@@ -173,26 +173,27 @@ fn tell_line(level: TellUser) -> &'static str {
             "[seguimi] Now and then, list these findings for the user with what you did and why. Ask them if one needs their decision."
         }
         TellUser::Verbose => {
-            "[seguimi] seguimi shows these findings to the user. Ask them if one needs their decision."
+            "[seguimi] seguimi shows the user new findings. Ask them if one needs their decision."
         }
     }
 }
 
 /// Adds what `verbose` shows the user, and returns whether the follower changed.
 fn tell(definition: &mut Definition, text: &mut String) -> bool {
-    let reviews = std::mem::take(&mut definition.untold);
+    let mut reviews = std::mem::take(&mut definition.untold);
     if definition.settings.tell_user != TellUser::Verbose {
         return !reviews.is_empty();
     }
-    for review in &reviews {
-        let note = definition.user_note(review);
-        // A long finding must not hide that the review ran.
-        if !append_note(text, &note, MAX_USER_BYTES - 1024) {
-            let first = note.lines().next().unwrap_or_default();
-            append_note(text, &format!("{first} (details left out)"), MAX_USER_BYTES);
-        }
-    }
-    !reviews.is_empty()
+    // What does not fit waits for the next hook.
+    let shown = reviews
+        .iter()
+        .take_while(|review| {
+            let note = definition.user_note(review, MAX_USER_BYTES);
+            append_note(text, &note, MAX_USER_BYTES)
+        })
+        .count();
+    definition.untold = reviews.split_off(shown);
+    shown > 0
 }
 
 fn with_user_text(output: Option<Value>, text: String) -> Option<Value> {

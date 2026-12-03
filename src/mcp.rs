@@ -3,7 +3,7 @@ mod resources;
 
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -1189,8 +1189,8 @@ impl App {
         })?)
     }
 
-    /// Waits for a review that started after the request, because one that was
-    /// already running did not see the newest work.
+    /// Waits for a review that read the session after the request, because an
+    /// earlier one did not see the newest work.
     async fn wait_for_review(
         &self,
         id: Uuid,
@@ -1202,9 +1202,10 @@ impl App {
             let Some(definition) = self.store.get_readable(id) else {
                 break;
             };
+            let paused = definition.paused;
             if let Some(review) = definition
                 .last_review
-                .filter(|review| review.start.started_at >= requested_at)
+                .filter(|review| review.read_at >= Some(requested_at))
             {
                 return (
                     ReviewNow::Completed,
@@ -1215,6 +1216,9 @@ impl App {
                         findings: review.findings,
                     }),
                 );
+            }
+            if paused {
+                break;
             }
             let live = self.live.lock().unwrap();
             let Some(follower) = live.followers.get(&id).filter(|worker| worker.active()) else {
@@ -1915,15 +1919,22 @@ fn explicit_target(id: &str, provider: Option<crate::session::Provider>) -> Resu
 
 /// The settings whose value differs.
 fn changed_keys(before: &Settings, after: &Settings) -> Vec<String> {
-    let (Ok(Value::Object(before)), Ok(Value::Object(after))) =
-        (serde_json::to_value(before), serde_json::to_value(after))
-    else {
-        return Vec::new();
+    let values = |settings: &Settings| {
+        let mut values = match json!(settings) {
+            Value::Object(values) => values,
+            _ => Map::new(),
+        };
+        if let Some(Value::Object(reviewer)) = values.remove("tool_reviewer") {
+            values.extend(reviewer);
+        }
+        values
     };
-    after
-        .into_iter()
-        .filter(|(key, value)| before.get(key) != Some(value))
-        .map(|(key, _)| key)
+    let (before, after) = (values(before), values(after));
+    // An unset value is left out of the JSON.
+    let keys: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    keys.into_iter()
+        .filter(|key| before.get(*key) != after.get(*key))
+        .cloned()
         .collect()
 }
 

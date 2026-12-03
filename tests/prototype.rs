@@ -8361,7 +8361,7 @@ fn verbose_shows_the_user_each_review_and_the_report_counts_them() {
         user.ends_with(" s): findings\nhigh: Red [31mtitle\nWhy it matters\nsrc/a.rs:7"),
         "{user}"
     );
-    assert!(added_context(&shown).starts_with("[seguimi] seguimi shows these findings"));
+    assert!(added_context(&shown).starts_with("[seguimi] seguimi shows the user new findings"));
     assert!(!added_context(&shown).contains("Why it matters"));
     assert!(fixture.hook("claude", "PostToolUse").is_none());
 
@@ -8388,6 +8388,8 @@ fn verbose_shows_the_user_each_review_and_the_report_counts_them() {
     peer.tool("configure", json!({"id":id,"tell_user":"never"}));
     assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
 
+    peer.tool("configure", json!({"id":id,"model":"fixture-model"}));
+    peer.tool("configure", json!({"id":id,"model":null}));
     let too_long = peer.tool_reply("review_now", json!({"id":id,"wait_seconds":301}));
     assert_eq!(too_long["isError"], true);
 
@@ -8401,9 +8403,13 @@ fn verbose_shows_the_user_each_review_and_the_report_counts_them() {
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0]["bytes"], added_context(&shown).len());
     assert_eq!(deliveries[0]["lines"], 2);
+    let configured: Vec<_> = log_events(&fixture, "configure")
+        .iter()
+        .map(|entry| entry["changed"].clone())
+        .collect();
     assert_eq!(
-        log_events(&fixture, "configure")[0]["changed"],
-        json!(["tell_user"])
+        configured,
+        [json!(["tell_user"]), json!(["model"]), json!(["model"])]
     );
     let tools = log_events(&fixture, "tool");
     assert_eq!(tools[0]["tool"], "follow");
@@ -8453,4 +8459,35 @@ fn findings_of_several_followers_name_what_to_tell_the_user() {
         position(&format!("{OTHER}-1"))
     );
     assert!(shown["systemMessage"].is_null());
+}
+
+#[test]
+fn long_findings_reach_the_user_over_several_hooks() {
+    let fixture = Fixture::new();
+    fixture.seed("quiet", 4);
+    fixture.edit_state(ID, |state| {
+        state["settings"]["tell_user"] = json!("verbose");
+        for finding in state["findings"].as_array_mut().unwrap() {
+            finding["detail"] = json!("é".repeat(3000));
+        }
+        let review = |findings: Value| {
+            json!({
+                "trigger":"turn_end", "tool_calls":3, "directory":"/", "started_at":1,
+                "duration_ms":1500, "outcome":"items", "findings":findings
+            })
+        };
+        state["untold"] = json!([review(json!([0, 1, 2])), review(json!([3, 3]))]);
+    });
+    let first = fixture.hook("claude", "PostToolUse").unwrap();
+    assert!(first["hookSpecificOutput"].is_null());
+    let first = first["systemMessage"].as_str().unwrap();
+    assert!(first.len() <= 8192);
+    assert!(first.starts_with("[seguimi] codex review (turn_end, 2 s): findings\n"));
+    for title in ["Marker 01", "Marker 02", "Marker 03"] {
+        assert!(first.contains(title));
+    }
+    let second = fixture.hook("claude", "Stop").unwrap();
+    let second = second["systemMessage"].as_str().unwrap();
+    assert_eq!(second.matches("Marker 04").count(), 1);
+    assert!(fixture.hook("claude", "Stop").is_none());
 }

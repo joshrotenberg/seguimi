@@ -995,8 +995,9 @@ finding needs their decision.
 
 With `tell_user = "verbose"`, a hook also returns a `systemMessage` for the user.
 It holds one line for each review since the last one, with trigger, duration and
-outcome, and each new finding in full. The limit is 8 KiB per hook and the last
-ten reviews. It does not enter the agent's context and does not depend on the mode.
+outcome, and each new finding in full. The limit is 8 KiB per hook, and the rest
+waits for the next one. A review whose findings need more is cut. At most ten
+reviews wait, and those without findings are dropped first. It does not enter the agent's context and does not depend on the mode.
 
 A status line tells a session that a follower it owns, and that follows it,
 stopped working:

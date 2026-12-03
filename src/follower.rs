@@ -72,6 +72,7 @@ pub struct Live {
 #[derive(Default)]
 struct Schedule {
     manual: Option<watch::Sender<bool>>,
+    manual_at: Option<Instant>,
     last_review_skip_at: Option<u64>,
     reviews: VecDeque<ReviewUse>,
     failures: Option<Failures>,
@@ -183,6 +184,7 @@ impl Live {
             manual_requested: manual_requested.clone(),
             reviewing: reviewing.clone(),
             attempted_rechecks: definition.attempted_rechecks.clone(),
+            read_at: (Instant::now(), state::now_ms()),
             last_check: Instant::now(),
             last_diff: None,
             started_in: definition
@@ -225,6 +227,7 @@ impl Live {
             .manual
             .get_or_insert_with(|| watch::Sender::new(false))
             .subscribe();
+        schedule.manual_at = Some(Instant::now());
         self.manual_requested.notify_one();
         Ok(async move {
             if matches!(
@@ -774,6 +777,8 @@ struct Task {
     manual_requested: Arc<Notify>,
     reviewing: Arc<AtomicBool>,
     attempted_rechecks: HashSet<Uuid>,
+    /// When the activity in memory was read.
+    read_at: (Instant, u64),
     last_check: Instant,
     last_diff: Option<String>,
     /// The directory under review. It replaces the one in the settings.
@@ -827,6 +832,7 @@ impl Task {
                 changed = self.settings.changed() => { if changed.is_err() { return Ok(()) } }
             }
             let mut control = self.settings.borrow_and_update().clone();
+            self.read_at = (Instant::now(), state::now_ms());
             if let Err(error) = self.history.poll()
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -1198,7 +1204,9 @@ impl Task {
     fn consume_trigger(&mut self, reason: &str, skipped: bool) -> ConsumedTrigger {
         let manual = if reason == "manual" {
             let mut schedule = self.schedule.lock().unwrap();
-            let manual = schedule.manual.take();
+            // A later request stays, because this check did not read the work before it.
+            let read = schedule.manual_at.is_none_or(|at| at <= self.read_at.0);
+            let manual = schedule.manual.take_if(|_| read);
             if skipped && let Some(outcome) = &manual {
                 outcome.send_replace(true);
                 schedule.last_review_skip_at = Some(state::now_ms());
@@ -1331,6 +1339,7 @@ impl Task {
             start: state::ReviewStartTime {
                 started_at: state::now_ms(),
             },
+            read_at: Some(self.read_at.1),
             id: Some(id),
             completed_at: None,
             reason: reason.to_owned(),

@@ -382,21 +382,35 @@ impl Record {
         )
     }
 
-    /// The finding for the user, in full if it is newer than `since`.
-    pub fn user_text(&self, since: u64) -> String {
+    /// The finding for the user, cut to `limit` bytes. One that a review changed
+    /// after `since` names the change.
+    pub fn user_text(&self, since: u64, limit: usize) -> String {
+        const CUT: &str = " (cut)";
         let finding = &self.finding;
-        let mut text = format!("{}: {}", finding.severity.label(), finding.title);
-        if self.created_at.is_some_and(|at| at >= since) {
-            text.push_str(&format!("\n{}\n{}", finding.detail, finding.evidence));
-        } else {
-            let status = serde_json::to_value(self.status()).unwrap_or_default();
-            text.push_str(&format!(" (now {})", status.as_str().unwrap_or("changed")));
-        }
+        let change = match self.status() {
+            _ if self.created_at.is_some_and(|at| at >= since) => "",
+            Status::New | Status::Delivered => ", reopened",
+            Status::Disputed => ", disputed",
+            Status::Acked | Status::Dismissed | Status::Resolved => ", closed",
+        };
+        let text = format!(
+            "{}{change}: {}\n{}\n{}",
+            finding.severity.label(),
+            finding.title,
+            finding.detail,
+            finding.evidence
+        );
         // It goes to the user's terminal, so escape sequences are left out.
-        bounded_redaction(&text, 4096)
+        let text: String = text
             .chars()
             .filter(|char| *char == '\n' || !char.is_control())
-            .collect()
+            .collect();
+        let mut text = bounded_redaction(&text, usize::MAX);
+        if text.len() > limit {
+            text.truncate(head(&text, limit.saturating_sub(CUT.len())).len());
+            text.push_str(CUT);
+        }
+        text
     }
 
     pub fn push_line(&self, id: Id) -> String {
