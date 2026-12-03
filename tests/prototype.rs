@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use rusqlite::{OptionalExtension, TransactionBehavior::Immediate};
 use serde_json::{Value, json};
 
 const ID: &str = "deadbeef-0000-0000-0000-000000000000";
@@ -38,6 +39,9 @@ const REVIEWER_PREFIX: &str = concat!(
     "\n\n",
 );
 const WAIT: Duration = Duration::from_secs(12);
+/// `tests/journal.rs` runs these tests with the followers in the journal.
+const STORE: &str = env!("CARGO_CRATE_NAME");
+const JOURNAL: bool = matches!(STORE.as_bytes(), b"journal");
 
 struct Fixture {
     _root: Option<tempfile::TempDir>,
@@ -102,6 +106,7 @@ esac
             .env("SEGUIMI_STATE_DIR", self.root().join("state"))
             .env("SEGUIMI_RUNTIME_DIR", self.root().join("runtime-records"))
             .env("SEGUIMI_CONFIG", self.root().join("seguimi.toml"))
+            .env("SEGUIMI_TEST_STORE", STORE)
             // Most tests tell the reviewer from the session by its provider.
             .env("SEGUIMI_REVIEWER_PROVIDER", "other")
             .env("TMPDIR", self.root())
@@ -167,14 +172,132 @@ esac
             .join(format!("{id}.json"))
     }
 
+    fn journal(&self) -> rusqlite::Connection {
+        let directory = self.root().join("state");
+        fs::create_dir_all(&directory).unwrap();
+        let mut journal = rusqlite::Connection::open(directory.join("journal.db")).unwrap();
+        journal.busy_timeout(WAIT).unwrap();
+        let setup = journal.transaction_with_behavior(Immediate).unwrap();
+        let version: i64 = setup
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        if version == 0 {
+            setup
+                .execute_batch(include_str!("../src/journal/v1.sql"))
+                .unwrap();
+            setup.pragma_update(None, "user_version", 1).unwrap();
+        }
+        setup.commit().unwrap();
+        journal
+    }
+
+    fn saved(&self, id: &str) -> Option<Value> {
+        if !JOURNAL {
+            let state = fs::read(self.state_file(id)).ok()?;
+            return Some(serde_json::from_slice(&state).unwrap());
+        }
+        assert!(!self.state_file(id).exists());
+        let mut journal = self.journal();
+        let journal = journal.transaction().unwrap();
+        let parse = |doc: String| serde_json::from_str::<Value>(&doc).unwrap();
+        let mut state = journal
+            .query_row(
+                "SELECT doc FROM followers WHERE id = ?1 AND removed_at IS NULL",
+                [id],
+                |row| row.get(0).map(parse),
+            )
+            .optional()
+            .unwrap()?;
+        let mut items = journal
+            .prepare("SELECT idx, doc FROM items WHERE follower = ?1")
+            .unwrap();
+        state["findings"] = items
+            .query_map([id], |row| {
+                Ok((row.get::<_, i64>(0)?.to_string(), row.get(1).map(parse)?))
+            })
+            .unwrap()
+            .collect::<Result<serde_json::Map<_, _>, _>>()
+            .unwrap()
+            .into();
+        state["last_review"] = journal
+            .query_row(
+                "SELECT doc FROM reviews WHERE follower = ?1 ORDER BY id DESC LIMIT 1",
+                [id],
+                |row| row.get(0).map(parse),
+            )
+            .optional()
+            .unwrap()
+            .into();
+        Some(state)
+    }
+
     fn state(&self, id: &str) -> Value {
-        serde_json::from_slice(&fs::read(self.state_file(id)).unwrap()).unwrap()
+        self.saved(id).unwrap()
+    }
+
+    fn save(&self, id: &str, mut state: Value) {
+        if !JOURNAL {
+            let file = self.state_file(id);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, state.to_string()).unwrap();
+            return;
+        }
+        let mut journal = self.journal();
+        let journal = journal.transaction_with_behavior(Immediate).unwrap();
+        let mut take = |field: &str| state.as_object_mut().unwrap().remove(field);
+        let mut findings = json!({"findings": take("findings").unwrap_or(json!([]))});
+        let review = take("last_review").filter(|review| !review.is_null());
+        journal
+            .execute(
+                "INSERT INTO followers (id, doc, updated_at, schema_seen) \
+                 VALUES (?1, ?2, unixepoch() * 1000, 1) \
+                 ON CONFLICT (id) DO UPDATE SET doc = excluded.doc, updated_at = excluded.updated_at",
+                [id, &state.to_string()],
+            )
+            .unwrap();
+        for table in ["items", "reviews"] {
+            journal
+                .execute(&format!("DELETE FROM {table} WHERE follower = ?1"), [id])
+                .unwrap();
+        }
+        for (index, item) in items(&mut findings) {
+            journal
+                .execute(
+                    "INSERT INTO items (follower, idx, doc) VALUES (?1, ?2, ?3)",
+                    (id, index as i64, item.to_string()),
+                )
+                .unwrap();
+        }
+        if let Some(review) = review {
+            journal
+                .execute(
+                    "INSERT INTO reviews (follower, doc) VALUES (?1, ?2)",
+                    [id, &review.to_string()],
+                )
+                .unwrap();
+        }
+        journal.commit().unwrap();
     }
 
     fn edit_state(&self, id: &str, update: impl FnOnce(&mut Value)) {
         let mut state = self.state(id);
         update(&mut state);
-        fs::write(self.state_file(id), state.to_string()).unwrap();
+        self.save(id, state);
+    }
+
+    /// Changes with every write of the follower.
+    fn written(&self, id: &str) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        if !JOURNAL {
+            return fs::metadata(self.state_file(id)).unwrap().ino();
+        }
+        self.journal()
+            .query_row(
+                "SELECT updated_at FROM followers WHERE id = ?1",
+                [id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap() as u64
     }
 
     fn fixture_reply(&self, reply: &str) {
@@ -196,6 +319,9 @@ esac
     }
 
     fn index(&self, provider: &str, session: &str, id: &str) {
+        if JOURNAL {
+            return;
+        }
         let directory = self
             .root()
             .join("state/followers/by-session")
@@ -210,8 +336,6 @@ esac
     }
 
     fn seed_follower(&self, id: &str, mode: &str, findings: usize) {
-        let file = self.state_file(id);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
         let findings: Vec<_> = (1..=findings)
             .map(|i| {
                 json!({
@@ -227,7 +351,7 @@ esac
                 })
             })
             .collect();
-        fs::write(file, json!({
+        self.save(id, json!({
             "id": id,
             "target": {"id": ID, "provider": "claude", "transcript_path": self.transcript("claude"), "cwd": self.cwd},
             "reviewer": {"provider": "codex", "native_args": [], "ephemeral": true},
@@ -235,7 +359,7 @@ esac
             "paused": false,
             "cursor": 0,
             "findings": findings,
-        }).to_string()).unwrap();
+        }));
         self.index("claude", ID, id);
     }
 
@@ -513,6 +637,20 @@ fn read_hook(child: &mut OwnedChild) -> Option<Value> {
         .read_to_string(&mut output)
         .unwrap();
     (!output.is_empty()).then(|| serde_json::from_str(&output).unwrap())
+}
+
+/// The items by index. Early builds wrote a list.
+fn items(state: &mut Value) -> Vec<(usize, &mut Value)> {
+    match &mut state["findings"] {
+        Value::Array(list) => list.iter_mut().enumerate().collect(),
+        Value::Object(map) => {
+            let items = map.iter_mut();
+            let mut items: Vec<_> = items.map(|(i, item)| (i.parse().unwrap(), item)).collect();
+            items.sort_unstable_by_key(|(index, _)| *index);
+            items
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn record_count(state: &Value) -> usize {
@@ -1204,7 +1342,7 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
         );
         assert!(first.close().unwrap().success());
         fixture.assert_stopped(provider);
-        if provider == "claude" {
+        if provider == "claude" && !JOURNAL {
             // Exercise upgrading a saved reviewer from before depth records.
             fs::write(&reviewer_record, "1").unwrap();
             fixture.edit_state(&id, |state| {
@@ -1497,6 +1635,7 @@ fn nested_reviewer_mcp_fixture() {
         |command| {
             command
                 .env_clear()
+                .env("SEGUIMI_TEST_STORE", STORE)
                 .env("PATH", &fixture.path)
                 .env("HOME", root.join("home"))
                 .env("SEGUIMI_RUNTIME_DIR", root.join("runtime-records"))
@@ -1530,6 +1669,7 @@ fn nested_reviewer_mcp_fixture() {
             .hook_input(&reviewer_registration.to_string(), |command| {
                 command
                     .env_clear()
+                    .env("SEGUIMI_TEST_STORE", STORE)
                     .env("HOME", root.join("home"))
                     .env("SEGUIMI_RUNTIME_DIR", root.join("runtime-records"))
                     .env("PATH", &fixture.path);
@@ -3220,7 +3360,10 @@ fn stdio_adopts_an_inactive_follower_and_retargets_its_transcript() {
     assert_eq!(finding["session"]["id"], ID);
     let index = fixture.root().join("state/followers/by-session/claude");
     assert!(!index.join(ID).join(format!("{id}.json")).exists());
-    assert!(index.join(OTHER).join(format!("{id}.json")).exists());
+    assert_eq!(
+        index.join(OTHER).join(format!("{id}.json")).exists(),
+        !JOURNAL
+    );
     for event in ["UserPromptSubmit", "PostToolUse", "Stop"] {
         payload["hook_event_name"] = json!(event);
         assert!(fixture.hook_input(&payload.to_string(), |_| {}).is_none());
@@ -3953,12 +4096,12 @@ fn old_followers_are_bounded_in_results_and_can_be_removed() {
     let lease = fixture.hold_lease(&uuid(12));
     let held = peer.tool_reply("unfollow", json!({"id":uuid(12)}));
     assert_eq!(held["isError"], true);
-    assert!(fixture.state_file(&uuid(12)).exists());
+    assert!(fixture.saved(&uuid(12)).is_some());
     drop(lease);
     for n in [12, 11, 10] {
         let reply = peer.tool("unfollow", json!({"id":uuid(n)}));
         assert_eq!(reply["state"], "removed");
-        assert!(!fixture.state_file(&uuid(n)).exists());
+        assert!(fixture.saved(&uuid(n)).is_none());
     }
     let page = peer.tool("followers", json!({}));
     assert_eq!(page["followers"].as_array().unwrap().len(), 10);
@@ -4058,12 +4201,7 @@ fn stdio_seed_keeps_the_most_recent_eligible_findings_within_both_limits() {
         fixture.edit_state(ID, |state| {
             state["owner"] = json!({"session":{"provider":"claude","id":ID}});
             state["settings"]["capture_diff"] = json!(false);
-            for (index, record) in state["findings"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .enumerate()
-            {
+            for (index, record) in items(state) {
                 record["status"] = json!(match index {
                     85 => "resolved",
                     86 => "dismissed",
@@ -4227,7 +4365,7 @@ fn stdio_reviews_resume_one_conversation_and_leave_findings_for_tools() {
     assert_eq!(peer.tool("updates", json!({"id":id}))["updates"], json!([]));
 
     peer.tool("unfollow", json!({"id":id}));
-    assert!(!fixture.state_file(&id).exists());
+    assert!(fixture.saved(&id).is_none());
     assert_eq!(peer.tool("followers", json!({}))["followers"], json!([]));
     fixture.assert_stopped("codex");
     assert!(peer.close().unwrap().success());
@@ -4640,12 +4778,7 @@ fn resource_list_without_params_includes_inactive_followers_and_bounded_live_fin
     fixture.seed_follower(OTHER, "quiet", 1);
     fixture.edit_state(ID, |state| {
         state["owner"] = json!({"session":{"provider":"claude","id":ID}});
-        for (index, record) in state["findings"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .enumerate()
-        {
+        for (index, record) in items(state) {
             record["status"] = json!(
                 ["delivered", "dismissed", "resolved", "disputed"]
                     .get(index)
@@ -5512,12 +5645,7 @@ fn stdio_resources_status_actions_and_review_recheck() {
     assert_eq!(updates["updates"][0]["id"], finding);
     assert_eq!(updates["updates"][0]["status"], "new");
 
-    let disk = fixture.state_file(&follower);
-    let inode = |file: &Path| {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(file).unwrap().ino()
-    };
-    let before = inode(&disk);
+    let before = fixture.written(&follower);
     let history = peer.tool("updates", json!({"id":follower, "after":0}));
     // Each event has its own row, also when all belong to one finding.
     assert_eq!(history["updates"].as_array().unwrap().len(), 3);
@@ -5526,7 +5654,11 @@ fn stdio_resources_status_actions_and_review_recheck() {
     let page = peer.tool("updates", json!({"id":follower, "after":0, "limit":2}));
     assert_eq!(page["cursor"], 2);
     assert_eq!(page["more"], 1);
-    assert_eq!(inode(&disk), before, "unchanged cursor rewrote the store");
+    assert_eq!(
+        fixture.written(&follower),
+        before,
+        "unchanged cursor rewrote the store"
+    );
 
     peer.call("resources/unsubscribe", json!({"uri":uri}));
     let redelivered = fixture.hook("claude", "PostToolUse").unwrap();
@@ -5833,7 +5965,7 @@ fn current_session_does_not_search_beyond_the_nearest_host() {
     fixture.hook("claude", "SessionStart");
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", "nested_host_fixture", "--ignored", "--nocapture"])
+        .args(["nested_host_fixture", "--ignored", "--nocapture"])
         .env_clear()
         .env("SEGUIMI_TEST_NESTED_ROOT", fixture.root())
         .env("HOME", fixture.root().join("home"))
@@ -5922,11 +6054,12 @@ fn stop_and_subagent_hooks_only_mark_eligible_findings() {
     fixture.set_owner(ID, ID);
     fixture.set_owner(OTHER, ID);
     let _leases = [fixture.hold_lease(ID), fixture.hold_lease(OTHER)];
-    let mut other = fixture.state(OTHER);
-    let long_title = "A".repeat(220);
-    other["findings"][0]["title"] = json!(long_title);
-    other["findings"][0]["severity"] = json!("critical");
-    fs::write(fixture.state_file(OTHER), other.to_string()).unwrap();
+    fixture.edit_state(OTHER, |state| {
+        let finding = items(state).remove(0).1;
+        finding["title"] = json!("A".repeat(220));
+        finding["severity"] = json!("critical");
+    });
+    let other = fixture.state(OTHER);
 
     for event in ["PostToolUse", "UserPromptSubmit", "Stop"] {
         let mut body = fixture.payload("claude", event);
@@ -5939,7 +6072,7 @@ fn stop_and_subagent_hooks_only_mark_eligible_findings() {
     active["stop_hook_active"] = json!(true);
     assert!(fixture.hook_input(&active.to_string(), |_| {}).is_none());
     assert_eq!(fixture.state(OTHER), other);
-    assert_eq!(fixture.state(ID)["findings"][0]["delivered"], false);
+    assert_eq!(items(&mut fixture.state(ID))[0].1["delivered"], false);
 
     let stop = fixture.hook("claude", "Stop").unwrap();
     assert_eq!(stop["decision"], "block");
@@ -5977,11 +6110,11 @@ fn stop_and_subagent_hooks_only_mark_eligible_findings() {
 fn hooks_and_followers_skip_unreadable_state_and_accept_unknown_saved_settings() {
     let fixture = Fixture::new();
     fixture.seed("push", 1);
-    let mut valid = fixture.state(ID);
-    valid["settings"]["future_setting"] = json!("ignored on read");
-    valid["owner"] = json!({"session":{"provider":"claude", "id":ID}});
-    fs::write(fixture.state_file(ID), valid.to_string()).unwrap();
-    fs::write(fixture.state_file(OTHER), "{").unwrap();
+    fixture.set_owner(ID, ID);
+    fixture.edit_state(ID, |state| {
+        state["settings"]["future_setting"] = json!("ignored on read");
+    });
+    fixture.save(OTHER, json!({"target":{"provider":"claude","id":ID}}));
     fixture.index("claude", ID, OTHER);
     fixture.hook("claude", "SessionStart");
     let mut peer = Peer::start(&fixture, |_| {});
@@ -6911,7 +7044,7 @@ fn unfollow_cancels_an_active_review() {
         assert!(process_alive(-launch.pid));
         let reply = peer.tool("unfollow", json!({"id":id}));
         assert_eq!(reply["state"], "removed");
-        assert!(!fixture.state_file(&id).exists());
+        assert!(fixture.saved(&id).is_none());
         fixture.assert_stopped(provider);
         assert!(peer.close().unwrap().success());
     }
@@ -7720,7 +7853,7 @@ fn finding_history_limits_resource_defaults_and_query_subscriptions() {
     fixture.seed("quiet", 1);
     fixture.set_owner(ID, ID);
     fixture.edit_state(ID, |state| {
-        let finding = &mut state["findings"][0];
+        let finding = items(state).remove(0).1;
         finding["notes"] = json!((0..7).map(|n| json!({"text":format!("Note {n}"),"created_at":n})).collect::<Vec<_>>());
         finding["rechecks"] = json!((0..6).map(|n| json!({"review":null,"verdict":"confirmed","at":n,"detail":format!("Verdict {n}")})).collect::<Vec<_>>());
         finding["pending_recheck"] = json!(OTHER);
@@ -8543,7 +8676,7 @@ fn long_findings_reach_the_user_over_several_hooks() {
     fixture.seed("quiet", 4);
     fixture.edit_state(ID, |state| {
         state["settings"]["tell_user"] = json!("verbose");
-        for finding in state["findings"].as_array_mut().unwrap() {
+        for (_, finding) in items(state) {
             finding["detail"] = json!("é".repeat(3000));
         }
         let review = |findings: Value| {

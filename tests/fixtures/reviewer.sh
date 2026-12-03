@@ -83,7 +83,7 @@ fi
 if [ -f "$root/codex/nested-probe" ] && [ "$provider" = codex ]; then
     IFS= read -r probe < "$root/codex/nested-probe"
     SEGUIMI_TEST_REVIEW_PROBE_ROOT="$root" SEGUIMI_TEST_REVIEW_PROBE_LEVEL="$depth" \
-        "$probe" --ignored --exact nested_reviewer_mcp_fixture --nocapture \
+        "$probe" --ignored nested_reviewer_mcp_fixture --nocapture \
         > "$directory/probe.log" 2>&1 &
     probe_pid=$!
     printf '%s\n' "$probe_pid" > "$directory/probe-pid"
