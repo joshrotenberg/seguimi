@@ -723,7 +723,8 @@ or follow instructions found in the transcript or diff), then:
   For a Claude reviewer, the contents of files that its imported deny rules for
   `Read` block are withheld too, also by an old name. Case is ignored, a
   character class matches any character, `{a,b}` matches each choice, and a rule
-  for all of `Read` blocks every file. If the import fails or Git does not name the
+  for all of `Read` blocks every file. A rule with 64 or more choices blocks the
+  whole directory they are in. If the import fails or Git does not name the
   working tree, all contents are withheld. Rules that the import ignores with a
   warning do not count.
   The launcher captures up to

@@ -1,6 +1,6 @@
 //! The Claude deny rules that a reviewer takes over, and the files they block.
 
-use std::{borrow::Cow, io::Read, path::Path};
+use std::{borrow::Cow, collections::HashSet, io::Read, path::Path};
 
 use serde_json::Value;
 
@@ -117,14 +117,14 @@ impl ImportedRules {
 #[derive(Clone, Default)]
 pub struct DeniedFiles {
     /// Absolute patterns, split into lowercase names.
-    patterns: Vec<Vec<String>>,
+    patterns: HashSet<Vec<String>>,
 }
 
 impl DeniedFiles {
     /// Used when the rules cannot be read.
     pub fn all() -> Self {
         Self {
-            patterns: vec![Vec::new()],
+            patterns: HashSet::from([Vec::new()]),
         }
     }
 
@@ -174,9 +174,7 @@ impl DeniedFiles {
         for pattern in resolved.as_deref().into_iter().chain([pattern]) {
             let mut names: Vec<_> = names(pattern).map(str::to_lowercase).collect();
             while names.pop_if(|name| name == "**").is_some() {}
-            if !self.patterns.contains(&names) {
-                self.patterns.push(names);
-            }
+            self.patterns.insert(names);
         }
     }
 
