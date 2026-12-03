@@ -269,16 +269,31 @@ impl Follow {
     }
 
     /// The byte offset after the complete lines read so far. Returns `None`
-    /// while decoded items from those lines are still queued for delivery.
+    /// while anything decoded from those lines is still to be delivered: queued
+    /// items, or a turn ending held until the file settles.
     pub fn position(&self) -> Option<u64> {
-        self.ready.is_empty().then_some(self.offset)
+        (self.ready.is_empty() && !self.steps.has_ending()).then_some(self.offset)
+    }
+
+    /// Whether a held turn ending has waited long enough.
+    fn settled(&self) -> bool {
+        self.steps.has_ending() && self.active.elapsed() > SETTLE
     }
 
     /// Looks at the file once and queues what it finds. It reads one piece
     /// at most, unless a single line is longer than that.
     fn look(&mut self) -> io::Result<()> {
         let window = Some(self.offset.saturating_add(PIECE));
-        let (mut bytes, mut offset) = read_from(&self.file, self.offset, window)?;
+        let (mut bytes, mut offset) = match read_from(&self.file, self.offset, window) {
+            // Nothing more can come from a missing file.
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.settled() => {
+                let mut events = Vec::new();
+                self.steps.flush(&mut events);
+                self.ready.extend(events);
+                return Ok(());
+            }
+            read => read?,
+        };
         if offset == self.offset
             && self.file.path.metadata()?.len() > self.offset.saturating_add(PIECE)
         {
@@ -292,7 +307,7 @@ impl Follow {
             feed(&mut self.steps, &bytes, &mut events);
             self.steps.mark_seen(seen);
             self.active = now;
-        } else if self.steps.has_ending() && now.duration_since(self.active) > SETTLE {
+        } else if self.settled() {
             self.steps.flush(&mut events);
         }
         for mut event in events {
@@ -484,6 +499,7 @@ mod tests {
             Some(Event::Started { .. })
         ));
         assert!(follow.next().unwrap().is_none());
+        assert_eq!(follow.position(), None);
         // Advance the observation time without blocking a test thread.
         follow.active -= SETTLE + Duration::from_millis(1);
         match follow.next().unwrap().expect("held end") {
@@ -493,6 +509,22 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        assert_eq!(follow.position(), Some(file.path.metadata().unwrap().len()));
+    }
+
+    #[test]
+    fn claude_a_held_end_is_given_when_the_file_disappears() {
+        let dir = TestDir::new();
+        let file = write(&dir, "s.jsonl", &[]);
+        let (mut follow, _, _) = Follow::open_tail(&file, 8192).expect("open");
+        append(&file, &format!("{P1}\n{END}\n"));
+        while follow.next().unwrap().is_some() {}
+        std::fs::remove_file(&file.path).expect("removed");
+        assert!(follow.next().is_err());
+        follow.active -= SETTLE + Duration::from_millis(1);
+        assert!(matches!(follow.next().unwrap(), Some(Event::Ended { .. })));
+        assert!(follow.position().is_some());
+        assert!(follow.next().is_err());
     }
 
     #[test]

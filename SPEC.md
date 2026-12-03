@@ -116,6 +116,8 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
   recorded start time mismatch leaves the other process running.
 - A held reviewer process record lock leaves hook delivery available. A
   completed review is saved even if clearing its process record fails.
+- Transcript tests check that there is no position to save while a turn's end
+  is held, and that a missing transcript still releases it.
 - Commit snapshot tests cover reflog dates, squash merges, stash and rebase,
   missing reflogs, suppressed Git signature output, and ID filtering for mixed, unreadable and oversized
   diffs.
@@ -437,6 +439,11 @@ A follower runs one review at a time. The server admits up to
 `max_concurrent_reviews` reviews at once, two by default. Queued reviews
 consume budget and start their timeouts at admission. Zero disables the
 tool-count or interval trigger. A zero budget disables reviews.
+
+A Claude turn's final message can span several records, so its end is held
+until the session's next user, system or assistant message arrives or the
+transcript has been quiet or missing for 400 ms. No review starts while an end is held, so the
+saved checkpoint never passes text the reviewer was not sent.
 
 The manual request waits up to 100 ms for the worker's change check. A
 later skip appears in `last_review_skip_at` and uses no review budget.
