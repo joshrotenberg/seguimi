@@ -189,7 +189,8 @@ rotate_after_input_tokens = 200000
 - `reviewer` accepts `auto`, `other`, `claude` or `codex`. `auto` is the
   session's own provider and `other` the one it does not use. `follow` fails
   if that provider's CLI is not on PATH. An existing follower keeps its
-  provider until you set `reviewer` with `configure`. The follower
+  provider until you set `reviewer`, or adopt it for a session on the other
+  provider while `reviewer` is `auto` or `other`. The follower
   and review record show the selection and its reason.
 - Model, effort and timeout use tool arguments first, then the resolved
   provider's table, then `[defaults]`. A model in `[defaults]` applies to

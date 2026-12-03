@@ -177,7 +177,8 @@ pub enum ReviewerSelection {
     Legacy,
     Explicit,
     OtherProvider,
-    #[serde(alias = "target_provider_fallback")]
+    // The saved name stays, because older builds cannot read a new one.
+    #[serde(rename = "target_provider_fallback")]
     TargetProvider,
 }
 

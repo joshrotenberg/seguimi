@@ -721,7 +721,9 @@ reviewer uses activity already in memory and the review records a note.
   or `other` is adopted for a session on the other provider. A resolved provider uses tool arguments first for model,
   effort and timeout, then its `[reviewers.claude]` or `[reviewers.codex]`
   table, then `[defaults]`. Follower details include the selection and the
-  sources of the resolved model and effort.
+  sources of the resolved model and effort. The selection for `auto` keeps its
+  earlier name, `target_provider_fallback`, until the files have a version
+  (round A4).
 - Each review starts a provider process. Both wrappers write the prompt to
   stdin, cap output, and own a Unix process group. Cancellation interrupts
   the group before forced termination if needed. Unfollow, reconfigure and
@@ -1045,7 +1047,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `max_depth` | `0` | Maximum server and follower depth. Zero allows only depth 0. |
 | `max_concurrent_reviews` | `2` | Maximum simultaneous review processes per server. |
 | `hooks.enabled` | `true` | Hook delivery on or off. |
-| `defaults.reviewer` | `auto` | `auto`, `claude` or `codex`. |
+| `defaults.reviewer` | `auto` | `auto`, `other`, `claude` or `codex`. |
 | `defaults.delivery` | `push` | `push`, `offer` or `quiet`. |
 | `defaults.turn_end` | `true` | Turn-end trigger. |
 | `defaults.interval_seconds` | `300` | Interval trigger; 0 disables. |

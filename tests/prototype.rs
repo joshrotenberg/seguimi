@@ -1049,8 +1049,8 @@ fn the_default_reviewer_uses_the_sessions_own_provider() {
                     .env_remove("SEGUIMI_REVIEWER_PROVIDER");
             });
             for (args, provider, selection) in [
-                (json!({}), target, "target_provider"),
-                (json!({"reviewer":"auto"}), target, "target_provider"),
+                (json!({}), target, "target_provider_fallback"),
+                (json!({"reviewer":"auto"}), target, "target_provider_fallback"),
                 (json!({"reviewer":"other"}), other, "other_provider"),
             ] {
                 let reply = peer.tool_reply("follow", args);
