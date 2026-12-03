@@ -224,8 +224,9 @@ variables in the environment say otherwise. Provider settings in Codex's
 `config.toml` are not used.
 
 seguimi removes common secret patterns from what it sends. It does not recognize
-every secret, and the reviewer can read other files itself. **If a `.env` or key
-file is tracked or staged in Git, its uncommitted changes are sent too.**
+every secret, and the reviewer can read other files itself. Changes to files named
+like `.env` or a key are left out. A copy under another name may not be. What the session itself reads from or writes to such a
+file is part of its activity and is sent, with the same secret removal.
 
 ## Known limits
 
