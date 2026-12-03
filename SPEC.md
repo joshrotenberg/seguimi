@@ -1126,9 +1126,8 @@ left out of the guides, as its row says. Each returns by its own decision.
 | Resources | They answer reads, and the URI in a line is the id that `item` accepts. List-change and update notifications are still sent. Not in the guides. | Listing and reads are verified in both hosts. Subscriptions and list changes are not (issue 7). Tools and hook lines are the interface. |
 | A follower that moves on `/clear`, and a status line about it | Not built. | Both need a live probe of what the host sends. |
 
-`adopt` is not parked, which differs from the owner's first list (see
-Decisions). It stays in the `patterns` guide as the way to take over an
-inactive follower. The hint in a `follow` result names at most three
+`adopt` is not parked. It stays in the `patterns` guide as the way to take
+over an inactive follower. The hint in a `follow` result names at most three
 inactive followers and gives a count of the rest.
 
 #### The default follower
@@ -1680,12 +1679,11 @@ Decided by the owner on 2026-12-03:
 - A follower does not move on `/clear`. Moving it needs a live probe and its
   own decision.
 - A list of supported CLI versions is release work.
+- `adopt` stays, because it is the only way to take over an inactive
+  follower.
 
 Design choices made in this document, confirmed with it:
 
-- `adopt` is not parked. The owner's list parked it together with following
-  another session. It stays because it is the only way to take over an
-  inactive follower.
 - The old names are accepted until the first release and removed before it.
 - `min_severity` is `medium`, and a note may have no severity.
 - Registrations stay in files.
