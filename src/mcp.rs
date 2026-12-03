@@ -1837,7 +1837,7 @@ fn router(app: Arc<App>) -> McpRouter {
         .resources_list_changed(true)
         .tools_list_changed(false)
         .mcp_logging(false)
-        .instructions("Attach an independent reviewer with follow. Use followers for reviewer state and updates for findings. Use finding to read or update a finding by ID.")
+        .instructions("Attach an independent reviewer with follow. Use followers for reviewer state and updates for findings. Use finding to read or update a finding by ID. For the first use in a project, read seguimi://skills/setup. seguimi://skills/patterns and seguimi://skills/findings cover settings and handling findings.")
         .tool(ToolBuilder::new("follow").description("Follow a provider session with an independent reviewer, or adopt an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowInput>| async move {

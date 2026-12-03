@@ -23,6 +23,7 @@ use crate::{
     Result,
     documents::{self, FindingsIndex, IndexEntry, Summary, View},
     findings::Id,
+    skills,
     state::Definition,
 };
 
@@ -207,6 +208,14 @@ pub(super) fn templates(mut router: McpRouter, app: &Arc<App>) -> McpRouter {
                 }
             })
             .build();
+        router = router.resource(resource);
+    }
+    for (name, text) in skills::GUIDES {
+        let resource = ResourceBuilder::new(format!("seguimi://skills/{name}"))
+            .name(format!("Seguimi {name} guide"))
+            .description(skills::description(text))
+            .mime_type("text/markdown")
+            .text(text);
         router = router.resource(resource);
     }
     for (name, pattern) in [
@@ -431,9 +440,12 @@ impl Service {
 
 fn default_static_view(base: &str, query: &str) -> bool {
     matches!(query, "" | "fields=")
-        && base
+        && (base
             .strip_prefix("seguimi://schemas/")
             .is_some_and(|name| documents::SCHEMAS.contains(&name))
+            || base
+                .strip_prefix("seguimi://skills/")
+                .is_some_and(|name| skills::GUIDES.iter().any(|guide| guide.0 == name)))
 }
 
 fn static_base(uri: &str) -> Option<&str> {

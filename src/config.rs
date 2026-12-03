@@ -553,17 +553,24 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn xdg(variable: &str, fallback: &str) -> Option<PathBuf> {
+pub fn home_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
     env_path(variable).or_else(|| env_path("HOME").map(|home| home.join(fallback)))
 }
 
 pub fn state_dir() -> Result<PathBuf> {
     env_path("SEGUIMI_STATE_DIR")
-        .or_else(|| xdg("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("seguimi")))
+        .or_else(|| home_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("seguimi")))
         .ok_or_else(|| "set SEGUIMI_STATE_DIR, XDG_STATE_HOME or HOME".into())
 }
 
+pub fn data_dir() -> Result<PathBuf> {
+    home_dir("XDG_DATA_HOME", ".local/share")
+        .map(|dir| dir.join("seguimi"))
+        .ok_or_else(|| "set XDG_DATA_HOME or HOME".into())
+}
+
 pub fn config_path() -> Option<PathBuf> {
-    env_path("SEGUIMI_CONFIG")
-        .or_else(|| xdg("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("seguimi/config.toml")))
+    env_path("SEGUIMI_CONFIG").or_else(|| {
+        home_dir("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("seguimi/config.toml"))
+    })
 }

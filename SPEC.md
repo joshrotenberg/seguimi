@@ -14,6 +14,21 @@ This specification describes the standalone seguimi repository.
   `agents.enabled=false` removed MCP servers and collaboration tools. The
   standalone launcher uses both settings.
 
+### Plugin installation
+
+`seguimi plugin install` writes one local marketplace per host under
+`$XDG_DATA_HOME/seguimi/plugin/` (default `~/.local/share`) and registers it
+with `claude plugin` or `codex plugin`. Each package holds the MCP server entry
+and the five hooks, with the full path of the installing binary, and a short
+skill that points to the guides. Its version
+includes a hash of that content, so a changed package replaces the host's cached
+copy. `plugin uninstall` removes the plugin, the marketplace and the package.
+
+Verified on 2026-12-03 on macOS with Claude Code 2.1.335 and codex-cli 0.173.0
+in isolated homes: install, repeated install, status and uninstall. In both
+hosts the MCP server started and the hooks ran from the installed plugin. Codex
+runs the hooks only after the user trusts them.
+
 ### Live policy observations
 
 - Codex CLI 0.173.0 exposed web, image and goal tools with the initial
@@ -213,7 +228,6 @@ failed with the candidate list.
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
 | Before a tool call identifies its session on a shared Codex daemon, a server can restore or auto-follow for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
-| Installation uses manual Codex setup or Claude Code's `--plugin-dir`. | Open |
 | State and configuration are unversioned. Findings are scoped to one session. | Round 6 |
 | Only the review assignment exists. | Round 7 |
 | Catch-up skips activity older than the 512 KiB tail and reports the gap. An in-place rewrite that leaves both checkpoint samples unchanged can go undetected. | Known limit |
@@ -290,6 +304,7 @@ current-session resolution, restore, auto-follow), `follower.rs` (triggers, prom
 diff capture), `reviewer.rs` (one-shot launcher),
 `session/` (transcript reading), `findings.rs` (model and reply parsing),
 `resources.rs` (resources and subscriptions), `hook.rs` (hook adapter),
+`plugin.rs` (installation), `skills.rs` (guides),
 `state.rs` (store), `config.rs` (configuration), `process.rs` (process identity),
 `runtime.rs` (ancestor breadcrumbs), `documents.rs` (public views and schemas).
 
@@ -468,6 +483,7 @@ both end up on the same session.
 | `seguimi://findings/{id}` | One finding (section 8). Accepts the same view options as the tool, for example `?fields=title,detail&max_chars=400`. |
 | `seguimi://followers/{follower_id}` | Detailed follower document. A `fields` projection always includes `id` and `state`. |
 | `seguimi://followers/{follower_id}/findings` | Paged summary index, with `limit` (default 10) and `after` (a finding id). `next_after` is null on the final page. |
+| `seguimi://skills/{name}` | The bundled guides as Markdown: `setup`, `patterns` and `findings`. `seguimi skills` prints the same text. |
 | `seguimi://schemas/{name}` | Static JSON Schema resources: `finding`, `follower`, `findings-index`, `update` and `review`. |
 
 All three data templates accept explicit IDs for live and inactive

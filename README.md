@@ -24,68 +24,44 @@ to 4 MiB. Claude looks for the first recorded directory within 4 MiB,
 then checks the transcript tail. The follow fails if it cannot resolve
 an absolute directory.
 
-## Build and try by hand
+## Install
 
-Build from this checkout with Rust 1.90 or newer. Sign in to the provider CLIs you plan to use.
-The default reviewer selection falls back to the host's provider if only that
-CLI is on PATH.
+Build from this checkout with Rust 1.90 or newer, then set up Claude Code and
+Codex.
 
 ```sh
-cargo build --release
-export SEGUIMI_REPO="$PWD"
-export PATH="$SEGUIMI_REPO/target/release:$PATH"
+cargo install --path . --locked
+seguimi plugin install
 ```
 
-Run the following commands from the directory you want the host to work in.
+`plugin install` sets up every host whose CLI is on `PATH`. Use
+`--host claude` or `--host codex` for one host, and `--dry-run` to see the
+files and commands first. It uses each host's own plugin commands and the full
+path of the `seguimi` that runs it, so run it again if that file moves. It
+refuses if seguimi's hooks or MCP server are already set up by hand.
 
-### Claude Code
+- **Claude Code:** restart open sessions.
+- **Codex:** trust seguimi's hooks in `/hooks`, then restart open sessions.
 
-1. Start Claude Code with the bundled plugin.
+`seguimi plugin status` shows where seguimi is installed, and
+`seguimi plugin uninstall` removes it. Findings and settings are kept.
 
-   ```sh
-   claude --plugin-dir "$SEGUIMI_REPO/plugin"
-   ```
+The plugin includes a short skill. The first time you use seguimi in a project,
+the agent can offer to set up reviewers for it. The longer guides cover setup,
+reviewer patterns and handling findings. Read them with `seguimi skills list`
+and `seguimi skills show NAME`.
 
-2. Ask Claude to call seguimi's `follow` tool with `{}`, then give it a task
-   that makes a small tracked edit. With both CLIs installed, the default
-   reviewer is Codex.
-3. On the next prompt, ask Claude to call `followers` and then `updates` with
-   the returned follower ID. A completed review can return an empty findings
-   page. Pass `detail:true` to `followers` to inspect the review reason, native reviewer session
-   and any error.
+### Try it
 
-### Codex
-
-1. Add the MCP server.
-
-   ```sh
-   codex mcp add seguimi -- seguimi mcp
-   ```
-
-   The same registration can be written in the Codex configuration.
-
-   ```toml
-   [mcp_servers.seguimi]
-   command = "seguimi"
-   args = ["mcp"]
-   ```
-
-2. Copy the supplied hooks into your Codex home if it has no hooks file.
-   If the file already exists, merge the five event groups from the example
-   into its `hooks` object.
-
-   ```sh
-   mkdir -p "${CODEX_HOME:-$HOME/.codex}"
-   cp -n "$SEGUIMI_REPO/plugin/codex/hooks.json" "${CODEX_HOME:-$HOME/.codex}/hooks.json"
-   codex
-   ```
-
-3. Review and trust the seguimi definitions in `/hooks`, then restart Codex so
-   SessionStart runs with the trusted hook. Ask Codex to call seguimi's
-   `follow` tool with `{}` and then make a small tracked edit. With both CLIs
-   installed, the default reviewer is Claude Code.
-4. On the next prompt, ask Codex to call `followers` and `updates` with the
-   follower ID.
+1. Sign in to the provider CLIs you plan to use.
+2. Ask the session to call seguimi's `follow` tool with `{}`, then give it a
+   task that makes a small tracked edit. With both CLIs installed, the reviewer
+   is the other provider. `{"reviewer":"claude"}` or `{"reviewer":"codex"}`
+   selects one.
+3. On the next prompt, ask it to call `followers` and then `updates` with the
+   returned follower ID. A completed review can return an empty findings page.
+   Pass `detail:true` to `followers` to inspect the review reason, native
+   reviewer session and any error.
 
 ### Live smoke checklist
 
@@ -125,7 +101,7 @@ finding this way leaves a pending recheck for the restored follower.
 
 `resources/list` uses the same project scope as `followers`. It lists
 follower documents, their findings indexes, up to 50 of the newest live
-findings, and the five schema resources. A raw MCP client can pass
+findings, the guides, and the five schema resources. A raw MCP client can pass
 `{"cursor":"all"}` to list follower documents and indexes across projects.
 Specific URIs and `finding get` can read any stored finding or follower.
 Tool and resource timestamps use Unix milliseconds. The store also writes
@@ -151,6 +127,7 @@ metadata, supply `SEGUIMI_BUILD_COMMIT` or `GITHUB_SHA`; otherwise it reports
 | `seguimi://findings/{id}` | The finding ID, follower, target session, severity, title, detail, evidence, fingerprint, status, timestamps, originating review, transcript range, notes and rechecks. Evidence is free text or a list of paths with optional line numbers. |
 | `seguimi://followers/{follower_id}` | Follower settings and target, reviewer and last review, state, finding counts, owner and restore information. |
 | `seguimi://followers/{follower_id}/findings` | Summary index with id, severity, status, title and URI. Use `?limit=10&after=FINDING_ID` to page. |
+| `seguimi://skills/{name}` | The `setup`, `patterns` and `findings` guides, as Markdown. |
 | `seguimi://schemas/{name}` | Static schemas for `finding`, `follower`, `findings-index`, `update` and `review`. |
 
 Read any of these with `resources/read`. Use the schema resources to

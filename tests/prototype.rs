@@ -457,6 +457,10 @@ fn executable(path: &Path, source: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn static_uri(uri: &str) -> bool {
+    uri.starts_with("seguimi://schemas/") || uri.starts_with("seguimi://skills/")
+}
+
 struct OwnedChild(Child);
 
 impl OwnedChild {
@@ -1222,10 +1226,7 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|entry| entry["uri"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("seguimi://schemas/"))
+                .all(|entry| static_uri(entry["uri"].as_str().unwrap()))
         );
         let implicit = third.tool_reply("follow", json!({}));
         assert_eq!(implicit["isError"], true);
@@ -4491,7 +4492,7 @@ fn resource_list_without_params_includes_inactive_followers_and_bounded_live_fin
         .iter()
         .map(|entry| entry["uri"].as_str().unwrap())
         .collect();
-    assert_eq!(uris.len(), 59);
+    assert_eq!(uris.len(), 62);
     for id in [ID, OTHER] {
         assert!(uris.contains(&format!("seguimi://followers/{id}").as_str()));
         assert!(uris.contains(&format!("seguimi://followers/{id}/findings").as_str()));
@@ -4869,7 +4870,7 @@ fn stdio_resources_status_actions_and_review_recheck() {
     let transcript = fixture.transcript("claude");
     let mut peer = Peer::start(&fixture, |_| {});
     let empty = peer.call("resources/list", json!({}));
-    assert_eq!(empty["resources"].as_array().unwrap().len(), 5);
+    assert_eq!(empty["resources"].as_array().unwrap().len(), 8);
     let response = peer.call("resources/templates/list", json!({}));
     let mut patterns: Vec<_> = response["resourceTemplates"]
         .as_array()
@@ -4920,7 +4921,7 @@ fn stdio_resources_status_actions_and_review_recheck() {
         .iter()
         .map(|resource| resource["uri"].as_str().unwrap())
         .collect();
-    uris.retain(|uri| !uri.starts_with("seguimi://schemas/"));
+    uris.retain(|uri| !static_uri(uri));
     uris.sort_unstable();
     assert_eq!(
         uris,
@@ -5052,7 +5053,7 @@ fn stdio_resources_status_actions_and_review_recheck() {
             .as_array()
             .unwrap()
             .len(),
-        5
+        8
     );
     assert!(peer.close().unwrap().success());
     peer.notifications.extend(peer.output.try_iter());
@@ -6344,10 +6345,10 @@ fn default_visibility_is_project_scoped_but_specific_documents_remain_readable()
 
     let out_of_scope = format!("seguimi://followers/{OTHER}");
     let result = peer.without_params("resources/list");
-    assert_eq!(result["resources"].as_array().unwrap().len(), 7);
+    assert_eq!(result["resources"].as_array().unwrap().len(), 10);
     assert!(!result.to_string().contains(&out_of_scope));
     let result = peer.call("resources/list", json!({"cursor":"all"}));
-    assert_eq!(result["resources"].as_array().unwrap().len(), 9);
+    assert_eq!(result["resources"].as_array().unwrap().len(), 12);
     assert!(result.to_string().contains(&out_of_scope));
     assert_eq!(peer.resource(&out_of_scope)["id"], OTHER);
     assert_eq!(
@@ -7118,4 +7119,186 @@ fn pausing_during_the_first_reviewer_turn_suppresses_the_json_retry() {
     assert_eq!(fixture.launches("codex").len(), 1);
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
+}
+
+/// A host CLI that records its plugin commands and lists what they installed.
+const PLUGIN_HOST: &str = r#"#!/bin/sh
+name=${0##*/}
+state="$XDG_DATA_HOME/$name.installed"
+echo "$*" >> "$XDG_DATA_HOME/$name.log"
+case "$*" in
+    "plugin install "*|"plugin add "*)
+        sed -n 's/.*"version": "\(.*\)".*/\1/p' "$XDG_DATA_HOME/seguimi/plugin/$name/seguimi/.$name-plugin/plugin.json" > "$state" ;;
+    "plugin uninstall "*|"plugin remove "*) rm "$state" ;;
+    "plugin marketplace add "*) touch "$state.marketplace" ;;
+    "plugin marketplace list") [ ! -f "$state.marketplace" ] || echo seguimi-local ;;
+    "plugin marketplace remove "*)
+        [ ! -f "$XDG_DATA_HOME/locked" ] || exit 1
+        rm "$state.marketplace" ;;
+    "plugin list --json")
+        if [ -f "$state" ] && [ ! -d "$XDG_DATA_HOME/seguimi/plugin/$name" ]; then
+            echo "marketplace folder is missing" >&2
+            exit 1
+        fi
+        rows=
+        if [ -f "$state" ]; then
+            version=$(cat "$state")
+            rows="{\"id\":\"seguimi@seguimi-local\",\"pluginId\":\"seguimi@seguimi-local\",\"version\":\"$version\",\"enabled\":true}"
+        fi
+        if [ "$name" = claude ]; then echo "[$rows]"; else echo "{\"installed\":[$rows]}"; fi ;;
+esac
+"#;
+
+fn plugin_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.root().join("data")).unwrap();
+    for host in ["claude", "codex"] {
+        executable(&fixture.root().join("bin").join(host), PLUGIN_HOST);
+    }
+    fixture
+}
+
+fn plugin(fixture: &Fixture, args: &[&str]) -> (bool, String) {
+    let output = fixture
+        .command("plugin")
+        .args(args)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    (output.status.success(), String::from_utf8(text).unwrap())
+}
+
+#[test]
+fn plugin_install_status_and_uninstall_cover_both_hosts() {
+    let fixture = plugin_fixture();
+    let data = fixture.root().join("data");
+    let (ok, planned) = plugin(&fixture, &["install", "--dry-run"]);
+    assert!(ok, "{planned}");
+    assert!(planned.contains("run codex plugin add seguimi@seguimi-local"));
+    assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+
+    let (ok, installed) = plugin(&fixture, &["install"]);
+    assert!(ok, "{installed}");
+    for host in ["claude", "codex"] {
+        let package = data.join("seguimi/plugin").join(host).join("seguimi");
+        let read = |name| -> Value {
+            serde_json::from_slice(&fs::read(package.join(name)).unwrap()).unwrap()
+        };
+        assert_eq!(
+            read(".mcp.json")["mcpServers"]["seguimi"]["command"],
+            env!("CARGO_BIN_EXE_seguimi")
+        );
+        let hooks = read("hooks/hooks.json");
+        assert_eq!(hooks["hooks"].as_object().unwrap().len(), 5);
+        let command = hooks["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(command.ends_with(&format!("' hook --provider {host}")));
+        assert!(package.join("skills/seguimi/SKILL.md").is_file());
+    }
+    let (_, status) = plugin(&fixture, &["status"]);
+    assert_eq!(status.matches(": installed ").count(), 2, "{status}");
+    assert!(!status.contains("another build"), "{status}");
+
+    // A failed removal can be tried again.
+    fs::write(data.join("locked"), "").unwrap();
+    assert!(!plugin(&fixture, &["uninstall", "--host", "codex"]).0);
+    fs::remove_file(data.join("locked")).unwrap();
+    let (ok, removed) = plugin(&fixture, &["uninstall", "--host", "codex"]);
+    assert!(ok, "{removed}");
+    let (_, status) = plugin(&fixture, &["status"]);
+    assert!(status.contains("codex: not installed"), "{status}");
+    assert!(status.contains("claude: installed"), "{status}");
+    assert!(!data.join("seguimi/plugin/codex").exists());
+
+    // A deleted package folder makes the host's own list fail.
+    fs::remove_dir_all(data.join("seguimi/plugin/claude")).unwrap();
+    let (ok, status) = plugin(&fixture, &["status"]);
+    assert!(ok && status.contains("folder is missing"), "{status}");
+    assert!(status.contains("codex: not installed"), "{status}");
+    let (ok, removed) = plugin(&fixture, &["uninstall", "--host", "claude"]);
+    assert!(ok && removed.contains("claude: removed"), "{removed}");
+    assert!(!data.join("claude.installed").exists());
+}
+
+#[test]
+fn guides_are_the_same_in_the_command_and_the_resources() {
+    let fixture = Fixture::new();
+    let skills = |args: &[&str]| {
+        let output = fixture.command("skills").args(args).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let list = skills(&["list"]);
+    let mut peer = Peer::start(&fixture, |_| {});
+    for name in ["setup", "patterns", "findings"] {
+        assert!(list.contains(&format!("{name}\t")));
+        let uri = format!("seguimi://skills/{name}");
+        let read = peer.call("resources/read", json!({"uri":uri}));
+        assert_eq!(read["contents"][0]["text"], skills(&["show", name]));
+        let empty = peer.call("resources/read", json!({"uri":format!("{uri}?")}));
+        assert_eq!(empty["contents"][0]["text"], read["contents"][0]["text"]);
+    }
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn a_session_can_have_several_followers_and_adopt_the_older_one_after_a_reload() {
+    let fixture = Fixture::new();
+    fixture.transcript("codex");
+    fixture.hook("codex", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let tests = peer.follow(json!({"focus":"tests"}));
+    let docs = peer.follow(json!({"focus":"docs"}));
+    for id in [&tests, &docs] {
+        assert_eq!(peer.follower(id)["active"], true);
+    }
+    assert!(peer.close().unwrap().success());
+
+    let mut peer = Peer::start(&fixture, |_| {});
+    let active = |peer: &mut Peer| [&tests, &docs].map(|id| peer.follower(id)["active"] == true);
+    wait_until(|| active(&mut peer).contains(&true));
+    let [first, second] = active(&mut peer);
+    assert_ne!(first, second);
+    let older = if first { &docs } else { &tests };
+    peer.tool("follow", json!({"adopt":older}));
+    assert_eq!(active(&mut peer), [true, true]);
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn plugin_install_refuses_a_setup_made_by_hand() {
+    let fixture = plugin_fixture();
+    let hooks = fixture.root().join("home/.codex/hooks.json");
+    fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    fs::write(
+        &hooks,
+        r#"{"hooks":{"Stop":[{"hooks":[{"command":"/bin/seguimi hook --provider codex"}]}]}}"#,
+    )
+    .unwrap();
+    let (ok, refused) = plugin(&fixture, &["install"]);
+    assert!(!ok);
+    assert!(refused.contains(hooks.to_str().unwrap()), "{refused}");
+    assert_eq!(
+        fs::read_dir(fixture.root().join("data")).unwrap().count(),
+        0
+    );
+    fs::remove_file(&hooks).unwrap();
+    let config = fixture.root().join("home/.codex/config.toml");
+    fs::write(&config, "[mcp_servers.seguimi]\ncommand = \"seguimi\"\n").unwrap();
+    let (ok, refused) = plugin(&fixture, &["install"]);
+    assert!(
+        !ok && refused.contains(config.to_str().unwrap()),
+        "{refused}"
+    );
+
+    // Other tools' hooks and the plugin's own entry are not a setup made by hand.
+    let settings = fixture.root().join("home/.claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(
+        &settings,
+        r#"{"enabledPlugins":{"seguimi@seguimi-local":true},"hooks":{"Stop":[{"hooks":[{"command":"other hook --provider x"}]}]}}"#,
+    )
+    .unwrap();
+    assert!(plugin(&fixture, &["install", "--host", "claude"]).0);
 }

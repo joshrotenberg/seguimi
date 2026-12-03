@@ -19,7 +19,7 @@ use crate::{
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
 const MAX_CONTEXT_BYTES: usize = 8 * 1024;
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum HostProvider {
     Claude,
     Codex,
