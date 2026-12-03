@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    coverage::Level,
     health::{ErrorClass, Outcome},
     state::{SessionKey, now_ms},
 };
@@ -90,6 +91,11 @@ pub struct Review {
     pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Level>,
+    /// Items beyond `max_items` that were dropped.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: usize,
     /// Closed points that it raised again and that were dropped.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub repeats: usize,

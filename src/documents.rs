@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::{
     config::ReviewerSelection,
+    coverage::Coverage,
     findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Severity, Status},
     follower::{Budget, ReviewNow},
     health::{Failures, LastOutcome},
@@ -235,6 +236,9 @@ pub struct ReviewSummary<'a> {
     pub completed_at: Option<u64>,
     /// Whether the last review reported an error.
     pub failed: bool,
+    /// Whether the reviewer saw what the review is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<&'a Coverage>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -408,7 +412,10 @@ pub struct ReviewOutcome {
     /// Completion time in Unix milliseconds.
     pub completed_at: Option<u64>,
     pub failed: bool,
-    /// Items it added or changed, by severity.
+    /// Whether the reviewer saw what the review is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
+    /// Items it added or changed, by severity, or by kind without one.
     pub items: BTreeMap<String, usize>,
 }
 

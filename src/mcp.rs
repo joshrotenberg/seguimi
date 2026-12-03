@@ -613,6 +613,7 @@ impl App {
             review_generation: 0,
             reviewer_indexed: true,
             reviewer_reviews: 0,
+            raised: None,
             activated_at,
             transcript: None,
             commit_mark: None,
@@ -1293,6 +1294,7 @@ impl App {
                         reason: review.reason,
                         completed_at: review.completed_at,
                         failed: review.error.is_some(),
+                        coverage: review.coverage,
                         items: review.findings,
                     }),
                 );
@@ -1803,6 +1805,7 @@ fn follower_document(
                 reason: &review.reason,
                 completed_at: review.completed_at,
                 failed: review.error.is_some(),
+                coverage: review.coverage.as_ref(),
             }))
         },
         last_outcome: definition.health.last_outcome,

@@ -17,9 +17,9 @@ use uuid::Uuid;
 use crate::{
     Result,
     config::{ReviewerPlan, ReviewerSelection, Settings, TellUser},
+    coverage::{Coverage, Level},
     findings::{
-        Attribution, Coverage, Finding, Id, Range, Record, ReviewReply, Status, Verdict,
-        bounded_redaction,
+        Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict, bounded_redaction,
     },
     health::{Health, Outcome},
     log::{self, Log},
@@ -59,11 +59,7 @@ impl Target {
         crate::session::first_prompt(&self.file())
             .ok()
             .flatten()
-            .is_some_and(|prompt| {
-                prompt
-                    .trim_start()
-                    .starts_with(crate::follower::REVIEWER_PROMPT_PREFIX)
-            })
+            .is_some_and(|prompt| crate::prompt::is_reviewer(&prompt))
     }
 
     pub fn file(&self) -> crate::session::SessionFile {
@@ -80,6 +76,10 @@ impl Target {
 pub enum Owner {
     Session(SessionKey),
     Process(Identity),
+}
+
+fn is_none(count: &usize) -> bool {
+    *count == 0
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -121,6 +121,9 @@ pub struct Definition {
     pub reviewer_indexed: bool,
     #[serde(default)]
     pub reviewer_reviews: u64,
+    /// When the saved conversation last got the "Already raised" block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raised: Option<Raised>,
     pub activated_at: Option<u64>,
     pub transcript: Option<Checkpoint>,
     /// Where the next review starts looking for commits.
@@ -210,7 +213,10 @@ pub struct Review {
     /// Closed points that it raised again and that were dropped.
     #[serde(default)]
     pub repeats: usize,
-    /// Items the review added or changed, by severity.
+    /// Items beyond `max_items` that were dropped.
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub dropped: usize,
+    /// Items the review added or changed, by severity, or by kind without one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(rename = "items")]
     pub findings: BTreeMap<String, usize>,
@@ -278,6 +284,14 @@ pub enum ReviewerStart {
 pub enum RotationReason {
     InputTokens,
     Timeout,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Raised {
+    /// The reviewer's native conversation.
+    pub conversation: String,
+    /// Unix milliseconds.
+    pub at: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -607,6 +621,9 @@ impl Definition {
             }
             _ if review.findings.is_empty() => note.push_str("no items"),
             _ => note.push_str("items"),
+        }
+        if let Some(level @ (Level::Partial | Level::None)) = review.coverage {
+            note.push_str(&format!(", coverage {}", level.label()));
         }
         let findings: BTreeSet<_> = review.findings.iter().collect();
         let each = limit.saturating_sub(note.len()) / findings.len().max(1);
@@ -1679,6 +1696,7 @@ mod tests {
             review_generation: 0,
             reviewer_indexed: true,
             reviewer_reviews: 0,
+            raised: None,
             activated_at: None,
             transcript: None,
             commit_mark: None,
@@ -1860,6 +1878,7 @@ mod tests {
         let reply = |verdict| ReviewReply {
             findings: Vec::new(),
             coverage: None,
+            dropped: 0,
             skipped: 0,
             warnings: Vec::new(),
             rechecks: vec![RecheckResult {

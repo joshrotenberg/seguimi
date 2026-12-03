@@ -3,7 +3,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::state::{ReviewerStart, SessionKey, Unknown};
+use crate::{
+    coverage::Coverage,
+    state::{ReviewerStart, SessionKey, Unknown},
+};
 
 #[derive(
     Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
@@ -392,6 +395,16 @@ impl Record {
         self.updated_at = Some(at);
     }
 
+    pub fn updated_at(&self) -> u64 {
+        self.updated_at.or(self.created_at).unwrap_or_default()
+    }
+
+    /// The text that came with the last closing action.
+    pub fn closing_reason(&self) -> Option<&str> {
+        let note = self.notes.iter().rfind(|note| note.action.is_some())?;
+        Some(&note.text)
+    }
+
     pub fn created_at(&self) -> Option<u64> {
         self.created_at
     }
@@ -559,52 +572,25 @@ pub struct RecheckResult {
     pub detail: Option<String>,
 }
 
-/// How much the reviewer saw of what the review is about.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Level {
-    Full,
-    Partial,
-    None,
-    /// The reviewer did not say, or said something else.
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-pub struct Coverage {
-    pub level: Level,
-    /// What was not seen.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-impl Coverage {
-    pub const UNKNOWN: Self = Self {
-        level: Level::Unknown,
-        reason: None,
-    };
-
-    fn parse(value: &serde_json::Value) -> Option<Self> {
-        let level = value["level"].as_str().or(value.as_str())?;
-        let level = serde_json::from_value(level.trim().to_ascii_lowercase().into()).ok()?;
-        let reason = value["reason"]
-            .as_str()
-            .map(|reason| reason.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|reason| !reason.is_empty())
-            .map(|reason| shortened(&reason, 300));
-        Some(Self { level, reason })
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct ReviewReply {
     pub findings: Vec<Finding>,
     pub rechecks: Vec<RecheckResult>,
     pub coverage: Option<Coverage>,
+    /// Readable items that were not kept.
+    pub dropped: usize,
     pub skipped: usize,
     /// Diagnostics from parsing the reviewer output.
     pub warnings: Vec<String>,
+}
+
+impl ReviewReply {
+    /// Keeps the first `limit` items and returns how many are dropped.
+    pub fn keep(&mut self, limit: usize) -> usize {
+        self.dropped += self.findings.len().saturating_sub(limit);
+        self.findings.truncate(limit);
+        self.dropped
+    }
 }
 
 /// The reply format. Both providers accept this subset of JSON Schema. It is
@@ -1155,6 +1141,8 @@ fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
                 strong |= !weak_finding(item);
                 if reply.findings.len() < 32 {
                     reply.findings.push(finding);
+                } else {
+                    reply.dropped += 1;
                 }
             }
             Err(reason) => {
@@ -1369,7 +1357,7 @@ pub fn bounded_redaction(text: &str, limit: usize) -> String {
 const CUT: &str = " (cut)";
 
 /// Redacted text in at most `limit` bytes, with a mark when some is missing.
-fn shortened(text: &str, limit: usize) -> String {
+pub fn shortened(text: &str, limit: usize) -> String {
     let mut text = bounded_redaction(text, usize::MAX);
     if text.len() > limit {
         text.truncate(head(&text, limit.saturating_sub(CUT.len())).len());
@@ -1400,6 +1388,7 @@ pub fn head(text: &str, limit: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coverage::Level;
 
     const FINDING: &str =
         r#"{"severity":"high","title":"T","detail":"D","evidence":"E","fingerprint":"id"}"#;

@@ -466,6 +466,8 @@ pub struct Reply {
     version_from_probe: bool,
     model_from_usage: bool,
     pub warnings: Vec<String>,
+    /// Paths that the CLI did not let the reviewer read.
+    pub denied: Vec<PathBuf>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub timed_out: bool,
@@ -587,7 +589,7 @@ async fn claude(
                 error: Some(text),
                 warnings: serde_json::from_str(stdout)
                     .ok()
-                    .and_then(|result| claude_denials(&result))
+                    .and_then(|result| claude_denials(&result).1)
                     .into_iter()
                     .collect(),
                 ..Reply::default()
@@ -602,7 +604,9 @@ async fn claude(
             return Ok(reply);
         }
     };
-    reply.warnings.extend(claude_denials(&value));
+    let (denied, warning) = claude_denials(&value);
+    reply.denied = denied;
+    reply.warnings.extend(warning);
     for record in claude_records(&value) {
         match (record["type"].as_str(), record["subtype"].as_str()) {
             (Some("system"), Some("init")) if record["parent_tool_use_id"].is_null() => {
@@ -663,7 +667,8 @@ fn claude_records(output: &Value) -> &[Value] {
         .map_or(std::slice::from_ref(output), Vec::as_slice)
 }
 
-fn claude_denials(output: &Value) -> Option<String> {
+fn claude_denials(output: &Value) -> (Vec<PathBuf>, Option<String>) {
+    let mut paths = Vec::new();
     let calls: Vec<_> = claude_records(output)
         .iter()
         .filter_map(|record| record["permission_denials"].as_array())
@@ -672,12 +677,15 @@ fn claude_denials(output: &Value) -> Option<String> {
             let tool = call["tool_name"].as_str().unwrap_or("call");
             let input = &call["tool_input"];
             match input["file_path"].as_str().or(input["path"].as_str()) {
-                Some(path) => format!("{tool} {path}"),
+                Some(path) => {
+                    paths.push(path.into());
+                    format!("{tool} {path}")
+                }
                 None => tool.to_owned(),
             }
         })
         .collect();
-    denied_calls(&calls)
+    (paths, denied_calls(&calls))
 }
 
 /// One review warning for the tool calls that the reviewer's CLI denied.

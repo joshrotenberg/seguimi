@@ -358,8 +358,9 @@ fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>
     Ok(with_user_text(output, user))
 }
 
-/// The line about a follower that no longer works, for the session that owns
-/// it. `quiet` delivery gets it too, because nothing else would report it.
+/// The line about a follower that does not work as it should, for the session
+/// that owns it. `quiet` delivery gets it when the follower no longer works,
+/// because nothing else would report that.
 fn status_line(
     store: &Store,
     definition: &mut Definition,
@@ -374,13 +375,20 @@ fn status_line(
     let now = crate::state::now_ms();
     let (id, paused) = (definition.id, definition.paused);
     let own = definition.health.told_within_hour(now);
-    definition.health.tell(id, paused, now, |line| {
+    let quiet = matches!(definition.settings.delivery, Delivery::Quiet);
+    let allowed = |line: &str| {
         let others = followers
             .iter()
             .filter(|other| **other != id)
             .filter_map(|other| store.get_readable(*other))
             .map(|other| other.health.told_within_hour(now));
         line.len() <= limit && own + others.sum::<usize>() < PER_HOUR
+    };
+    let health = &mut definition.health;
+    health.tell(id, paused, now, allowed).or_else(|| {
+        (!paused && !quiet)
+            .then(|| health.tell_coverage(id, now, allowed))
+            .flatten()
     })
 }
 
