@@ -468,7 +468,8 @@ starts at the current end. The next review records transcript recovery in
 review uses activity already in memory.
 After a failure, the next review can use the retained transcript activity
 and working-tree diff. Activity retained after a failure does not trigger
-another automatic attempt by itself. A manual request can retry it.
+another automatic attempt by itself, except once after a restart. A manual
+request can retry it.
 Compressed archives must be streamed to find their tail.
 
 The next review resumes the saved native conversation when available. A

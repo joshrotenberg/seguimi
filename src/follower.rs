@@ -993,10 +993,11 @@ impl Task {
         if *self.stopped.borrow() || latest.pause_epoch != control.pause_epoch {
             return;
         }
-        if trigger.manual {
-            self.schedule
-                .lock()
-                .unwrap()
+        let mut schedule = self.schedule.lock().unwrap();
+        // The review runs again, so the cancelled launch does not count.
+        schedule.reviews.pop_back();
+        if trigger.manual && schedule.available(latest.settings.reviews_per_hour) {
+            schedule
                 .manual
                 .get_or_insert_with(|| watch::Sender::new(false));
         }

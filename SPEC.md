@@ -413,8 +413,10 @@ The manual request waits up to 100 ms for the worker's change check. A
 later skip appears in `last_review_skip_at` and uses no review budget.
 Manual requests can also retry retained activity or diffs. A failed
 attempt marks its inputs as seen for automatic triggers, and rechecks
-still count as attempted. If configure cancels a review after admission,
-its trigger can run again under the new settings and budget. Pause lets
+still count as attempted. A restart replays the activity of a failed review
+and can start one review of it. If configure cancels a review after admission,
+its trigger can run again under the new settings, and the cancelled launch
+does not count against the hourly budget. Pause lets
 a running review finish and clears any queued manual request.
 
 ### Prompt

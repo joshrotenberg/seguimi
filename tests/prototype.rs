@@ -5243,7 +5243,7 @@ fn configure_replays_the_cancelled_review_trigger() {
         );
         let follower = peer.wait_reviews(&id, 1);
         assert_eq!(follower["last_review"]["reason"], reason);
-        assert_eq!(follower["budget"]["used"], 2);
+        assert_eq!(follower["budget"]["used"], 1);
         fixture.assert_stopped("codex");
         let prompt = fixture.last_launch("claude").prompt;
         assert!(prompt.contains("New review focus"));
