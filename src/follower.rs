@@ -1039,6 +1039,11 @@ impl Task {
             prompt.push_str("\n\nCommitted since the last review\n");
             prompt.push_str(committed);
         }
+        prompt.push_str(concat!(
+            "\n\nseguimi delivers findings to the session and asks it to handle them. ",
+            "Those messages are removed from the activity above. ",
+            "Do not report the session for referring to one of them."
+        ));
         prompt.push_str("\n\nReturn only a JSON object with findings and rechecks arrays. Use empty arrays when there are no findings or rechecks. Use null for an unspecified evidence line.");
         if !rechecks.is_empty() {
             prompt.push_str(concat!(

@@ -1044,6 +1044,7 @@ fn reviewer_activity_omits_hook_context_and_stop_reasons() {
             json!({"type":"event_msg","payload":{"type":"task_started"}}),
             json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[seguimi] hidden input\nKeep the actual ask"}]}}),
             json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[seguimi] hidden second input"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<hook_prompt hook_run_id=\"stop:4:/hooks.json\">[seguimi] hidden block\n[seguimi] hidden instruction</hook_prompt>"}]}}),
             json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Keep assistant output\n [seguimi] hidden note"}]}}),
             json!({"type":"response_item","payload":{"type":"function_call","name":"Fixture","arguments":{"additionalContext":"[seguimi] hidden tool context\nKeep tool context"}}}),
             json!({"type":"event_msg","payload":{"type":"turn_aborted","reason":"[seguimi] hidden stop reason\nKeep interruption reason"}}),
@@ -1061,7 +1062,9 @@ fn reviewer_activity_omits_hook_context_and_stop_reasons() {
         assert!(prompt.contains(kept), "{prompt}");
     }
     assert!(!prompt.contains("[seguimi]"), "{prompt}");
+    assert!(prompt.contains("Those messages are removed from the activity above."));
     assert!(!prompt.contains("hidden"), "{prompt}");
+    assert!(!prompt.contains("hook_prompt"), "{prompt}");
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }
@@ -3785,6 +3788,12 @@ fn stdio_follow_suggests_inactive_followers_in_the_same_workspace() {
     assert_ne!(follow["id"], ID);
     let hint = &follow["hint"];
     assert!(hint["message"].as_str().unwrap().contains("adopt"));
+    assert!(
+        hint["message"]
+            .as_str()
+            .unwrap()
+            .contains("also pass session")
+    );
     assert_eq!(
         hint["followers"],
         json!([{
