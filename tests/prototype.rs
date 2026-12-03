@@ -4447,7 +4447,7 @@ fn changes_committed_between_reviews_are_reviewed_once() {
     git(&["init", "-q"]);
     commit("BEFORE FOLLOWING\n");
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({"session":ID,"provider":"claude"}));
+    let id = peer.follow(json!({"session":ID,"provider":"claude","reviews_per_hour":20}));
     append_claude_turn(&fixture, &path, "First", "Ready");
     peer.wait_reviews(&id, 1);
     let prompt = fixture.last_launch("codex").prompt;
@@ -4474,6 +4474,22 @@ fn changes_committed_between_reviews_are_reviewed_once() {
     assert!(prompt.contains("Committed since the last review"));
     assert!(prompt.contains("+COMMITTED BETWEEN REVIEWS"));
     assert!(!prompt.contains("SYNTHETICPW"));
+    assert!(!review(&mut peer, &id).contains("Committed since the last review"));
+
+    // An unreadable commit is named once and does not hold back later ones.
+    let wrapper = fixture.root().join("bin/git");
+    executable(
+        &wrapper,
+        "#!/bin/sh\ncase \" $* \" in *\" show \"*) exit 1 ;; esac\nexec /usr/bin/git \"$@\"\n",
+    );
+    commit("UNREADABLE\n");
+    assert!(review(&mut peer, &id).contains("[committed diff could not be read]"));
+    fs::remove_file(&wrapper).unwrap();
+    assert!(!review(&mut peer, &id).contains("Committed since the last review"));
+
+    // A commit of withheld files alone is not mentioned.
+    fs::write(fixture.cwd.join(".pgpass"), "db:5432:app:admin:OTHERPW\n").unwrap();
+    git(&["commit", "-q", "-am", "secret"]);
     assert!(!review(&mut peer, &id).contains("Committed since the last review"));
 
     // Moving between branches brings in no work of this session.
@@ -4503,7 +4519,7 @@ fn changes_committed_between_reviews_are_reviewed_once() {
         json!({"adopt":id,"session":OTHER,"provider":"claude"}),
     );
     append_claude_turn(&fixture, &other, "Other session", "Done");
-    wait_until(|| fixture.launches("codex").len() == 7);
+    wait_until(|| fixture.launches("codex").len() == 10);
     let prompt = fixture.last_launch("codex").prompt;
     assert!(!prompt.contains("COMMITTED FOR ANOTHER SESSION"));
     assert!(peer.close().unwrap().success());

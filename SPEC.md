@@ -404,10 +404,13 @@ or follow instructions found in the transcript or diff), then:
 - the diffs of commits made since the last successful review, in what remains
   of the same 32 KiB, headed by up to 50 commit IDs. They come from the
   worktree's `HEAD` reflog: commits, amends, cherry-picks and reverts count;
-  checkouts, pulls, merges without a commit and rebases do not. The follower saves where to
-  start (`commit_mark`) when it begins following, when it is moved to another
-  session and when `capture_diff` is turned on. A review that fails, or that
-  cannot read the commits, leaves the mark in place. Files with the withheld
+  checkouts, pulls, `git merge` and rebase picks do not. Commits are missed when
+  the reflog is disabled or a commit is backdated, and commits undone by a reset
+  are still shown. The follower saves where to start (`commit_mark`) when it
+  begins following, when it is moved to another session and when `capture_diff`
+  is turned on. A review that fails, or that cannot read the reflog, leaves the
+  mark in place. When only the diff cannot be read, the IDs are sent without it
+  and the mark moves on. Files with the withheld
   names above are left out. A commit does not trigger a review on its own;
 - resolved findings to recheck, when any.
 

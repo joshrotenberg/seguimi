@@ -790,7 +790,7 @@ impl Task {
             committed = captured.unwrap_or_else(|()| {
                 // Keep the old mark, so the next review tries these again.
                 next_mark = None;
-                Some("[committed changes could not be read]".into())
+                Some("[list of new commits could not be read]".into())
             });
         }
         let prompt = self.prompt(control, changed, committed.as_deref(), &rechecks)?;
@@ -1404,8 +1404,8 @@ fn commits_since(reflog: &str, mark: &CommitMark) -> Vec<String> {
 }
 
 /// The diffs of the commits made since `mark`, headed by their IDs so the
-/// reviewer can read the rest of a truncated diff. `Err` means Git did not
-/// answer in time.
+/// reviewer can read the rest of a truncated diff. `Err` means the reflog could
+/// not be read.
 async fn capture_commits(
     cwd: &Path,
     mark: &CommitMark,
@@ -1444,23 +1444,28 @@ async fn capture_commits(
     args.extend(["--", ":(top)"]);
     let private = PRIVATE_NAMES.map(|name| format!(":(top,exclude,icase,glob)**/{name}"));
     args.extend(private.iter().map(String::as_str));
-    let (bytes, truncated) = git_output(cwd, &args, 4 * 1024 * 1024, deadline)
-        .await
-        .ok_or(())?;
+    let shown = git_output(cwd, &args, 4 * 1024 * 1024, deadline).await;
+    // Every changed file has a withheld name.
+    if shown.as_ref().is_some_and(|(bytes, _)| bytes.is_empty()) {
+        return Ok(None);
+    }
     let ids: Vec<_> = commits.iter().map(|id| &id[..12]).collect();
     let mut heading = format!("{}\n", ids.join(" "));
     if omitted > 0 {
         heading.push_str(&format!("[{omitted} earlier commits omitted]\n"));
     }
     let limit = limit.saturating_sub(heading.len());
-    let text = if truncated {
-        "[committed diff exceeded the capture limit]".into()
-    } else if limit < 256 {
-        "[committed diff omitted, snapshot limit reached]".into()
-    } else {
-        tokio::task::spawn_blocking(move || tracked_diff(&String::from_utf8_lossy(&bytes), limit))
-            .await
-            .map_err(|_| ())?
+    let text = match shown {
+        // The reviewer has the IDs. Trying again would let one slow commit hold
+        // back all later ones.
+        None => "[committed diff could not be read]".into(),
+        Some((_, true)) => "[committed diff exceeded the capture limit]".into(),
+        Some(_) if limit < 256 => "[committed diff omitted, snapshot limit reached]".into(),
+        Some((bytes, false)) => tokio::task::spawn_blocking(move || {
+            tracked_diff(&String::from_utf8_lossy(&bytes), limit)
+        })
+        .await
+        .map_err(|_| ())?,
     };
     Ok(Some(heading + &text))
 }
