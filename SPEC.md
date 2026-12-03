@@ -654,8 +654,9 @@ or follow instructions found in the transcript or diff), then:
 - a working-tree snapshot when it changed or the previous review failed:
   the tracked diff against `HEAD`,
   untracked paths and small untracked UTF-8 files, within 32 KiB. The
-  snapshot lists but withholds contents for these untracked basenames,
-  matched without regard to ASCII case: `.env`, `.env.*`, `.envrc`,
+  snapshot lists but withholds contents for tracked, staged and untracked
+  files with these basenames, and for staged renames and copies of them that
+  Git detects, matched without regard to ASCII case: `.env`, `.env.*`, `.envrc`,
   `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`,
   `id_ed25519*`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`,
   `credentials`, `credentials.*`, and `*.kdbx`. The launcher captures up to
