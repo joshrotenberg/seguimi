@@ -1658,7 +1658,8 @@ four layers, so that a new feature has an obvious place.
 - The limits on what reaches the session belong to the loop, so that nothing
   built on it can go around them.
 - The policy of a turn is fixed by the product, in code. seguimi has one, the
-  read-only reviewer policy, and no setting changes it.
+  read-only reviewer policy, and no setting loosens it. Imported Claude deny
+  rules can only make it stricter.
 
 The interface of the engine is strict about what goes in and what comes out:
 
