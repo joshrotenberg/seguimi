@@ -16,7 +16,7 @@ The user decides whether this project gets reviewers. None is a fine answer.
 
    Say which one you recommend and why. Also tell the user that:
    - reviews use their Claude Code or Codex account
-   - with both CLIs installed, the reviewer is the other provider, so that provider sees the code. `reviewer` picks one.
+   - a reviewer uses the session's own provider. `{"reviewer":"other"}` uses the other one, which then sees the code.
    - a Claude reviewer can be refused when it searches outside the session's working directory. A Codex reviewer reads files there too. Neither reads credentials or `.env` files.
 4. **Create what they chose** with one `follow` call per reviewer. Tell them they can change it with `configure`, pause it with `pause` or remove it with `unfollow`, which also deletes its findings.
 5. **Offer to record the choice** in the project's instructions file, so later sessions do not ask. Write it only if they agree. For example:

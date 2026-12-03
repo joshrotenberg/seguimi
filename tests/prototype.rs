@@ -101,6 +101,8 @@ esac
             .env("SEGUIMI_STATE_DIR", self.root().join("state"))
             .env("SEGUIMI_RUNTIME_DIR", self.root().join("runtime-records"))
             .env("SEGUIMI_CONFIG", self.root().join("seguimi.toml"))
+            // Most tests tell the reviewer from the session by its provider.
+            .env("SEGUIMI_REVIEWER_PROVIDER", "other")
             .env("TMPDIR", self.root())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -990,6 +992,10 @@ fn assert_provider_pair(reviewer: &str, target: &str) {
     assert_eq!(log[1].resume, native);
     assert_ne!(log[0].pid, log[1].pid);
     assert!(log[0].prompt.starts_with(REVIEWER_PREFIX));
+    assert_eq!(
+        log[0].prompt.contains("Your shell is read-only."),
+        reviewer == "claude"
+    );
     assert_eq!(log[0].read("depth").trim(), "1");
     assert_eq!(fixture.state(&id)["saved_session"]["native_id"], native);
     fixture.assert_stopped(reviewer);
@@ -1025,36 +1031,76 @@ fn assert_provider_pair(reviewer: &str, target: &str) {
 }
 
 #[test]
-fn auto_reviewer_falls_back_to_the_target_provider_when_only_it_is_on_path() {
-    for (target, missing) in [("claude", "codex"), ("codex", "claude")] {
-        let fixture = Fixture::new();
-        let bin = fixture.root().join("bin");
-        fs::remove_file(bin.join(missing)).unwrap();
-        for program in ["/bin/mv", "/bin/cat", "/usr/bin/touch"] {
-            let program = Path::new(program);
-            std::os::unix::fs::symlink(program, bin.join(program.file_name().unwrap())).unwrap();
+fn the_default_reviewer_uses_the_sessions_own_provider() {
+    for (target, other) in [("claude", "codex"), ("codex", "claude")] {
+        for installed in [vec![target, other], vec![target], vec![other], vec![]] {
+            let fixture = Fixture::new();
+            let bin = fixture.root().join("bin");
+            for provider in [target, other] {
+                if !installed.contains(&provider) {
+                    fs::remove_file(bin.join(provider)).unwrap();
+                }
+            }
+            fixture.transcript(target);
+            assert!(fixture.hook(target, "SessionStart").is_none());
+            let mut peer = Peer::start(&fixture, |command| {
+                command
+                    .env("PATH", &bin)
+                    .env_remove("SEGUIMI_REVIEWER_PROVIDER");
+            });
+            for (args, provider, selection) in [
+                (json!({}), target, "target_provider_fallback"),
+                (
+                    json!({"reviewer":"auto"}),
+                    target,
+                    "target_provider_fallback",
+                ),
+                (json!({"reviewer":"other"}), other, "other_provider"),
+            ] {
+                let reply = peer.tool_reply("follow", args);
+                if installed.contains(&provider) {
+                    let id = reply["structuredContent"]["id"].as_str().unwrap();
+                    let reviewer = peer.follower(id)["reviewer"].clone();
+                    assert_eq!(reviewer["provider"], provider);
+                    assert_eq!(reviewer["selection"], selection);
+                } else {
+                    assert_eq!(reply["isError"], true);
+                    let error = reply.to_string();
+                    assert!(
+                        error.contains(&format!("needs the {provider} CLI"))
+                            && error.contains("set reviewer to"),
+                        "{error}"
+                    );
+                }
+            }
+            assert!(peer.close().unwrap().success());
         }
-        let path = fixture.transcript(target);
-        assert!(fixture.hook(target, "SessionStart").is_none());
-        let mut peer = Peer::start(&fixture, |command| {
-            command.env("PATH", &bin);
-        });
-        let id = peer.follow(json!({"capture_diff":false}));
-        append_provider_turn(&fixture, &path, target, "Only one provider is installed");
-        let follower = peer.wait_reviews(&id, 1);
-        assert_eq!(follower["reviewer"]["provider"], target);
-        assert_eq!(
-            follower["reviewer"]["selection"],
-            "target_provider_fallback"
-        );
-        assert_eq!(follower["last_review"]["reviewer_provider"], target);
-        assert_eq!(
-            follower["last_review"]["reviewer_selection"],
-            "target_provider_fallback"
-        );
-        assert!(peer.close().unwrap().success());
-        fixture.assert_stopped(target);
     }
+}
+
+#[test]
+fn an_existing_follower_keeps_its_provider() {
+    let fixture = Fixture::new();
+    let (mut first, id, _) = start_reviewed_follower(&fixture);
+    assert!(first.close().unwrap().success());
+    // As saved by a build whose auto setting preferred the other provider.
+    fixture.edit_state(&id, |state| state["settings"]["reviewer"] = json!("auto"));
+
+    let mut peer = Peer::start(&fixture, |command| {
+        command.env_remove("SEGUIMI_REVIEWER_PROVIDER");
+    });
+    wait_until(|| peer.follower(&id)["restored"] == true);
+    assert_eq!(peer.follower(&id)["reviewer"]["provider"], "codex");
+    peer.tool(
+        "configure",
+        json!({"id":id,"model":"fixture-model","effort":"low"}),
+    );
+    let reviewer = peer.follower(&id)["reviewer"].clone();
+    assert_eq!(reviewer["provider"], "codex");
+    assert_eq!(reviewer["model"], "fixture-model");
+    peer.tool("configure", json!({"id":id,"reviewer":"auto"}));
+    assert_eq!(peer.follower(&id)["reviewer"]["provider"], "claude");
+    assert!(peer.close().unwrap().success());
 }
 
 #[test]
@@ -1849,26 +1895,6 @@ fn inactive_followers_are_readable_but_only_adoption_can_make_them_mutable() {
     );
     assert!(noted["updated_at"].as_u64().unwrap() >= seconds * 1000);
     assert_eq!(peer.follower(ID)["restored"], true);
-    assert!(peer.close().unwrap().success());
-}
-
-#[test]
-fn auto_reviewer_reports_missing_executables_and_rejects_removed_options() {
-    let fixture = Fixture::new();
-    let bin = fixture.root().join("bin");
-    fs::remove_file(bin.join("claude")).unwrap();
-    fs::remove_file(bin.join("codex")).unwrap();
-    assert!(fixture.hook("claude", "SessionStart").is_none());
-    let mut peer = Peer::start(&fixture, |command| {
-        command.env("PATH", &bin);
-    });
-    let missing = peer.tool_reply("follow", json!({}));
-    assert_eq!(missing["isError"], true);
-    assert!(
-        missing
-            .to_string()
-            .contains("No reviewer executable found for either claude or codex")
-    );
     assert!(peer.close().unwrap().success());
 }
 
@@ -3929,7 +3955,7 @@ fn stdio_retarget_to_another_workspace_starts_a_seeded_reviewer() {
 }
 
 #[test]
-fn stdio_auto_reviewer_changes_provider_when_adopting_a_new_target_provider() {
+fn stdio_reviewer_on_the_other_provider_changes_when_adopting_a_new_target_provider() {
     let fixture = Fixture::new();
     let (mut first, id, _) = start_reviewed_follower(&fixture);
     assert!(first.close().unwrap().success());
@@ -6047,6 +6073,79 @@ fn uncommitted_changes_to_tracked_credential_files_are_withheld() {
 }
 
 #[test]
+fn renamed_credential_files_are_withheld_from_committed_changes() {
+    let fixture = Fixture::new();
+    // This test needs a real repository, so drop the stand-in for Git.
+    fs::remove_file(fixture.root().join("bin/git")).unwrap();
+    let git = |args: &[&str]| snapshot_git(&fixture, args, None);
+    let write = |name: &str, text: &str| fs::write(fixture.cwd.join(name), text).unwrap();
+    let path = fixture.transcript("claude");
+    let old = "PRIVATE LINE\n".repeat(8);
+    git(&["init", "-q"]);
+    git(&["config", "diff.renames", "false"]);
+    for name in [".env", "server.key", "merged.pem"] {
+        write(name, &format!("{name}\n{old}"));
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "start"]);
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID,"provider":"claude"}));
+    append_claude_turn(&fixture, &path, "First", "Ready");
+    peer.wait_reviews(&id, 1);
+
+    git(&["mv", ".env", "notes.txt"]);
+    write("notes.txt", &format!(".env\n{old}PRIVATE ADDED\n"));
+    git(&["commit", "-q", "-am", "rename alone"]);
+    let alone = git(&["rev-parse", "HEAD"]);
+    git(&["mv", "server.key", "more.txt"]);
+    write("credentials.rs", "fn ordinary_source() {}\n");
+    write(".env.example", "ORDINARY_TEMPLATE=\n");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "rename with source"]);
+
+    // The merge result differs from both parents, so Git shows it.
+    git(&["checkout", "-q", "-b", "side"]);
+    git(&["mv", "merged.pem", "merged.txt"]);
+    git(&["commit", "-q", "-m", "rename on a branch"]);
+    git(&["checkout", "-q", "-"]);
+    write("merged.pem", &format!("merged.pem\n{old}PRIVATE OURS\n"));
+    git(&["commit", "-q", "-am", "edit"]);
+    git(&[
+        "-c",
+        "merge.renames=true",
+        "merge",
+        "-q",
+        "-m",
+        "merge",
+        "side",
+    ]);
+    write(
+        "merged.txt",
+        &format!("merged.pem\n{old}PRIVATE OURS\nPRIVATE RESOLUTION\n"),
+    );
+    git(&["commit", "-q", "-a", "--amend", "-m", "merge with changes"]);
+
+    append_claude_turn(&fixture, &path, "Second", "Committed");
+    peer.wait_reviews(&id, 2);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(
+        prompt.contains("Committed since the last review"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("+fn ordinary_source() {}"), "{prompt}");
+    assert!(prompt.contains("+ORDINARY_TEMPLATE="), "{prompt}");
+    assert!(
+        prompt.contains("b/more.txt\n[contents withheld]"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("PRIVATE"), "{prompt}");
+    assert!(!prompt.contains(&alone[..7]), "{prompt}");
+    assert!(!prompt.contains("merge with changes"), "{prompt}");
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn changes_committed_between_reviews_are_reviewed_once() {
     let fixture = Fixture::new();
     // This test needs a real repository, so drop the stand-in for Git.
@@ -6121,7 +6220,7 @@ fn changes_committed_between_reviews_are_reviewed_once() {
         &wrapper,
         concat!(
             "#!/bin/sh\ncase \" $* \" in\n",
-            "    *\" --name-only \"*) ;;\n",
+            "    *\" --name-status \"*) ;;\n",
             "    *\" show \"*) exit 1 ;;\n",
             "esac\nexec /usr/bin/git \"$@\"\n",
         ),

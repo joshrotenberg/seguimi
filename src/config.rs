@@ -25,6 +25,7 @@ pub enum Delivery {
 pub enum Reviewer {
     #[default]
     Auto,
+    Other,
     Claude,
     Codex,
 }
@@ -176,7 +177,9 @@ pub enum ReviewerSelection {
     Legacy,
     Explicit,
     OtherProvider,
-    TargetProviderFallback,
+    // The saved name stays, because older builds cannot read a new one.
+    #[serde(rename = "target_provider_fallback")]
+    TargetProvider,
 }
 
 fn strict_settings<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<Settings, D::Error> {
@@ -198,6 +201,7 @@ where
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Patch {
+    /// `auto` is the session's own provider, `other` the one it does not use.
     pub reviewer: Option<Reviewer>,
     #[serde(default, deserialize_with = "nullable")]
     pub model: Option<Option<String>>,
@@ -441,26 +445,38 @@ impl Config {
         settings: &Settings,
         target: Provider,
     ) -> Result<(ReviewerPlan, Duration)> {
-        let explicit = match settings.reviewer {
-            Reviewer::Claude => Some(Provider::Claude),
-            Reviewer::Codex => Some(Provider::Codex),
-            Reviewer::Auto => None,
+        let other = |provider| match provider {
+            Provider::Claude => Provider::Codex,
+            Provider::Codex => Provider::Claude,
         };
-        let (provider, selection) = if let Some(provider) = explicit {
-            (provider, ReviewerSelection::Explicit)
-        } else {
-            let other = match target {
-                Provider::Claude => Provider::Codex,
-                Provider::Codex => Provider::Claude,
-            };
-            if which::which(other.name()).is_ok() {
-                (other, ReviewerSelection::OtherProvider)
-            } else if which::which(target.name()).is_ok() {
-                (target, ReviewerSelection::TargetProviderFallback)
-            } else {
-                return Err("No reviewer executable found for either claude or codex.".into());
+        let (provider, selection) = match settings.reviewer {
+            Reviewer::Claude => {
+                return self.reviewer_on(Provider::Claude, ReviewerSelection::Explicit, settings);
             }
+            Reviewer::Codex => {
+                return self.reviewer_on(Provider::Codex, ReviewerSelection::Explicit, settings);
+            }
+            Reviewer::Auto => (target, ReviewerSelection::TargetProvider),
+            Reviewer::Other => (other(target), ReviewerSelection::OtherProvider),
         };
+        let name = provider.name();
+        if which::which(name).is_err() {
+            return Err(format!(
+                "The reviewer needs the {name} CLI, which is not on PATH. Install it, or set reviewer to \"{}\".",
+                other(provider).name()
+            )
+            .into());
+        }
+        self.reviewer_on(provider, selection, settings)
+    }
+
+    /// The model, effort and timeout for a provider that is already chosen.
+    pub fn reviewer_on(
+        &self,
+        provider: Provider,
+        selection: ReviewerSelection,
+        settings: &Settings,
+    ) -> Result<(ReviewerPlan, Duration)> {
         let arguments = &settings.tool_reviewer;
         let table = match provider {
             Provider::Claude => &self.reviewers.claude,

@@ -186,8 +186,11 @@ rotate_after_input_tokens = 200000
   lives. Startup logs each skip and its outcome. When the host has several
   active registrations, startup logs the candidates and waits for a tool
   call from the session, which Codex names in the call.
-- `reviewer` accepts `auto`, `claude` or `codex`. Auto prefers the other
-  provider on PATH and falls back to the target's provider. The follower
+- `reviewer` accepts `auto`, `other`, `claude` or `codex`. `auto` is the
+  session's own provider and `other` the one it does not use. `follow` fails
+  if that provider's CLI is not on PATH. An existing follower keeps its
+  provider until you set `reviewer`, or adopt it for a session on the other
+  provider while `reviewer` is `auto` or `other`. The follower
   and review record show the selection and its reason.
 - Model, effort and timeout use tool arguments first, then the resolved
   provider's table, then `[defaults]`. A model in `[defaults]` applies to
@@ -319,7 +322,7 @@ only, whether they are tracked, staged or untracked. The [specification](../SPEC
 pattern. Changes
 since the last successful review that were committed in the session's worktree
 are included from the HEAD reflog. Committed changes to files with these names are
-left out, and so are the IDs of commits that touch only those files. If HEAD exists without a
+listed the same way, and commits that touch only those files are left out. If HEAD exists without a
 reflog, the review notes that committed changes are unavailable.
 An unavailable diff leaves transcript review
 available. Seguimi redacts the tracked diff before clipping it to the

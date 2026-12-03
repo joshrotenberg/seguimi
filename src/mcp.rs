@@ -796,13 +796,20 @@ impl App {
         target: &Target,
         patch: Patch,
     ) -> Result<Control> {
+        let changes_provider = patch.reviewer.is_some();
         let changes_reviewer = patch.changes_reviewer();
         let settings = definition.settings.clone().tool_patched(patch)?;
-        if changes_reviewer
-            || matches!(settings.reviewer, Reviewer::Auto)
+        if changes_provider
+            || matches!(settings.reviewer, Reviewer::Auto | Reviewer::Other)
                 && definition.target.key.provider != target.key.provider
         {
             self.control(target, settings, definition.paused)
+        } else if changes_reviewer {
+            let current = &definition.reviewer;
+            let (reviewer, timeout) =
+                self.config
+                    .reviewer_on(current.provider, current.selection, &settings)?;
+            self.resolved_control(target, settings, definition.paused, reviewer, timeout)
         } else {
             self.saved_control(definition, target, settings)
         }

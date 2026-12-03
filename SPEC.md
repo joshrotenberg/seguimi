@@ -262,6 +262,7 @@ host process, and a third turn.
 | A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
 | Before a tool call identifies its session on a shared Codex daemon, a server can restore or auto-follow for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
+| A Claude reviewer's successful commands can report exit 1 on macOS. After each command that succeeds, Claude Code writes the working directory to a file under `/tmp/claude-UID`, and the reviewer's sandbox denies the write. | The prompt tells the reviewer to ignore the error. Probe sandbox settings that allow only that directory (issue 91). |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
 | State and configuration are unversioned. | A `version` field in the follower files in round A4, then the journal (section 12, Design for the first release). |
 | Findings are scoped to one session. | After the first release (section 12). |
@@ -659,7 +660,9 @@ or follow instructions found in the transcript or diff), then:
   Git detects, matched without regard to ASCII case: `.env`, `.env.*`, `.envrc`,
   `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`,
   `id_ed25519*`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`,
-  `credentials`, `credentials.*`, and `*.kdbx`. The launcher captures up to
+  `credentials`, `credentials.*`, and `*.kdbx`. Templates such as
+  `.env.example` and source files such as `credentials.rs` are not withheld.
+  The launcher captures up to
   4 MiB of tracked diff, redacts it on a blocking task before clipping it to
   the prompt budget, and omits larger tracked diffs. Redaction
   includes URL passwords, Basic authentication, password and token command
@@ -677,12 +680,15 @@ or follow instructions found in the transcript or diff), then:
   entries are backdated and falls back to the saved date if the saved entry
   disappears. A failed review or unreadable reflog leaves the mark in place.
   If HEAD exists without a reflog, the prompt notes that committed changes
-  are unavailable. Files with the withheld names above and IDs of commits
-  that touch only those files are left out. If the diff is unreadable or
+  are unavailable. Files with the withheld names above, and renames and copies
+  of them that Git detects, are listed without their contents. Commits that
+  touch only those files are left out. If the diff is unreadable or
   too large, the prompt notes it and includes IDs verified by a bounded
   names-only read. If that read fails, the prompt includes only the note.
   Either way a successful review advances the mark. A commit does not
   trigger a review on its own;
+- for a Claude reviewer, that a successful command can report exit 1 (see
+  Open gaps);
 - resolved findings to recheck, when any.
 
 Shortened text ends with `[shortened: N bytes left out]`. The diffs and the
@@ -708,11 +714,16 @@ reviewer uses activity already in memory and the review records a note.
 
 ### Reviewer
 
-- `reviewer = auto` prefers the other provider on PATH and falls back to the
-  target's provider. A resolved provider uses tool arguments first for model,
+- `reviewer = auto` selects the target's own provider and `other` the one the
+  target does not use. If that provider's CLI is not on PATH, `follow` fails
+  and names the setting. There is no fallback. A follower keeps its provider
+  until `configure` or `adopt` sets `reviewer`, or until a follower with `auto`
+  or `other` is adopted for a session on the other provider. A resolved provider uses tool arguments first for model,
   effort and timeout, then its `[reviewers.claude]` or `[reviewers.codex]`
   table, then `[defaults]`. Follower details include the selection and the
-  sources of the resolved model and effort.
+  sources of the resolved model and effort. The selection for `auto` keeps its
+  earlier name, `target_provider_fallback`, until the files have a version
+  (round A4).
 - Each review starts a provider process. Both wrappers write the prompt to
   stdin, cap output, and own a Unix process group. Cancellation interrupts
   the group before forced termination if needed. Unfollow, reconfigure and
@@ -1036,7 +1047,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `max_depth` | `0` | Maximum server and follower depth. Zero allows only depth 0. |
 | `max_concurrent_reviews` | `2` | Maximum simultaneous review processes per server. |
 | `hooks.enabled` | `true` | Hook delivery on or off. |
-| `defaults.reviewer` | `auto` | `auto`, `claude` or `codex`. |
+| `defaults.reviewer` | `auto` | `auto`, `other`, `claude` or `codex`. |
 | `defaults.delivery` | `push` | `push`, `offer` or `quiet`. |
 | `defaults.turn_end` | `true` | Turn-end trigger. |
 | `defaults.interval_seconds` | `300` | Interval trigger; 0 disables. |
@@ -1644,7 +1655,7 @@ four layers, so that a new feature has an obvious place.
 | Layer | Responsibility | Today |
 | --- | --- | --- |
 | Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs` |
-| Advisor | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, parts of `follower.rs` and `state.rs` |
+| Advisor | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, `changes.rs`, parts of `follower.rs` and `state.rs` |
 | Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | Parts of `follower.rs`, `hook.rs` and `state.rs` |
 | Runner | One agent turn with one provider under a fixed policy | `reviewer.rs` |
 
@@ -1796,6 +1807,8 @@ Decided by the owner on 2026-12-03:
 - A list of supported CLI versions is release work.
 - `adopt` stays, because it is the only way to take over an inactive
   follower.
+- A reviewer uses the session's own provider by default. Reviewing with the
+  other provider is a setting (issue 89).
 - The code is organised in layers (Layers), with an engine that seguimi uses as
   an advisor. A worker would be a separate product, and seguimi stays
   read-only.

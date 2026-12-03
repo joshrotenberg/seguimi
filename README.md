@@ -87,29 +87,24 @@ seguimi skills list
 
 ## Choosing the reviewer's provider
 
-A reviewer can use the same provider as the session or the other one. It is a
-separate conversation in both cases. The default depends on which CLIs are on
-`PATH`:
+A reviewer uses the session's own provider by default: Claude for a Claude Code
+session, Codex for a Codex session. It is a separate conversation.
 
-| On `PATH` | Reviewer with `follow {}` |
+| `reviewer` | Provider |
 | --- | --- |
-| Only Claude Code | Claude |
-| Only Codex | Codex |
-| Both | The provider the session does not use |
+| `auto` (default) | The session's own |
+| `other` | The one the session does not use |
+| `claude` or `codex` | The one you name |
 
-With both installed, name the provider to keep the reviewer on the session's own:
+The provider's CLI must be installed. seguimi does not fall back to the other
+one.
 
-- In Claude Code: `follow {"reviewer":"claude"}`
-- In Codex: `follow {"reviewer":"codex"}`
-
-The CLI you name must be installed, or its reviews fail.
-
-To use one provider for every new reviewer, in both hosts, set it in
-`~/.config/seguimi/config.toml`:
+Set it for one reviewer with `follow {"reviewer":"other"}`. To set it for every
+new reviewer, in both hosts, use `~/.config/seguimi/config.toml`:
 
 ```toml
 [defaults]
-reviewer = "claude"
+reviewer = "other"
 ```
 
 Restart open sessions after editing the file. To change an existing reviewer, use
@@ -175,7 +170,7 @@ Under `[defaults]`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `reviewer` | `"auto"` | `auto`, `claude` or `codex`. See [Choosing the reviewer's provider](#choosing-the-reviewers-provider). |
+| `reviewer` | `"auto"` | `auto`, `other`, `claude` or `codex`. See [Choosing the reviewer's provider](#choosing-the-reviewers-provider). |
 | `focus` | none | What the reviewer should look for. |
 | `model`, `effort` | provider's default | Model name, and `low`, `medium` or `high` effort. To set them per provider, use `[reviewers.claude]` and `[reviewers.codex]`. |
 | `delivery` | `"push"` | `push` sends findings to the agent, `offer` announces them, `quiet` waits for `updates`. |
@@ -214,10 +209,9 @@ rules in your Claude Code settings. A Codex reviewer does not.
 ### Who sees the session's content
 
 Each review sends your latest request, recent messages and tool results, and
-changed code to the reviewer's provider. That can be a different company from
-the one the session uses. [Choosing the reviewer's
-provider](#choosing-the-reviewers-provider) says which one it is and how to
-change it.
+changed code to the reviewer's provider. By default that is the company the
+session already uses. With another [`reviewer`
+setting](#choosing-the-reviewers-provider) it can be a different one.
 
 Claude reviews go to Anthropic and Codex reviews to OpenAI, unless endpoint
 variables in the environment say otherwise. Provider settings in Codex's
