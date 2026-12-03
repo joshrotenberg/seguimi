@@ -13,9 +13,8 @@ registration. SessionStart also prunes registrations for hosts that are gone.
 Codex 0.173 can run several TUI sessions through one app-server daemon.
 ChatGPT desktop can also start the MCP server from the Codex configuration.
 Seguimi checks the nearest host only. If exactly one session is registered
-there, `follow {}` uses it. With several registrations, it uses the first
-exact Codex registration match for the tool call's `_meta.sessionId` or
-`_meta.threadId`, in that order. Without a match, the error lists the
+there, `follow {}` uses it. With several registrations, it uses the session
+that Codex names in the tool call. If none matches, the error lists the
 candidate session IDs, providers, working directories and registration start
 times. Select one with `{"session":"SESSION_ID","provider":"codex"}`. With no
 registration, use the session ID from the provider or its transcript filename.
@@ -253,7 +252,7 @@ rotate_after_input_tokens = 200000
   with backoff for 60 seconds, then every 30 seconds while the server
   lives. Startup logs each skip and its outcome. When the host has several
   active registrations, startup logs the candidates and waits for a tool
-  call with a matching Codex session hint.
+  call from the session, which Codex names in the call.
 - `reviewer` accepts `auto`, `claude` or `codex`. Auto prefers the other
   provider on PATH and falls back to the target's provider. The follower
   and review record show the selection and its reason.

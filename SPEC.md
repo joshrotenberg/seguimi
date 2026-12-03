@@ -140,6 +140,13 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | 16 | 500 (10 MB of state) | 52 ms |
 | 16 | 500 with 2,000-byte details (23 MB of state) | 79 ms |
 
+### Live results for the calling session
+
+On macOS with codex-cli 0.173.0, a Codex host with a scripted model had two
+sessions registered. `follow {}` selected the calling session, and a reload
+restored its follower on the first seguimi call. The build before the change
+failed with the candidate list.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -202,7 +209,7 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | --- | --- |
 | A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
-| Startup cannot select among sessions on one Codex daemon until a tool call names a registered session. | The first matching call starts restore. Without a matching hint, implicit follow lists the candidates. |
+| A server on a shared Codex daemon does not know its session until a tool call names it. With several sessions registered, restore waits for that call. With only another session registered, startup can restore or auto-follow for that session. | Make a seguimi call in the session after a reload. |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
 | Workers outside seguimi ancestry can register as ordinary sessions if the hook environment omits their depth marker. | Open |
 | Installation uses manual Codex setup or Claude Code's `--plugin-dir`. | Open |
@@ -297,9 +304,11 @@ diff capture), `reviewer.rs` (one-shot launcher),
    ancestor only:
    - one live registration for that host: that session;
    - none: `follow` without `session` fails and asks for a session id;
-   - several (a shared Codex daemon): `follow` uses the first exact Codex
-     registration match for the tool call's `_meta.sessionId` or
-     `_meta.threadId`, in that order. Without a match, it reports the
+   - several (a shared Codex daemon): the session that Codex named in a tool
+     call (`_meta.sessionId` or `_meta.threadId`), if it is registered for that
+     host. The server remembers it for later calls and does not move to
+     another session when it ends. A call whose two ids differ comes from a
+     subagent and selects nothing. With no selection, `follow` fails with the
      candidates' session ids, providers, working directories and start times.
 4. `follow` with an explicit `session` (and `provider`) accepts a local session
    within the configured depth limit. A unique id prefix is accepted. An
@@ -873,12 +882,12 @@ native ID.
 The startup pass checks for a missing nearest-host registration with
 backoff for the first 30 seconds. A five-second timer continues checking
 afterward, and tool or resource requests also attempt the pass while it is
-pending. With several registrations for the nearest host, the first tool
-call with a matching Codex session hint selects the registration for
-restore and auto-follow. Pending retries use that selection while the
-registration remains eligible. The pass claims process-owned followers and
-restores the most recently active follower per owner and target, preserving
-its id and pause state.
+pending. With several registrations for the nearest host, the pass waits for
+a tool call that names its session. It runs again if a later call names a
+different session, because another session on the same daemon may have
+registered first. The pass claims process-owned followers and restores the
+most recently active follower per owner and target, preserving its id and
+pause state.
 
 Missing registration and busy leases are waiting states. After first
 observing a busy lease, seguimi checks again with backoff for up to 60

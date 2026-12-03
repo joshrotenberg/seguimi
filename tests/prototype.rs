@@ -5136,44 +5136,68 @@ fn shared_host_keeps_both_registrations_and_lists_candidates() {
 }
 
 #[test]
-fn shared_host_tool_metadata_resolves_each_calling_session() {
+fn shared_host_tool_metadata_selects_the_calling_session() {
+    for meta in [
+        json!({"sessionId":OTHER, "threadId":OTHER}),
+        json!({"sessionId":OTHER}),
+        json!({"threadId":OTHER}),
+    ] {
+        let fixture = Fixture::new();
+        fixture.hook("codex", "SessionStart");
+        let mut second = fixture.payload("codex", "SessionStart");
+        second["session_id"] = json!(OTHER);
+        fixture.hook_input(&second.to_string(), |_| {});
+        let mut peer = Peer::start(&fixture, |_| {});
+        let mut follow = |meta: Value| {
+            peer.call(
+                "tools/call",
+                json!({"name":"follow", "arguments":{}, "_meta":meta}),
+            )
+        };
+        // A subagent's thread is not its session.
+        let subagent = follow(json!({"sessionId":OTHER, "threadId":ID}));
+        assert_eq!(subagent["isError"], true);
+        let reply = follow(meta);
+        assert_ne!(reply["isError"], true, "{reply}");
+        let id = reply["structuredContent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let follower = peer.follower(&id);
+        assert_eq!(follower["target"]["id"], OTHER);
+        assert_eq!(follower["owner"]["session"]["id"], OTHER);
+
+        // The selection does not move to the session that is left.
+        second["hook_event_name"] = json!("SessionEnd");
+        fixture.hook_input(&second.to_string(), |_| {});
+        assert_eq!(fixture.registered().len(), 1);
+        assert_eq!(peer.tool_reply("follow", json!({}))["isError"], true);
+        assert!(peer.close().unwrap().success());
+        fixture.assert_no_provider();
+    }
+}
+
+#[test]
+fn shared_host_restores_the_caller_after_startup_ran_for_another_session() {
     let fixture = Fixture::new();
     fixture.hook("codex", "SessionStart");
+    fixture.seed_follower(OTHER, "quiet", 1);
+    fixture.edit_state(OTHER, |state| {
+        state["owner"] = json!({"session":{"provider":"codex","id":OTHER}});
+        state["paused"] = true.into();
+    });
+    let mut peer = Peer::start(&fixture, |command| {
+        command.env("SEGUIMI_TEST_STARTUP_MS", "25");
+    });
+    assert_eq!(peer.follower(OTHER)["state"], "inactive");
     let mut second = fixture.payload("codex", "SessionStart");
     second["session_id"] = json!(OTHER);
     fixture.hook_input(&second.to_string(), |_| {});
-    let mut peer = Peer::start(&fixture, |_| {});
-    for (meta, expected) in [
-        (json!({"sessionId":OTHER, "threadId":ID}), OTHER),
-        (json!({"threadId":ID}), ID),
-    ] {
-        let reply = peer.call(
-            "tools/call",
-            json!({"name":"follow", "arguments":{}, "_meta":meta}),
-        );
-        assert_ne!(reply["isError"], true, "{reply}");
-        let id = reply["structuredContent"]["id"].as_str().unwrap();
-        let follower = peer.follower(id);
-        assert_eq!(follower["target"]["id"], expected);
-        assert_eq!(follower["owner"]["session"]["id"], expected);
-    }
-    let live = peer.tool("followers", json!({"detail":true}));
-    assert_eq!(live["followers"].as_array().unwrap().len(), 2);
-    assert!(live["followers"].as_array().unwrap().iter().all(|row| {
-        row["active"] == true && row["owner"]["session"]["id"] == row["target"]["id"]
-    }));
-    assert_eq!(peer.tool_reply("follow", json!({}))["isError"], true);
-    let fallback = peer.call(
+    peer.call(
         "tools/call",
-        json!({
-            "name":"follow", "arguments":{"session":OTHER},
-            "_meta":{"sessionId":"feedface-0000-0000-0000-000000000000", "threadId":ID},
-        }),
+        json!({"name":"followers", "arguments":{}, "_meta":{"sessionId":OTHER, "threadId":OTHER}}),
     );
-    assert_ne!(fallback["isError"], true, "{fallback}");
-    let id = fallback["structuredContent"]["id"].as_str().unwrap();
-    assert_eq!(peer.follower(id)["target"]["id"], OTHER);
-    assert_eq!(peer.follower(id)["owner"]["session"]["id"], ID);
+    assert_eq!(peer.follower(OTHER)["state"], "paused");
     assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
 }

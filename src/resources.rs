@@ -18,7 +18,7 @@ use tower_mcp::{
 };
 use uuid::Uuid;
 
-use super::{App, page_limit};
+use super::{App, log_startup_error, page_limit};
 use crate::{
     Result,
     documents::{self, FindingsIndex, IndexEntry, Summary, View},
@@ -512,12 +512,13 @@ impl TowerService<RouterRequest> for Service {
         let mut router = self.router.clone();
         let app = self.app.clone();
         Box::pin(async move {
-            let meta = if matches!(request.inner, McpRequest::CallTool(_)) {
-                request.request_meta()
-            } else {
-                None
-            };
-            app.restore_pending(meta).await;
+            if matches!(request.inner, McpRequest::CallTool(_))
+                && let Some(meta) = request.request_meta()
+                && let Err(error) = app.note_caller(meta)
+            {
+                log_startup_error(&error);
+            }
+            app.restore_pending().await;
             let mut response = router.call(request).await?;
             match operation {
                 Request::Other => {}
