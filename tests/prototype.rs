@@ -4453,18 +4453,59 @@ fn changes_committed_between_reviews_are_reviewed_once() {
     let prompt = fixture.last_launch("codex").prompt;
     assert!(!prompt.contains("Committed since the last review"));
 
+    let mut reviews = 1;
+    let mut review = |peer: &mut Peer, id: &str| {
+        reviews += 1;
+        append_claude_turn(&fixture, &path, &format!("Ask {reviews}"), "Done");
+        wait_until(|| fixture.launches("codex").len() == reviews);
+        wait_until(|| peer.follower(id)["state"] != "reviewing");
+        fixture.last_launch("codex").prompt
+    };
+
+    git(&["branch", "older"]);
+    fs::write(
+        fixture.cwd.join(".pgpass"),
+        "db:5432:app:admin:SYNTHETICPW\n",
+    )
+    .unwrap();
+    git(&["add", ".pgpass"]);
     commit("COMMITTED BETWEEN REVIEWS\n");
-    append_claude_turn(&fixture, &path, "Second", "Committed");
-    wait_until(|| fixture.launches("codex").len() == 2);
-    let prompt = fixture.last_launch("codex").prompt;
+    let prompt = review(&mut peer, &id);
     assert!(prompt.contains("Committed since the last review"));
     assert!(prompt.contains("+COMMITTED BETWEEN REVIEWS"));
-    wait_until(|| peer.follower(&id)["state"] != "reviewing");
+    assert!(!prompt.contains("SYNTHETICPW"));
+    assert!(!review(&mut peer, &id).contains("Committed since the last review"));
 
-    append_claude_turn(&fixture, &path, "Third", "Done");
-    wait_until(|| fixture.launches("codex").len() == 3);
+    // Moving between branches brings in no work of this session.
+    git(&["checkout", "-q", "older"]);
+    assert!(!review(&mut peer, &id).contains("Committed since the last review"));
+
+    // Commits made while the snapshot is off are never sent.
+    peer.tool("configure", json!({"id":id,"capture_diff":false}));
+    commit("COMMITTED WHILE OFF\n");
+    assert!(!review(&mut peer, &id).contains("COMMITTED WHILE OFF"));
+    peer.tool("configure", json!({"id":id,"capture_diff":true}));
+    assert!(!review(&mut peer, &id).contains("COMMITTED WHILE OFF"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+
+    // A new target does not inherit the commits made under the old one.
+    commit("COMMITTED FOR ANOTHER SESSION\n");
+    let other = path.with_file_name(format!("{OTHER}.jsonl"));
+    fs::copy(&path, &other).unwrap();
+    let mut payload = fixture.payload("claude", "SessionStart");
+    payload["session_id"] = json!(OTHER);
+    payload["transcript_path"] = json!(other);
+    assert!(fixture.hook_input(&payload.to_string(), |_| {}).is_none());
+    let mut peer = Peer::start(&fixture, |_| {});
+    peer.tool(
+        "follow",
+        json!({"adopt":id,"session":OTHER,"provider":"claude"}),
+    );
+    append_claude_turn(&fixture, &other, "Other session", "Done");
+    wait_until(|| fixture.launches("codex").len() == 7);
     let prompt = fixture.last_launch("codex").prompt;
-    assert!(!prompt.contains("Committed since the last review"));
+    assert!(!prompt.contains("COMMITTED FOR ANOTHER SESSION"));
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }

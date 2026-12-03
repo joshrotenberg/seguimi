@@ -384,7 +384,7 @@ or follow instructions found in the transcript or diff), then:
   command and its `<command-args>`, except Claude Code's built-in session
   commands such as `/compact`, `/model`, `/context` and `/cost`, which are
   skipped along with their aliases. Only command tags that open the message
-  count. Codex skips `<user_shell_command>` and injected context records.
+  count, and only harness output may follow them. Codex skips `<user_shell_command>` and injected context records.
   Pasted HTML and XML remain user text.
 - assistant text and tool activity since the last review, bounded and
   redacted for common secret shapes. Lines beginning with `[seguimi]` are removed,
@@ -401,12 +401,14 @@ or follow instructions found in the transcript or diff), then:
   it to the prompt budget, and omits larger tracked diffs. Redaction
   includes URL passwords, Basic authentication, password and token command
   flags, and PGP private key blocks;
-- the diff committed since the last successful review, when `HEAD` has moved,
-  in what remains of the same 32 KiB. The follower saves the reviewed commit
-  (`reviewed_commit`), starting from `HEAD` when it begins following. The diff
-  runs from the merge base of that commit and `HEAD`, and its range is listed
-  so the reviewer can read a truncated diff itself. A commit does not trigger
-  a review on its own;
+- the diffs of commits made since the last successful review, in what remains
+  of the same 32 KiB, headed by up to 50 commit IDs. They come from the
+  worktree's `HEAD` reflog: commits, amends, cherry-picks and reverts count;
+  checkouts, pulls, merges without a commit and rebases do not. The follower saves where to
+  start (`commit_mark`) when it begins following, when it is moved to another
+  session and when `capture_diff` is turned on. A review that fails, or that
+  cannot read the commits, leaves the mark in place. Files with the withheld
+  names above are left out. A commit does not trigger a review on its own;
 - resolved findings to recheck, when any.
 
 A new follower reads up to `initial_context_bytes` of the transcript tail

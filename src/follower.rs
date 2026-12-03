@@ -29,8 +29,8 @@ use crate::{
     reviewer::{Launcher, Turn},
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
-        self, Checkpoint, Definition, FileIdentity, Lease, PendingRecheck, Review, ReviewerStart,
-        RotationReason, SavedReviewer, SessionKey, Store,
+        self, Checkpoint, CommitMark, Definition, FileIdentity, Lease, PendingRecheck, Review,
+        ReviewerStart, RotationReason, SavedReviewer, SessionKey, Store,
     },
 };
 
@@ -173,7 +173,7 @@ impl Live {
             attempted_rechecks: definition.attempted_rechecks.clone(),
             last_check: Instant::now(),
             last_diff: None,
-            reviewed_commit: definition.reviewed_commit.clone(),
+            commit_mark: definition.commit_mark.clone(),
             reviewed: definition.last_review.is_some(),
             restarting: restored_at.is_some(),
             last_position,
@@ -635,7 +635,7 @@ struct Task {
     attempted_rechecks: HashSet<Uuid>,
     last_check: Instant,
     last_diff: Option<String>,
-    reviewed_commit: Option<String>,
+    commit_mark: Option<CommitMark>,
     reviewed: bool,
     restarting: bool,
     last_position: u64,
@@ -643,11 +643,6 @@ struct Task {
 
 impl Task {
     async fn run(mut self) -> Result<()> {
-        // Commits made before the first review count as changes since here.
-        let start = self.settings.borrow().clone();
-        if self.reviewed_commit.is_none() && start.settings.capture_diff {
-            self.reviewed_commit = head_commit(&start.cwd).await;
-        }
         let running = self.poll().await;
         self.reviewing.store(false, Ordering::Relaxed);
         if let Err(error) = running {
@@ -670,6 +665,7 @@ impl Task {
                 changed = self.settings.changed() => { if changed.is_err() { return Ok(()) } }
             }
             let control = self.settings.borrow_and_update().clone();
+            self.track_commits(&control).await?;
             if let Err(error) = self.history.poll()
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -681,6 +677,27 @@ impl Task {
                 self.check(&control, reason, position).await?;
             }
         }
+    }
+
+    /// Starts tracking commits when the follower starts or turns the snapshot
+    /// on, and forgets the mark when it is off, so commits made meanwhile are
+    /// never sent.
+    async fn track_commits(&mut self, control: &Control) -> Result<()> {
+        let mark = match (control.settings.capture_diff, &self.commit_mark) {
+            (true, None) => tokio::select! {
+                biased;
+                _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
+                mark = commit_mark(&control.cwd) => Some(mark),
+            },
+            (false, Some(_)) => None,
+            _ => return Ok(()),
+        };
+        self.commit_mark.clone_from(&mark);
+        self.store.update(self.id, true, |definition| {
+            definition.commit_mark = mark;
+            Ok(Some(()))
+        })?;
+        Ok(())
     }
 
     fn trigger(&mut self, control: &Control) -> Option<&'static str> {
@@ -725,13 +742,19 @@ impl Task {
             control.settings.rotate_after_input_tokens,
         );
         self.last_check = Instant::now();
-        // Read `HEAD` before the diff, so that a commit made in between shows
-        // up in the next review instead of in neither.
-        let (head, diff) = if control.settings.capture_diff {
-            (
-                head_commit(&control.cwd).await,
-                capture_diff(&control.cwd).await,
-            )
+        // Take the next mark before the diff, so that a commit made in between
+        // is reviewed next time instead of never.
+        let (mut next_mark, diff) = if control.settings.capture_diff {
+            tokio::select! {
+                biased;
+                _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
+                captured = async {
+                    (
+                        Some(commit_mark(&control.cwd).await).filter(|mark| mark.commit.is_some()),
+                        capture_diff(&control.cwd).await,
+                    )
+                } => captured,
+            }
         } else {
             (None, None)
         };
@@ -756,13 +779,20 @@ impl Task {
         rechecks.sort_by_key(|recheck| self.attempted_rechecks.contains(&recheck.token));
         rechecks.truncate(32);
         let changed = diff.as_deref().filter(|_| diff_changed);
-        let committed = match (&self.reviewed_commit, &head) {
-            (Some(base), Some(head)) if base != head => {
-                let limit = DIFF_LIMIT.saturating_sub(changed.map_or(0, str::len));
-                capture_commits(&control.cwd, base, head, limit).await
-            }
-            _ => None,
-        };
+        let mut committed = None;
+        if let (Some(mark), Some(_)) = (&self.commit_mark, &next_mark) {
+            let limit = DIFF_LIMIT.saturating_sub(changed.map_or(0, str::len));
+            let captured = tokio::select! {
+                biased;
+                _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
+                captured = capture_commits(&control.cwd, mark, limit) => captured,
+            };
+            committed = captured.unwrap_or_else(|()| {
+                // Keep the old mark, so the next review tries these again.
+                next_mark = None;
+                Some("[committed changes could not be read]".into())
+            });
+        }
         let prompt = self.prompt(control, changed, committed.as_deref(), &rechecks)?;
         let range = Range {
             start_byte: self.last_position.max(self.history.start),
@@ -850,8 +880,8 @@ impl Task {
             }
             if succeeded {
                 definition.saved_session = completed.saved;
-                if head.is_some() {
-                    definition.reviewed_commit.clone_from(&head);
+                if next_mark.is_some() {
+                    definition.commit_mark.clone_from(&next_mark);
                 }
             }
             if let Ok(checkpoint) = checkpoint {
@@ -881,8 +911,8 @@ impl Task {
         self.reviewed = true;
         if succeeded {
             self.restarting = false;
-            if head.is_some() {
-                self.reviewed_commit = head;
+            if next_mark.is_some() {
+                self.commit_mark = next_mark;
             }
         }
         self.history.transcript_note = None;
@@ -1324,43 +1354,104 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
     Some(text)
 }
 
-async fn head_commit(cwd: &Path) -> Option<String> {
+async fn commit_mark(cwd: &Path) -> CommitMark {
+    let at = state::now_ms() / 1000;
     let deadline = Instant::now() + Duration::from_secs(2);
-    commit_id(cwd, &["rev-parse", "--verify", "HEAD"], deadline).await
+    let commit = git_output(cwd, &["rev-parse", "--verify", "HEAD"], 128, deadline)
+        .await
+        .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+        .map(|id| id.trim_end().to_owned())
+        .filter(|id| id.len() >= 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    CommitMark { at, commit }
 }
 
-async fn commit_id(cwd: &Path, args: &[&str], deadline: Instant) -> Option<String> {
-    let (bytes, _) = git_output(cwd, args, 128, deadline).await?;
-    let id = String::from_utf8(bytes).ok()?.trim_end().to_owned();
-    (id.len() >= 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
-}
-
-/// The changes committed since `base`, headed by the range so the reviewer can
-/// read the rest of a truncated diff. The merge base keeps a branch switch or
-/// a rebase from showing the other side's changes in reverse.
-async fn capture_commits(cwd: &Path, base: &str, head: &str, limit: usize) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let base = commit_id(cwd, &["merge-base", base, head], deadline).await?;
-    let (bytes, truncated) = git_output(
-        cwd,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--ignore-submodules=all",
-            &base,
-            head,
-            "--",
-        ],
-        4 * 1024 * 1024,
-        deadline,
-    )
-    .await?;
-    if bytes.is_empty() {
-        return None;
+/// The commits made in this worktree since `mark`, oldest first. The reflog
+/// also records checkouts, pulls and rebases, which bring in work the session
+/// did not write and are left out.
+fn commits_since(reflog: &str, mark: &CommitMark) -> Vec<String> {
+    let mut commits = Vec::new();
+    let mut amended = false;
+    for line in reflog.lines() {
+        let mut fields = line.splitn(3, ' ');
+        let (Some(id), Some(selector), Some(subject)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Some(at) = selector
+            .split_once("@{")
+            .and_then(|(_, at)| at.strip_suffix('}')?.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if at < mark.at || (at == mark.at && mark.commit.as_deref() == Some(id)) {
+            break;
+        }
+        if !["commit", "cherry-pick", "revert", "am:"]
+            .iter()
+            .any(|action| subject.starts_with(action))
+        {
+            amended = false;
+            continue;
+        }
+        // An amend replaces the commit before it.
+        if !std::mem::replace(&mut amended, subject.starts_with("commit (amend)")) {
+            commits.push(id.to_owned());
+        }
     }
-    let heading = format!("{base}..{head}\n");
+    commits.reverse();
+    commits
+}
+
+/// The diffs of the commits made since `mark`, headed by their IDs so the
+/// reviewer can read the rest of a truncated diff. `Err` means Git did not
+/// answer in time.
+async fn capture_commits(
+    cwd: &Path,
+    mark: &CommitMark,
+    limit: usize,
+) -> std::result::Result<Option<String>, ()> {
+    const MAX_COMMITS: usize = 50;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let args = [
+        "log",
+        "-g",
+        "-n",
+        "500",
+        "--date=unix",
+        "--format=%H %gd %gs",
+        "HEAD",
+        "--",
+    ];
+    let (reflog, _) = git_output(cwd, &args, 256 * 1024, deadline)
+        .await
+        .ok_or(())?;
+    let mut commits = commits_since(&String::from_utf8_lossy(&reflog), mark);
+    if commits.is_empty() {
+        return Ok(None);
+    }
+    let omitted = commits.len().saturating_sub(MAX_COMMITS);
+    commits.drain(..omitted);
+    let mut args = vec![
+        "show",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--ignore-submodules=all",
+        "--format=commit %h %s",
+    ];
+    args.extend(commits.iter().map(String::as_str));
+    args.extend(["--", ":(top)"]);
+    let private = PRIVATE_NAMES.map(|name| format!(":(top,exclude,icase,glob)**/{name}"));
+    args.extend(private.iter().map(String::as_str));
+    let (bytes, truncated) = git_output(cwd, &args, 4 * 1024 * 1024, deadline)
+        .await
+        .ok_or(())?;
+    let ids: Vec<_> = commits.iter().map(|id| &id[..12]).collect();
+    let mut heading = format!("{}\n", ids.join(" "));
+    if omitted > 0 {
+        heading.push_str(&format!("[{omitted} earlier commits omitted]\n"));
+    }
     let limit = limit.saturating_sub(heading.len());
     let text = if truncated {
         "[committed diff exceeded the capture limit]".into()
@@ -1369,9 +1460,9 @@ async fn capture_commits(cwd: &Path, base: &str, head: &str, limit: usize) -> Op
     } else {
         tokio::task::spawn_blocking(move || tracked_diff(&String::from_utf8_lossy(&bytes), limit))
             .await
-            .ok()?
+            .map_err(|_| ())?
     };
-    Some(heading + &text)
+    Ok(Some(heading + &text))
 }
 
 fn tracked_diff(diff: &str, limit: usize) -> String {
@@ -1443,17 +1534,39 @@ fn describe_untracked(
     output
 }
 
+/// File names whose contents are withheld, as globs matched without regard to
+/// ASCII case.
+const PRIVATE_NAMES: [&str; 17] = [
+    ".env",
+    ".env.*",
+    ".envrc",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.kdbx",
+    "id_rsa*",
+    "id_ecdsa*",
+    "id_ed25519*",
+    ".netrc",
+    ".pgpass",
+    ".npmrc",
+    ".pypirc",
+    "credentials",
+    "credentials.*",
+];
+
 fn private_untracked_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    matches!(
-        name.as_str(),
-        ".env" | ".envrc" | ".netrc" | ".pgpass" | ".npmrc" | ".pypirc" | "credentials"
-    ) || [".env.", "credentials.", "id_rsa", "id_ecdsa", "id_ed25519"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-        || [".pem", ".key", ".p12", ".pfx", ".kdbx"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+    PRIVATE_NAMES.iter().any(|pattern| {
+        if let Some(suffix) = pattern.strip_prefix('*') {
+            name.ends_with(suffix)
+        } else if let Some(prefix) = pattern.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else {
+            name == *pattern
+        }
+    })
 }
 
 fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
@@ -1562,6 +1675,24 @@ mod tests {
         assert!(captured.ends_with("visible end"));
         assert!(!captured.contains("SYNTHETIC"));
         assert!(captured.len() <= DIFF_LIMIT);
+    }
+
+    #[test]
+    fn only_commits_made_here_since_the_mark_count() {
+        let reflog = "\
+f HEAD@{30} commit (amend): three again
+e HEAD@{29} commit: three
+d HEAD@{28} checkout: moving from main to older
+c HEAD@{27} pull: Fast-forward
+b HEAD@{20} cherry-pick: two
+a HEAD@{20} commit: seen in the same second
+9 HEAD@{10} commit: old";
+        let mark = |commit: &str| CommitMark {
+            at: 20,
+            commit: Some(commit.into()),
+        };
+        assert_eq!(commits_since(reflog, &mark("a")), ["b", "f"]);
+        assert_eq!(commits_since(reflog, &mark("b")), ["f"]);
     }
 
     #[test]

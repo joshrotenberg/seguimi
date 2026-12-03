@@ -837,8 +837,8 @@ impl Steps {
 }
 
 /// The command and arguments of a slash command record. Only the elements
-/// that open the message count, so command tags quoted later in a user's own
-/// text are left alone.
+/// that open the message count, and only harness output may follow them, so a
+/// user's own text around quoted command tags is kept.
 fn claude_command(plain: &str) -> Option<(&str, &str)> {
     fn element<'a>(text: &'a str, open: &str, close: &str) -> Option<(&'a str, &'a str)> {
         text.strip_prefix(open)?.split_once(close)
@@ -851,11 +851,18 @@ fn claude_command(plain: &str) -> Option<(&str, &str)> {
             rest = trim(after);
         } else if let Some((_, after)) = element(rest, "<command-message>", "</command-message>") {
             rest = trim(after);
-        } else if let Some((text, after)) = element(rest, "<command-args>", "</command-args>") {
+        } else if let Some((text, after)) = rest
+            .strip_prefix("<command-args>")
+            .and_then(|text| text.rsplit_once("</command-args>"))
+        {
             args = trim(text);
             rest = trim(after);
         } else {
-            return Some((command?, args));
+            let harness = rest.is_empty()
+                || CLAUDE_HARNESS
+                    .iter()
+                    .any(|tag| rest.starts_with(&format!("<{tag}>")));
+            return command.filter(|_| harness).map(|command| (command, args));
         }
     }
 }
@@ -1311,6 +1318,8 @@ mod tests {
         }
         let quoted = "<command-message>copy</command-message> is in my log, then <command-name>/copy</command-name>. Why?";
         assert_eq!(by(quoted), (None, quoted.to_owned()));
+        let asked = "<command-name>/copy</command-name>\n<command-args></command-args>\nWhy did this break?";
+        assert_eq!(by(asked), (None, asked.to_owned()));
         for markup in [
             "<section class=\"example\">Please review this HTML.</section>",
             "<local-command-stdout-preview>pasted XML</local-command-stdout-preview>",

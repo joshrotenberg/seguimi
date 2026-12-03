@@ -533,7 +533,7 @@ impl App {
             reviewer_reviews: 0,
             activated_at: Some(crate::state::now_ms()),
             transcript: None,
-            reviewed_commit: None,
+            commit_mark: None,
             attempted_rechecks: Default::default(),
             paused: false,
             error: None,
@@ -683,6 +683,7 @@ impl App {
                     record.preserve_origin(&stored.target.key);
                 }
                 stored.transcript = None;
+                stored.commit_mark = None;
             }
             stored.target = target;
             stored.settings = control.settings.clone();

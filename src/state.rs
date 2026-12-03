@@ -103,9 +103,9 @@ pub struct Definition {
     pub reviewer_reviews: u64,
     pub activated_at: Option<u64>,
     pub transcript: Option<Checkpoint>,
-    /// `HEAD` of the target's repository at the last successful review.
+    /// Where the next review starts looking for commits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reviewed_commit: Option<String>,
+    pub commit_mark: Option<CommitMark>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub attempted_rechecks: HashSet<Uuid>,
     pub paused: bool,
@@ -295,6 +295,15 @@ impl SavedReviewer {
             id: self.native_id.clone(),
         }
     }
+}
+
+/// A point in a worktree's `HEAD` history. The commit separates entries made
+/// within the same second.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CommitMark {
+    /// Unix seconds, the resolution of the reflog.
+    pub at: u64,
+    pub commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1358,7 +1367,7 @@ mod tests {
             reviewer_reviews: 0,
             activated_at: None,
             transcript: None,
-            reviewed_commit: None,
+            commit_mark: None,
             attempted_rechecks: Default::default(),
             paused: false,
             last_review: None,
