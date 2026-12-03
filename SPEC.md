@@ -273,7 +273,8 @@ gave `none`, in two runs. Claude gave the expected results as well. All reviews
 were accepted without a retry. The conversation from `f16ecb2` was not repeated.
 
 In the same runs, Codex said `partial` because of an untracked `.env`, which is
-withheld. The instructions now say that such a file does not lower coverage.
+withheld. The instructions now say that such a file does not lower coverage. With
+build `fcfe075`, both CLIs gave `full` in that project.
 
 ### Verified with fake providers
 
@@ -757,7 +758,7 @@ default follower), also in a resumed conversation. Then come:
   reason; acked ones; delivered notes; 10 resolved ones. The titles of open items
   from the session's other followers follow. A fresh conversation gets all of it.
   A resumed one gets the items that were closed, and the other followers' new
-  items, since it was last told. After a failed review, or one with items that
+  items, since it was last told. After a failed or cancelled review, or one with items that
   were dropped or unreadable, it gets all of it again. A line before the block then
   says that its last replies may not have been recorded in full;
 - the trigger, and whether the turn is still running;
