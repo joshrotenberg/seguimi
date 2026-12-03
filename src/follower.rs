@@ -17,7 +17,7 @@ use tokio::{
     io::AsyncReadExt,
     process::Command,
     sync::{Mutex as AsyncMutex, Notify, watch},
-    task::JoinHandle,
+    task::{JoinError, JoinHandle},
     time::{Instant, MissedTickBehavior},
 };
 use uuid::Uuid;
@@ -26,6 +26,7 @@ use crate::{
     Result,
     config::{ReviewerPlan, Settings},
     findings::{self, Attribution, Range, ReviewReply, bounded_redaction},
+    health::{ErrorClass, Failures, Outcome},
     reviewer::{Launcher, Turn},
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
@@ -79,6 +80,7 @@ struct Schedule {
     manual: Option<watch::Sender<bool>>,
     last_review_skip_at: Option<u64>,
     reviews: VecDeque<ReviewUse>,
+    failures: Option<Failures>,
 }
 
 #[derive(Clone, Copy, serde::Serialize, schemars::JsonSchema)]
@@ -166,7 +168,10 @@ impl Live {
         });
         let (stop, stopped) = watch::channel(false);
         let reviewing_process = Arc::new(AsyncMutex::new(()));
-        let schedule = Arc::new(Mutex::new(Schedule::default()));
+        let schedule = Arc::new(Mutex::new(Schedule {
+            failures: definition.health.failures,
+            ..Schedule::default()
+        }));
         let manual_requested = Arc::new(Notify::new());
         let reviewing = Arc::new(AtomicBool::new(false));
         let last_position = history.start;
@@ -175,7 +180,6 @@ impl Live {
             store,
             id: definition.id,
             depth: definition.depth,
-            _lease: lease,
             stopped,
             reviewing_process: reviewing_process.clone(),
             history,
@@ -190,7 +194,7 @@ impl Live {
             restarting: restored_at.is_some(),
             last_position,
         };
-        let join = tokio::spawn(task.run());
+        let join = tokio::spawn(task.run(lease));
         Self {
             control,
             schedule,
@@ -244,9 +248,13 @@ impl Live {
     }
 
     pub fn set_paused(&self, paused: bool) {
+        let mut schedule = self.schedule.lock().unwrap();
         if paused {
-            self.schedule.lock().unwrap().manual = None;
+            schedule.manual = None;
+        } else {
+            schedule.failures = None;
         }
+        drop(schedule);
         self.control.send_modify(|control| {
             if paused && !control.paused {
                 control.pause_epoch = control.pause_epoch.wrapping_add(1);
@@ -263,6 +271,7 @@ impl Live {
         if !schedule.available(control.settings.reviews_per_hour) {
             schedule.manual = None;
         }
+        schedule.failures = None;
         drop(schedule);
         self.control.send_replace(control);
         let reviewing_process = self.reviewing_process.clone();
@@ -292,7 +301,10 @@ pub struct History {
     follow: Option<Follow>,
     opened: bool,
     latest_ask: String,
+    ask_cut: bool,
     activity: VecDeque<Activity>,
+    /// Oldest entries removed from `activity` to keep it within its limit.
+    dropped: usize,
     pending_tools: VecDeque<(String, String)>,
     bytes: usize,
     dirty: bool,
@@ -322,6 +334,7 @@ impl TranscriptNote {
 
 struct Activity {
     text: String,
+    cut: bool,
     call_id: Option<String>,
     waiting: bool,
 }
@@ -412,7 +425,9 @@ impl History {
             follow: None,
             opened: false,
             latest_ask: String::new(),
+            ask_cut: false,
             activity: VecDeque::new(),
+            dropped: 0,
             pending_tools: VecDeque::new(),
             bytes: 0,
             dirty: false,
@@ -500,8 +515,7 @@ impl History {
                     }
                 )
             {
-                self.activity.clear();
-                self.bytes = 0;
+                self.clear_activity();
             }
             self.record(event);
         }
@@ -512,8 +526,8 @@ impl History {
             if self.transcript_note.is_some() {
                 self.start = self.position().unwrap_or(self.start);
                 self.latest_ask.clear();
-                self.activity.clear();
-                self.bytes = 0;
+                self.ask_cut = false;
+                self.clear_activity();
             }
         }
         self.last_activity = (open || self.dirty).then(Instant::now);
@@ -548,10 +562,16 @@ impl History {
             .or(self.archive_position)
     }
 
+    fn clear_activity(&mut self) {
+        self.activity.clear();
+        self.bytes = 0;
+        self.dropped = 0;
+    }
+
     fn record(&mut self, event: Event) {
         let mut call_id = None;
         let mut waiting = false;
-        let entry = match event {
+        let (label, (text, cut)) = match event {
             Event::Prompt {
                 text, tag: None, ..
             } => {
@@ -559,7 +579,7 @@ impl History {
                 if text.trim().is_empty() {
                     return;
                 }
-                self.latest_ask = bounded_redaction(&text, 8192);
+                (self.latest_ask, self.ask_cut) = shorten(&text, 8192);
                 self.dirty = true;
                 return;
             }
@@ -567,7 +587,7 @@ impl History {
                 name, input, id, ..
             } => {
                 self.tools = self.tools.saturating_add(1);
-                let args = input.as_deref().map(redact_tool).unwrap_or_default();
+                let args = input.as_deref().map(shorten_tool).unwrap_or_default();
                 let name = bounded_redaction(&name, 128);
                 if let Some(id) = &id {
                     self.pending_tools.push_back((id.clone(), name.clone()));
@@ -577,7 +597,7 @@ impl History {
                 }
                 call_id = id;
                 waiting = true;
-                format!("Tool {name}: {args}")
+                (format!("Tool {name}"), args)
             }
             Event::ToolResult { id, output } => {
                 if let Some(call) = self
@@ -598,32 +618,33 @@ impl History {
                 let name = pending.map_or_else(|| bounded_redaction(&id, 128), |(_, name)| name);
                 let output = output
                     .as_deref()
-                    .map_or_else(|| "(output unavailable)".to_owned(), redact_tool);
-                format!("Tool result for {name}: {output}")
+                    .map_or_else(|| ("(output unavailable)".to_owned(), false), shorten_tool);
+                (format!("Tool result for {name}"), output)
             }
             Event::Note { text, .. } => {
                 let text = without_hook_lines(&text);
                 if text.trim().is_empty() {
                     return;
                 }
-                format!("Assistant: {}", bounded_redaction(&text, 4096))
+                ("Assistant".to_owned(), shorten(&text, 4096))
             }
             Event::Ended { text, .. } => {
                 self.ended = true;
                 let text = without_hook_lines(text.as_deref().unwrap_or_default());
-                format!("Turn ended: {}", bounded_redaction(&text, 4096))
+                ("Turn ended".to_owned(), shorten(&text, 4096))
             }
             Event::Interrupted { reason, .. } => {
                 self.ended = true;
-                format!(
-                    "Turn interrupted: {}",
-                    bounded_redaction(&without_hook_lines(&reason), 256)
+                (
+                    "Turn interrupted".to_owned(),
+                    shorten(&without_hook_lines(&reason), 256),
                 )
             }
             _ => return,
         };
         let entry = Activity {
-            text: entry,
+            text: format!("{label}: {text}"),
+            cut,
             call_id,
             waiting,
         };
@@ -632,6 +653,7 @@ impl History {
         self.activity.push_back(entry);
         while self.bytes > ACTIVITY_LIMIT {
             self.bytes -= self.activity.pop_front().unwrap().bytes();
+            self.dropped += 1;
         }
     }
 }
@@ -663,13 +685,25 @@ fn strip_tool_context(value: &mut serde_json::Value) {
     }
 }
 
-fn redact_tool(text: &str) -> String {
+/// Redact text for the prompt, and mark what did not fit in `limit` bytes.
+fn shorten(text: &str, limit: usize) -> (String, bool) {
+    let redacted = redact::redact_str(text);
+    let head = findings::head(&redacted, limit);
+    let cut = redacted.len() - head.len();
+    let mut kept = head.replace('\u{2014}', "-");
+    if cut > 0 {
+        kept.push_str(&format!(" [shortened: {cut} bytes left out]"));
+    }
+    (kept, cut > 0)
+}
+
+fn shorten_tool(text: &str) -> (String, bool) {
     if let Ok(mut value) = serde_json::from_str(text) {
         strip_tool_context(&mut value);
         redact::redact_value(&mut value);
-        bounded_redaction(&value.to_string(), 2048)
+        shorten(&value.to_string(), 2048)
     } else {
-        bounded_redaction(&without_hook_lines(text), 2048)
+        shorten(&without_hook_lines(text), 2048)
     }
 }
 
@@ -678,7 +712,6 @@ struct Task {
     store: Store,
     id: Uuid,
     depth: u64,
-    _lease: Lease,
     stopped: watch::Receiver<bool>,
     reviewing_process: Arc<AsyncMutex<()>>,
     history: History,
@@ -701,16 +734,28 @@ struct ConsumedTrigger {
 }
 
 impl Task {
-    async fn run(mut self) -> Result<()> {
-        let running = self.poll().await;
-        self.reviewing.store(false, Ordering::Relaxed);
-        if let Err(error) = running {
-            self.store.update(self.id, true, |definition| {
-                definition.error = Some(bounded_redaction(&error.to_string(), 1024));
+    async fn run(mut self, _lease: Lease) -> Result<()> {
+        let (store, id) = (self.store.clone(), self.id);
+        let reviewing = self.reviewing.clone();
+        let ended = tokio::spawn(async move { self.poll().await }).await;
+        reviewing.store(false, Ordering::Relaxed);
+        let Some(error) = end_error(ended) else {
+            return Ok(());
+        };
+        let error = bounded_redaction(&error, 1024);
+        let mut attempts = 5;
+        loop {
+            let recorded = store.update(id, true, |definition| {
+                definition.error = Some(error.clone());
+                definition.health.task_ended();
                 Ok(Some(()))
-            })?;
+            });
+            attempts -= 1;
+            if recorded.is_ok() || attempts == 0 {
+                return recorded.map(drop);
+            }
+            tokio::time::sleep(POLL).await;
         }
-        Ok(())
     }
 
     async fn poll(&mut self) -> Result<()> {
@@ -746,6 +791,12 @@ impl Task {
         }
         if schedule.manual.is_some() {
             return Some("manual");
+        }
+        if schedule
+            .failures
+            .is_some_and(|failures| failures.held(state::now_ms()))
+        {
+            return None;
         }
         let now = Instant::now();
         if settings.turn_end && self.history.ended {
@@ -791,7 +842,7 @@ impl Task {
         } else {
             None
         };
-        let diff_changed = diff.as_ref().is_some_and(|current| {
+        let diff_changed = diff.as_ref().is_some_and(|(current, _)| {
             self.last_diff
                 .as_ref()
                 .map_or(!current.is_empty(), |last| last != current)
@@ -802,7 +853,7 @@ impl Task {
             && last_review_failed
             && (!self.history.latest_ask.is_empty()
                 || !self.history.activity.is_empty()
-                || diff.as_ref().is_some_and(|diff| !diff.is_empty()));
+                || diff.as_ref().is_some_and(|(diff, _)| !diff.is_empty()));
         let mut rechecks = definition.pending_rechecks();
         let pending: HashSet<_> = rechecks.iter().map(|recheck| recheck.token).collect();
         self.attempted_rechecks
@@ -819,13 +870,11 @@ impl Task {
         }
         rechecks.sort_by_key(|recheck| self.attempted_rechecks.contains(&recheck.token));
         rechecks.truncate(32);
-        let changed = diff
-            .as_deref()
-            .filter(|_| diff_changed || last_review_failed);
+        let changed = diff.as_ref().filter(|_| diff_changed || last_review_failed);
         let (next_mark, committed) = if control.settings.capture_diff
             && let Some(mark) = &definition.commit_mark
         {
-            let limit = DIFF_LIMIT.saturating_sub(changed.map_or(0, str::len));
+            let limit = DIFF_LIMIT.saturating_sub(changed.map_or(0, |(diff, _)| diff.len()));
             tokio::select! {
                 biased;
                 _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
@@ -834,7 +883,7 @@ impl Task {
         } else {
             (None, None)
         };
-        let prompt = self.prompt(control, changed, committed.as_deref(), &rechecks)?;
+        let prompt = self.prompt(control, changed, committed.as_ref(), &rechecks)?;
         let range = Range {
             start_byte: self.last_position.max(self.history.start),
             end_byte: position,
@@ -899,14 +948,37 @@ impl Task {
         self.reviewing.store(false, Ordering::Relaxed);
         let Some(completed) = result? else {
             self.restore_trigger(control, trigger);
+            self.record_cancelled();
             return Ok(());
         };
-        let succeeded = completed.review.error.is_none();
+        let succeeded = completed.failure.is_none();
+        // With nothing saved yet, a restart repeats the activity of a failed
+        // review. An archive can only be resumed at its end.
+        let checkpoint = if succeeded || self.history.file.compressed {
+            checkpoint
+        } else {
+            Checkpoint::read(&self.history.file, range.start_byte)
+        };
+        let mut failures = None;
         let committed = self.store.update(self.id, true, |definition| {
             if definition.review_generation != control.generation {
                 return Ok(None);
             }
+            let updates = definition.update_count();
             definition.apply_review(&rechecks, completed.reply, &completed.attribution, range);
+            let at = completed.attribution.completed_at;
+            if let Some(class) = completed.failure {
+                definition.health.failed(class, at);
+            } else {
+                definition.health.clear_failures(at);
+                let outcome = if definition.update_count() > updates {
+                    Outcome::Items
+                } else {
+                    Outcome::Nothing
+                };
+                definition.health.record(outcome, at);
+            }
+            failures = definition.health.failures;
             if completed.review.reviewer_session.is_some() {
                 let fresh = matches!(
                     completed.review.reviewer_start,
@@ -938,31 +1010,55 @@ impl Task {
             definition
                 .attempted_rechecks
                 .clone_from(&self.attempted_rechecks);
-            definition
-                .attempted_rechecks
-                .extend(rechecks.iter().map(|recheck| recheck.token));
+            if succeeded {
+                definition
+                    .attempted_rechecks
+                    .extend(rechecks.iter().map(|recheck| recheck.token));
+            }
             definition.last_review = Some(completed.review);
             Ok(Some(()))
         })?;
         if committed.is_none() {
             self.restore_trigger(control, trigger);
+            self.record_cancelled();
             return Ok(());
         }
+        let mut schedule = self.schedule.lock().unwrap();
+        schedule.failures = failures;
+        if !succeeded {
+            // The next review covers the same activity, so this one is free.
+            schedule.reviews.pop_back();
+            return Ok(());
+        }
+        drop(schedule);
         self.attempted_rechecks
             .extend(rechecks.iter().map(|recheck| recheck.token));
-        if let Some(diff) = diff {
+        if let Some((diff, _)) = diff {
             self.last_diff = Some(diff);
         }
         self.reviewed = true;
-        if succeeded {
-            self.last_position = position;
-            self.history.activity.clear();
-            self.history.bytes = 0;
-            self.restarting = false;
-            self.history.transcript_note = None;
-        }
+        self.last_position = position;
+        self.history.clear_activity();
+        self.restarting = false;
+        self.history.transcript_note = None;
         self.history.dirty = false;
         Ok(())
+    }
+
+    fn record_cancelled(&self) {
+        let recorded = self.store.update(self.id, true, |definition| {
+            definition
+                .health
+                .record(Outcome::Cancelled, state::now_ms());
+            Ok(Some(()))
+        });
+        if let Err(error) = recorded {
+            eprintln!(
+                "seguimi: could not record a cancelled review of {}: {}",
+                self.id,
+                bounded_redaction(&error.to_string(), 256)
+            );
+        }
     }
 
     fn consume_trigger(&mut self, reason: &str, skipped: bool) -> ConsumedTrigger {
@@ -1004,26 +1100,27 @@ impl Task {
     fn prompt(
         &self,
         control: &Control,
-        diff: Option<&str>,
-        committed: Option<&str>,
+        diff: Option<&Captured>,
+        committed: Option<&Captured>,
         rechecks: &[PendingRecheck],
-    ) -> Result<String> {
+    ) -> Result<(String, Option<String>)> {
         let focus = bounded_redaction(&control.settings.focus, 4096);
         let ask = &self.history.latest_ask;
-        let activity = self
-            .history
-            .activity
-            .iter()
-            .map(|entry| {
+        let dropped = self.history.dropped;
+        let activity = (dropped > 0)
+            .then(|| format!("[shortened: {dropped} earlier entries left out]"))
+            .into_iter()
+            .chain(self.history.activity.iter().map(|entry| {
                 if entry.waiting {
                     format!("{} (still running)", entry.text)
                 } else {
                     entry.text.clone()
                 }
-            })
+            }))
             .collect::<Vec<_>>()
             .join("\n");
-        let diff = match diff {
+        let cuts = self.cuts(diff, committed);
+        let diff = match diff.map(|(diff, _)| diff.as_str()) {
             Some("") => "(tracked working tree diff is now empty)",
             Some(diff) => diff,
             None => "(no changed diff captured)",
@@ -1035,7 +1132,7 @@ impl Task {
             prompt.push_str("\n\nTranscript catch-up\n");
             prompt.push_str(note);
         }
-        if let Some(committed) = committed {
+        if let Some((committed, _)) = committed {
             prompt.push_str("\n\nCommitted since the last review\n");
             prompt.push_str(committed);
         }
@@ -1044,6 +1141,9 @@ impl Task {
             "Those messages, and the reasons other Stop hooks gave in Codex, are removed from the activity above. ",
             "Do not report the session for referring to one of them."
         ));
+        if cuts.is_some() {
+            prompt.push_str(" Some text above was shortened and is marked where it was cut. Do not report something as missing from a message, result or diff that is marked as shortened.");
+        }
         prompt.push_str("\n\nReturn only a JSON object with findings and rechecks arrays. Use empty arrays when there are no findings or rechecks. Use null for an unspecified evidence line.");
         if !rechecks.is_empty() {
             prompt.push_str(concat!(
@@ -1053,14 +1153,39 @@ impl Task {
             ));
             prompt.push_str(&serde_json::to_string(rechecks)?);
         }
-        Ok(prompt)
+        Ok((prompt, cuts))
+    }
+
+    fn cuts(&self, diff: Option<&Captured>, committed: Option<&Captured>) -> Option<String> {
+        let history = &self.history;
+        let shortened = history.activity.iter().filter(|entry| entry.cut).count();
+        let cuts: Vec<_> = [
+            (history.ask_cut, "latest ask".to_owned()),
+            (shortened > 0, format!("activity entries ({shortened})")),
+            (
+                history.dropped > 0,
+                format!("earlier entries left out ({})", history.dropped),
+            ),
+            (
+                diff.is_some_and(|(_, cut)| *cut),
+                "working-tree diff".into(),
+            ),
+            (
+                committed.is_some_and(|(_, cut)| *cut),
+                "committed diff".into(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(cut, what)| cut.then_some(what))
+        .collect();
+        (!cuts.is_empty()).then(|| format!("Shortened in the prompt: {}.", cuts.join(", ")))
     }
 
     async fn review(
         &mut self,
         control: &Control,
         reason: &str,
-        prompt: String,
+        (prompt, cuts): (String, Option<String>),
         transcript_note: Option<String>,
         definition: &Definition,
         rotate: Option<RotationReason>,
@@ -1088,16 +1213,28 @@ impl Task {
             timed_out: false,
             rotation_reason: rotate,
             error: None,
-            warnings: Vec::new(),
+            warnings: cuts.into_iter().collect(),
+            unknown: Default::default(),
         };
+        let mut failure = None;
         let (reply, saved) = match self.perform(control, &mut review, prompt, definition).await {
             Ok(Some(result)) => result,
             Ok(None) => return Ok(None),
             Err(error) => {
-                review.error = Some(bounded_redaction(&error.to_string(), 1024));
+                let error = error.to_string();
+                failure = Some(if review.timed_out {
+                    ErrorClass::Timeout
+                } else {
+                    ErrorClass::of(&error)
+                });
+                review.error = Some(bounded_redaction(&error, 1024));
                 (ReviewReply::default(), None)
             }
         };
+        // The text of an unreadable reply says nothing about the reviewer CLI.
+        if review.error.is_some() {
+            failure = failure.or(Some(ErrorClass::Other));
+        }
         review.duration_ms = Some(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
         let completed_at = state::now_ms();
         review.completed_at = Some(completed_at);
@@ -1117,6 +1254,7 @@ impl Task {
             reply,
             attribution,
             saved,
+            failure,
         }))
     }
 
@@ -1201,8 +1339,7 @@ impl Task {
             }
             review.timed_out = native.timed_out;
             if let Some(error) = native.error {
-                review.error = Some(bounded_redaction(&error, 1024));
-                return Ok(Some((ReviewReply::default(), None)));
+                return Err(error.into());
             }
             let parsed = if let Some(structured) = &native.structured {
                 findings::parse_structured(structured)
@@ -1319,6 +1456,17 @@ struct CompletedReview {
     reply: ReviewReply,
     attribution: Attribution,
     saved: Option<SavedReviewer>,
+    failure: Option<ErrorClass>,
+}
+
+/// Why a follower's task ended, unless it was asked to stop.
+fn end_error(ended: std::result::Result<Result<()>, JoinError>) -> Option<String> {
+    match ended {
+        Ok(result) => result.err().map(|error| error.to_string()),
+        Err(error) => error
+            .is_panic()
+            .then(|| "The follower task panicked.".to_owned()),
+    }
 }
 
 fn rotation_reason(last: Option<&Review>, threshold: u64) -> Option<RotationReason> {
@@ -1383,7 +1531,10 @@ fn known_findings(definition: &Definition) -> String {
     prompt
 }
 
-async fn capture_diff(cwd: &Path) -> Option<String> {
+/// Text for the prompt, and whether part of it was left out.
+type Captured = (String, bool);
+
+async fn capture_diff(cwd: &Path) -> Option<Captured> {
     const UNTRACKED_LIMIT: usize = 8 * 1024;
     let deadline = Instant::now() + Duration::from_secs(2);
     let status = git_output(
@@ -1396,7 +1547,10 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
     let paths = status
         .as_ref()
         .map_or_else(Vec::new, |(bytes, _)| untracked_paths(bytes));
-    let tracked_limit = if paths.is_empty() {
+    // Git lists untracked paths last, so a long status can end before them.
+    let status_truncated = status.as_ref().is_some_and(|(_, truncated)| *truncated);
+    let untracked = !paths.is_empty() || status_truncated;
+    let tracked_limit = if !untracked {
         DIFF_LIMIT
     } else {
         DIFF_LIMIT - UNTRACKED_LIMIT
@@ -1408,6 +1562,9 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
+            "--find-copies",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--ignore-submodules=all",
             "HEAD",
             "--",
@@ -1419,33 +1576,33 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
     if tracked.is_none() && status.is_none() {
         return None;
     }
-    let mut text = String::new();
+    let (mut text, mut cut) = Captured::default();
     if let Some((bytes, truncated)) = tracked {
-        text = if truncated {
-            "[tracked diff exceeded the capture limit]".into()
+        (text, cut) = if truncated {
+            ("[tracked diff exceeded the capture limit]".into(), true)
         } else {
             redact_working_tree_diff(bytes, tracked_limit).await?
         };
     }
-    if !paths.is_empty() {
+    if untracked {
         let root = git_output(cwd, &["rev-parse", "--show-toplevel"], 4096, deadline)
             .await
             .filter(|(_, truncated)| !truncated)
             .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
             .map(|root| PathBuf::from(root.trim_end_matches('\n')))
             .filter(|root| root.is_absolute());
-        let status_truncated = status.is_some_and(|(_, truncated)| truncated);
         let untracked = tokio::task::spawn_blocking(move || {
             describe_untracked(root.as_deref(), &paths, UNTRACKED_LIMIT, status_truncated)
         })
         .await
         .ok()?;
-        text.push_str(&untracked);
+        text.push_str(&untracked.0);
+        cut |= untracked.1;
     }
-    Some(text)
+    Some((text, cut))
 }
 
-async fn redact_working_tree_diff(bytes: Vec<u8>, limit: usize) -> Option<String> {
+async fn redact_working_tree_diff(bytes: Vec<u8>, limit: usize) -> Option<Captured> {
     tokio::task::spawn_blocking(move || tracked_diff(&String::from_utf8_lossy(&bytes), limit))
         .await
         .ok()
@@ -1506,7 +1663,7 @@ async fn capture_commits(
     cwd: &Path,
     mark: &CommitMark,
     limit: usize,
-) -> (Option<CommitMark>, Option<String>) {
+) -> (Option<CommitMark>, Option<Captured>) {
     let deadline = Instant::now() + Duration::from_secs(2);
     let args = [
         "log",
@@ -1548,7 +1705,7 @@ async fn capture_commits(
                     matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit)
                 })
         });
-        return (None, head_exists.then(|| note.into()));
+        return (None, head_exists.then(|| (note.into(), !missing)));
     };
 
     let next_mark = CommitMark {
@@ -1566,7 +1723,7 @@ async fn committed_diff(
     commits: &[&str],
     limit: usize,
     deadline: Instant,
-) -> Option<String> {
+) -> Option<Captured> {
     const MAX_COMMITS: usize = 50;
     if commits.is_empty() {
         return None;
@@ -1619,7 +1776,7 @@ fn format_committed_diff(
     omitted: usize,
     limit: usize,
     note: Option<&str>,
-) -> Option<String> {
+) -> Option<Captured> {
     let shown = String::from_utf8_lossy(bytes);
     let mut ids = Vec::new();
     let mut diff = String::with_capacity(shown.len());
@@ -1637,33 +1794,78 @@ fn format_committed_diff(
         }
     }
     if ids.is_empty() {
-        return note.map(str::to_owned);
+        return note.map(|note| (note.to_owned(), true));
     }
     let mut heading = format!("{}\n", ids.join(" "));
     if omitted > 0 {
         heading.push_str(&format!("[{omitted} earlier commits omitted]\n"));
     }
     let limit = limit.saturating_sub(heading.len());
-    if let Some(note) = note {
-        heading.push_str(note);
+    let (text, cut) = if let Some(note) = note {
+        (note.to_owned(), true)
     } else if limit < 256 {
-        heading.push_str("[committed diff omitted, snapshot limit reached]");
+        let omitted = "[committed diff omitted, snapshot limit reached]";
+        (omitted.to_owned(), true)
     } else {
-        heading.push_str(&tracked_diff(&diff, limit));
-    }
-    Some(heading)
+        tracked_diff(&diff, limit)
+    };
+    heading.push_str(&text);
+    Some((heading, cut || omitted > 0))
 }
 
-fn tracked_diff(diff: &str, limit: usize) -> String {
-    let redacted = redact::redact_str(diff);
+/// Keeps only the first line of each file section whose old or new name is
+/// private. A Git pathspec would show a renamed private file as a new one.
+fn withhold_private_files(diff: &str) -> String {
+    let mut output = String::with_capacity(diff.len());
+    let mut section = String::new();
+    let mut finish = |section: &mut String| {
+        let private = section
+            .lines()
+            .take_while(|line| !line.starts_with("@@"))
+            .filter_map(|line| {
+                [
+                    "--- ",
+                    "+++ ",
+                    "rename from ",
+                    "rename to ",
+                    "copy from ",
+                    "copy to ",
+                ]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+            })
+            .any(|path| {
+                // Git ends a name that has spaces with a tab and quotes others.
+                let path = path.trim_end_matches('\t').trim_matches('"');
+                private_name(path.rsplit('/').next().unwrap_or(path))
+            });
+        if private {
+            output.push_str(section.lines().next().unwrap_or_default());
+            output.push_str("\n[contents withheld]\n");
+        } else {
+            output.push_str(section);
+        }
+        section.clear();
+    };
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --") {
+            finish(&mut section);
+        }
+        section.push_str(line);
+    }
+    finish(&mut section);
+    output
+}
+
+fn tracked_diff(diff: &str, limit: usize) -> Captured {
+    let diff = withhold_private_files(diff);
+    let redacted = redact::redact_str(&diff);
     if redacted.len() <= limit {
-        return redacted.into_owned();
+        return (redacted.into_owned(), false);
     }
     let marker = "\n[tracked diff truncated]";
-    format!(
-        "{}{marker}",
-        findings::head(&redacted, limit - marker.len())
-    )
+    let kept = findings::head(&redacted, limit - marker.len());
+    (format!("{kept}{marker}"), true)
 }
 
 fn untracked_paths(status: &[u8]) -> Vec<Vec<u8>> {
@@ -1690,17 +1892,25 @@ fn describe_untracked(
     paths: &[Vec<u8>],
     limit: usize,
     truncated: bool,
-) -> String {
+) -> Captured {
+    const PATHS_CUT: &str = "[untracked paths truncated]\n";
+    const CONTENTS_CUT: &str = "\n[untracked file contents truncated]\n";
+    let paths_limit = limit - CONTENTS_CUT.len();
     let root = root.and_then(|root| root.canonicalize().ok());
     let mut output = String::from("\n\nUntracked paths\n");
     let mut contents = String::new();
     let mut truncated = truncated;
+    let mut large = false;
     for path in paths {
-        let label = format!(
+        let mut label = format!(
             "{:?}",
             bounded_redaction(&String::from_utf8_lossy(path), 1024)
         );
-        if output.len() + label.len() + 1 > limit {
+        if root.as_deref().is_some_and(|root| too_large(root, path)) {
+            label.push_str(" [contents left out]");
+            large = true;
+        }
+        if output.len() + label.len() + 1 > paths_limit {
             truncated = true;
             break;
         }
@@ -1715,12 +1925,31 @@ fn describe_untracked(
         }
     }
     if truncated {
-        let marker = "[untracked paths truncated]\n";
-        output.truncate(findings::head(&output, limit - marker.len()).len());
-        output.push_str(marker);
+        output.truncate(findings::head(&output, paths_limit - PATHS_CUT.len()).len());
+        output.push_str(PATHS_CUT);
     }
-    output.push_str(findings::head(&contents, limit - output.len()));
-    output
+    let room = limit - output.len();
+    let contents_cut = contents.len() > room;
+    if contents_cut {
+        output.push_str(findings::head(&contents, room - CONTENTS_CUT.len()));
+        output.push_str(CONTENTS_CUT);
+    } else {
+        output.push_str(&contents);
+    }
+    (output, truncated || contents_cut || large)
+}
+
+const MAX_UNTRACKED_FILE: u64 = 4096;
+
+/// A file withheld for its name does not count: its size changes nothing.
+fn too_large(root: &Path, path: &[u8]) -> bool {
+    std::str::from_utf8(path).is_ok_and(|path| {
+        !private_name(path.rsplit('/').next().unwrap_or(path))
+            && root
+                .join(path)
+                .symlink_metadata()
+                .is_ok_and(|file| file.is_file() && file.len() > MAX_UNTRACKED_FILE)
+    })
 }
 
 /// File names whose contents are withheld, as globs matched without regard to
@@ -1745,7 +1974,7 @@ const PRIVATE_NAMES: [&str; 17] = [
     "credentials.*",
 ];
 
-fn private_untracked_name(name: &str) -> bool {
+fn private_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     PRIVATE_NAMES.iter().any(|pattern| {
         if let Some(suffix) = pattern.strip_prefix('*') {
@@ -1759,8 +1988,7 @@ fn private_untracked_name(name: &str) -> bool {
 }
 
 fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
-    const MAX_FILE: u64 = 4096;
-    if private_untracked_name(relative.file_name()?.to_str()?) {
+    if private_name(relative.file_name()?.to_str()?) {
         return None;
     }
     if !relative
@@ -1772,7 +2000,7 @@ fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
     let path = root.join(relative);
     let metadata = path.symlink_metadata().ok()?;
     if !metadata.is_file()
-        || metadata.len() > MAX_FILE
+        || metadata.len() > MAX_UNTRACKED_FILE
         || !path.canonicalize().ok()?.starts_with(root)
     {
         return None;
@@ -1789,13 +2017,15 @@ fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_FILE || bytes.contains(&0) {
+    file.take(MAX_UNTRACKED_FILE + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_UNTRACKED_FILE || bytes.contains(&0) {
         return None;
     }
     Some(bounded_redaction(
         std::str::from_utf8(&bytes).ok()?,
-        MAX_FILE as usize,
+        MAX_UNTRACKED_FILE as usize,
     ))
 }
 
@@ -1859,11 +2089,33 @@ mod tests {
             "{first}\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nSYNTHETIC\n{}\n-----END PGP PRIVATE KEY BLOCK-----\nvisible end",
             "z".repeat(DIFF_LIMIT)
         );
-        let captured = tracked_diff(&diff, DIFF_LIMIT);
+        let (captured, _) = tracked_diff(&diff, DIFF_LIMIT);
         assert!(captured.contains("[redacted:private_key]"));
         assert!(captured.ends_with("visible end"));
         assert!(!captured.contains("SYNTHETIC"));
         assert!(captured.len() <= DIFF_LIMIT);
+    }
+
+    #[test]
+    fn a_withheld_file_does_not_count_as_shortened() {
+        let private = format!(
+            "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n{}",
+            "+SYNTHETIC\n".repeat(DIFF_LIMIT)
+        );
+        let ordinary = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n+visible\n";
+        let (captured, cut) = tracked_diff(&format!("{private}{ordinary}"), DIFF_LIMIT);
+        assert!(!cut);
+        assert_eq!(
+            captured,
+            format!("diff --git a/.env b/.env\n[contents withheld]\n{ordinary}")
+        );
+
+        // A cut after the withheld section keeps its contents out too.
+        let long = format!("{private}{ordinary}{}", "+more\n".repeat(DIFF_LIMIT));
+        let (captured, cut) = tracked_diff(&long, DIFF_LIMIT);
+        assert!(cut);
+        assert!(captured.contains("[contents withheld]"));
+        assert!(!captured.contains("SYNTHETIC"));
     }
 
     #[test]
@@ -1889,7 +2141,7 @@ mod tests {
                     std::future::poll_fn(|cx| std::task::Poll::Ready(diff.as_mut().poll(cx))).await;
                 release.send(()).unwrap();
                 assert!(first_poll.is_pending());
-                assert!(!diff.await.unwrap().contains("synthetic-secret"));
+                assert!(!diff.await.unwrap().0.contains("synthetic-secret"));
                 worker.await.unwrap();
             });
     }
@@ -1928,6 +2180,17 @@ c HEAD@{19} commit: before capture";
             reflog_entry: Some(1),
         };
         assert_eq!(commits_since(reflog, &mark), ["e"]);
+    }
+
+    #[tokio::test]
+    async fn a_panic_ends_a_follower_with_an_error() {
+        let stopped = tokio::spawn(async { Ok(()) }).await;
+        assert_eq!(end_error(stopped), None);
+        let panicked = tokio::spawn(async { panic!("expected by this test") }).await;
+        assert_eq!(
+            end_error(panicked).as_deref(),
+            Some("The follower task panicked.")
+        );
     }
 
     #[test]

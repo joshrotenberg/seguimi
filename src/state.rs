@@ -20,6 +20,7 @@ use crate::{
     findings::{
         Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict, bounded_redaction,
     },
+    health::Health,
     process::{self, Identity},
 };
 
@@ -83,6 +84,9 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+/// Fields another build wrote. They stay in the file when this one rewrites it.
+pub type Unknown = serde_json::Map<String, Value>;
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Definition {
     pub id: Uuid,
@@ -113,6 +117,8 @@ pub struct Definition {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_error: Option<String>,
+    #[serde(default)]
+    pub health: Health,
     pub cursor: usize,
     #[serde(deserialize_with = "records")]
     pub findings: BTreeMap<usize, Record>,
@@ -124,6 +130,8 @@ pub struct Definition {
     pub update_log: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub update_events: BTreeMap<usize, UpdateEvent>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -180,6 +188,9 @@ pub struct Review {
     #[serde(default)]
     /// Diagnostics from parsing the reviewer output.
     pub warnings: Vec<String>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: Unknown,
 }
 
 #[derive(Debug, schemars::JsonSchema)]
@@ -1503,12 +1514,14 @@ mod tests {
             last_review: None,
             error: None,
             restore_error: None,
+            health: Default::default(),
             cursor: 0,
             findings: BTreeMap::new(),
             next_finding: 0,
             update_base: 0,
             update_log: None,
             update_events: Default::default(),
+            unknown: Default::default(),
         }
     }
 

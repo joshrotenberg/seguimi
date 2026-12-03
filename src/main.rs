@@ -2,6 +2,7 @@ mod config;
 mod documents;
 mod findings;
 mod follower;
+mod health;
 mod hook;
 #[cfg_attr(
     not(test),

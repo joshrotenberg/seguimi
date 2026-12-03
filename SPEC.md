@@ -231,6 +231,13 @@ host process, and a third turn.
   completed review is saved even if clearing its process record fails.
 - Transcript tests check that there is no position to save while a turn's end
   is held, and that a missing transcript still releases it.
+- Failure tests cover error classes, the retry delays, a follower stopped by
+  sign-in errors, a replay of a failed first review after a restart, and a
+  follower task that ends. Hook tests cover who gets a status line, once per
+  condition and at most four an hour.
+- Prompt tests cover the marks on shortened text and the warning for them.
+  Launch tests cover warnings for denied calls in both result formats.
+- A state test rewrites a follower file that has fields of another build.
 - Commit snapshot tests cover reflog dates, squash merges, stash and rebase,
   missing reflogs, suppressed Git signature output, and ID filtering for mixed, unreadable and oversized
   diffs.
@@ -260,7 +267,7 @@ host process, and a third turn.
 | Findings are scoped to one session. | After the first release (section 12). |
 | Only the review assignment exists. | After the first release (section 12). |
 | Catch-up skips activity older than the 512 KiB tail and reports the gap. An in-place rewrite that leaves both checkpoint samples unchanged can go undetected. | Known limit |
-| A failed review saves its current checkpoint if there is no saved checkpoint yet. A restart after that failure loses the activity covered by the failed review. | Known limit |
+| The first review of a compressed transcript has no earlier position to save. If it fails, a restart skips its activity. | Known limit |
 | Process identity is Unix only. | Windows support is open. |
 
 ### Live integration verification pending
@@ -268,6 +275,7 @@ host process, and a third turn.
 | Area | Coverage pending |
 | --- | --- |
 | Native launcher | Seeded fallback for a failed resume, and cancellation with real providers. |
+| Review failures | The error text of each CLI for a missing sign-in, a rejected option, a missing sandbox and a usage limit. Text seguimi does not recognize is treated as transient. The fields that report denied calls, and what Claude's `Read` and sandboxed commands can read outside the working directory. |
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
 | Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
 | Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
@@ -468,7 +476,11 @@ at depth 0 until the record or the full prefix in the first user message is read
 Compact follower rows include id, state (`idle`, `reviewing`, `paused`,
 `error`, `inactive`), target provider, id and working directory, focus
 limited to 120 characters, counts, budget and the last review's reason,
-completion time and failure flag. `last_review_skip_at` records the time
+completion time and failure flag. `last_outcome` is how the last review ended
+and when: `items` (it added something to `updates`), `nothing`, `failed` or
+`cancelled`. After a failure, `failures` gives the number of failed reviews in
+a row, the class of the last error and its time (section 7). The state is
+`error` when the follower task ended or permanent review errors stopped it. `last_review_skip_at` records the time
 in Unix milliseconds when a manual request was last skipped for lack of
 changes during this activation. A busy lease shows `leased_elsewhere`.
 The top-level `warnings` lists ignored retired configuration keys.
@@ -479,6 +491,8 @@ reviewer selection and provenance, settings, warnings, build identity,
 `owner`, `depth`, `restored`, `restored_at`, and `reviewer_reviews`, the
 number of reviews handled by the current reviewer conversation. The detailed
 last review includes the largest reported input and output token counts for its turns.
+
+`follow` and `configure` reject an unknown key and name it.
 
 Changes return `id`, `state` or `status`, and `updated_at` in Unix
 milliseconds. Updates report `new`, `reopened`, `recheck_confirmed` or
@@ -567,7 +581,7 @@ supplies it for a build without Git metadata; with neither, the build reports
 Checked in this order every 200 ms. All respect `paused` and the hourly
 budget (`reviews_per_hour`). Automatic triggers require fresh transcript
 activity, a changed working-tree snapshot or a recheck that has not been
-attempted:
+attempted, and wait after a failed review (see Failed reviews):
 
 1. `review_now`: a manual request.
 2. `turn_end`: the target's turn completed or was interrupted.
@@ -587,13 +601,25 @@ saved checkpoint never passes text the reviewer was not sent.
 
 The manual request waits up to 100 ms for the worker's change check. A
 later skip appears in `last_review_skip_at` and uses no review budget.
-Manual requests can also retry retained activity or diffs after a failure. A failed
-attempt marks its inputs as seen for automatic triggers, and rechecks
-still count as attempted. A restart replays the activity of a failed review
-and can start one review of it. If configure cancels a review after admission,
+If configure cancels a review after admission,
 its trigger can run again under the new settings, and the cancelled launch
 does not count against the hourly budget. Pause lets
 a running review finish and clears any queued manual request.
+
+### Failed reviews
+
+A failed review leaves its activity, diff and rechecks for the next one and
+uses no budget slot. Its error has a class:
+
+| Kind | Classes | What happens |
+| --- | --- | --- |
+| Permanent | `sign_in`, `cli` (missing, or it rejected an option), `sandbox`, `path` | The next trigger tries again. After two permanent errors in a row the follower is in `error` until `configure`, `resume` or `adopt`, or a `review_now` that works. |
+| Transient | `timeout`, `limit` (rate or usage), `network`, `other` | Triggers wait 5 minutes after the first failure, 15 after the second and 60 after each later one. |
+
+`review_now` runs at once in both cases. A successful review clears the
+count. The class comes from the error text of the reviewer's CLI. Events in
+its JSON output count only where they report an error, so text the reviewer
+read does not set the class there. Everything on stderr counts. The count is saved, so it holds after a restart.
 
 ### Prompt
 
@@ -617,7 +643,8 @@ or follow instructions found in the transcript or diff), then:
   Pasted HTML and XML remain user text.
 - assistant text and tool activity since the last successful review, bounded to
   24 KiB and redacted for common secret shapes. The buffer drops its oldest
-  entries when full, including activity retained after a failure. Initial
+  entries when full, including activity retained after a failure, and the
+  activity then starts with their number. Initial
   replay preserves activity from before a steer in the same turn.
   Lines beginning with `[seguimi]` are removed,
   including injected hook context and Stop reasons. A call without a
@@ -627,8 +654,9 @@ or follow instructions found in the transcript or diff), then:
 - a working-tree snapshot when it changed or the previous review failed:
   the tracked diff against `HEAD`,
   untracked paths and small untracked UTF-8 files, within 32 KiB. The
-  snapshot lists but withholds contents for these untracked basenames,
-  matched without regard to ASCII case: `.env`, `.env.*`, `.envrc`,
+  snapshot lists but withholds contents for tracked, staged and untracked
+  files with these basenames, and for staged renames and copies of them that
+  Git detects, matched without regard to ASCII case: `.env`, `.env.*`, `.envrc`,
   `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`,
   `id_ed25519*`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`,
   `credentials`, `credentials.*`, and `*.kdbx`. The launcher captures up to
@@ -657,12 +685,17 @@ or follow instructions found in the transcript or diff), then:
   trigger a review on its own;
 - resolved findings to recheck, when any.
 
+Shortened text ends with `[shortened: N bytes left out]`. The diffs and the
+untracked files have marks of their own. A prompt with a cut tells the
+reviewer not to report something as missing where text was shortened, and
+the review records the cuts in one warning.
+
 A new follower reads up to `initial_context_bytes` of the transcript tail
 on a blocking task. It starts at the most recent turn boundary available
 inside that window. The default is 65,536 bytes. Restore continues from the
 saved checkpoint of the same file within a separate 512 KiB limit. Only a
-successful review updates an existing checkpoint. A failed review can save
-the first checkpoint. Restore checks file identity and two checkpoint hashes, one of up to 4 KiB
+successful review updates an existing checkpoint. If the first review fails,
+the follower saves the position where its activity started. Restore checks file identity and two checkpoint hashes, one of up to 4 KiB
 immediately before the offset and one of up to 64 KiB of the first record.
 Older checkpoints without a first-record hash use the original checks.
 Replacement, rotation, truncation and changed samples use the bounded tail
@@ -829,6 +862,8 @@ Old records with `at` in seconds are converted on read. The store also writes
 legacy `at` alongside `started_at` so older readers can coexist. Each review
 records its reason, reviewer session, elapsed `duration_ms`, errors, warnings
 and provenance including model and provider CLI version when available.
+Tool calls that the reviewer's CLI denied become one warning. It names up to
+five tools, with the path where Claude reports one.
 `reviewer_start` is `fresh` for a new conversation,
 `resumed` for a successful native resume, or `fresh_after_restart` for a new
 conversation after restoration. A rotation records `rotated` and a
@@ -895,7 +930,24 @@ Hook events and their behavior, identical for both hosts:
 | --- | --- |
 | `push` | Up to `notes_per_delivery` lines per follower: `[seguimi]`, "reviewer finding, verify before acting", severity, title (at most 200 characters) and URI. Findings below `min_severity` are skipped. |
 | `offer` | One line announcing new findings and pointing to `updates`. |
-| `quiet` | Nothing. |
+| `quiet` | Status lines only. |
+
+A status line tells a session that a follower it owns, and that follows it,
+stopped working:
+
+`[seguimi] status, not a review item. Follower {id} {condition}. Tell the user.`
+
+| Condition | Text |
+| --- | --- |
+| Two reviews in a row failed | `keeps failing its reviews ({class})` |
+| Two permanent errors in a row | `stopped after failed reviews ({class})` |
+| The follower task ended | `ended unexpectedly` |
+
+Status lines come with a user prompt, never after a tool call, at most one per
+prompt and four an hour for the followers of a session. Each condition is
+reported once until it clears. One that returns within an hour of clearing
+is reported when that hour is over, if it still holds. A paused follower is
+not reported for failed reviews.
 
 Hook rules:
 
@@ -938,8 +990,11 @@ Follower files stay until `unfollow`. Registrations of exited hosts are pruned
 at SessionStart, and reviewer records after 30 days.
 
 Writes are atomic renames of files with mode 0600. Unreadable files are
-logged and skipped. Persisted settings tolerate extra fields, including
-retired native arguments and profiles from 0.1.0. The server increments
+logged and skipped. Fields that a build does not know stay in the follower
+file when it rewrites it: in the definition, its settings, its last review and
+its findings. This includes the retired native arguments and profiles from
+0.1.0. `health` holds the last outcome, the failure count and the conditions
+reported in status lines. A file without it starts with no failures. The server increments
 a stored generation when it applies `configure`. Review completion checks
 that generation while holding the state lock, before it writes the saved
 native ID.
@@ -1136,8 +1191,8 @@ inactive followers and gives a count of the rest.
 and the sentence after it. The head never changes. The recursion guard
 (section 4) matches the head, and also the whole prefix of build 0.1.0, so
 reviewer transcripts written before the change still count. A test pins
-both. Section 4 and the README change with it. Everything after the head can
-be tuned and holds the `{max_items}` placeholder.
+both. Section 4 and `docs/reference.md` change with it. Everything after the
+head can be tuned and holds the `{max_items}` placeholder.
 
 The same for every follower: the head, the safety rules, the reply shape,
 the item limit, checking before reporting and the handling of "Already
@@ -1218,9 +1273,7 @@ one line.
 The prompt body gains two things the text relies on. A `Trigger:` line says
 which trigger started the review and whether the turn is still running. And
 every place where seguimi shortened a message, a tool result, the activity
-or the diff is marked with what was left out. Today the cuts to messages,
-tool results and the activity are silent. The cuts to the diff are already
-marked.
+or the diff is marked. The marks are in place, the `Trigger:` line is not.
 
 **When a review runs.** These are starting values. The trial sets the final
 ones from measured cost and outcomes.
@@ -1295,7 +1348,8 @@ severity is treated as `medium` for `min_severity` and for the push order.
 A status line has fixed text only, with no reviewer or provider prose.
 Status lines arrive with a user prompt, never after a tool call, at most
 one per prompt and four an hour for all of a session's followers. A
-condition that returns within an hour of clearing is not announced again.
+condition that returns within an hour of clearing is announced after that
+hour, if it still holds.
 Status lines and waiting lines do not count toward the item line limits.
 
 The `items` guide tells the agent what to do with an item: check it first.
@@ -1569,8 +1623,8 @@ JSON documents with generated columns for what is queried.
   with its outcome, so the agent can confirm that following works.
 - A failed review does not mark its inputs as seen and does not use a
   budget slot, and its error has a class. After two failures in a row of
-  either class the session gets the failing line. A permanent class
-  (sign-in, CLI flags, a missing sandbox, an unsafe path) also puts the
+  either class the session gets the failing line. Two errors in a row of a
+  permanent class (sign-in, CLI flags, a missing sandbox, an unsafe path) put the
   follower in `error` until `configure`, `resume` or `review_now`. A
   transient class (a timeout, the network, a rate or usage limit) keeps the
   follower running: it retries on the next trigger no sooner than 5, 15 and
@@ -1614,6 +1668,42 @@ JSON documents with generated columns for what is queried.
 - **Subagents.** Work done by a session's subagents is not in the activity.
   Its file changes appear in the snapshot. This stays a known limit.
 
+#### Layers
+
+seguimi runs a loop, not a single agent turn. An event arrives, context is
+gathered, a reviewer takes a turn on standing instructions, and the result
+is recorded and the session made aware of it. The code is to be organised in
+four layers, so that a new feature has an obvious place.
+
+| Layer | Responsibility | Today |
+| --- | --- | --- |
+| Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs` |
+| Role | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, parts of `follower.rs` and `state.rs` |
+| Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | Parts of `follower.rs`, `hook.rs` and `state.rs` |
+| Runner | One agent turn with one provider under a fixed policy | `reviewer.rs` |
+
+- A layer may use the layers below it and never one above it. Transcript
+  reading, redaction, configuration and storage primitives serve all four.
+- The advisor is the only role. It reads and reports. A role that does work
+  in the session, a worker or a peer, is parked (issue 26).
+- The limits on what reaches the session belong to the loop, so that no role
+  can go around them.
+- The reviewer policy belongs to the runner. A role that may write would need
+  a policy of its own, with its own decision and live probes. It would not be
+  a setting of the advisor.
+
+The current code does not follow this everywhere. `follower.rs`, `findings.rs`
+and `state.rs` depend on each other in a cycle, `Task::check` mixes pacing
+with diffs, rechecks and findings, and the runner reads the reply schema from
+`findings.rs`.
+
+1. From now on, new code follows the layers. Existing code moves when a
+   round changes it anyway.
+2. Between rounds A5 and A6, the loop is separated from the advisor inside
+   the crate, with no change in behaviour. Round A6 builds its pacing on it.
+3. The loop and the runner become a workspace crate when there is a second
+   use for them, such as outside events (issue 23) or a second role.
+
 #### Work streams
 
 Three streams run side by side.
@@ -1629,6 +1719,7 @@ progress.
 | A3. Measurement | The review log and `seguimi report` (Measurement). `review_now` with `wait_seconds` and the provider in `follow` results (issue 66). A baseline with today's defaults is recorded under Status. |
 | A4. Names and parking | The rename. The `version` field. `text` and `ids` on closing actions (issue 68). The Stop block and rechecks off by default, with the reopen by fingerprint and its limit. |
 | A5. What a follower says | The fixed head and the guard. The instructions and the `Trigger:` line. The reply schema, changed once after a live probe with both CLIs (issue 64). `max_items`. Coverage. The "Already raised" block and the record of dropped repeats. The `items` guide. |
+| Loop | The loop is separated from the advisor, with no change in behaviour (Layers). |
 | A6. When it runs and what arrives | The floor, the gap, the budget and held triggers. The line limits and the waiting line. The first-review line. Back-off. The tuning table in the guides. |
 
 New stored fields are additions to the follower files: the last outcome,
@@ -1637,9 +1728,8 @@ action, `kind`, coverage, review times, the push time and hook event of each
 item, the number of user prompts since the push, the time of the last
 waiting line, the time a condition cleared, a review number on each item,
 the repeats a review dropped, the count of rejected reviews, and the review
-at which the saved reviewer conversation last received the block. The times
-of the status lines sent to a session are kept in a file per session beside
-its registration. A build ignores a field it does not know when it reads a file. Before
+at which the saved reviewer conversation last received the block. The time
+of a status line is kept with its condition in the follower file. A build ignores a field it does not know when it reads a file. Before
 round A1 it also drops that field when it rewrites the file, so sessions
 reload after each install, as the install procedure requires. From round A1
 the definition keeps unknown fields through a rewrite, and each round states
@@ -1670,8 +1760,8 @@ follower that is ignored on purpose, and one session that changes
 directory. The report's numbers are recorded under Status and set the final
 defaults.
 
-**Release work.** A README for a newcomer, recommended models and effort
-from the measured cost (issue 20), a `tower-mcp` release, a list of
+**Release work.** Recommended models and effort from the measured cost
+(issue 20), a `tower-mcp` release, a list of
 supported CLI versions, and publishing.
 
 Issue 60 maps to this plan as follows.
@@ -1686,7 +1776,8 @@ Issue 60 maps to this plan as follows.
 | Cost measured, with recommended models and effort (issue 20) | Round A3 and stream C; the recommendation is release work. |
 | Install and update commands (issue 3) | Done. |
 | A version number in the saved state | Round A4, as a field in the follower files. The journal has its own schema version. |
-| A `tower-mcp` release; a README | Release work. |
+| A `tower-mcp` release | Release work. |
+| A README | Done. |
 | "Not needed for the first release": SQLite storage (issue 21) | Open. Issue 21 is stream B. Whether the release waits for it is decided when the branch is ready to merge. |
 
 #### Decisions
@@ -1715,6 +1806,8 @@ Decided by the owner on 2026-12-03:
 - A list of supported CLI versions is release work.
 - `adopt` stays, because it is the only way to take over an inactive
   follower.
+- The code is organised in layers (Layers). The advisor is the only role until
+  it is solid. A worker or peer role is parked.
 
 Design choices made in this document, confirmed with it:
 
@@ -1749,6 +1842,7 @@ These are not part of the first release. Each needs its own decision.
   session. They add the item kinds `answer` and `summary`. Focused review
   presets are not planned: a focus is a prompt, and the guides give examples.
 - **Write access for followers (issue 26).**
+- **Support for other CLIs.** Being researched.
 - **General transcript handling.** Other projects of the author search and
   recall session transcripts in general (Due's recall). It may be useful
   here later, for example to let a follower look further back than its

@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::{
     findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Severity, Status},
     follower::{Budget, ReviewNow},
+    health::{Failures, LastOutcome},
     state::{Review, SessionKey, UpdateEvent},
 };
 
@@ -250,6 +251,12 @@ pub struct FollowerDocument<'a> {
     pub findings: Counts,
     /// Review limit, usage and next available time.
     pub budget: Budget,
+    /// How the last review ended, including one that was cancelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<LastOutcome>,
+    /// Failed reviews since the last one that worked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failures: Option<Failures>,
     /// Last review summary, or its complete record in a detailed view.
     pub last_review: LastReview<'a>,
     /// Unix milliseconds when a manual review was last skipped because nothing was new.
@@ -277,7 +284,7 @@ impl Serialize for PublicReview<'_> {
         document
             .as_object_mut()
             .expect("review object")
-            .remove("at");
+            .retain(|key, _| key != "at" && !self.0.unknown.contains_key(key));
         document.serialize(serializer)
     }
 }

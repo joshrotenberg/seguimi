@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::state::{ReviewerStart, SessionKey};
+use crate::state::{ReviewerStart, SessionKey, Unknown};
 
 #[derive(
     Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
@@ -185,6 +185,8 @@ pub struct Record {
     rechecks: Vec<Recheck>,
     #[serde(default)]
     pending_recheck_at: Option<u64>,
+    #[serde(flatten)]
+    unknown: Unknown,
 }
 
 impl Record {
@@ -207,6 +209,7 @@ impl Record {
             pending_recheck: None,
             rechecks: Vec::new(),
             pending_recheck_at: None,
+            unknown: Unknown::default(),
         }
     }
 
