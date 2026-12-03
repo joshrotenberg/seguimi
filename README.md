@@ -312,13 +312,17 @@ hooks.
   setting sources and `dontAsk` permissions. It requires the sandbox and
   exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The
   launcher imports up to 500 valid deny rules from user and project
-  settings. Each file with malformed rules contributes a review warning,
-  as does invalid JSON or a file over 1 MiB. Fixed Read and sandbox rules
+  settings. Single-slash file patterns keep their source directory. The
+  launcher drops path negations and appends the fixed rules after imports.
+  A file with skipped rules, invalid JSON, or more than 1 MiB produces a
+  review warning. Fixed Read and sandbox rules
   deny access to credential and history files, `.env`, `.env.*`,
   `.envrc`, native transcript directories, and seguimi state and
   configuration. The launcher denies both literal and canonical forms of
   protected paths and covers both forms of the working directory in its
-  write rules. Bash permissions also deny commands starting with
+  write rules. Balanced parentheses work in these paths. If a path cannot
+  be quoted, the follower reports the path and why the review cannot run.
+  Bash permissions also deny commands starting with
   `security`, `gh auth`, and `git credential` (a prefix match, so not a
   complete barrier).
   Claude returns compact JSON and reports the model when `modelUsage` has
@@ -375,7 +379,9 @@ untracked UTF-8 text files. Credential file patterns, including `.env`,
 `.envrc`, private key extensions and password databases, are listed by
 path only. The [specification](SPEC.md#prompt) lists every pattern. Changes
 since the last successful review that were committed in the session's worktree
-are included too, except in files matching those patterns.
+are included from the HEAD reflog. The snapshot omits matching files and
+IDs of commits that touch only those files. If HEAD exists without a
+reflog, the review notes that committed changes are unavailable.
 An unavailable diff leaves transcript review
 available. Seguimi redacts the tracked diff before clipping it to the
 prompt budget and omits tracked diffs that exceed the 4 MiB capture limit. Structured replies include `findings` and `rechecks` arrays. If the provider
@@ -408,8 +414,8 @@ Host registrations and follower state live under `SEGUIMI_STATE_DIR` or
 replacement and a fixed set of reusable locks protect cursors and delivery
 flags. Hooks read the follower index for the payload's session and skip busy
 or unreadable records. A follower keeps up to 500 findings, evicting the
-oldest dismissed or resolved findings first. The working-tree snapshot has a
-32 KiB limit and omits committed-only changes. Redaction covers common
+oldest dismissed or resolved findings first. The working-tree and committed
+diffs share a 32 KiB snapshot budget. Redaction covers common
 secret shapes, including URL passwords, Basic authentication, password and
 token command flags, and PGP private key blocks. Review prompts can still contain private project content.
 
