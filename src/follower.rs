@@ -1408,6 +1408,7 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
+            "--find-renames",
             "--ignore-submodules=all",
             "HEAD",
             "--",
@@ -1654,8 +1655,46 @@ fn format_committed_diff(
     Some(heading)
 }
 
+/// Keeps only the first line of each file section whose old or new name is
+/// private. A Git pathspec would show a renamed private file as a new one.
+fn withhold_private_files(diff: &str) -> String {
+    let mut output = String::with_capacity(diff.len());
+    let mut section = String::new();
+    let mut finish = |section: &mut String| {
+        let private = section
+            .lines()
+            .take_while(|line| !line.starts_with("@@"))
+            .filter_map(|line| {
+                ["--- ", "+++ ", "rename from ", "rename to "]
+                    .iter()
+                    .find_map(|prefix| line.strip_prefix(prefix))
+            })
+            .any(|path| {
+                // Git ends a name that has spaces with a tab and quotes others.
+                let path = path.trim_end_matches('\t').trim_matches('"');
+                private_name(path.rsplit('/').next().unwrap_or(path))
+            });
+        if private {
+            output.push_str(section.lines().next().unwrap_or_default());
+            output.push_str("\n[contents withheld]\n");
+        } else {
+            output.push_str(section);
+        }
+        section.clear();
+    };
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --") {
+            finish(&mut section);
+        }
+        section.push_str(line);
+    }
+    finish(&mut section);
+    output
+}
+
 fn tracked_diff(diff: &str, limit: usize) -> String {
-    let redacted = redact::redact_str(diff);
+    let diff = withhold_private_files(diff);
+    let redacted = redact::redact_str(&diff);
     if redacted.len() <= limit {
         return redacted.into_owned();
     }
@@ -1745,7 +1784,7 @@ const PRIVATE_NAMES: [&str; 17] = [
     "credentials.*",
 ];
 
-fn private_untracked_name(name: &str) -> bool {
+fn private_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     PRIVATE_NAMES.iter().any(|pattern| {
         if let Some(suffix) = pattern.strip_prefix('*') {
@@ -1760,7 +1799,7 @@ fn private_untracked_name(name: &str) -> bool {
 
 fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
     const MAX_FILE: u64 = 4096;
-    if private_untracked_name(relative.file_name()?.to_str()?) {
+    if private_name(relative.file_name()?.to_str()?) {
         return None;
     }
     if !relative

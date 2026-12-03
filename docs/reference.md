@@ -311,10 +311,9 @@ catch-up uses a separate 512 KiB limit.
 Seguimi strips `[seguimi]` hook lines and Stop reasons from the activity and
 redacts common secret patterns before sending it. The snapshot includes
 the tracked diff against HEAD, untracked paths, and the contents of small
-untracked UTF-8 text files. Untracked files with credential names, including
-`.env`, `.envrc`, private key extensions and password databases, are listed by
-path only. Uncommitted changes to tracked or staged files with these names are
-included, after redaction. The [specification](../SPEC.md#prompt) lists every
+untracked UTF-8 text files. Files with credential names, including `.env`,
+`.envrc`, private key extensions and password databases, are listed by path
+only, whether they are tracked, staged or untracked. The [specification](../SPEC.md#prompt) lists every
 pattern. Changes
 since the last successful review that were committed in the session's worktree
 are included from the HEAD reflog. Committed changes to files with these names are
