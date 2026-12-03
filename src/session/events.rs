@@ -229,15 +229,7 @@ fn claude_prompt_source(said: &str, details: bool) -> (Option<String>, String) {
     // A slash command record starts with its command tags in either order.
     // Built-in session commands such as `/compact` or `/model` are not the
     // user's task, so they are tagged and leave the latest ask alone.
-    if (plain.starts_with("<command-name>") || plain.starts_with("<command-message>"))
-        && let Some((_, rest)) = plain.split_once("<command-name>")
-        && let Some((command, _)) = rest.split_once("</command-name>")
-    {
-        let args = plain
-            .split_once("<command-args>")
-            .and_then(|(_, text)| text.split_once("</command-args>"))
-            .map_or("", |(args, _)| trim(args));
-        let command = trim(command);
+    if let Some((command, args)) = claude_command(plain) {
         let builtin = CLAUDE_SESSION_COMMANDS.contains(&command.trim_start_matches('/'));
         let tag = builtin.then(|| "session-command".to_owned());
         let text = if !details {
@@ -844,6 +836,37 @@ impl Steps {
     }
 }
 
+/// The command and arguments of a slash command record. Only the elements
+/// that open the message count, and only harness output may follow them, so a
+/// user's own text around quoted command tags is kept.
+fn claude_command(plain: &str) -> Option<(&str, &str)> {
+    fn element<'a>(text: &'a str, open: &str, close: &str) -> Option<(&'a str, &'a str)> {
+        text.strip_prefix(open)?.split_once(close)
+    }
+    let mut rest = plain;
+    let (mut command, mut args) = (None, "");
+    loop {
+        if let Some((name, after)) = element(rest, "<command-name>", "</command-name>") {
+            command = command.or(Some(trim(name)));
+            rest = trim(after);
+        } else if let Some((_, after)) = element(rest, "<command-message>", "</command-message>") {
+            rest = trim(after);
+        } else if let Some((text, after)) = rest
+            .strip_prefix("<command-args>")
+            .and_then(|text| text.rsplit_once("</command-args>"))
+        {
+            args = trim(text);
+            rest = trim(after);
+        } else {
+            let harness = rest.is_empty()
+                || CLAUDE_HARNESS
+                    .iter()
+                    .any(|tag| rest.starts_with(&format!("<{tag}>")));
+            return command.filter(|_| harness).map(|command| (command, args));
+        }
+    }
+}
+
 fn tool_value(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::Null => None,
@@ -853,45 +876,112 @@ fn tool_value(value: Option<&Value>) -> Option<String> {
 }
 
 /// Claude Code's built-in commands that manage the session rather than ask
-/// for work.
+/// for work, with their aliases, as of Claude Code 2.1.335. Commands that can
+/// carry a request (`/plan`, `/goal`, `/btw`) are left out, and so are names
+/// a project's own command is likely to use.
 const CLAUDE_SESSION_COMMANDS: &[&str] = &[
     "add-dir",
     "agents",
+    "allowed-tools",
+    "android",
+    "artifacts",
+    "autocompact",
     "bashes",
+    "branch",
+    "brief",
+    "bug",
+    "cd",
+    "checkpoint",
+    "chrome",
     "clear",
+    "color",
     "compact",
     "config",
     "context",
+    "continue",
+    "copy",
     "cost",
+    "daemon",
+    "desktop",
+    "diff",
     "doctor",
     "effort",
     "exit",
     "export",
+    "extra-usage",
     "fast",
+    "feedback",
+    "focus",
+    "heapdump",
     "help",
     "hooks",
     "ide",
+    "install-github-app",
+    "install-slack-app",
+    "ios",
+    "keybindings",
+    "list-agents",
     "login",
     "logout",
+    "marketplace",
     "mcp",
     "memory",
+    "memory-pause",
+    "mobile",
     "model",
+    "new",
     "output-style",
+    "passes",
+    "pause-memory",
+    "peers",
     "permissions",
     "plugin",
+    "plugins",
+    "powerup",
     "privacy-settings",
+    "quit",
+    "rate-limit-options",
+    "rc",
+    "recap",
     "release-notes",
+    "reload-plugins",
+    "reload-skills",
+    "remote-control",
+    "remote-env",
+    "rename",
+    "reset",
     "resume",
     "rewind",
     "sandbox",
+    "scroll-speed",
+    "session",
+    "settings",
+    "setup-bedrock",
+    "setup-vertex",
+    "skill-doctor",
+    "skills",
+    "stats",
     "status",
     "statusline",
+    "stop",
+    "tasks",
+    "teleport",
     "terminal-setup",
     "theme",
     "todos",
+    "toggle-memory",
+    "tp",
+    "tui",
+    "undo",
     "upgrade",
     "usage",
+    "usage-credits",
+    "version",
     "vim",
+    "voice",
+    "web-setup",
+    "wellbeing",
+    "workflows",
 ];
 
 const CLAUDE_HARNESS: &[&str] = &[
@@ -1205,10 +1295,31 @@ mod tests {
             by("<command-message>review</command-message>\n<command-name>/review</command-name>"),
             (None, "/review".to_owned())
         );
-        for tag in CLAUDE_HARNESS {
+        for tag in [
+            "task-notification",
+            "bash-input",
+            "local-command-stdout",
+            "local-command-stderr",
+            "local-command-caveat",
+            "system-reminder",
+            "bash-stdout",
+            "bash-stderr",
+        ] {
             let record = format!("<{tag}>temporary output</{tag}>");
-            assert_eq!(by(&record).0.as_deref(), Some(*tag));
+            assert_eq!(by(&record).0.as_deref(), Some(tag));
         }
+        for command in ["copy", "reset", "quit", "settings", "allowed-tools"] {
+            let record = format!("<command-name>/{command}</command-name>");
+            assert_eq!(by(&record).0.as_deref(), Some("session-command"));
+        }
+        for command in ["plan", "goal", "btw", "init"] {
+            let record = format!("<command-name>/{command}</command-name>");
+            assert_eq!(by(&record), (None, format!("/{command}")));
+        }
+        let quoted = "<command-message>copy</command-message> is in my log, then <command-name>/copy</command-name>. Why?";
+        assert_eq!(by(quoted), (None, quoted.to_owned()));
+        let asked = "<command-name>/copy</command-name>\n<command-args></command-args>\nWhy did this break?";
+        assert_eq!(by(asked), (None, asked.to_owned()));
         for markup in [
             "<section class=\"example\">Please review this HTML.</section>",
             "<local-command-stdout-preview>pasted XML</local-command-stdout-preview>",

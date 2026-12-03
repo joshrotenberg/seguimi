@@ -4529,6 +4529,113 @@ fn untracked_credential_files_are_listed_without_their_contents() {
 }
 
 #[test]
+fn changes_committed_between_reviews_are_reviewed_once() {
+    let fixture = Fixture::new();
+    // This test needs a real repository, so drop the stand-in for Git.
+    fs::remove_file(fixture.root().join("bin/git")).unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .env_clear()
+            .env("PATH", &fixture.path)
+            .env("HOME", fixture.root().join("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&fixture.cwd)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    let commit = |text: &str| {
+        fs::write(fixture.cwd.join("file.txt"), text).unwrap();
+        git(&["add", "file.txt"]);
+        git(&["commit", "-q", "-m", "change"]);
+    };
+    let path = fixture.transcript("claude");
+    git(&["init", "-q"]);
+    commit("BEFORE FOLLOWING\n");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID,"provider":"claude","reviews_per_hour":20}));
+    append_claude_turn(&fixture, &path, "First", "Ready");
+    peer.wait_reviews(&id, 1);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(!prompt.contains("Committed since the last review"));
+
+    let mut reviews = 1;
+    let mut review = |peer: &mut Peer, id: &str| {
+        reviews += 1;
+        append_claude_turn(&fixture, &path, &format!("Ask {reviews}"), "Done");
+        wait_until(|| fixture.launches("codex").len() == reviews);
+        wait_until(|| peer.follower(id)["state"] != "reviewing");
+        fixture.last_launch("codex").prompt
+    };
+
+    git(&["branch", "older"]);
+    fs::write(
+        fixture.cwd.join(".pgpass"),
+        "db:5432:app:admin:SYNTHETICPW\n",
+    )
+    .unwrap();
+    git(&["add", ".pgpass"]);
+    commit("COMMITTED BETWEEN REVIEWS\n");
+    let prompt = review(&mut peer, &id);
+    assert!(prompt.contains("Committed since the last review"));
+    assert!(prompt.contains("+COMMITTED BETWEEN REVIEWS"));
+    assert!(!prompt.contains("SYNTHETICPW"));
+    assert!(!review(&mut peer, &id).contains("Committed since the last review"));
+
+    // An unreadable commit is named once and does not hold back later ones.
+    let wrapper = fixture.root().join("bin/git");
+    executable(
+        &wrapper,
+        "#!/bin/sh\ncase \" $* \" in *\" show \"*) exit 1 ;; esac\nexec /usr/bin/git \"$@\"\n",
+    );
+    commit("UNREADABLE\n");
+    assert!(review(&mut peer, &id).contains("[committed diff could not be read]"));
+    fs::remove_file(&wrapper).unwrap();
+    assert!(!review(&mut peer, &id).contains("Committed since the last review"));
+
+    // A commit of withheld files alone is not mentioned.
+    fs::write(fixture.cwd.join(".pgpass"), "db:5432:app:admin:OTHERPW\n").unwrap();
+    git(&["commit", "-q", "-am", "secret"]);
+    assert!(!review(&mut peer, &id).contains("Committed since the last review"));
+
+    // Moving between branches brings in no work of this session.
+    git(&["checkout", "-q", "older"]);
+    assert!(!review(&mut peer, &id).contains("Committed since the last review"));
+
+    // Commits made while the snapshot is off are never sent.
+    peer.tool("configure", json!({"id":id,"capture_diff":false}));
+    commit("COMMITTED WHILE OFF\n");
+    assert!(!review(&mut peer, &id).contains("COMMITTED WHILE OFF"));
+    peer.tool("configure", json!({"id":id,"capture_diff":true}));
+    assert!(!review(&mut peer, &id).contains("COMMITTED WHILE OFF"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+
+    // A new target does not inherit the commits made under the old one.
+    commit("COMMITTED FOR ANOTHER SESSION\n");
+    let other = path.with_file_name(format!("{OTHER}.jsonl"));
+    fs::copy(&path, &other).unwrap();
+    let mut payload = fixture.payload("claude", "SessionStart");
+    payload["session_id"] = json!(OTHER);
+    payload["transcript_path"] = json!(other);
+    assert!(fixture.hook_input(&payload.to_string(), |_| {}).is_none());
+    let mut peer = Peer::start(&fixture, |_| {});
+    peer.tool(
+        "follow",
+        json!({"adopt":id,"session":OTHER,"provider":"claude"}),
+    );
+    append_claude_turn(&fixture, &other, "Other session", "Done");
+    wait_until(|| fixture.launches("codex").len() == 10);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(!prompt.contains("COMMITTED FOR ANOTHER SESSION"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn unfollow_cancels_an_active_review() {
     for provider in ["claude", "codex"] {
         let fixture = Fixture::new();
