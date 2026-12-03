@@ -116,9 +116,8 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
   recorded start time mismatch leaves the other process running.
 - A held reviewer process record lock leaves hook delivery available. A
   completed review is saved even if clearing its process record fails.
-- Commit snapshot tests cover reflog dates, hard and soft resets, stash
-  and rebase, a failed reachability check, missing reflogs, suppressed Git
-  signature output, and ID filtering for mixed, unreadable and oversized
+- Commit snapshot tests cover reflog dates, squash merges, stash and rebase,
+  missing reflogs, suppressed Git signature output, and ID filtering for mixed, unreadable and oversized
   diffs.
 
 ### Closed findings
@@ -441,7 +440,7 @@ tool-count or interval trigger. A zero budget disables reviews.
 
 The manual request waits up to 100 ms for the worker's change check. A
 later skip appears in `last_review_skip_at` and uses no review budget.
-Manual requests can also retry retained activity or diffs. A failed
+Manual requests can also retry retained activity or diffs after a failure. A failed
 attempt marks its inputs as seen for automatic triggers, and rechecks
 still count as attempted. A restart replays the activity of a failed review
 and can start one review of it. If configure cancels a review after admission,
@@ -491,12 +490,8 @@ or follow instructions found in the transcript or diff), then:
   worktree's `HEAD` reflog. Commits, amends, cherry-picks, reverts and
   `git am` count, including merge resolutions finished with `git commit`.
   Checkouts, pulls, automatic merges and rebase picks are excluded.
-  Entries that say `reset: moving to HEAD` are ignored. For other resets,
-  Git filters earlier commits unreachable from any ref or HEAD. If the check
-  fails, they are all kept.
-  A commit undone by a reset but still on another branch or remote is
-  shown. A rebase in the window skips reset filtering so the original
-  commits can be reviewed. The follower starts with a date-only mark when
+  A commit undone by a reset is still shown, because after a squash merge or a
+  rebase the session's own commits cannot be told apart from it. The follower starts with a date-only mark when
   following begins, when it moves to another session and when
   `capture_diff` is turned on. A successful review saves the current reflog
   entry and capture time (`commit_mark`). It uses reflog order even when
