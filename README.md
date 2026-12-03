@@ -106,12 +106,12 @@ tracks live verification.
 | Tool | Arguments and behavior |
 | --- | --- |
 | `follow` | `{}` selects the current session. The result can suggest inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
-| `followers` | Lists local live followers and inactive followers in the current session's working directory. Pass `all:true` for all stored followers. Default rows include id, state, target, focus (120 characters), finding counts, budget and last review summary. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
+| `followers` | Lists local live followers and inactive followers in the current session's working directory. Pass `all:true` for all stored followers. Default rows include id, state, target, focus (120 characters), finding counts, budget and last review summary. `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
 | `updates` | Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`. The result includes the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
 | `finding` | Pass `id` and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `note`. Pass `text` for a note. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `notes_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. |
-| `review_now` | Pass `id` to queue a review outside the automatic schedule. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. A resolution qualifies as a change until its first recheck. |
+| `review_now` | Pass `id` to request a review outside the automatic schedule. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. A resolution qualifies as a change until its first recheck. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
-| `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
+| `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
 | `unfollow` | Pass `id` to stop the follower, cancel any running review and remove its stored definition and findings. |
 
 State-changing calls return the id, resulting status or state, and
@@ -454,8 +454,10 @@ existing inactive followers to explicit `resume` or `follow` with `adopt`.
 With `auto_follow = true`, seguimi can still create a follower when no
 matching definition exists.
 
-Seguimi saves the last reviewed byte, transcript identity, a hash of up to
-4 KiB before the checkpoint, and a hash of up to 64 KiB of the first record.
+Seguimi saves the transcript byte position after a successful review, or
+after a failed review when there is no saved checkpoint yet. The checkpoint
+records the transcript identity, a hash of up to 4 KiB before the position,
+and a hash of up to 64 KiB of the first record.
 It catches up within the 512 KiB tail limit. When that skips activity, each
 review's prompt and `transcript_note` until one succeeds include the skipped byte range
 and count, with the saved transcript modification time when available.
@@ -464,6 +466,9 @@ truncation, rotation, or retargeting. An older definition without a checkpoint
 starts at the current end. The next review records transcript recovery in
 `transcript_note`. If the transcript disappears before checkpointing, the
 review uses activity already in memory.
+After a failure, the next review can use the retained transcript activity
+and working-tree diff. Activity retained after a failure does not trigger
+another automatic attempt by itself. A manual request can retry it.
 Compressed archives must be streamed to find their tail.
 
 The next review resumes the saved native conversation when available. A
