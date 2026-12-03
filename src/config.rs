@@ -1,0 +1,569 @@
+use std::{
+    env, fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use crate::{Result, findings::Severity, session::Provider};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    #[default]
+    Push,
+    Offer,
+    Quiet,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reviewer {
+    #[default]
+    Auto,
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Settings {
+    pub reviewer: Reviewer,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub focus: String,
+    pub delivery: Delivery,
+    pub turn_end: bool,
+    pub interval_seconds: u32,
+    pub tool_calls: u32,
+    pub min_severity: Severity,
+    pub block_severity: Severity,
+    pub reviews_per_hour: u32,
+    pub notes_per_delivery: usize,
+    pub timeout_seconds: Option<u32>,
+    pub idle_seconds: u32,
+    pub capture_diff: bool,
+    pub initial_context_bytes: usize,
+    pub max_reopens: u32,
+    pub rotate_after_input_tokens: u64,
+    #[serde(skip_serializing_if = "ReviewerDefaults::is_empty")]
+    pub tool_reviewer: ReviewerDefaults,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub auto_follow: bool,
+    pub restore: bool,
+    pub max_depth: u64,
+    pub max_concurrent_reviews: usize,
+    pub hooks: Hooks,
+    #[serde(deserialize_with = "strict_settings")]
+    pub defaults: Settings,
+    reviewers: ProviderDefaults,
+    #[serde(skip)]
+    pub warnings: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            auto_follow: false,
+            restore: true,
+            max_depth: 0,
+            max_concurrent_reviews: 2,
+            hooks: Hooks::default(),
+            defaults: Settings::default(),
+            reviewers: ProviderDefaults::default(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hooks {
+    pub enabled: bool,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProviderDefaults {
+    #[serde(deserialize_with = "strict_reviewer_defaults")]
+    claude: ReviewerDefaults,
+    #[serde(deserialize_with = "strict_reviewer_defaults")]
+    codex: ReviewerDefaults,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct ReviewerDefaults {
+    model: Option<String>,
+    effort: Option<Effort>,
+    timeout_seconds: Option<u32>,
+}
+
+fn strict_reviewer_defaults<'de, D: Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<ReviewerDefaults, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Table {
+        model: Option<String>,
+        effort: Option<Effort>,
+        timeout_seconds: Option<u32>,
+    }
+    let Table {
+        model,
+        effort,
+        timeout_seconds,
+    } = Table::deserialize(input)?;
+    Ok(ReviewerDefaults {
+        model,
+        effort,
+        timeout_seconds,
+    })
+}
+
+impl ReviewerDefaults {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerSource {
+    #[default]
+    #[serde(alias = "profile")]
+    Legacy,
+    Arguments,
+    ProviderConfig,
+    Defaults,
+    ProviderDefault,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReviewerPlan {
+    pub provider: Provider,
+    #[serde(default)]
+    pub selection: ReviewerSelection,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    #[serde(default)]
+    pub model_source: ReviewerSource,
+    #[serde(default)]
+    pub effort_source: ReviewerSource,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerSelection {
+    #[default]
+    #[serde(alias = "profile")]
+    Legacy,
+    Explicit,
+    OtherProvider,
+    TargetProviderFallback,
+}
+
+fn strict_settings<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<Settings, D::Error> {
+    let patch = Patch::deserialize(input)?;
+    Settings::default()
+        .patched(patch)
+        .map_err(serde::de::Error::custom)
+}
+
+// Preserve explicit null for settings that can be cleared.
+fn nullable<'de, D, T>(input: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Patch {
+    pub reviewer: Option<Reviewer>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub effort: Option<Option<Effort>>,
+    pub focus: Option<String>,
+    pub delivery: Option<Delivery>,
+    pub turn_end: Option<bool>,
+    pub interval_seconds: Option<u32>,
+    pub tool_calls: Option<u32>,
+    pub min_severity: Option<Severity>,
+    pub block_severity: Option<Severity>,
+    pub reviews_per_hour: Option<u32>,
+    pub notes_per_delivery: Option<usize>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub timeout_seconds: Option<Option<u32>>,
+    pub idle_seconds: Option<u32>,
+    pub capture_diff: Option<bool>,
+    pub initial_context_bytes: Option<usize>,
+    pub max_reopens: Option<u32>,
+    pub rotate_after_input_tokens: Option<u64>,
+}
+
+impl Patch {
+    pub fn changes_reviewer(&self) -> bool {
+        self.reviewer.is_some()
+            || self.model.is_some()
+            || self.effort.is_some()
+            || self.timeout_seconds.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            reviewer: Reviewer::Auto,
+            model: None,
+            effort: None,
+            focus: String::new(),
+            delivery: Delivery::Push,
+            turn_end: true,
+            interval_seconds: 300,
+            tool_calls: 15,
+            min_severity: Severity::Low,
+            block_severity: Severity::High,
+            reviews_per_hour: 6,
+            notes_per_delivery: 3,
+            timeout_seconds: None,
+            idle_seconds: 300,
+            capture_diff: true,
+            initial_context_bytes: 65_536,
+            max_reopens: 2,
+            rotate_after_input_tokens: 200_000,
+            tool_reviewer: ReviewerDefaults::default(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn patched(mut self, patch: Patch) -> Result<Self> {
+        macro_rules! apply {
+            ($($field:ident),+ $(,)?) => {$(
+                if let Some(value) = patch.$field {
+                    self.$field = value;
+                }
+            )+};
+        }
+        apply!(
+            reviewer,
+            model,
+            effort,
+            focus,
+            delivery,
+            turn_end,
+            interval_seconds,
+            tool_calls,
+            min_severity,
+            block_severity,
+            reviews_per_hour,
+            notes_per_delivery,
+            timeout_seconds,
+            idle_seconds,
+            capture_diff,
+            initial_context_bytes,
+            max_reopens,
+            rotate_after_input_tokens,
+        );
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn tool_patched(mut self, mut patch: Patch) -> Result<Self> {
+        macro_rules! apply {
+            ($($field:ident),+) => {$(if let Some(value) = patch.$field.take() {
+                self.tool_reviewer.$field = value;
+            })+};
+        }
+        apply!(model, effort, timeout_seconds);
+        self.patched(patch)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.initial_context_bytes > crate::follower::HISTORY_LIMIT {
+            return Err("initial_context_bytes must be at most 524288".into());
+        }
+        if !(1..=20).contains(&self.notes_per_delivery)
+            || [self.timeout_seconds, self.tool_reviewer.timeout_seconds]
+                .into_iter()
+                .flatten()
+                .any(|seconds| !(1..=3600).contains(&seconds))
+            || self.idle_seconds == 0
+            || self.reviews_per_hour > 3600
+            || self.focus.len() > 4096
+        {
+            return Err("invalid settings: notes_per_delivery must be 1 to 20, timeout_seconds 1 to 3600, idle_seconds positive, reviews_per_hour at most 3600, and focus at most 4096 bytes".into());
+        }
+        Ok(())
+    }
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        Self::load_at(config_path().as_deref(), true)
+    }
+
+    pub fn load_at(path: Option<&Path>, use_env: bool) -> Result<Self> {
+        let mut config: Self = match path.map(read_text).transpose() {
+            Ok(Some(contents)) => Self::parse(&contents)?,
+            Ok(None) => Self::default(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error.into()),
+        };
+        if use_env {
+            config.max_concurrent_reviews =
+                env_json("MAX_CONCURRENT_REVIEWS")?.unwrap_or(config.max_concurrent_reviews);
+        }
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&config.max_concurrent_reviews) {
+            return Err("max_concurrent_reviews must be a positive semaphore capacity".into());
+        }
+        if !use_env {
+            return Ok(config);
+        }
+        config.auto_follow = env_json("AUTO_FOLLOW")?.unwrap_or(config.auto_follow);
+        config.restore = env_json("RESTORE")?.unwrap_or(config.restore);
+        config.max_depth = env_json("MAX_DEPTH")?.unwrap_or(config.max_depth);
+        config.hooks.enabled = env_json("HOOKS_ENABLED")?.unwrap_or(config.hooks.enabled);
+        let Value::Object(mut settings) = serde_json::to_value(config.defaults)? else {
+            unreachable!("settings serialize as an object");
+        };
+        for (key, value) in &mut settings {
+            if key == "tool_reviewer" {
+                continue;
+            }
+            let variable = if key == "reviewer" {
+                "SEGUIMI_REVIEWER_PROVIDER".to_owned()
+            } else {
+                format!("SEGUIMI_{}", key.to_ascii_uppercase())
+            };
+            let Some(raw) = env::var_os(variable) else {
+                continue;
+            };
+            let raw = raw
+                .into_string()
+                .map_err(|_| "config override is not UTF-8")?;
+            *value = match key.as_str() {
+                "reviewer" | "delivery" | "focus" | "model" | "effort" | "min_severity"
+                | "block_severity" => Value::String(raw),
+                _ => serde_json::from_str(&raw)?,
+            };
+        }
+        config.defaults = serde_json::from_value(Value::Object(settings))?;
+        config.defaults.validate()?;
+        Ok(config)
+    }
+
+    fn parse(contents: &str) -> Result<Self> {
+        let mut table: toml::Table = toml::from_str(contents)?;
+        let profiles = table.remove("profiles").is_some();
+        let mut retired = [false; 2];
+        let mut remove_retired = |table: &mut toml::Table| {
+            for (present, name) in retired.iter_mut().zip(["profile", "native_args"]) {
+                *present |= table.remove(name).is_some();
+            }
+        };
+        remove_retired(&mut table);
+        if let Some(defaults) = table
+            .get_mut("defaults")
+            .and_then(toml::Value::as_table_mut)
+        {
+            remove_retired(defaults);
+        }
+        if let Some(reviewers) = table
+            .get_mut("reviewers")
+            .and_then(toml::Value::as_table_mut)
+        {
+            for provider in ["claude", "codex"] {
+                if let Some(settings) = reviewers
+                    .get_mut(provider)
+                    .and_then(toml::Value::as_table_mut)
+                {
+                    remove_retired(settings);
+                }
+            }
+        }
+        let mut config: Self = toml::Value::Table(table).try_into()?;
+        for (present, name) in [profiles, retired[0], retired[1]].into_iter().zip([
+            "profiles",
+            "profile",
+            "native_args",
+        ]) {
+            if present {
+                config
+                    .warnings
+                    .push(format!("Ignored retired config key {name}."));
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn reviewer(
+        &self,
+        settings: &Settings,
+        target: Provider,
+    ) -> Result<(ReviewerPlan, Duration)> {
+        let explicit = match settings.reviewer {
+            Reviewer::Claude => Some(Provider::Claude),
+            Reviewer::Codex => Some(Provider::Codex),
+            Reviewer::Auto => None,
+        };
+        let (provider, selection) = if let Some(provider) = explicit {
+            (provider, ReviewerSelection::Explicit)
+        } else {
+            let other = match target {
+                Provider::Claude => Provider::Codex,
+                Provider::Codex => Provider::Claude,
+            };
+            if which::which(other.name()).is_ok() {
+                (other, ReviewerSelection::OtherProvider)
+            } else if which::which(target.name()).is_ok() {
+                (target, ReviewerSelection::TargetProviderFallback)
+            } else {
+                return Err("No reviewer executable found for either claude or codex.".into());
+            }
+        };
+        let arguments = &settings.tool_reviewer;
+        let table = match provider {
+            Provider::Claude => &self.reviewers.claude,
+            Provider::Codex => &self.reviewers.codex,
+        };
+        let (model, model_source) = reviewer_value([
+            arguments.model.clone(),
+            table.model.clone(),
+            settings.model.clone(),
+        ]);
+        let (effort, effort_source) =
+            reviewer_value([arguments.effort, table.effort, settings.effort]);
+        let seconds = arguments
+            .timeout_seconds
+            .or(table.timeout_seconds)
+            .or(settings.timeout_seconds)
+            .unwrap_or(120);
+        if !(1..=3600).contains(&seconds) {
+            return Err("timeout_seconds must be 1 to 3600".into());
+        }
+        validate_model(model.as_deref())?;
+        Ok((
+            ReviewerPlan {
+                provider,
+                selection,
+                model,
+                effort,
+                model_source,
+                effort_source,
+            },
+            Duration::from_secs(u64::from(seconds)),
+        ))
+    }
+}
+
+pub fn validate_model(model: Option<&str>) -> Result<()> {
+    if model.is_some_and(|name| name.is_empty() || name.starts_with('-') || name.contains('\0')) {
+        return Err("model must be a nonempty name and cannot start with '-'".into());
+    }
+    Ok(())
+}
+
+fn reviewer_value<T>(values: [Option<T>; 3]) -> (Option<T>, ReviewerSource) {
+    use ReviewerSource::{Arguments, Defaults, ProviderConfig, ProviderDefault};
+    values
+        .into_iter()
+        .zip([Arguments, ProviderConfig, Defaults])
+        .find(|(value, _)| value.is_some())
+        .unwrap_or((None, ProviderDefault))
+}
+
+fn read_text(path: &Path) -> io::Result<String> {
+    const LIMIT: u64 = 1024 * 1024;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular config file",
+        ));
+    }
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "config file exceeds 1 MiB",
+        ));
+    }
+    Ok(text)
+}
+
+fn env_json<T: serde::de::DeserializeOwned>(name: &str) -> Result<Option<T>> {
+    env::var_os(format!("SEGUIMI_{name}"))
+        .map(|value| {
+            let value = value
+                .into_string()
+                .map_err(|_| "config override is not UTF-8")?;
+            Ok(serde_json::from_str(&value)?)
+        })
+        .transpose()
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+fn xdg(variable: &str, fallback: &str) -> Option<PathBuf> {
+    env_path(variable).or_else(|| env_path("HOME").map(|home| home.join(fallback)))
+}
+
+pub fn state_dir() -> Result<PathBuf> {
+    env_path("SEGUIMI_STATE_DIR")
+        .or_else(|| xdg("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("seguimi")))
+        .ok_or_else(|| "set SEGUIMI_STATE_DIR, XDG_STATE_HOME or HOME".into())
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    env_path("SEGUIMI_CONFIG")
+        .or_else(|| xdg("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("seguimi/config.toml")))
+}

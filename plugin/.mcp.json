@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "seguimi": {
+      "type": "stdio",
+      "command": "seguimi",
+      "args": ["mcp"]
+    }
+  }
+}

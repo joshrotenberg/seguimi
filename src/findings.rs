@@ -1,0 +1,1473 @@
+use crate::session::redact;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::state::{ReviewerStart, SessionKey};
+
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Finding {
+    pub severity: Severity,
+    pub title: String,
+    pub detail: String,
+    pub evidence: Evidence,
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Evidence {
+    Text(String),
+    Locations(Vec<Location>),
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct Location {
+    /// Path referenced by the evidence.
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional line in the referenced path.
+    line: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    New,
+    Delivered,
+    Acked,
+    Dismissed,
+    Resolved,
+    Disputed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Disposition {
+    Open,
+    Acknowledged,
+    Dismissed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Id {
+    pub follower: Uuid,
+    pub index: usize,
+}
+
+impl std::fmt::Display for Id {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}-{}", self.follower, self.index + 1)
+    }
+}
+
+impl std::str::FromStr for Id {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        let invalid = "invalid finding ID";
+        let (follower, number) = text.rsplit_once('-').ok_or(invalid)?;
+        let id = Self {
+            follower: follower.parse().map_err(|_| invalid)?,
+            index: number
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .ok_or(invalid)?,
+        };
+        if text != id.to_string() {
+            return Err(invalid);
+        }
+        Ok(id)
+    }
+}
+
+impl Id {
+    pub fn uri(self) -> String {
+        format!("seguimi://findings/{self}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct Range {
+    /// Starting transcript byte offset.
+    pub start_byte: u64,
+    /// Ending transcript byte offset.
+    pub end_byte: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct Attribution {
+    /// Identifier of the review.
+    #[schemars(with = "String")]
+    pub id: Uuid,
+    /// Completion time in Unix milliseconds.
+    pub completed_at: u64,
+    /// Provider that ran the review.
+    #[schemars(with = "Option<String>")]
+    pub reviewer_provider: Option<crate::session::Provider>,
+    /// Why this reviewer was chosen.
+    pub reviewer_selection: Option<crate::config::ReviewerSelection>,
+    /// Native reviewer and CLI provenance.
+    pub provenance: Option<serde_json::Value>,
+    /// Whether the reviewer started fresh or resumed.
+    pub reviewer_start: Option<ReviewerStart>,
+    /// Reason the native reviewer could not be resumed.
+    pub resume_error: Option<String>,
+    /// How the transcript checkpoint was recovered.
+    pub transcript_note: Option<String>,
+    #[serde(default)]
+    /// Diagnostics from parsing the reviewer output.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct Note {
+    /// Redacted note text.
+    text: String,
+    /// Note creation time in Unix milliseconds.
+    created_at: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Record {
+    #[serde(flatten)]
+    pub finding: Finding,
+    // These two fields let existing logs retain their status after an upgrade.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disposition: Option<Disposition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<Status>,
+    pub offered: bool,
+    #[serde(default)]
+    pub reopens: u32,
+    #[serde(default)]
+    disputed_notified: bool,
+    #[serde(default)]
+    recheck_suspended: bool,
+    /// Note creation time in Unix milliseconds.
+    created_at: Option<u64>,
+    updated_at: Option<u64>,
+    review: Option<Attribution>,
+    range: Option<Range>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_session: Option<SessionKey>,
+    #[serde(default)]
+    notes: Vec<Note>,
+    pub pending_recheck: Option<Uuid>,
+    #[serde(default)]
+    rechecks: Vec<Recheck>,
+    #[serde(default)]
+    pending_recheck_at: Option<u64>,
+}
+
+impl Record {
+    pub fn new(finding: Finding, review: &Attribution, range: Range) -> Self {
+        Self {
+            finding,
+            status: Some(Status::New),
+            disposition: None,
+            delivered: None,
+            offered: false,
+            reopens: 0,
+            disputed_notified: false,
+            recheck_suspended: false,
+            created_at: Some(review.completed_at),
+            updated_at: Some(review.completed_at),
+            range: Some(range),
+            review: Some(review.clone()),
+            origin_session: None,
+            notes: Vec::new(),
+            pending_recheck: None,
+            rechecks: Vec::new(),
+            pending_recheck_at: None,
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.unwrap_or(match self.disposition {
+            Some(Disposition::Acknowledged) => Status::Acked,
+            Some(Disposition::Dismissed) => Status::Dismissed,
+            _ if self.delivered == Some(true) => Status::Delivered,
+            _ => Status::New,
+        })
+    }
+
+    pub fn set_status(&mut self, status: Status, at: u64) {
+        let previous = self.status();
+        if previous == status {
+            return;
+        }
+        self.status = Some(status);
+        self.disposition = None;
+        self.delivered = None;
+        self.updated_at = Some(at);
+        self.recheck_suspended |= previous == Status::Disputed || status == Status::Disputed;
+        self.pending_recheck =
+            (status == Status::Resolved && !self.recheck_suspended).then(Uuid::new_v4);
+        self.pending_recheck_at = self.pending_recheck.map(|_| at);
+        if status == Status::Disputed {
+            self.disputed_notified = false;
+        }
+        if status == Status::New {
+            self.offered = false;
+        }
+    }
+
+    pub fn reopen(&mut self, at: u64) {
+        self.reopens = 0;
+        self.set_status(Status::New, at);
+        self.recheck_suspended = false;
+        self.updated_at = Some(at);
+    }
+
+    pub fn recheck_still_open(&mut self, limit: u32, at: u64) {
+        if limit > 0 && self.reopens >= limit {
+            self.set_status(Status::Disputed, at);
+        } else {
+            self.reopens = self.reopens.saturating_add(1);
+            self.set_status(Status::New, at);
+        }
+    }
+
+    pub fn finish_recheck(&mut self, result: &RecheckResult, review: &Attribution) {
+        self.pending_recheck = None;
+        self.pending_recheck_at = None;
+        self.updated_at = Some(review.completed_at);
+        self.rechecks.push(Recheck {
+            review: Some(review.id),
+            verdict: result.verdict,
+            at: review.completed_at,
+            detail: result
+                .detail
+                .as_deref()
+                .map(|detail| bounded_redaction(detail, 1600)),
+        });
+    }
+
+    pub fn last_recheck_at(&self) -> Option<u64> {
+        self.rechecks.last().map(|recheck| recheck.at)
+    }
+
+    pub fn pending_dispute(&self) -> bool {
+        self.status() == Status::Disputed && !self.disputed_notified
+    }
+
+    pub fn notify_dispute(&mut self, at: u64) {
+        self.disputed_notified = true;
+        self.updated_at = Some(at);
+    }
+
+    pub fn add_note(&mut self, text: String, at: u64) {
+        self.notes.push(Note {
+            text,
+            created_at: at,
+        });
+        self.updated_at = Some(at);
+    }
+
+    pub fn created_at(&self) -> Option<u64> {
+        self.created_at
+    }
+
+    pub fn preserve_origin(&mut self, session: &SessionKey) {
+        self.origin_session.get_or_insert_with(|| session.clone());
+    }
+
+    pub fn is_from_current_target(&self, target: &SessionKey) -> bool {
+        self.origin_session
+            .as_ref()
+            .is_none_or(|origin| origin == target)
+    }
+
+    pub fn document(
+        &self,
+        id: Id,
+        session: &SessionKey,
+        view: &crate::documents::View,
+    ) -> serde_json::Value {
+        let finding = &self.finding;
+        let session = self.origin_session.as_ref().unwrap_or(session);
+        let pending = self.pending_recheck.map(|_| Recheck {
+            review: None,
+            verdict: Verdict::Pending,
+            at: self
+                .pending_recheck_at
+                .or(self.updated_at)
+                .unwrap_or_default(),
+            detail: None,
+        });
+        let rechecks_limit = view.rechecks_limit.unwrap_or(5);
+        let historical_limit = rechecks_limit.saturating_sub(usize::from(pending.is_some()));
+        let rechecks = self.rechecks[self.rechecks.len().saturating_sub(historical_limit)..]
+            .iter()
+            .chain(pending.iter().filter(|_| rechecks_limit > 0))
+            .collect::<Vec<_>>();
+        let notes = &self.notes[self
+            .notes
+            .len()
+            .saturating_sub(view.notes_limit.unwrap_or(5))..];
+        let rechecks_remaining =
+            self.rechecks.len() + usize::from(pending.is_some()) - rechecks.len();
+        view.apply(
+            serde_json::to_value(crate::documents::FindingDocument {
+                id: id.to_string(),
+                follower: id.follower,
+                session,
+                severity: finding.severity,
+                title: &finding.title,
+                detail: &finding.detail,
+                evidence: &finding.evidence,
+                fingerprint: &finding.fingerprint,
+                status: self.status(),
+                created_at: self.created_at,
+                updated_at: self.updated_at,
+                review: self.review.as_ref(),
+                range: self.range,
+                notes,
+                reopens: self.reopens,
+                notes_remaining: self.notes.len() - notes.len(),
+                rechecks,
+                rechecks_remaining,
+                truncated: None,
+            })
+            .expect("finding document is serializable"),
+        )
+    }
+
+    pub fn push_line(&self, id: Id) -> String {
+        let title = bounded_redaction(&self.finding.title, 4096);
+        let title: String = title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(200)
+            .collect();
+        let mut line = format!(
+            "[seguimi] reviewer finding, verify before acting. {}: {title} ({})",
+            self.finding.severity.label(),
+            id.uri()
+        );
+        if self.status() == Status::Disputed {
+            line.push_str(&format!(
+                " reopened {} times, ask the user before another fix",
+                self.reopens
+            ));
+        }
+        line
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Confirmed,
+    StillOpen,
+    Pending,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct Recheck {
+    /// Review that returned the verdict, or null while pending.
+    #[schemars(with = "Option<String>")]
+    review: Option<Uuid>,
+    /// Whether the reviewer confirmed the fix or found it still open.
+    verdict: Verdict,
+    /// Unix milliseconds when the verdict or recheck request was recorded.
+    at: u64,
+    /// Reviewer explanation, when provided.
+    detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecheckResult {
+    pub id: String,
+    pub verdict: Verdict,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct ReviewReply {
+    pub findings: Vec<Finding>,
+    pub rechecks: Vec<RecheckResult>,
+    pub skipped: usize,
+    /// Diagnostics from parsing the reviewer output.
+    pub warnings: Vec<String>,
+}
+
+/// Use the subset of JSON Schema both providers accept for structured output.
+pub fn reply_schema() -> serde_json::Value {
+    use serde_json::json;
+
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["findings", "rechecks"],
+        "properties": {
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["severity", "title", "detail", "evidence", "fingerprint"],
+                    "properties": {
+                        "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
+                        "title": {"type": "string"},
+                        "detail": {"type": "string"},
+                        "evidence": {"anyOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["path", "line"],
+                                "properties": {
+                                    "path": {"type": "string"},
+                                    "line": {"type": ["integer", "null"]}
+                                }
+                            }}
+                        ]},
+                        "fingerprint": {"type": "string"}
+                    }
+                }
+            },
+            "rechecks": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "verdict", "detail"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "verdict": {"type": "string", "enum": ["confirmed", "still_open"]},
+                        "detail": {"type": ["string", "null"]}
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub fn parse_structured(value: &serde_json::Value) -> Result<ReviewReply, String> {
+    if value["findings"].is_array()
+        && value["rechecks"].is_array()
+        && let Some((reply, _)) = candidate(value)
+    {
+        return Ok(reply);
+    }
+    Err("Structured review did not contain readable findings and rechecks arrays.".into())
+}
+
+const CORE_FIELDS: [&str; 4] = ["severity", "detail", "evidence", "fingerprint"];
+
+fn weak_finding(value: &serde_json::Value) -> bool {
+    ["description", "details"]
+        .iter()
+        .any(|key| value.get(key).is_some())
+        && !CORE_FIELDS
+            .iter()
+            .any(|key| value.get(key).is_some_and(|field| !field.is_null()))
+}
+
+fn wrapped(value: &serde_json::Value) -> Option<(&[serde_json::Value], &serde_json::Value)> {
+    fn direct(object: &serde_json::Value) -> Option<&[serde_json::Value]> {
+        ["findings", "items"]
+            .into_iter()
+            .find_map(|name| object.get(name)?.as_array().map(Vec::as_slice))
+    }
+    direct(value).map(|items| (items, value)).or_else(|| {
+        value
+            .as_object()?
+            .values()
+            .find_map(|child| direct(child).map(|items| (items, child)))
+    })
+}
+
+fn fence(line: &str) -> Option<(u8, usize, &str)> {
+    let body = line.trim_start_matches(' ');
+    let mark = *body.as_bytes().first()?;
+    if line.len() - body.len() > 3 || !matches!(mark, b'`' | b'~') {
+        return None;
+    }
+    let width = body.bytes().take_while(|byte| *byte == mark).count();
+    (width >= 3).then(|| (mark, width, body[width..].trim()))
+}
+
+pub fn parse(text: &str) -> Result<ReviewReply, String> {
+    let mut candidates = Candidates::default();
+    let mut last_fence = None;
+    let mut last_bare = None;
+    let mut section = 0;
+    let mut offset = 0;
+    let mut block = None;
+
+    for line in text.split_inclusive('\n') {
+        let end = offset + line.len();
+        if let Some((mark, width, info)) = fence(line) {
+            match block {
+                Some((open, minimum, json))
+                    if mark == open && width >= minimum && info.is_empty() =>
+                {
+                    if json {
+                        let body = &text[section..offset];
+                        let _ = candidates.scan(body, true);
+                        last_fence = Some(body);
+                    }
+                    section = end;
+                    block = None;
+                }
+                None if mark != b'`' || !info.contains('`') => {
+                    scan_bare(&mut candidates, &mut last_bare, &text[section..offset]);
+                    block = Some((
+                        mark,
+                        width,
+                        info.split_whitespace()
+                            .next()
+                            .is_none_or(|word| word.eq_ignore_ascii_case("json")),
+                    ));
+                    section = end;
+                }
+                _ => {}
+            }
+        }
+        offset = end;
+    }
+    match block {
+        None => scan_bare(&mut candidates, &mut last_bare, &text[section..]),
+        Some((_, _, true)) => {
+            let body = &text[section..];
+            let _ = candidates.scan(body, true);
+            last_fence = Some(body);
+        }
+        Some((_, _, false)) => {}
+    }
+    candidates.finish().or_else(|error| {
+        if let Some(source) = last_fence.or(last_bare)
+            && source.trim_start().starts_with(['[', '{'])
+        {
+            repair(source)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+fn scan_bare<'a>(candidates: &mut Candidates, last_bare: &mut Option<&'a str>, text: &'a str) {
+    if let Some(first_unclosed) = candidates.scan(text, false) {
+        *last_bare = Some(&text[first_unclosed..]);
+        return;
+    }
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with(['[', '{']) {
+            *last_bare = Some(&text[offset..]);
+        }
+        offset += line.len();
+    }
+}
+
+#[derive(Default)]
+struct Candidates {
+    strong: Option<((bool, usize), ReviewReply)>,
+    weak: Option<((bool, usize), ReviewReply)>,
+    empty: Option<ReviewReply>,
+    fenced_empty: bool,
+    saw_json: bool,
+    malformed: Option<(bool, String)>,
+    order: usize,
+}
+
+impl Candidates {
+    fn scan(&mut self, text: &str, fenced: bool) -> Option<usize> {
+        use serde_json::Value;
+        const MAX_FAILED_OPENERS: usize = 128;
+        const MAX_FAILED_OPENERS_PER_LINE: usize = 8;
+
+        let mut failed = 0;
+        let mut line_failures = 0;
+        let mut line_end = 0;
+        let mut consumed = 0;
+        let mut first_unclosed = None;
+        let text = text.trim_end_matches(['\r', '\n']);
+        for (index, mark) in text.match_indices(['[', '{', '"']) {
+            if index < consumed {
+                continue;
+            }
+            let rest = &text[index..];
+            if index >= line_end {
+                line_end = index + rest.find('\n').unwrap_or(rest.len()) + 1;
+                line_failures = 0;
+            }
+            if line_failures >= MAX_FAILED_OPENERS_PER_LINE {
+                continue;
+            }
+            if mark == "\""
+                && !text[..index]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|ch| ch.is_whitespace() || matches!(ch, ':' | ',' | '[' | '{'))
+            {
+                continue;
+            }
+            let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+            let Some(result) = stream.next() else {
+                continue;
+            };
+            let error = match result {
+                Ok(value) => {
+                    let length = stream.byte_offset();
+                    if value.is_string()
+                        && !rest[length..].chars().next().is_none_or(|ch| {
+                            ch.is_whitespace() || matches!(ch, ',' | ']' | '}' | ':')
+                        })
+                    {
+                        continue;
+                    }
+                    consumed = index + length;
+                    self.accept(&value, fenced);
+                    continue;
+                }
+                Err(error) => error,
+            };
+            failed += 1;
+            line_failures += 1;
+            let structured = mark != "\"" && json_opener(rest);
+            if mark != "\"" && (fenced || structured || text[..index].trim().is_empty()) {
+                let tail = JsonTail::scan(rest);
+                let first = rest[1..].trim_start().chars().next();
+                let container = matches!((mark, first), ("{", Some('"')) | ("[", Some('{' | '[')));
+                let line_start = text[..index]
+                    .rsplit('\n')
+                    .next()
+                    .is_some_and(|line| line.trim().is_empty());
+                // Do not accept individual children from an invalid answer
+                // envelope. A bad opener in prose cannot claim the reply.
+                if container && tail.closed() {
+                    consumed = index + tail.end;
+                } else if error.is_eof() && structured && (fenced || line_start) {
+                    consumed = index + tail.end;
+                    first_unclosed.get_or_insert(index);
+                }
+                if fenced || !self.malformed.as_ref().is_some_and(|(inside, _)| *inside) {
+                    self.malformed = Some((fenced, syntax_reason(&error, &tail)));
+                }
+            }
+            if failed == MAX_FAILED_OPENERS {
+                break;
+            }
+        }
+        first_unclosed
+    }
+
+    fn accept(&mut self, value: &serde_json::Value, fenced: bool) {
+        self.saw_json = true;
+        let Some((reply, weak)) = candidate(value) else {
+            return;
+        };
+        if reply.findings.is_empty() && reply.rechecks.is_empty() {
+            self.fenced_empty |= fenced;
+            self.empty = Some(reply);
+            return;
+        }
+        self.order += 1;
+        let rank = (fenced, self.order);
+        let slot = if weak {
+            &mut self.weak
+        } else {
+            &mut self.strong
+        };
+        if slot.as_ref().is_none_or(|(previous, _)| rank > *previous) {
+            *slot = Some((rank, reply));
+        }
+    }
+
+    fn finish(self) -> Result<ReviewReply, String> {
+        let weak = if self.fenced_empty { None } else { self.weak };
+        if let Some((_, reply)) = self
+            .strong
+            .into_iter()
+            .chain(weak)
+            .max_by_key(|(rank, _)| *rank)
+        {
+            return Ok(reply);
+        }
+        if let Some(empty) = self.empty {
+            return Ok(empty);
+        }
+        Err(match self.malformed {
+            Some((_, reason)) => format!("Malformed JSON in reviewer reply: {reason}"),
+            None if self.saw_json => {
+                "JSON in reviewer reply contained no readable findings or recheck verdicts".into()
+            }
+            None => "No JSON in reviewer reply".into(),
+        })
+    }
+}
+
+fn json_opener(text: &str) -> bool {
+    let next = text[1..].trim_start().as_bytes().first().copied();
+    if text.starts_with('{') {
+        matches!(next, None | Some(b'"' | b'}'))
+    } else {
+        matches!(
+            next,
+            None | Some(b'"' | b'[' | b']' | b'{' | b'0'..=b'9' | b'-' | b't' | b'f' | b'n')
+        )
+    }
+}
+
+struct Delimiter {
+    close: char,
+    start: usize,
+    comma: Option<usize>,
+    items: usize,
+}
+
+struct JsonTail {
+    end: usize,
+    stack: Vec<Delimiter>,
+    in_string: bool,
+    escaped: bool,
+    mismatch: bool,
+}
+
+impl JsonTail {
+    fn scan(text: &str) -> Self {
+        let mut tail = Self {
+            end: text.len(),
+            stack: Vec::new(),
+            in_string: false,
+            escaped: false,
+            mismatch: false,
+        };
+        for (index, byte) in text.bytes().enumerate() {
+            if tail.in_string {
+                if tail.escaped {
+                    tail.escaped = false;
+                } else if byte == b'\\' {
+                    tail.escaped = true;
+                } else if byte == b'"' {
+                    tail.in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => tail.in_string = true,
+                b'{' | b'[' => tail.stack.push(Delimiter {
+                    close: if byte == b'{' { '}' } else { ']' },
+                    start: index,
+                    comma: None,
+                    items: 1,
+                }),
+                b',' => {
+                    if let Some(container) = tail.stack.last_mut() {
+                        container.comma = Some(index);
+                        container.items += 1;
+                    }
+                }
+                b'}' | b']' => {
+                    tail.mismatch =
+                        tail.stack.pop().map(|open| open.close) != Some(char::from(byte));
+                    if tail.mismatch || tail.stack.is_empty() {
+                        tail.end = index + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        tail
+    }
+
+    fn closed(&self) -> bool {
+        self.stack.is_empty() && !self.mismatch
+    }
+
+    fn unclosed(&self) -> Option<&'static str> {
+        if self.mismatch {
+            return None;
+        }
+        if self.in_string {
+            return Some("unclosed string at end of reply");
+        }
+        match self.stack.last().map(|open| open.close) {
+            Some('}') => Some("unclosed object at end of reply"),
+            Some(']') => Some("unclosed array at end of reply"),
+            _ => None,
+        }
+    }
+}
+
+fn syntax_reason(error: &serde_json::Error, tail: &JsonTail) -> String {
+    match tail.unclosed().filter(|_| error.is_eof()) {
+        Some(reason) => format!("{reason} ({error})"),
+        None => error.to_string(),
+    }
+}
+
+fn repair(text: &str) -> Result<ReviewReply, String> {
+    use serde_json::Value;
+    let text = text.trim();
+    let error = match serde_json::from_str::<Value>(text) {
+        // Strict scanning already found this JSON, but it did not qualify.
+        Ok(_) => {
+            return Err(
+                "JSON in reviewer reply contained no readable findings or recheck verdicts".into(),
+            );
+        }
+        Err(error) => error,
+    };
+    let tail = JsonTail::scan(text);
+    let malformed = || {
+        format!(
+            "Malformed JSON in reviewer reply: {}",
+            syntax_reason(&error, &tail)
+        )
+    };
+    if !text.starts_with(['[', '{']) || !error.is_eof() {
+        return Err(malformed());
+    }
+    let Some(problem) = tail.unclosed() else {
+        return Err(malformed());
+    };
+    let closed_candidate = |prefix: &str, open: &[Delimiter]| {
+        let mut repaired = prefix.to_owned();
+        repaired.extend(open.iter().rev().map(|open| open.close));
+        let value = serde_json::from_str(&repaired).ok()?;
+        let (reply, _) = candidate(&value)?;
+        (!reply.findings.is_empty() || !reply.rechecks.is_empty()).then_some(reply)
+    };
+    let open_array = tail
+        .stack
+        .iter()
+        .enumerate()
+        .find(|(_, open)| open.close == ']');
+    let inside_item = open_array.is_some_and(|(index, _)| index + 1 < tail.stack.len());
+    if !tail.in_string
+        && !inside_item
+        && let Some(mut reply) = closed_candidate(text, &tail.stack)
+    {
+        reply
+            .warnings
+            .push(format!("Repaired reviewer JSON: {problem}."));
+        return Ok(reply);
+    }
+    // Cut at the outer array item boundary so an incomplete finding or
+    // verdict cannot survive by keeping only some of its fields.
+    if let Some((index, array)) = open_array {
+        let boundary = array.comma.unwrap_or(array.start + 1);
+        if let Some(mut reply) = closed_candidate(&text[..boundary], &tail.stack[..=index]) {
+            let item = text[boundary..].trim_start_matches(',').trim_start();
+            let title = item.split_once(r#""title""#).and_then(|(_, rest)| {
+                let value = rest.trim_start().strip_prefix(':')?.trim_start();
+                serde_json::Deserializer::from_str(value)
+                    .into_iter::<String>()
+                    .next()?
+                    .ok()
+            });
+            let title = title.map_or_else(String::new, |title| {
+                format!(" ({:?})", bounded_redaction(&title, 200))
+            });
+            reply.warnings.push(format!(
+                "Repaired reviewer JSON: {problem}. Dropped incomplete array item {}{title}.",
+                array.items
+            ));
+            return Ok(reply);
+        }
+    }
+    Err(malformed())
+}
+
+fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
+    use serde_json::Value;
+    let mut reply = ReviewReply::default();
+    let (items, rechecks, has_findings_array) = if let Some((items, container)) = wrapped(value) {
+        (
+            items,
+            container.get("rechecks").or_else(|| value.get("rechecks")),
+            true,
+        )
+    } else if let Some(items) = value.as_array() {
+        (items.as_slice(), None, true)
+    } else if let Some(rechecks) = value.get("rechecks") {
+        (&[][..], Some(rechecks), false)
+    } else {
+        if weak_finding(value) {
+            return None;
+        }
+        reply.findings.push(parse_finding(value).ok()?);
+        return Some((reply, false));
+    };
+    if let Some(rechecks) = rechecks.and_then(Value::as_array) {
+        reply.rechecks = rechecks
+            .iter()
+            .filter_map(|verdict| serde_json::from_value::<RecheckResult>(verdict.clone()).ok())
+            .filter(|verdict| !matches!(verdict.verdict, Verdict::Pending))
+            .take(32)
+            .collect();
+    }
+    let mut strong = !reply.rechecks.is_empty();
+    for (index, item) in items.iter().enumerate() {
+        match parse_finding(item) {
+            Ok(finding) => {
+                strong |= !weak_finding(item);
+                if reply.findings.len() < 32 {
+                    reply.findings.push(finding);
+                }
+            }
+            Err(reason) => {
+                reply.skipped += 1;
+                if reply.warnings.len() < 32 {
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty());
+                    let label = title.map_or_else(
+                        || format!("Finding item {}", index + 1),
+                        |title| format!("Finding {:?}", bounded_redaction(title, 200)),
+                    );
+                    reply.warnings.push(format!("{label}: {reason}."));
+                }
+            }
+        }
+    }
+    let empty = has_findings_array
+        && items.is_empty()
+        && rechecks.is_none_or(|value| value.as_array().is_some_and(Vec::is_empty));
+    (empty || !reply.findings.is_empty() || !reply.rechecks.is_empty()).then_some((reply, !strong))
+}
+
+fn parse_finding(value: &serde_json::Value) -> Result<Finding, &'static str> {
+    use serde_json::Value;
+
+    let object = value.as_object().ok_or("unreadable item field")?;
+    let severity = object
+        .get("severity")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let severity = match severity.to_ascii_lowercase().as_str() {
+        "medium" => Severity::Medium,
+        "high" => Severity::High,
+        "critical" => Severity::Critical,
+        _ => Severity::Low,
+    };
+    // Preserve irregular fields by normalizing them rather than losing the finding.
+    let title = object
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .ok_or("unreadable title field")?;
+    if !CORE_FIELDS
+        .iter()
+        .chain(["description", "details"].iter())
+        .any(|key| object.contains_key(*key))
+    {
+        return Err("no severity, detail, evidence or fingerprint");
+    }
+    let mut evidence: Evidence =
+        serde_json::from_value(normalize_evidence(object.get("evidence").cloned()))
+            .map_err(|_| "unreadable evidence field")?;
+    let detail = match object
+        .get("detail")
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            ["description", "details"]
+                .into_iter()
+                .filter_map(|name| object.get(name))
+                .find(|value| {
+                    !value.is_null() && !value.as_str().is_some_and(|text| text.trim().is_empty())
+                })
+        }) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => bounded_redaction(text, 1600),
+        Some(other) => bounded_redaction(&other.to_string(), 1600),
+    };
+    match &mut evidence {
+        Evidence::Text(text) => *text = bounded_redaction(text, 1000),
+        Evidence::Locations(locations) => {
+            locations.truncate(16);
+            for location in locations {
+                location.path = bounded_redaction(&location.path, 512);
+            }
+        }
+    }
+    Ok(Finding {
+        severity,
+        title: bounded_redaction(title, 1024).chars().take(200).collect(),
+        detail,
+        evidence,
+        fingerprint: normalize_fingerprint(object.get("fingerprint"), title),
+        original_fingerprint: object
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned),
+    })
+}
+
+/// Keep a list made only of locations as locations. Anything else becomes
+/// text, one entry per line, so a mixed list never costs the finding.
+fn normalize_evidence(evidence: Option<serde_json::Value>) -> serde_json::Value {
+    use serde_json::Value;
+
+    fn location(entry: &Value) -> Option<Value> {
+        let object = entry.as_object()?;
+        let path = object.get("path")?.as_str()?;
+        let line = match object.get("line") {
+            Some(Value::Number(line)) => line.as_u64(),
+            Some(Value::String(line)) => line.trim().parse().ok(),
+            _ => None,
+        };
+        let mut location = serde_json::Map::new();
+        location.insert("path".into(), Value::String(path.to_owned()));
+        if let Some(line) = line {
+            location.insert("line".into(), Value::from(line));
+        }
+        Some(Value::Object(location))
+    }
+
+    fn line(entry: &Value) -> String {
+        match (location(entry), entry) {
+            (Some(location), _) => match location.get("line") {
+                Some(line) => format!("{}:{line}", location["path"].as_str().unwrap_or_default()),
+                None => location["path"].as_str().unwrap_or_default().to_owned(),
+            },
+            (None, Value::String(text)) => text.clone(),
+            (None, other) => other.to_string(),
+        }
+    }
+
+    match evidence {
+        None | Some(Value::Null) => Value::String(String::new()),
+        Some(Value::String(text)) => Value::String(text),
+        Some(Value::Array(entries)) => {
+            let locations: Vec<Value> = entries.iter().filter_map(location).collect();
+            if locations.len() == entries.len() {
+                Value::Array(locations)
+            } else {
+                Value::String(entries.iter().map(line).collect::<Vec<_>>().join("\n"))
+            }
+        }
+        Some(other) => Value::String(line(&other)),
+    }
+}
+
+/// A usable fingerprint: the reviewer's, with other characters replaced, or
+/// one derived from the title when it gave none.
+fn fingerprint_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+fn fingerprint_chars(original: &str) -> String {
+    original
+        .trim()
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte) {
+                byte as char
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn clean_fingerprint(original: &str, legacy: bool) -> String {
+    let clean = fingerprint_chars(original);
+    if clean.len() > 128 || legacy && clean != original {
+        let suffix = format!("-{:016x}", fingerprint_hash(original));
+        format!("{}{suffix}", head(&clean, 128 - suffix.len()))
+    } else {
+        clean
+    }
+}
+
+fn normalize_fingerprint(fingerprint: Option<&serde_json::Value>, title: &str) -> String {
+    fingerprint
+        .and_then(serde_json::Value::as_str)
+        .filter(|original| !original.trim().is_empty())
+        .map_or_else(
+            || format!("title-{:016x}", fingerprint_hash(title)),
+            |original| clean_fingerprint(original, false),
+        )
+}
+
+impl Finding {
+    pub fn same_fingerprint(&self, other: &Self) -> bool {
+        match (&self.original_fingerprint, &other.original_fingerprint) {
+            (Some(left), Some(right)) => left == right,
+            (Some(original), None) => {
+                self.fingerprint == other.fingerprint
+                    || clean_fingerprint(original, true) == other.fingerprint
+                    || other.fingerprint == head(&fingerprint_chars(original), 128)
+            }
+            (None, Some(_)) => other.same_fingerprint(self),
+            (None, None) => self.fingerprint == other.fingerprint,
+        }
+    }
+}
+
+pub fn bounded_redaction(text: &str, limit: usize) -> String {
+    head(&redact::redact_str(text), limit).replace('\u{2014}', "-")
+}
+
+pub fn head(text: &str, limit: usize) -> &str {
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FINDING: &str =
+        r#"{"severity":"high","title":"T","detail":"D","evidence":"E","fingerprint":"id"}"#;
+
+    fn assert_only_real_finding(text: &str) {
+        let reply = parse(text).unwrap();
+        assert_eq!(reply.findings.len(), 1);
+        assert_eq!(reply.findings[0].fingerprint, "id");
+    }
+
+    #[test]
+    fn python_fence_is_ignored() {
+        assert_only_real_finding(&format!(
+            "```json\n[{FINDING}]\n```\n```python\nitems = []\nexample = {{\"title\":\"Python\",\"detail\":\"Ignored\"}}\n```"
+        ));
+        assert!(parse("```python\nitems = []\n```").is_err());
+    }
+
+    #[test]
+    fn fenced_findings_win_over_empty_prose() {
+        assert_only_real_finding(&format!("```json\n[{FINDING}]\n```\nAn empty array is []."));
+    }
+
+    #[test]
+    fn bare_findings_win_over_empty_prose() {
+        assert_only_real_finding(&format!("[{FINDING}]\nAn empty array is []."));
+    }
+
+    #[test]
+    fn a_fenced_empty_reply_survives_code_like_prose() {
+        let reply = parse("`args[0]` is bounds-checked. No findings.\n```JSON\n[]\n```").unwrap();
+        assert!(reply.findings.is_empty() && reply.warnings.is_empty());
+    }
+
+    #[test]
+    fn unrelated_quoted_object_does_not_replace_findings() {
+        assert_only_real_finding(&format!(
+            r#"[{FINDING}] Example: {{"title":"my-app","version":"1.0"}}"#
+        ));
+    }
+
+    #[test]
+    fn the_last_findings_bearing_fence_wins() {
+        assert_only_real_finding(&format!(
+            "Example:\n```json\n{{\"title\":\"Example\",\"severity\":\"high\"}}\n```\nAnswer:\n```\n[{FINDING}]\n```\n```json\n[]\n```"
+        ));
+    }
+
+    #[test]
+    fn reads_nested_findings() {
+        assert_only_real_finding(&format!(r#"{{"review":{{"findings":[{FINDING}]}}}}"#));
+    }
+
+    #[test]
+    fn a_description_alone_is_valid_detail() {
+        let reply = parse(r#"[{"title":"X","description":"Explanation"}]"#).unwrap();
+        assert_eq!(reply.findings[0].detail, "Explanation");
+        let reply =
+            parse(r#"[{"title":"Y","detail":null,"details":"Other explanation"}]"#).unwrap();
+        assert_eq!(reply.findings[0].detail, "Other explanation");
+    }
+
+    #[test]
+    fn no_json_is_a_review_error() {
+        assert!(parse("No JSON here.").unwrap_err() == "No JSON in reviewer reply");
+    }
+
+    #[test]
+    fn an_empty_array_alone_is_a_success() {
+        assert!(parse("[]").unwrap().findings.is_empty());
+    }
+
+    #[test]
+    fn recheck_only_reply_is_findings_bearing() {
+        let text =
+            r#"{"review":{"items":[],"rechecks":[{"id":"b","verdict":"confirmed"}]}} then []"#;
+        let reply = parse(text).unwrap();
+        assert!(reply.findings.is_empty());
+        assert_eq!(reply.rechecks[0].id, "b");
+        assert!(parse(r#"{"findings":[],"rechecks":[{"id":"b","verdict":"pending"}]}"#).is_err());
+        assert!(
+            parse(r#"{"findings":[],"rechecks":[]}"#)
+                .unwrap()
+                .rechecks
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn closed_and_unterminated_json_fences_keep_the_answer() {
+        for input in [
+            format!(
+                "```json\n[{FINDING}]\n```\n{}",
+                r#"{"title":"Bare","severity":"high"}"#
+            ),
+            format!("```JSON title=x\r\n[{FINDING}]\r\n```\r\n"),
+            format!("````json\n```\n[{FINDING}]\n````"),
+            format!("```json\n[{FINDING}]"),
+        ] {
+            assert_only_real_finding(&input);
+        }
+        for language in ["json5", "jsonc", "python"] {
+            assert!(parse(&format!("```{language}\n[{FINDING}]\n```")).is_err());
+        }
+    }
+
+    #[test]
+    fn bare_json_survives_unmatched_quotes_in_prose() {
+        assert_only_real_finding(&format!(r#"The 5" case [{FINDING}]"#));
+        assert_only_real_finding(&format!(r#"The "unusual case [{FINDING}]"#));
+    }
+
+    #[test]
+    fn unmatched_prose_openers_do_not_consume_later_answers() {
+        for prose in [
+            "The range [0, 5) is off by one.",
+            "The 5\" case is special.",
+        ] {
+            assert_only_real_finding(&format!("{prose}\n[{FINDING}]"));
+            assert_only_real_finding(&format!("{prose}\n```json\n[{FINDING}]\n```"));
+        }
+    }
+
+    #[test]
+    fn weak_schema_fragments_do_not_override_an_explicit_fenced_empty_answer() {
+        let schema = r#"{"title":"Finding","description":"A schema fragment"}"#;
+        assert!(parse(schema).is_err());
+        for reply in [
+            format!("{schema}\n```json\n[]\n```"),
+            format!("[{schema}]\n```json\n[]\n```"),
+            format!("```json\n`[]`\n```\n```json\n[{schema}]\n```"),
+        ] {
+            assert!(parse(&reply).unwrap().findings.is_empty());
+        }
+    }
+
+    #[test]
+    fn repairs_only_missing_closers() {
+        let truncated = r#"{"rechecks":[{"id":"x","verdict":"confirmed"}]"#;
+        let reply = parse(truncated).unwrap();
+        assert_eq!(reply.rechecks[0].id, "x");
+        assert!(reply.warnings[0].contains("unclosed object"));
+        let truncated = format!(
+            "```json\n[null,{FINDING},{FINDING},{{\"title\":\"Broken\",\"detail\":\"Text\n```"
+        );
+        let reply = parse(&truncated).unwrap();
+        assert_eq!(reply.findings.len(), 2);
+        assert!(
+            reply
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Dropped incomplete array item 4"))
+        );
+        assert!(
+            parse(r#"{"findings":[],"rechecks":["#)
+                .unwrap_err()
+                .starts_with("Malformed JSON")
+        );
+        let error = parse(r#"{"findings":[],"rechecks":[{"id":}]}"#).unwrap_err();
+        assert!(error.starts_with("Malformed JSON") && error.contains("expected value"));
+        assert!(
+            parse(r#"{"findings":[],"rechecks":"#)
+                .unwrap_err()
+                .contains("unclosed object")
+        );
+    }
+
+    #[test]
+    fn repair_drops_an_item_that_is_missing_its_closing_delimiter() {
+        let cut = r#"{"title":"Cut","severity":"high""#;
+        for text in [
+            format!("[{FINDING},{cut}"),
+            format!("Answer:\n[\n{FINDING},\n{cut}"),
+        ] {
+            let reply = parse(&text).unwrap();
+            assert_eq!(reply.findings.len(), 1);
+            assert!(reply.warnings[0].contains(r#"Dropped incomplete array item 2 ("Cut")"#));
+        }
+        assert!(
+            parse(&format!("[{cut}"))
+                .unwrap_err()
+                .starts_with("Malformed JSON")
+        );
+    }
+
+    #[test]
+    fn repair_starts_at_the_unclosed_bare_array_even_with_items_at_column_zero() {
+        let reply = parse(&format!(
+            "Review follows:\n[\n{FINDING},\n{FINDING},\n{{\"title\":\"Cut"
+        ))
+        .unwrap();
+        assert_eq!(reply.findings.len(), 2);
+        assert!(reply.warnings[0].contains("Dropped incomplete array item 3"));
+    }
+
+    #[test]
+    fn scan_caps_failed_openers_in_an_adversarial_reply() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let reply = "[\n".repeat(32 * 1024);
+        assert!(parse(&reply).is_err());
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_only_real_finding(&format!("{}\n[{FINDING}]", "[)".repeat(64)));
+    }
+
+    #[test]
+    fn bare_arrays_keep_readable_findings_and_warn_about_the_rest() {
+        let reply = parse(&format!(r#"[{FINDING},{{"title":"X","version":"1.0"}}]"#)).unwrap();
+        assert_eq!(reply.findings.len(), 1);
+        assert_eq!(reply.skipped, 1);
+        assert_eq!(
+            reply.warnings,
+            [r#"Finding "X": no severity, detail, evidence or fingerprint."#]
+        );
+    }
+
+    #[test]
+    fn keeps_fingerprintless_findings_and_names_rejected_fields() {
+        for text in [
+            r#"{"title":"Bare","detail":"D"}"#,
+            r#"{"title":"Bare","severity":42}"#,
+        ] {
+            let finding = parse(text).unwrap().findings.remove(0);
+            assert_eq!(finding.severity, Severity::Low);
+            assert!(finding.fingerprint.starts_with("title-"));
+        }
+        let reply =
+            parse(r#"{"findings":[null,{"title":false,"severity":"high"},{"title":"Kept","severity":{}}]}"#)
+                .unwrap();
+        assert_eq!(reply.findings.len(), 1);
+        assert_eq!(reply.findings[0].severity, Severity::Low);
+        assert_eq!(
+            reply.warnings,
+            [
+                "Finding item 1: unreadable item field.",
+                "Finding item 2: unreadable title field.",
+            ]
+        );
+    }
+
+    #[test]
+    fn fingerprints_keep_distinct_originals_after_cleanup_or_truncation() {
+        let normal = |key: &str| normalize_fingerprint(Some(&serde_json::json!(key)), "Title");
+        assert_eq!(normal("a-b"), "a-b");
+        assert_eq!(normal("a/b"), normal("a b"));
+        let item = |key: &str| {
+            parse(
+                &serde_json::json!({
+                    "title":"T", "fingerprint":key
+                })
+                .to_string(),
+            )
+            .unwrap()
+            .findings
+            .remove(0)
+        };
+        assert!(!item("a/b").same_fingerprint(&item("a b")));
+        let path = "src/c.rs: loose";
+        let original = item(path);
+        assert_eq!(original.fingerprint, "src-c.rs:-loose");
+        let mut legacy = item(path);
+        legacy.original_fingerprint = None;
+        legacy.fingerprint = clean_fingerprint(path, true);
+        assert!(original.same_fingerprint(&legacy));
+        legacy.fingerprint = "src-c.rs:-loose".into();
+        assert!(original.same_fingerprint(&legacy));
+        let prefix = "a".repeat(128);
+        let first = normal(&format!("{prefix}x"));
+        let second = normal(&format!("{prefix}y"));
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 128);
+        assert_eq!(first, normal(&format!("{prefix}x")));
+    }
+
+    #[test]
+    fn keeps_findings_whose_fields_have_other_shapes() {
+        // The shape a live reviewer returned: locations and a text note in one list.
+        let mixed = r#"[{"severity":"low","title":"Empty input","detail":"D",
+            "evidence":[{"path":"src/a.clj","line":171},{"path":"test/a.clj","line":"97"},
+                "Reproduced: (decompress (byte-array 0)) => empty"],
+            "fingerprint":"empty-input"}]"#;
+        let findings = parse(mixed).unwrap().findings;
+        assert_eq!(findings.len(), 1);
+        let Evidence::Text(text) = &findings[0].evidence else {
+            panic!("mixed evidence becomes text");
+        };
+        assert_eq!(
+            text,
+            "src/a.clj:171\ntest/a.clj:97\nReproduced: (decompress (byte-array 0)) => empty"
+        );
+
+        let locations = r#"[{"severity":"high","title":"T","detail":"D",
+            "evidence":[{"path":"a.rs","line":"12"},{"path":"b.rs"}],"fingerprint":"id"}]"#;
+        let findings = parse(locations).unwrap().findings;
+        assert!(matches!(&findings[0].evidence, Evidence::Locations(list) if list.len() == 2));
+
+        // No detail, an object as evidence, and a fingerprint with other characters.
+        let loose = r#"[{"severity":"medium","title":"Loose fields",
+            "evidence":{"path":"c.rs","line":3},"fingerprint":"src/c.rs: loose fields"}]"#;
+        let findings = parse(loose).unwrap().findings;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].detail, "");
+        assert_eq!(findings[0].fingerprint, "src-c.rs:-loose-fields");
+        assert!(matches!(&findings[0].evidence, Evidence::Text(text) if text == "c.rs:3"));
+
+        // A missing fingerprint is derived from the title and is stable.
+        let derived = |title: &str| {
+            let reply = format!(r#"[{{"severity":"low","title":"{title}"}}]"#);
+            parse(&reply).unwrap().findings.remove(0).fingerprint
+        };
+        assert_eq!(derived("Same title"), derived("Same title"));
+        assert_ne!(derived("Same title"), derived("Other title"));
+        assert!(derived("Same title").starts_with("title-"));
+
+        // A finding still needs a title.
+        assert!(parse(r#"[{"severity":"low","title":" ","fingerprint":"x"}]"#).is_err());
+    }
+}
