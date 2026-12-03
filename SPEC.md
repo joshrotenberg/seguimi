@@ -1491,8 +1491,13 @@ A3 holds the numbers per review, per hook output and per tool result, and
 `seguimi report` reads that log and the follower files.
 
 `src/journal.rs` has the schema, the version policy and the follower
-operations. Nothing uses it yet. Followers, items and reviews are stored as
-JSON documents with generated columns for what is queried.
+operations. It does not use the types of the follower or of the hosts.
+`Store` in `src/state.rs` keeps followers in files or in the journal, behind
+the same methods. It uses the files. A debug build uses the journal when
+`SEGUIMI_TEST_STORE` is `journal`, so the same tests can run on both. The
+switch and the file store are removed before the branch merges. Followers,
+items and reviews are stored as JSON documents with generated columns for
+what is queried.
 
 | Table | Rows |
 | --- | --- |

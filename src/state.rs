@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -21,6 +21,7 @@ use crate::{
         Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict, bounded_redaction,
     },
     health::Health,
+    journal::Journal,
     process::{self, Identity},
 };
 
@@ -717,6 +718,8 @@ pub struct Store {
     root: PathBuf,
     changed: Arc<Notify>,
     list_changed: Arc<Notify>,
+    /// Set when followers are stored in the journal instead of files.
+    journal: Option<Arc<OnceLock<Journal>>>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -750,10 +753,17 @@ impl Drop for ServerRegistration {
 
 impl Store {
     pub fn new(root: PathBuf) -> Self {
+        let journal = cfg!(debug_assertions)
+            && std::env::var_os("SEGUIMI_TEST_STORE").is_some_and(|store| store == "journal");
+        Self::with_journal(root, journal)
+    }
+
+    fn with_journal(root: PathBuf, journal: bool) -> Self {
         Self {
             root,
             changed: Arc::new(Notify::new()),
             list_changed: Arc::new(Notify::new()),
+            journal: journal.then(Default::default),
         }
     }
 
@@ -818,7 +828,7 @@ impl Store {
                 record
                     .followers
                     .into_iter()
-                    .filter_map(|(id, depth)| self.path(id).exists().then_some(depth))
+                    .filter_map(|(id, depth)| self.may_exist(id).then_some(depth))
                     .max()
             }
             Some(StoredReviewer::Legacy(depth)) => Some(depth),
@@ -834,7 +844,7 @@ impl Store {
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
         let _lock = lock_briefly(&dir.join("registry.lock"))?;
-        if !self.path(follower).try_exists()? {
+        if !self.exists(follower)? {
             return Ok(());
         }
         let mut record = match read(&path)? {
@@ -911,7 +921,7 @@ impl Store {
                 match read_logged::<StoredReviewer>(&path) {
                     Some(StoredReviewer::Current(mut record)) if record.seen_at >= cutoff => {
                         let previous = record.followers.len();
-                        record.followers.retain(|id, _| self.path(*id).exists());
+                        record.followers.retain(|id, _| self.may_exist(*id));
                         if record.followers.is_empty() {
                             remove_file(&path)?;
                         } else if record.followers.len() < previous {
@@ -1049,8 +1059,22 @@ impl Store {
         self.followers().join("leases").join(format!("{id}.lock"))
     }
 
+    fn exists(&self, id: Uuid) -> Result<bool> {
+        match self.journal()? {
+            Some(journal) => journal.exists(id),
+            None => Ok(self.path(id).try_exists()?),
+        }
+    }
+
+    /// A reviewer session stays one while the journal cannot be read.
+    fn may_exist(&self, id: Uuid) -> bool {
+        self.exists(id).unwrap_or(self.journal.is_some())
+    }
+
     pub async fn try_lease(&self, id: Uuid) -> Result<Option<Lease>> {
-        let lease = {
+        let lease = if let Some(journal) = self.journal()? {
+            self.lease_journaled(journal, id)?
+        } else {
             let _lock = lock(&self.lock_path(id), true)?;
             if !self.path(id).try_exists()? {
                 return Ok(None);
@@ -1161,6 +1185,10 @@ impl Store {
     }
 
     pub fn index_saved_followers(&self) -> Result<()> {
+        if self.journal()?.is_some() {
+            self.prune_reviewers_logged();
+            return Ok(());
+        }
         for id in self.ids()? {
             let Some(_lock) = lock(&self.lock_path(id), false)? else {
                 continue;
@@ -1209,6 +1237,9 @@ impl Store {
     }
 
     pub fn create(&self, definition: &Definition) -> Result<Lease> {
+        if let Some(journal) = self.journal()? {
+            return self.create_journaled(journal, definition);
+        }
         fs::create_dir_all(self.followers())?;
         let _lock = lock(&self.lock_path(definition.id), true)?;
         let lease = self
@@ -1226,11 +1257,17 @@ impl Store {
     }
 
     pub fn get(&self, id: Uuid) -> Result<Option<Definition>> {
-        read(&self.path(id))
+        match self.journal()? {
+            Some(journal) => journal.get(id)?.map(Definition::from_rows).transpose(),
+            None => read(&self.path(id)),
+        }
     }
 
     pub fn get_readable(&self, id: Uuid) -> Option<Definition> {
-        read_logged(&self.path(id))
+        self.get(id).unwrap_or_else(|error| {
+            log_unreadable(&self.path(id), &error);
+            None
+        })
     }
 
     pub fn last_active(&self, definition: &Definition) -> u64 {
@@ -1245,6 +1282,9 @@ impl Store {
             )
             .max()
             .or_else(|| {
+                if let Some(journal) = self.journal().ok()? {
+                    return journal.updated_at(definition.id).ok()?;
+                }
                 let modified = self.path(definition.id).metadata().ok()?.modified().ok()?;
                 Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
             })
@@ -1252,11 +1292,17 @@ impl Store {
     }
 
     pub fn ids(&self) -> Result<Vec<Uuid>> {
-        ids(&self.followers())
+        match self.journal()? {
+            Some(journal) => journal.ids(),
+            None => ids(&self.followers()),
+        }
     }
 
     pub fn session_followers(&self, key: &SessionKey) -> Result<Vec<Uuid>> {
-        ids(&self.session_dir(key))
+        match self.journal()? {
+            Some(journal) => journal.session_followers(key.provider.name(), &key.id),
+            None => ids(&self.session_dir(key)),
+        }
     }
 
     fn lock_path(&self, id: Uuid) -> PathBuf {
@@ -1278,6 +1324,9 @@ impl Store {
         blocking: bool,
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        if let Some(journal) = self.journal()? {
+            return self.update_journaled(journal, id, blocking, change);
+        }
         let path = self.path(id);
         let Some(_lock) = lock(&self.lock_path(id), blocking)? else {
             return Ok(None);
@@ -1324,6 +1373,9 @@ impl Store {
     }
 
     pub fn remove(&self, id: Uuid) -> Result<()> {
+        if let Some(journal) = self.journal()? {
+            return self.remove_journaled(journal, id);
+        }
         let _lock = lock(&self.lock_path(id), true)?;
         let definition = self.get(id)?.ok_or("unknown follower ID")?;
         fs::remove_file(self.path(id))?;
@@ -1472,6 +1524,10 @@ pub fn now_ms() -> u64 {
         .try_into()
         .unwrap_or(u64::MAX)
 }
+
+mod journaled;
+#[cfg(test)]
+mod store_tests;
 
 #[cfg(test)]
 mod tests {

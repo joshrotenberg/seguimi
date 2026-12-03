@@ -1,7 +1,7 @@
 //! Follower state in SQLite.
 //!
 //! Current state is one JSON document per row, with generated columns for what
-//! is queried.
+//! is queried. The journal does not interpret the documents any further.
 
 use std::{
     collections::BTreeMap,
@@ -17,11 +17,7 @@ use rusqlite::{
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::{
-    Result,
-    findings::bounded_redaction,
-    state::{Definition, SessionKey, now_ms},
-};
+use crate::Result;
 
 /// Each entry moves the schema one version forward. Entries never change after
 /// a release.
@@ -40,7 +36,15 @@ pub struct Journal {
     idle: Mutex<Vec<Connection>>,
 }
 
-/// The rows a definition was read from, to write back only what changed.
+/// A follower as documents.
+#[derive(Default)]
+pub struct Follower {
+    pub doc: Map<String, Value>,
+    pub items: BTreeMap<usize, Value>,
+    pub last_review: Option<Value>,
+}
+
+/// The rows a follower was read from, to write back only what changed.
 #[derive(Default)]
 struct Stored {
     items: BTreeMap<usize, String>,
@@ -72,30 +76,37 @@ impl Journal {
         })
     }
 
-    pub fn create(&self, definition: &Definition) -> Result<()> {
-        check_target(definition)?;
+    pub fn create(&self, id: Uuid, follower: &Follower) -> Result<()> {
         self.write(true, |transaction| {
             transaction.execute(
                 "INSERT INTO followers (id, doc, updated_at, schema_seen) VALUES (?1, '{}', 0, ?2)",
-                params![definition.id.to_string(), VERSION],
+                params![id.to_string(), VERSION],
             )?;
-            save(transaction, definition, &Stored::default())?;
+            save(transaction, id, follower, &Stored::default())?;
             Ok(Some(()))
         })?
         .ok_or_else(|| "follower was not created".into())
     }
 
-    pub fn get(&self, id: Uuid) -> Result<Option<Definition>> {
-        self.read(|transaction| Ok(load(transaction, id)?.map(|(definition, _)| definition)))
+    pub fn get(&self, id: Uuid) -> Result<Option<Follower>> {
+        self.read(|transaction| Ok(load(transaction, id)?.map(|(follower, _)| follower)))
     }
 
     pub fn exists(&self, id: Uuid) -> Result<bool> {
+        Ok(self.updated_at(id)?.is_some())
+    }
+
+    /// Time of the last write in Unix milliseconds.
+    pub fn updated_at(&self, id: Uuid) -> Result<Option<u64>> {
         self.read(|transaction| {
-            Ok(transaction.query_row(
-                "SELECT EXISTS (SELECT 1 FROM followers WHERE id = ?1 AND removed_at IS NULL)",
-                [id.to_string()],
-                |row| row.get(0),
-            )?)
+            Ok(transaction
+                .query_row(
+                    "SELECT updated_at FROM followers WHERE id = ?1 AND removed_at IS NULL",
+                    [id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .map(|at| at as u64))
         })
     }
 
@@ -107,46 +118,33 @@ impl Journal {
         })
     }
 
-    pub fn session_followers(&self, key: &SessionKey) -> Result<Vec<Uuid>> {
+    pub fn session_followers(&self, provider: &str, session: &str) -> Result<Vec<Uuid>> {
         self.read(|transaction| {
             let mut query = transaction.prepare(
                 "SELECT id FROM followers WHERE target_provider = ?1 AND target_session = ?2 \
                  AND removed_at IS NULL ORDER BY id",
             )?;
-            uuids(query.query([key.provider.name(), &key.id])?)
+            uuids(query.query([provider, session])?)
         })
     }
 
-    /// Changes a follower when `change` returns a value. Without `blocking` a
-    /// busy journal and an unreadable follower are skipped, like a missing one.
+    /// Replaces a follower when `change` returns one. Without `blocking` a busy
+    /// journal is skipped, like a missing follower.
     pub fn update<T>(
         &self,
         id: Uuid,
         blocking: bool,
-        change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
+        change: impl FnOnce(Follower) -> Result<Option<(Follower, T)>>,
     ) -> Result<Option<T>> {
         self.write(blocking, |transaction| {
-            let (mut definition, stored) = match load(transaction, id) {
-                Ok(Some(loaded)) => loaded,
-                Ok(None) => return Ok(None),
-                Err(error) if !blocking => {
-                    eprintln!(
-                        "seguimi: skipping unreadable follower {id} ({})",
-                        bounded_redaction(&error.to_string(), 256)
-                    );
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
+            let Some((follower, stored)) = load(transaction, id)? else {
+                return Ok(None);
             };
-            let target = definition.target.key.clone();
-            let result = change(&mut definition)?;
-            if result.is_some() {
-                if definition.target.key != target {
-                    check_target(&definition)?;
-                }
-                save(transaction, &definition, &stored)?;
-            }
-            Ok(result)
+            let Some((follower, result)) = change(follower)? else {
+                return Ok(None);
+            };
+            save(transaction, id, &follower, &stored)?;
+            Ok(Some(result))
         })
     }
 
@@ -154,8 +152,9 @@ impl Journal {
     pub fn remove(&self, id: Uuid) -> Result<()> {
         self.write(true, |transaction| {
             let removed = transaction.execute(
-                "UPDATE followers SET removed_at = ?2 WHERE id = ?1 AND removed_at IS NULL",
-                params![id.to_string(), now_ms() as i64],
+                "UPDATE followers SET removed_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) \
+                 WHERE id = ?1 AND removed_at IS NULL",
+                [id.to_string()],
             )?;
             Ok((removed > 0).then_some(()))
         })?
@@ -210,13 +209,6 @@ impl Journal {
             result => result.map_err(|error| explain(&self.path, error)),
         }
     }
-}
-
-fn check_target(definition: &Definition) -> Result<()> {
-    if !SessionKey::valid_id(&definition.target.key.id) {
-        return Err("invalid target session ID".into());
-    }
-    Ok(())
 }
 
 /// SQLite gives the `-wal` and `-shm` files the mode of the database file.
@@ -312,7 +304,7 @@ fn uuids(mut rows: rusqlite::Rows) -> Result<Vec<Uuid>> {
     Ok(ids)
 }
 
-fn load(transaction: &Transaction, id: Uuid) -> Result<Option<(Definition, Stored)>> {
+fn load(transaction: &Transaction, id: Uuid) -> Result<Option<(Follower, Stored)>> {
     let id = id.to_string();
     let Some(doc) = transaction
         .query_row(
@@ -325,13 +317,17 @@ fn load(transaction: &Transaction, id: Uuid) -> Result<Option<(Definition, Store
         return Ok(None);
     };
     let mut stored = Stored::default();
-    let mut items = Map::new();
+    let mut follower = Follower {
+        doc: serde_json::from_str(&doc)?,
+        ..Follower::default()
+    };
     let mut query = transaction.prepare("SELECT idx, doc FROM items WHERE follower = ?1")?;
     let mut rows = query.query([&id])?;
     while let Some(row) = rows.next()? {
         let (index, item): (i64, String) = (row.get(0)?, row.get(1)?);
-        items.insert(index.to_string(), serde_json::from_str(&item)?);
-        stored.items.insert(index as usize, item);
+        let index = usize::try_from(index)?;
+        follower.items.insert(index, serde_json::from_str(&item)?);
+        stored.items.insert(index, item);
     }
     stored.review = transaction
         .query_row(
@@ -342,55 +338,37 @@ fn load(transaction: &Transaction, id: Uuid) -> Result<Option<(Definition, Store
         .optional()?
         .map(|(row, doc)| Ok::<_, crate::Error>((row, serde_json::from_str(&doc)?)))
         .transpose()?;
-    let mut doc: Map<String, Value> = serde_json::from_str(&doc)?;
-    doc.insert("findings".into(), items.into());
-    if let Some((_, review)) = &stored.review {
-        doc.insert("last_review".into(), review.clone());
-    }
-    Ok(Some((serde_json::from_value(doc.into())?, stored)))
+    follower.last_review = stored.review.as_ref().map(|(_, review)| review.clone());
+    Ok(Some((follower, stored)))
 }
 
-fn save(transaction: &Transaction, definition: &Definition, stored: &Stored) -> Result<()> {
-    let id = definition.id.to_string();
-    let Value::Object(mut doc) = serde_json::to_value(definition)? else {
-        unreachable!("a definition is an object");
-    };
-    let items = doc.remove("findings");
-    let review = doc.remove("last_review").filter(|review| !review.is_null());
+fn save(transaction: &Transaction, id: Uuid, follower: &Follower, stored: &Stored) -> Result<()> {
+    let id = id.to_string();
     transaction.execute(
-        "UPDATE followers SET doc = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, Value::from(doc).to_string(), now_ms() as i64],
+        "UPDATE followers SET doc = ?2, updated_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE id = ?1",
+        params![id, serde_json::to_string(&follower.doc)?],
     )?;
-
-    let mut current = BTreeMap::new();
-    for (index, item) in items
-        .as_ref()
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        current.insert(index.parse::<usize>()?, item.to_string());
-    }
     for index in stored
         .items
         .keys()
-        .filter(|index| !current.contains_key(index))
+        .filter(|index| !follower.items.contains_key(index))
     {
         transaction.execute(
             "DELETE FROM items WHERE follower = ?1 AND idx = ?2",
-            params![id, *index as i64],
+            params![id, i64::try_from(*index)?],
         )?;
     }
-    for (index, item) in &current {
-        if stored.items.get(index) != Some(item) {
+    for (index, item) in &follower.items {
+        let item = item.to_string();
+        if stored.items.get(index) != Some(&item) {
             transaction.execute(
                 "INSERT INTO items (follower, idx, doc) VALUES (?1, ?2, ?3) \
                  ON CONFLICT (follower, idx) DO UPDATE SET doc = excluded.doc",
-                params![id, *index as i64, item],
+                params![id, i64::try_from(*index)?, item],
             )?;
         }
     }
-    let Some(review) = review else {
+    let Some(review) = &follower.last_review else {
         return Ok(());
     };
     match &stored.review {
@@ -398,7 +376,7 @@ fn save(transaction: &Transaction, definition: &Definition, stored: &Stored) -> 
         Some((row, last))
             if last["id"] == review["id"] && last["started_at"] == review["started_at"] =>
         {
-            if *last != review {
+            if last != review {
                 transaction.execute(
                     "UPDATE reviews SET doc = ?2 WHERE id = ?1",
                     params![row, review.to_string()],

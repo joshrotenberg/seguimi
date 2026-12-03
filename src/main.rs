@@ -4,10 +4,6 @@ mod findings;
 mod follower;
 mod health;
 mod hook;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the store uses it from the next step")
-)]
 mod journal;
 mod mcp;
 mod plugin;
