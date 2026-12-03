@@ -12,12 +12,12 @@ registration. SessionStart also prunes registrations for hosts that are gone.
 
 Codex 0.173 can run several TUI sessions through one app-server daemon.
 ChatGPT desktop can also start the MCP server from the Codex configuration.
-Seguimi checks the nearest host only. If exactly one session is registered
-there, `follow {}` uses it. With several registrations, it uses the session
-that Codex names in the tool call. If none matches, the error lists the
-candidate session IDs, providers, working directories and registration start
-times. Select one with `{"session":"SESSION_ID","provider":"codex"}`. With no
-registration, use the session ID from the provider or its transcript filename.
+Seguimi checks the nearest host only. When Codex names a session in a tool
+call, `follow {}` uses its matching registration. Without a named session,
+`follow {}` uses the sole registration or lists the candidate session IDs,
+providers, working directories and registration start times. With no matching
+registration, pass `{"session":"SESSION_ID","provider":"codex"}` using the
+session ID from the provider or its transcript filename.
 Explicit follows prefer the absolute working directory from a matching
 hook registration. Otherwise Codex reads its first transcript record up
 to 4 MiB. Claude looks for the first recorded directory within 4 MiB,
@@ -436,7 +436,8 @@ seguimi schedules three attempts at 1, 5 and 15 seconds. It writes a new
 server can appear immediately.
 An explicit `resume` or `adopt` tries again. A follower created before
 SessionStart becomes session-owned when the server learns that its
-target registered.
+target registered, provided no caller had been identified or the caller was
+the target session.
 
 With restore enabled, `resume`, `review_now`, `configure` and `pause`
 can reactivate an owned inactive follower. If another follower is live for

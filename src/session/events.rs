@@ -778,7 +778,10 @@ impl Steps {
                 Some("user") => {
                     let said = said();
                     let start = trim(&said);
-                    if start.is_empty() || CODEX_OWN.iter().any(|own| start.starts_with(own)) {
+                    if start.is_empty()
+                        || CODEX_OWN.iter().any(|own| start.starts_with(own))
+                        || (start.starts_with("<hook_prompt ") && start.ends_with("</hook_prompt>"))
+                    {
                         return;
                     }
                     let during = self.open.as_mut().and_then(|open| {
@@ -1007,13 +1010,12 @@ const CLAUDE_HARNESS: &[&str] = &[
 ];
 
 /// How the user messages that Codex writes itself begin.
-const CODEX_OWN: [&str; 7] = [
+const CODEX_OWN: [&str; 6] = [
     "<environment_context>",
     "<user_instructions>",
     "<INSTRUCTIONS>",
     "<turn_aborted>",
     "<user_shell_command>",
-    "<hook_prompt ",
     "# AGENTS.md instructions",
 ];
 
@@ -1232,6 +1234,20 @@ mod tests {
             Event::Ended { took_s, .. } => assert_eq!(*took_s, Some(9.0)),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn codex_skips_a_hook_block_but_keeps_a_question_after_it() {
+        let hook = "<hook_prompt hook_run_id=\"stop:4\">Hook text</hook_prompt>";
+        let question = format!("{hook}\nWhat does this mean?");
+        let message = |text: String| {
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}})
+                .to_string()
+        };
+        let block = message(format!("  {hook}\n"));
+        let pasted = message(question.clone());
+        let (events, _) = run(Provider::Codex, &[&block, &pasted]);
+        assert!(matches!(&events[..], [Event::Prompt { text, .. }] if text == &question));
     }
 
     #[test]
