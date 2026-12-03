@@ -67,7 +67,10 @@ pub fn run(command: PluginCommand) -> Result<()> {
         }
         PluginCommand::Status { json: true } => {
             let hosts: Vec<_> = Host::select(None)?.iter().map(Host::report).collect();
-            println!("{:#}", json!({"binary": binary()?, "hosts": hosts}));
+            println!(
+                "{:#}",
+                json!({"binary": binary()?.to_string_lossy(), "hosts": hosts})
+            );
         }
         PluginCommand::Status { json: false } => {
             println!("{}", binary()?.display());
@@ -308,7 +311,7 @@ impl Host {
             Err(error) => json!({"host": self.name, "error": error.to_string()}),
         };
         if let Some(path) = self.manual_setup() {
-            report["manual_setup"] = json!(path);
+            report["manual_setup"] = json!(path.to_string_lossy());
         }
         report
     }
