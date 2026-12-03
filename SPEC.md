@@ -953,6 +953,7 @@ stopped working:
 | Two reviews in a row failed | `keeps failing its reviews ({class})` |
 | Two permanent errors in a row | `stopped after failed reviews ({class})` |
 | The follower task ended | `ended unexpectedly` |
+| Startup gave up restoring the follower | `was not restored after a reload` |
 
 Status lines come with a user prompt, never after a tool call, at most one per
 prompt and four an hour for the followers of a session. Each condition is
@@ -1017,8 +1018,8 @@ pending. With several registrations for the nearest host, the pass waits for
 a tool call that names its session. A named caller needs a matching ordinary
 registration. A completed pass runs again when a later call selects a
 different session. The pass claims eligible process-owned followers and
-restores the most recently active follower per owner and target, preserving
-its id and pause state.
+restores every follower the session owns, most recently active first. Each
+keeps its id and pause state.
 
 Missing registration and busy leases are waiting states. After first
 observing a busy lease, seguimi checks again with backoff for up to 60
@@ -1029,9 +1030,9 @@ missing transcript, invalid reviewer configuration or the follower limit,
 seguimi schedules three attempts at 1, 5 and 15 seconds from detection.
 If the last one fails, the follower remains inactive with `restore_error`.
 Errors saved by an earlier server can appear as soon as the definition is
-loaded. Startup completes when eligible followers are restored or skipped. Older
-duplicates and records owned by other sessions remain inactive and may
-be adopted when their leases are free.
+loaded. Startup completes when eligible followers are restored or skipped. Followers
+owned by other sessions remain inactive and may be adopted when their leases
+are free.
 Auto-follow creates a follower when there is no matching live or saved
 definition. With `restore = false`, matching saved followers remain inactive
 until explicit `resume` or `follow` with `adopt`.

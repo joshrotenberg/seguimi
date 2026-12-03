@@ -226,7 +226,7 @@ rotate_after_input_tokens = 200000
   Continuations marked `stop_hook_active` and subagent hooks do not block.
 - `offer` announces new findings once and points to `updates`. `quiet`
   leaves delivery to `updates`. In every mode, a user prompt can bring one
-  status line about a follower that keeps failing or has ended. Severities are `low`, `medium`, `high`, and
+  status line about a follower that keeps failing, has ended or was not restored. Severities are `low`, `medium`, `high`, and
   `critical`.
 - Environment overrides use `SEGUIMI_AUTO_FOLLOW`, `SEGUIMI_RESTORE`,
   `SEGUIMI_MAX_DEPTH`, `SEGUIMI_MAX_CONCURRENT_REVIEWS`, `SEGUIMI_HOOKS_ENABLED`,
@@ -365,8 +365,7 @@ token command flags, and PGP private key blocks. Review prompts can still contai
 
 ## Restart and adoption
 
-A new server restores the most recently active follower for each target
-owned by the same registered session. Older duplicates stay inactive.
+A new server restores every follower owned by the same registered session.
 The original follower id, settings, findings, read cursor and pause state
 carry over. Tool and resource requests attempt the startup pass while it
 is pending, and a timer continues after the first 30 seconds. A missing

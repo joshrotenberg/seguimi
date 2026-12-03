@@ -35,4 +35,4 @@ Neither reads credentials, `.env` files or session transcripts. Refused calls ap
 
 Call `follow` once for each, with a different `focus`. Two or three is usually enough, because each one uses its own review budget.
 
-After a reload, only the most recently active reviewer of a session comes back on its own. Bring back another with `{"adopt":"FOLLOWER_ID"}`. `followers` lists the ids.
+After a reload, all reviewers of a session come back on their own.

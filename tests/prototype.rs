@@ -3314,7 +3314,7 @@ fn stdio_auto_follow_leaves_the_saved_target_inactive_with_restore_disabled() {
 }
 
 #[test]
-fn stdio_restores_only_the_latest_legacy_duplicate_and_starts_at_the_end() {
+fn stdio_restores_legacy_followers_and_starts_at_the_end() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     append_claude_turn(&fixture, &path, "Legacy ask", "Legacy assistant text");
@@ -3329,17 +3329,10 @@ fn stdio_restores_only_the_latest_legacy_duplicate_and_starts_at_the_end() {
     let mut restarted = Peer::start(&fixture, |command| {
         command.env("SEGUIMI_AUTO_FOLLOW", "true");
     });
-    wait_until(|| restarted.follower(ID)["restored"] == true);
-    assert_eq!(restarted.follower(OTHER)["state"], "inactive");
-    assert_eq!(restarted.follower(ID)["state"], "idle");
-    let duplicate = restarted.tool_reply("resume", json!({"id":OTHER}));
-    assert_eq!(duplicate["isError"], true);
-    assert!(
-        duplicate
-            .to_string()
-            .contains(&format!("Follower {ID} is already live"))
-    );
-    assert_eq!(restarted.follower(OTHER)["state"], "inactive");
+    for id in [ID, OTHER] {
+        wait_until(|| restarted.follower(id)["restored"] == true);
+    }
+    restarted.tool("pause", json!({"id":OTHER}));
 
     let position = path.metadata().unwrap().len();
     new_finding_reply(&fixture);
@@ -7149,24 +7142,48 @@ fn stop_ignores_foreign_and_paused_followers_and_the_owner_can_clear_it() {
 }
 
 #[test]
-fn on_demand_restore_names_the_live_duplicate_in_another_server() {
+fn an_inactive_follower_can_resume_next_to_a_live_one() {
     let fixture = Fixture::new();
     fixture.hook("claude", "SessionStart");
-    let mut first = Peer::start(&fixture, |_| {});
-    let live = first.follow(json!({}));
-    fixture.seed("quiet", 1);
-    fixture.set_owner(ID, ID);
-    let mut second = Peer::start(&fixture, |command| {
+    let mut peer = Peer::start(&fixture, |command| {
         command.env("SEGUIMI_RESTORE", "false");
     });
-    let reply = second.tool_reply("resume", json!({"id":ID}));
-    assert_eq!(reply["isError"], true);
-    let message = reply.to_string();
-    assert!(message.contains(&format!("Follower {live} is already live")));
-    assert!(message.contains("follow with adopt") && message.contains(&format!("unfollow {live}")));
-    assert_eq!(second.follower(ID)["state"], "inactive");
-    assert!(second.close().unwrap().success());
-    assert!(first.close().unwrap().success());
+    let live = peer.follow(json!({}));
+    fixture.seed("quiet", 1);
+    fixture.set_owner(ID, ID);
+    assert_eq!(peer.tool("resume", json!({"id":ID}))["state"], "idle");
+    for id in [&live, ID] {
+        assert_eq!(peer.follower(id)["active"], true);
+    }
+    assert!(peer.close().unwrap().success());
+    fixture.assert_no_provider();
+}
+
+#[test]
+fn the_session_is_told_once_about_a_follower_that_was_not_restored() {
+    let fixture = Fixture::new();
+    fixture.seed("quiet", 0);
+    fixture.set_owner(ID, ID);
+    let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    fs::remove_file(&path).unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    wait_until_for(Duration::from_secs(20), || {
+        peer.follower(ID)["restore_error"].is_string()
+    });
+    let told = fixture.hook("claude", "UserPromptSubmit").unwrap();
+    assert!(
+        added_context(&told).contains(&format!(
+            "Follower {ID} was not restored after a reload. Tell the user."
+        )),
+        "{told}"
+    );
+    assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
+    fs::write(&path, "").unwrap();
+    assert_eq!(peer.tool("resume", json!({"id":ID}))["state"], "idle");
+    assert!(peer.follower(ID).get("restore_error").is_none());
+    assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
+    assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
 }
 
@@ -7788,7 +7805,7 @@ fn guides_are_the_same_in_the_command_and_the_resources() {
 }
 
 #[test]
-fn a_session_can_have_several_followers_and_adopt_the_older_one_after_a_reload() {
+fn every_follower_of_a_session_returns_after_a_reload() {
     let fixture = Fixture::new();
     fixture.transcript("codex");
     fixture.hook("codex", "SessionStart");
@@ -7801,13 +7818,10 @@ fn a_session_can_have_several_followers_and_adopt_the_older_one_after_a_reload()
     assert!(peer.close().unwrap().success());
 
     let mut peer = Peer::start(&fixture, |_| {});
-    let active = |peer: &mut Peer| [&tests, &docs].map(|id| peer.follower(id)["active"] == true);
-    wait_until(|| active(&mut peer).contains(&true));
-    let [first, second] = active(&mut peer);
-    assert_ne!(first, second);
-    let older = if first { &docs } else { &tests };
-    peer.tool("follow", json!({"adopt":older}));
-    assert_eq!(active(&mut peer), [true, true]);
+    for id in [&tests, &docs] {
+        wait_until(|| peer.follower(id)["restored"] == true);
+        assert_eq!(peer.follower(id)["active"], true);
+    }
     assert!(peer.close().unwrap().success());
 }
 

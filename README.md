@@ -129,8 +129,8 @@ With `push` delivery, the default, a finding of `high` or `critical` severity
 blocks the end of a turn once. It does so again on later turns until the agent
 answers it.
 
-A follower belongs to one session. When you resume that session, its most
-recently active follower comes back with its findings and its conversation.
+A follower belongs to one session. When you resume that session, its
+followers come back with their findings and their conversations.
 
 ## Tools and commands
 
@@ -187,7 +187,7 @@ At the top level of the file:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `auto_follow` | `false` | Attach a reviewer to every session that has none. |
-| `restore` | `true` | Bring a session's reviewer back when the session resumes. |
+| `restore` | `true` | Bring a session's reviewers back when the session resumes. |
 | `max_concurrent_reviews` | `2` | Reviews running at the same time in one session. |
 
 The [reference](docs/reference.md#configuration) lists the remaining settings and
@@ -229,8 +229,6 @@ file is part of its activity and is sent, with the same secret removal.
   available.
 - The session is told after two failed reviews in a row. `followers` shows the
   first one.
-- After a reload, only the most recently active reviewer of a session returns on
-  its own. `follow` with `adopt` brings back another.
 - Work done inside subagents is not in the reviewed activity. Their file changes
   are.
 - Claude Code sessions started with `--agent` are not registered and get no
