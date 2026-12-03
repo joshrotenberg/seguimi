@@ -16,9 +16,9 @@ use. The [specification](../SPEC.md) has the design and its current status.
 ## Sessions
 
 On macOS and Linux, SessionStart registers each session under the nearest
-non-shell host's PID and process start time. Claude Code sessions started
-with `--agent` are not registered. SessionEnd removes the ending session's
-registration. SessionStart also prunes registrations for hosts that are gone.
+non-shell host's PID and process start time. If that hook was missed, the next
+one registers the session. SessionEnd removes the ending session's
+registration. Registering also prunes registrations for hosts that are gone.
 
 Codex 0.173 can run several TUI sessions through one app-server daemon.
 ChatGPT desktop can also start the MCP server from the Codex configuration.
@@ -38,14 +38,14 @@ an absolute directory.
 
 | Tool | Arguments and behavior |
 | --- | --- |
-| `follow` | `{}` selects the current session. The result can suggest inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
-| `followers` | Lists local live followers and inactive followers in the current session's working directory. Pass `all:true` for all stored followers. Default rows include id, state, target, focus (120 characters), finding counts, budget, last review summary and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
+| `follow` | `{}` selects the current session. The result can suggest up to three inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
+| `followers` | Lists local live followers and inactive followers in the current session's working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, state, target, focus (120 characters), finding counts, budget, last review summary and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
 | `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`. The result includes the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
 | `finding` | Pass `id` and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `note`. Pass `text` for a note. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `notes_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. |
 | `review_now` | Pass `id` to request a review outside the automatic schedule. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. A resolution qualifies as a change until its first recheck. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
 | `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
-| `unfollow` | For active followers. Pass `id` to stop the follower, cancel any running review and remove its stored definition and findings. |
+| `unfollow` | Pass `id` to stop the follower, cancel any running review and remove its stored definition and findings. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
 
 State-changing calls return the id, resulting status or state, and
 `updated_at`. An implicit `follow` can also suggest adoption candidates.
@@ -226,7 +226,7 @@ rotate_after_input_tokens = 200000
   Continuations marked `stop_hook_active` and subagent hooks do not block.
 - `offer` announces new findings once and points to `updates`. `quiet`
   leaves delivery to `updates`. In every mode, a user prompt can bring one
-  status line about a follower that keeps failing or has ended. Severities are `low`, `medium`, `high`, and
+  status line about a follower that keeps failing, has ended or was not restored. Severities are `low`, `medium`, `high`, and
   `critical`.
 - Environment overrides use `SEGUIMI_AUTO_FOLLOW`, `SEGUIMI_RESTORE`,
   `SEGUIMI_MAX_DEPTH`, `SEGUIMI_MAX_CONCURRENT_REVIEWS`, `SEGUIMI_HOOKS_ENABLED`,
@@ -365,8 +365,7 @@ token command flags, and PGP private key blocks. Review prompts can still contai
 
 ## Restart and adoption
 
-A new server restores the most recently active follower for each target
-owned by the same registered session. Older duplicates stay inactive.
+A new server restores every follower owned by the same registered session.
 The original follower id, settings, findings, read cursor and pause state
 carry over. Tool and resource requests attempt the startup pass while it
 is pending, and a timer continues after the first 30 seconds. A missing
@@ -382,9 +381,7 @@ target registered, provided no caller had been identified or the caller was
 the target session.
 
 With restore enabled, `resume`, `review_now`, `configure` and `pause`
-can reactivate an owned inactive follower. If another follower is live for
-the same owner and target, the error names it and points to `follow` with
-`adopt` or to `unfollow`. Each live follower holds an exclusive lease.
+can reactivate an owned inactive follower. Each live follower holds an exclusive lease.
 If another server holds it, `adopt` fails immediately and reports that the
 lease is held. The server releases the lease after any running review
 process has stopped. On macOS and Linux, if the old server is killed during

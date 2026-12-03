@@ -262,7 +262,7 @@ host process, and a third turn.
 | A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
 | Before a tool call identifies its session on a shared Codex daemon, a server can restore or auto-follow for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
-| A Claude reviewer's successful commands can report exit 1 on macOS. After each command that succeeds, Claude Code writes the working directory to a file under `/tmp/claude-UID`, and the reviewer's sandbox denies the write. | The prompt tells the reviewer to ignore the error. Probe sandbox settings that allow only that directory (issue 91). |
+| A Claude reviewer's successful commands can report exit 1 on macOS. After each command that succeeds, Claude Code writes the working directory to a file under `/tmp/claude-UID`, and the reviewer's sandbox denies the write. | The prompt tells the reviewer to ignore the error. The sandbox stays as it is, because allowing the write would weaken the reviewer policy. |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
 | State and configuration are unversioned. | A `version` field in the follower files in round A4, then the journal (section 12, Design for the first release). |
 | Findings are scoped to one session. | After the first release (section 12). |
@@ -360,11 +360,14 @@ diff capture), `reviewer.rs` (one-shot launcher),
 ## 4. Session identity
 
 1. On SessionStart, the hook records a registration keyed by host identity
-   and session id. The host is the hook's nearest ancestor that is not a
-   shell (`sh`, `bash`, `zsh`, `dash`, `fish`). A busy registry lock is
-   retried briefly.
-2. SessionEnd removes that session's registration only. A SessionStart for a
-   host removes registrations whose host process is gone.
+   and session id. Any later hook except SessionEnd does the same when the
+   registration is missing. The host is the hook's nearest ancestor that is
+   not a shell (`sh`, `bash`, `zsh`, `dash`, `fish`). A busy registry lock is
+   retried briefly. A registration that fails does not hold back findings.
+2. SessionEnd removes that session's registration only. A new registration
+   removes those whose host process is gone. A Claude Code process has one
+   session at a time, so a new session there also replaces an earlier one.
+   A Codex process can have several.
 3. The MCP server resolves "current session" from its own nearest host
    ancestor only:
    - Codex names a session in `_meta.sessionId` or `_meta.threadId`. The server
@@ -465,14 +468,14 @@ at depth 0 until the record or the full prefix in the first user message is read
 
 | Tool | Input | Result |
 | --- | --- | --- |
-| `follow` | Optional `session`, `provider`, `adopt` follower id and settings (section 10). | Short confirmation. Implicit follow can include a `hint` with inactive followers in the same working directory. |
-| `followers` | Optional `all` and `detail`, both false by default. | Live followers and inactive followers in the current session's working directory. `all` includes every stored follower. |
+| `follow` | Optional `session`, `provider`, `adopt` follower id and settings (section 10). | Short confirmation. Implicit follow can include a `hint` with inactive followers in the same working directory: the latest three, and how many `more` there are. |
+| `followers` | Optional `all` and `detail`, both false by default. | Live followers, and inactive followers in the current session's working directory. `all` includes other directories. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest. |
 | `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | A page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `detail` includes evidence and explanation. |
 | `finding` | `id`, `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `note`), `text` for `note`; optional `fields`, `max_chars`, `notes_limit` and `rechecks_limit` for `get`. | A document for `get`, a short confirmation for mutations. |
 | `review_now` | `id`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. An exhausted budget reports the next available time, or says the budget is disabled. |
 | `pause`, `resume` | `id`. | Suspends or resumes triggers. A running review finishes. |
 | `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
-| `unfollow` | `id`. | Stops the follower, cancels its active review and deletes its state. |
+| `unfollow` | `id`. | Stops the follower, cancels its active review and deletes its state. An inactive follower is removed if its lease is free, whichever session owns it. |
 
 Compact follower rows include id, state (`idle`, `reviewing`, `paused`,
 `error`, `inactive`), target provider, id and working directory, focus
@@ -502,9 +505,7 @@ or before the shared read cursor advances it when there is progress.
 
 At most 16 live followers per server. With restore enabled, `resume`,
 `review_now`, `configure` and `pause` can activate an owned inactive follower
-if its lease is free. If a live follower already has the same owner and
-target, the error names it and points to `follow` with `adopt` or to
-`unfollow`. With `restore = false`, activation of an existing inactive
+if its lease is free, also next to a live one of the same session. With `restore = false`, activation of an existing inactive
 follower requires an explicit `resume` or `follow` with `adopt`.
 Both commands try the restore again after an automatic failure and return
 the current reason if it still fails. `adopt` immediately reports a held
@@ -543,9 +544,9 @@ both end up on the same session.
 
 All three data templates accept explicit IDs for live and inactive
 followers, regardless of owner. `resources/list` accepts a request without
-params. It uses the same default visibility as `followers`, limited to
-follower documents, their indexes and up to 50 of the newest live
-findings. Clients using raw MCP can pass `{"cursor":"all"}` to include
+params. It uses the same default visibility as `followers` without the limit
+on inactive ones, and lists follower documents, their indexes and up to 50
+of the newest live findings. Clients using raw MCP can pass `{"cursor":"all"}` to include
 follower documents and indexes across projects. Schemas are always
 listed on enabled servers. Tools advertise output schemas.
 
@@ -932,7 +933,7 @@ Hook events and their behavior, identical for both hosts:
 
 | Event | Behavior |
 | --- | --- |
-| SessionStart | Register the session (section 4). |
+| SessionStart | Register the session (section 4). Every other event except SessionEnd does so too if the registration is missing. |
 | UserPromptSubmit, PostToolUse | Deliver for followers that target this session, by mode. |
 | Stop | In `push`, consider only leased, unpaused followers owned by the target session. Block once per event for up to five `new` or `delivered` findings at or above `block_severity`. The message asks the host to use `finding` with `ack`, `dismiss` or `resolve`. Hooks skip blocking when `stop_hook_active` is set. |
 | SessionEnd | Remove the registration. |
@@ -953,6 +954,7 @@ stopped working:
 | Two reviews in a row failed | `keeps failing its reviews ({class})` |
 | Two permanent errors in a row | `stopped after failed reviews ({class})` |
 | The follower task ended | `ended unexpectedly` |
+| Startup gave up restoring the follower | `was not restored after a reload` |
 
 Status lines come with a user prompt, never after a tool call, at most one per
 prompt and four an hour for the followers of a session. Each condition is
@@ -964,8 +966,9 @@ Hook rules:
 
 - Output never includes finding detail or other reviewer prose. Detail is read
   with `finding` `get` or the resource.
-- A payload with a non-empty `agent_id` or `agent_type` (a subagent) gets no
-  output and changes no state.
+- A payload with a non-empty `agent_id` (a subagent) gets no output and changes
+  no state. `agent_type` alone does not count, because a main session started
+  with `--agent` has one.
 - Any internal error prints nothing and exits 0. A hook never fails or delays
   the host's turn beyond its own short run (see the
   measured times under Status).
@@ -998,7 +1001,7 @@ State lives in `SEGUIMI_STATE_DIR`, else `$XDG_STATE_HOME/seguimi`, else
 
 A follower keeps at most 500 findings (section 8 gives the eviction order).
 Follower files stay until `unfollow`. Registrations of exited hosts are pruned
-at SessionStart, and reviewer records after 30 days.
+when a session registers, and reviewer records after 30 days.
 
 Writes are atomic renames of files with mode 0600. Unreadable files are
 logged and skipped. Fields that a build does not know stay in the follower
@@ -1017,8 +1020,8 @@ pending. With several registrations for the nearest host, the pass waits for
 a tool call that names its session. A named caller needs a matching ordinary
 registration. A completed pass runs again when a later call selects a
 different session. The pass claims eligible process-owned followers and
-restores the most recently active follower per owner and target, preserving
-its id and pause state.
+restores every follower the session owns, most recently active first. Each
+keeps its id and pause state.
 
 Missing registration and busy leases are waiting states. After first
 observing a busy lease, seguimi checks again with backoff for up to 60
@@ -1029,9 +1032,9 @@ missing transcript, invalid reviewer configuration or the follower limit,
 seguimi schedules three attempts at 1, 5 and 15 seconds from detection.
 If the last one fails, the follower remains inactive with `restore_error`.
 Errors saved by an earlier server can appear as soon as the definition is
-loaded. Startup completes when eligible followers are restored or skipped. Older
-duplicates and records owned by other sessions remain inactive and may
-be adopted when their leases are free.
+loaded. Startup completes when eligible followers are restored or skipped. Followers
+owned by other sessions remain inactive and may be adopted when their leases
+are free.
 Auto-follow creates a follower when there is no matching live or saved
 definition. With `restore = false`, matching saved followers remain inactive
 until explicit `resume` or `follow` with `adopt`.
@@ -1176,7 +1179,7 @@ goes to a feature branch (see Work streams).
 | Memory of what was raised and how it ended, and back-off when reviews are rejected. Built on the follower files. | The default follower |
 | Recorded outcomes, error classes with retry, marked cuts and coverage. | Trustworthy silence |
 | Every follower of a session returns after a reload. Registration does not depend on one hook. | Sessions and followers |
-| A focus, live tuning with `configure`, two or three followers, both hosts. | Built, except the reload of every follower |
+| A focus, live tuning with `configure`, two or three followers, both hosts. | Built |
 | A review log, `seguimi report`, a `review_now` that can wait, and closing several items in one call. | Measurement, Trustworthy silence, Items |
 | The item envelope and its names. A version field in the follower files. | Items |
 

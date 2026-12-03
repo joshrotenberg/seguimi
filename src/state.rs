@@ -970,11 +970,24 @@ impl Store {
             .map_or_else(now_ms, |registration| registration.started_at);
         let key = target.key.clone();
         write(&path, &Registration { target, started_at })?;
+        // A Claude Code process has one session at a time, so others missed
+        // their SessionEnd. A Codex process can have several.
+        if ordinary && key.provider == Provider::Claude {
+            for other in self.registered(identity)? {
+                if other.target.key.provider == key.provider && other.target.key != key {
+                    self.remove_registration(identity, &other.target.key)?;
+                }
+            }
+        }
         drop(guard);
         if ordinary {
             self.ordinary_session(&key)?;
         }
         Ok(())
+    }
+
+    pub fn has_registration(&self, identity: Identity, key: &SessionKey) -> bool {
+        self.host_path(identity, key).exists()
     }
 
     pub fn registered(&self, identity: Identity) -> Result<Vec<Registration>> {
@@ -1029,8 +1042,15 @@ impl Store {
             return Ok(());
         }
         let _lock = lock_briefly(&hosts.join("registry.lock"))?;
+        self.remove_registration(identity, key)
+    }
+
+    /// The caller holds the registry lock.
+    fn remove_registration(&self, identity: Identity, key: &SessionKey) -> Result<()> {
         remove_file(&self.host_path(identity, key))?;
-        let legacy = hosts.join(format!("{}.json", Self::host_prefix(identity)));
+        let legacy = self
+            .hosts()
+            .join(format!("{}.json", Self::host_prefix(identity)));
         if read_logged::<Registration>(&legacy).is_some_and(|record| record.target.key == *key) {
             remove_file(&legacy)?;
         }

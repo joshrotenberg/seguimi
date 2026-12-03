@@ -2,6 +2,7 @@
 mod resources;
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -86,7 +87,6 @@ impl LiveFollowers {
 struct StartupAttempts {
     session: Option<SessionKey>,
     complete: bool,
-    logged_duplicates: HashSet<Uuid>,
     followers: HashMap<Uuid, StartupAttempt>,
     auto_follow: StartupAttempt,
 }
@@ -169,18 +169,16 @@ enum StartupProgress {
     Complete,
 }
 
+/// Inactive followers that one `followers` result lists.
+const INACTIVE_FOLLOWERS: usize = 10;
+/// Inactive followers that the hint of one `follow` result names.
+const HINTED_FOLLOWERS: usize = 3;
+
 #[derive(Clone, Copy)]
 enum AccessFollower {
     LiveOnly,
     Restore,
     Resume,
-}
-
-#[derive(Clone, Copy)]
-enum Activation {
-    Startup,
-    OnDemand,
-    Adopt,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -422,16 +420,26 @@ impl App {
                 && !self.reviewer_target(&definition.target)?
                 && !self.store.is_leased(id)?
             {
-                candidates.push(json!({
-                    "id": id,
-                    "owner": definition.owner,
-                    "findings": finding_counts(&definition),
-                }));
+                candidates.push((self.store.last_active(&definition), definition));
             }
         }
-        Ok((!candidates.is_empty()).then(|| json!({
+        candidates.sort_unstable_by_key(|(at, item)| Reverse((*at, item.id)));
+        let more = candidates.len().saturating_sub(HINTED_FOLLOWERS);
+        let followers: Vec<_> = candidates
+            .iter()
+            .take(HINTED_FOLLOWERS)
+            .map(|(_, item)| {
+                json!({
+                    "id": item.id,
+                    "owner": item.owner,
+                    "findings": finding_counts(item),
+                })
+            })
+            .collect();
+        Ok((!followers.is_empty()).then(|| json!({
             "message": "Inactive followers share this working directory. Use follow with adopt to take one over. It keeps following its earlier session unless you also pass session. If both then follow the same session, unfollow the new one.",
-            "followers": candidates,
+            "followers": followers,
+            "more": more,
         })))
     }
 
@@ -649,15 +657,8 @@ impl App {
             return Err("Adopting requires a registered owner session.".into());
         };
         let control = self.patch_control(&definition, &target, patch)?;
-        self.activate_saved(
-            &definition,
-            lease,
-            owner,
-            target,
-            control,
-            Activation::Adopt,
-        )
-        .await?;
+        self.activate_saved(&definition, lease, owner, target, control, true)
+            .await?;
         Ok(confirmation(
             id,
             if definition.paused { "paused" } else { "idle" },
@@ -671,7 +672,7 @@ impl App {
         owner: Owner,
         target: Target,
         control: Control,
-        activation: Activation,
+        adopt: bool,
     ) -> Result<bool> {
         let retargeted = definition.target.key != target.key;
         let checkpoint = if retargeted {
@@ -695,20 +696,11 @@ impl App {
             Ok::<_, crate::Error>((target, history))
         })
         .await??;
-        if !matches!(activation, Activation::Adopt) && self.reviewer_target(&target)? {
+        if !adopt && self.reviewer_target(&target)? {
             return Ok(false);
         }
         let depth = self.target_depth(&target, if retargeted { 0 } else { definition.depth })?;
         let mut live = self.live.lock().unwrap();
-        match activation {
-            Activation::Startup if self.live_target(&live, &owner, &target.key).is_some() => {
-                return Ok(false);
-            }
-            Activation::OnDemand => {
-                self.check_live_sibling(&live, &owner, &target.key, definition.id)?
-            }
-            _ => {}
-        }
         live.admit()?;
         let id = definition.id;
         let restored_at = crate::state::now_ms();
@@ -741,7 +733,7 @@ impl App {
             stored.error = None;
             stored.restore_error = None;
             stored.health.task_started(restored_at);
-            if matches!(activation, Activation::Adopt) {
+            if adopt {
                 stored.health.clear_failures(restored_at);
             }
             Ok(Some(()))
@@ -862,19 +854,37 @@ impl App {
 
     fn followers(&self, input: FollowersInput) -> Result<Value> {
         let cwd = self.visible_cwd(input.all)?;
+        let registrations = self.registrations()?;
+        let current = Self::current(&registrations).ok().flatten();
         let live = self.live.lock().unwrap();
         let mut followers = Vec::new();
+        let mut inactive = Vec::new();
         for id in self.store.ids()? {
             let Some(definition) = self.store.get_readable(id) else {
                 continue;
             };
             let worker = live.followers.get(&id);
-            if Self::visible(input.all, cwd.as_deref(), &definition, worker) {
-                followers.push(self.describe_follower(&definition, worker, input.detail)?);
+            if !Self::visible(input.all, cwd.as_deref(), &definition, worker) {
+                continue;
             }
+            if worker.is_some() || self.store.is_leased(id)? {
+                followers.push(self.describe_follower(&definition, worker, input.detail)?);
+            } else {
+                // The session's own followers come first, then the latest ones.
+                let owned = self.owns(current.map(|target| &target.key), &definition);
+                let rank = Reverse((owned, self.store.last_active(&definition), id));
+                inactive.push((rank, definition));
+            }
+        }
+        inactive.sort_unstable_by_key(|(rank, _)| *rank);
+        for (_, definition) in inactive.iter().take(INACTIVE_FOLLOWERS) {
+            followers.push(self.describe_follower(definition, None, input.detail)?);
         }
         // Always present and short, so a caller can tell which build answered.
         let mut output = json!({"version": build_label(), "followers": followers});
+        if inactive.len() > INACTIVE_FOLLOWERS {
+            output["more_inactive"] = json!(inactive.len() - INACTIVE_FOLLOWERS);
+        }
         if !self.config.warnings.is_empty() {
             output["warnings"] = json!(self.config.warnings);
         }
@@ -933,13 +943,7 @@ impl App {
         if restore
             && let (Some(owner), Some(current)) = (session_owner, current)
             && self
-                .restore_one(
-                    id,
-                    owner,
-                    current,
-                    &definition.target.key,
-                    Activation::OnDemand,
-                )
+                .restore_one(id, owner, current, &definition.target.key)
                 .await?
                 == RestoreOutcome::Restored
         {
@@ -1213,9 +1217,17 @@ impl App {
     }
 
     async fn unfollow(&self, input: FollowerId) -> Result<Value> {
-        let id = self
-            .mutation_id(&input.id, AccessFollower::LiveOnly)
-            .await?;
+        let id = input.id.parse().map_err(|_| "invalid follower ID")?;
+        if self.store.get(id)?.is_none() {
+            return Err("unknown follower ID".into());
+        }
+        let active = |live: &LiveFollowers| live.followers.get(&id).is_some_and(Live::active);
+        // The lease keeps other servers from starting an inactive follower.
+        let _lease = if active(&self.live.lock().unwrap()) {
+            None
+        } else {
+            Some(self.lease(id).await?)
+        };
         self.store.remove(id)?;
         self.notify_resource_list();
         let follower = {
@@ -1223,7 +1235,7 @@ impl App {
             live.provisional.remove(&id);
             live.followers.remove(&id)
         };
-        if let Some(follower) = follower {
+        if let Some(follower) = follower.filter(Live::active) {
             follower.stop().await?;
         }
         Ok(confirmation(id, "removed"))
@@ -1242,32 +1254,6 @@ impl App {
                 }))
             .then_some(id)
         })
-    }
-
-    fn check_live_sibling(
-        &self,
-        live: &LiveFollowers,
-        owner: &Owner,
-        target: &SessionKey,
-        requested: Uuid,
-    ) -> Result<()> {
-        let conflict = |other| -> crate::Error {
-            format!(
-                "Follower {other} is already live for this owner and target. Use follow with adopt to take over the inactive follower, or unfollow {other} before retrying."
-            ).into()
-        };
-        if let Some(other) = self.live_target(live, owner, target) {
-            return Err(conflict(other));
-        }
-        for other in self.store.ids()?.into_iter().filter(|id| *id != requested) {
-            if self.store.get_readable(other).is_some_and(|item| {
-                item.owner.as_ref() == Some(owner) && item.target.key == *target
-            }) && self.store.is_leased(other)?
-            {
-                return Err(conflict(other));
-            }
-        }
-        Ok(())
     }
 
     fn claim_process_followers(&self, registrations: &[Registration]) -> Result<()> {
@@ -1387,22 +1373,21 @@ impl App {
             .filter(|item| self.config.restore && item.owner.as_ref() == Some(&owner))
             .map(|item| (self.store.last_active(&item), item))
             .collect();
-        saved.sort_unstable_by_key(|(at, item)| std::cmp::Reverse((*at, item.id)));
+        saved.sort_unstable_by_key(|(at, item)| Reverse((*at, item.id)));
 
         let mut settled = true;
-        let mut targets = HashSet::new();
+        let mut followed = false;
         for (_, definition) in saved {
             let id = definition.id;
             let key = &definition.target.key;
-            if !targets.insert((key.provider.name(), key.id.clone())) {
-                if attempts.logged_duplicates.insert(id) {
-                    eprintln!("seguimi startup: left older duplicate {id} inactive");
-                }
-                continue;
-            }
+            followed |= *key == current.key;
             if self
-                .live_target(&self.live.lock().unwrap(), &owner, key)
-                .is_some()
+                .live
+                .lock()
+                .unwrap()
+                .followers
+                .get(&id)
+                .is_some_and(Live::active)
             {
                 continue;
             }
@@ -1416,10 +1401,7 @@ impl App {
             }
             let result = match self.reviewer_target(&definition.target) {
                 Ok(true) => continue,
-                Ok(false) => {
-                    self.restore_one(id, &owner, current, key, Activation::Startup)
-                        .await
-                }
+                Ok(false) => self.restore_one(id, &owner, current, key).await,
                 Err(error) => Err(error),
             };
             let reason = match result {
@@ -1452,9 +1434,11 @@ impl App {
                 if saved.owner.as_ref() == Some(&owner)
                     && saved.target.key == *key
                     && !self.store.is_leased(id)?
-                    && saved.restore_error.as_deref() != Some(reason.as_str())
+                    && (saved.restore_error.as_deref() != Some(reason.as_str())
+                        || !saved.health.is_unrestored())
                 {
                     saved.restore_error = Some(reason.clone());
+                    saved.health.not_restored();
                     Ok(Some(()))
                 } else {
                     Ok(None)
@@ -1469,7 +1453,7 @@ impl App {
         let auto = &mut attempts.auto_follow;
         if self.config.auto_follow
             && !auto.exhausted()
-            && !targets.contains(&(current.key.provider.name(), current.key.id.clone()))
+            && !followed
             && self
                 .live_target(&self.live.lock().unwrap(), &owner, &current.key)
                 .is_none()
@@ -1516,7 +1500,6 @@ impl App {
         owner: &Owner,
         current: &Target,
         key: &SessionKey,
-        activation: Activation,
     ) -> Result<RestoreOutcome> {
         let lease = match self.store.try_lease(id).await {
             Ok(Some(lease)) => lease,
@@ -1538,9 +1521,6 @@ impl App {
         else {
             return Ok(RestoreOutcome::Skipped);
         };
-        if matches!(activation, Activation::OnDemand) {
-            self.check_live_sibling(&self.live.lock().unwrap(), owner, key, id)?;
-        }
         if self.reviewer_target(&definition.target)? {
             return Ok(RestoreOutcome::Skipped);
         }
@@ -1562,14 +1542,7 @@ impl App {
         };
         let control = self.saved_control(&definition, &target, definition.settings.clone())?;
         let restored = self
-            .activate_saved(
-                &definition,
-                lease,
-                owner.clone(),
-                target,
-                control,
-                activation,
-            )
+            .activate_saved(&definition, lease, owner.clone(), target, control, false)
             .await?;
         Ok(if restored {
             RestoreOutcome::Restored
@@ -1769,7 +1742,7 @@ fn server_router() -> McpRouter {
 }
 
 fn missing_registration() -> crate::Error {
-    "No session is registered for the nearest host. Pass the session ID in 'session'. Find it in the provider or in the transcript filename.".into()
+    "No session is registered for this process. Seguimi's hooks register it. Likely causes: hooks are turned off in seguimi's configuration, the plugin is not installed (check with `seguimi plugin status`), Codex does not trust its hooks (see /hooks), or the session was opened before the install and needs a restart. You can pass the session ID in 'session', but without hooks no finding reaches the session on its own.".into()
 }
 
 fn target_cwd(
@@ -1902,7 +1875,7 @@ fn router(app: Arc<App>) -> McpRouter {
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<Configure>| async move {
                 response(app.configure(input).await)
             }).build())
-        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and remove its saved findings.")
+        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and remove its saved findings. Also removes an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app, |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
                 response(app.unfollow(input).await)

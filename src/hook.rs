@@ -43,8 +43,9 @@ struct Payload {
     hook_event_name: Event,
     #[serde(default)]
     stop_hook_active: bool,
+    /// Only a subagent has one. `agent_type` is also set for a main session
+    /// started with `--agent`.
     agent_id: Option<String>,
-    agent_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -78,9 +79,7 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Val
     let Ok(payload) = serde_json::from_slice::<Payload>(&body) else {
         return Ok(None);
     };
-    if [&payload.agent_id, &payload.agent_type]
-        .into_iter()
-        .any(|field| field.as_ref().is_some_and(|text| !text.is_empty()))
+    if payload.agent_id.is_some_and(|id| !id.is_empty())
         || matches!(payload.hook_event_name, Event::Stop) && payload.stop_hook_active
     {
         return Ok(None);
@@ -114,15 +113,21 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Val
     {
         return Ok(None);
     }
+    // A session whose SessionStart hook was missed is registered by the next one.
+    if !matches!(payload.hook_event_name, Event::SessionEnd)
+        && let Some(host) = process::host()
+        && let Some(target) = target
+        && (matches!(payload.hook_event_name, Event::SessionStart)
+            || !store.has_registration(host, &key))
+        && let Err(error) = store.register(host, target)
+    {
+        eprintln!(
+            "seguimi hook: {}",
+            crate::findings::bounded_redaction(&error.to_string(), 256)
+        );
+    }
     match payload.hook_event_name {
-        Event::SessionStart => {
-            if let Some(host) = process::host()
-                && let Some(target) = target
-            {
-                store.register(host, target)?;
-            }
-            Ok(None)
-        }
+        Event::SessionStart => Ok(None),
         Event::SessionEnd => {
             if let Some(host) = process::host() {
                 store.unregister(host, &key)?;

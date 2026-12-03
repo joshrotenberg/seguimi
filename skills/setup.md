@@ -23,6 +23,8 @@ The user decides whether this project gets reviewers. None is a fine answer.
    - `At the start of a session, call seguimi's followers tool. If no active reviewer covers tests and error handling, call follow with {"focus":"Tests and error handling"}.`
    - `Do not offer seguimi reviewers in this project.`
 
-A follower belongs to one session. Reloading that session brings its reviewer back, but a new session needs its own `follow` call unless `auto_follow` is on. `follow` always adds a reviewer, so first check `followers` for one that is active. Inactive ones can belong to earlier sessions.
+A follower belongs to one session. Reloading that session brings its reviewers back, but a new session needs its own `follow` call unless `auto_follow` is on. `follow` always adds a reviewer, so first check `followers` for one that is active. Inactive ones can belong to earlier sessions. Remove one with `unfollow` only if the user agrees, because its findings go too.
+
+Outside a Git repository a reviewer sees the session's activity and no diff.
 
 Defaults for every project are in `~/.config/seguimi/config.toml`. Change that file only if the user asks.
