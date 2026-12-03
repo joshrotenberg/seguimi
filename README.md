@@ -450,8 +450,8 @@ matching definition exists.
 
 Seguimi saves the last reviewed byte, transcript identity, a hash of up to
 4 KiB before the checkpoint, and a hash of up to 64 KiB of the first record.
-It catches up within the 512 KiB tail limit. When that skips activity, the
-next review's prompt and `transcript_note` include the skipped byte range
+It catches up within the 512 KiB tail limit. When that skips activity, each
+review's prompt and `transcript_note` until one succeeds include the skipped byte range
 and count, with the saved transcript modification time when available.
 Restore starts from the bounded tail after replacement, a detected rewrite,
 truncation, rotation, or retargeting. An older definition without a checkpoint

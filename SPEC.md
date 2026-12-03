@@ -425,8 +425,8 @@ checks file identity and two checkpoint hashes, one of up to 4 KiB
 immediately before the offset and one of up to 64 KiB of the first record.
 Older checkpoints without a first-record hash use the original checks.
 Replacement, rotation, truncation and changed samples use the bounded tail
-and record a `transcript_note`. If catch-up exceeds the limit, the next
-review's prompt and `transcript_note` give the skipped byte count and
+and record a `transcript_note`. If catch-up exceeds the limit, each
+review's prompt and `transcript_note` until one succeeds give the skipped byte count and
 range, and the transcript modification time saved in the checkpoint when
 available. A saved follower without a checkpoint starts at the current
 end. If the transcript cannot be checkpointed during a review, the

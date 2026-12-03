@@ -3878,8 +3878,8 @@ fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
     fixture.fixture_reply("No structured output.");
     let mut restarted = Peer::start(&fixture, |_| {});
     wait_until(|| restarted.follower(&id)["state"] == "error");
-    append_claude_turn(&fixture, &path, "Kept ask", "Kept activity marker");
     new_finding_reply(&fixture);
+    append_claude_turn(&fixture, &path, "Kept ask", "Kept activity marker");
     wait_until(|| restarted.follower(&id)["findings"]["total"] == 2);
     let review = restarted.follower(&id)["last_review"].clone();
     let note = format!(
