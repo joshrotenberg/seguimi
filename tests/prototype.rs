@@ -5635,8 +5635,10 @@ fn uncommitted_changes_to_tracked_credential_files_are_withheld() {
         fs::write(fixture.cwd.join(name), format!("{old}PRIVATE NEW LINE\n")).unwrap();
     }
     fs::write(fixture.cwd.join("id_rsa"), "PRIVATE STAGED FILE\n").unwrap();
-    git(&["add", "id_rsa"]);
+    fs::copy(fixture.cwd.join(".env"), fixture.cwd.join("copied.txt")).unwrap();
+    git(&["add", "id_rsa", "copied.txt"]);
     git(&["mv", "moved.pem", "notes.txt"]);
+    git(&["config", "diff.dstPrefix", "new:"]);
     fs::write(
         fixture.cwd.join("notes.txt"),
         format!("{old}PRIVATE RENAMED LINE\n"),
@@ -5654,7 +5656,7 @@ fn uncommitted_changes_to_tracked_credential_files_are_withheld() {
     }
     // Only the ordinary file's old lines are shown.
     assert_eq!(prompt.matches("PRIVATE OLD LINE").count(), 8);
-    assert_eq!(prompt.matches("[contents withheld]").count(), 5);
+    assert_eq!(prompt.matches("[contents withheld]").count(), 6);
     assert!(prompt.contains("server.key"));
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");

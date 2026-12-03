@@ -1408,7 +1408,9 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
-            "--find-renames",
+            "--find-copies",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--ignore-submodules=all",
             "HEAD",
             "--",
@@ -1665,9 +1667,16 @@ fn withhold_private_files(diff: &str) -> String {
             .lines()
             .take_while(|line| !line.starts_with("@@"))
             .filter_map(|line| {
-                ["--- ", "+++ ", "rename from ", "rename to "]
-                    .iter()
-                    .find_map(|prefix| line.strip_prefix(prefix))
+                [
+                    "--- ",
+                    "+++ ",
+                    "rename from ",
+                    "rename to ",
+                    "copy from ",
+                    "copy to ",
+                ]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
             })
             .any(|path| {
                 // Git ends a name that has spaces with a tab and quotes others.
