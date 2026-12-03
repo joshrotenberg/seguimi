@@ -798,7 +798,11 @@ impl Task {
         });
         let first_manual =
             reason == "manual" && !self.reviewed && !self.history.latest_ask.is_empty();
-        let retry_failed = reason == "manual" && last_review_failed;
+        let retry_failed = reason == "manual"
+            && last_review_failed
+            && (!self.history.latest_ask.is_empty()
+                || !self.history.activity.is_empty()
+                || diff.as_ref().is_some_and(|diff| !diff.is_empty()));
         let mut rechecks = definition.pending_rechecks();
         let pending: HashSet<_> = rechecks.iter().map(|recheck| recheck.token).collect();
         self.attempted_rechecks
@@ -1444,9 +1448,11 @@ fn reflog_fields(line: &str) -> Option<(&str, u64, &str)> {
     Some((id, date.strip_suffix('}')?.parse().ok()?, subject))
 }
 
-/// The commits since the mark, oldest first, and the number after the newest
-/// reset when reachability can be checked without losing rebased work.
-fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> (Vec<&'a str>, Option<usize>) {
+/// The commits made in this worktree since `mark`, oldest first. The reflog
+/// also records checkouts, pulls and rebases, which bring in work the session
+/// did not write and are left out. Commits undone by a reset are kept: after a
+/// squash merge the session's own commits look the same.
+fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> Vec<&'a str> {
     // Identical entries are ambiguous. Use the newest match.
     let position = mark.reflog_entry.and_then(|saved| {
         reflog
@@ -1454,8 +1460,6 @@ fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> (Vec<&'a str>, Optio
             .position(|line| state::content_hash(line.as_bytes()) == saved)
     });
     let mut commits = Vec::new();
-    let mut reset = None;
-    let mut rebased = false;
     let mut amended = false;
     for (index, line) in reflog.lines().enumerate() {
         if position == Some(index) {
@@ -1472,13 +1476,6 @@ fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> (Vec<&'a str>, Optio
         {
             break;
         }
-        if subject.starts_with("reset:") && subject != "reset: moving to HEAD" {
-            reset.get_or_insert(commits.len());
-        }
-        // A pull that rebases logs its steps as `pull (start)` and so on, with
-        // any arguments before the parenthesis.
-        rebased |= subject.starts_with("rebase")
-            || (subject.starts_with("pull") && subject.contains(" (finish): "));
         if !["commit", "cherry-pick", "revert", "am:"]
             .iter()
             .any(|action| subject.starts_with(action))
@@ -1492,7 +1489,7 @@ fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> (Vec<&'a str>, Optio
         }
     }
     commits.reverse();
-    (commits, if rebased { None } else { reset })
+    commits
 }
 
 async fn capture_commits(
@@ -1500,7 +1497,7 @@ async fn capture_commits(
     mark: &CommitMark,
     limit: usize,
 ) -> (Option<CommitMark>, Option<String>) {
-    let mut deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(2);
     let args = [
         "log",
         "-g",
@@ -1549,20 +1546,7 @@ async fn capture_commits(
         commit: Some(head.to_owned()),
         reflog_entry: Some(state::content_hash(first.as_bytes())),
     };
-    let (mut commits, reset) = commits_since(text, mark);
-    let before_reset = reset.map_or(0, |after| commits.len() - after);
-    if before_reset > 0 {
-        let mut args = vec!["rev-list"];
-        args.extend_from_slice(&commits[..before_reset]);
-        args.extend(["--not", "--all"]);
-        if let Some((unreachable, false)) = git_output(cwd, &args, REFLOG_LIMIT, deadline).await {
-            let unreachable = String::from_utf8_lossy(&unreachable);
-            let unreachable: HashSet<_> = unreachable.lines().collect();
-            commits.retain(|id| !unreachable.contains(id));
-        }
-        // Leave time to read the retained commits even if reachability timed out.
-        deadline = Instant::now() + Duration::from_secs(2);
-    }
+    let commits = commits_since(text, mark);
     let shown = committed_diff(cwd, &commits, limit, deadline).await;
     (Some(next_mark), shown)
 }
@@ -1914,25 +1898,12 @@ b HEAD@{20} cherry-pick: two
 a HEAD@{20} commit: seen in the same second
 9 HEAD@{10} commit: old";
         let legacy = serde_json::from_str(r#"{"at":20,"commit":"a"}"#).unwrap();
-        assert_eq!(commits_since(reflog, &legacy).0, ["b", "f", "g", "h", "i"]);
+        assert_eq!(commits_since(reflog, &legacy), ["b", "f", "g", "h", "i"]);
         let missing = serde_json::from_str(r#"{"at":20,"commit":"missing"}"#).unwrap();
         assert_eq!(
-            commits_since(reflog, &missing).0,
+            commits_since(reflog, &missing),
             ["a", "b", "f", "g", "h", "i"]
         );
-    }
-
-    #[test]
-    fn only_resets_that_move_head_trigger_reachability_without_a_rebase() {
-        let mark = serde_json::from_str(r#"{"at":20,"commit":null}"#).unwrap();
-        let noop = "a HEAD@{22} reset: moving to HEAD\na HEAD@{21} commit: work";
-        assert_eq!(commits_since(noop, &mark), (vec!["a"], None));
-        let reset = "b HEAD@{22} reset: moving to HEAD^\na HEAD@{21} commit: work";
-        assert_eq!(commits_since(reset, &mark), (vec!["a"], Some(0)));
-        for action in ["rebase (finish)", "pull -q (finish)"] {
-            let reflog = format!("c HEAD@{{23}} {action}: returning to branch\n{reset}");
-            assert_eq!(commits_since(&reflog, &mark), (vec!["a"], None));
-        }
     }
 
     #[test]
@@ -1946,7 +1917,7 @@ c HEAD@{19} commit: before capture";
             commit: Some("b".into()),
             reflog_entry: Some(1),
         };
-        assert_eq!(commits_since(reflog, &mark).0, ["e"]);
+        assert_eq!(commits_since(reflog, &mark), ["e"]);
     }
 
     #[test]

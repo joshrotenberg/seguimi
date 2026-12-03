@@ -5318,7 +5318,7 @@ fn changes_committed_between_reviews_are_reviewed_once() {
 }
 
 #[test]
-fn committed_snapshot_uses_reflog_order_and_omits_commits_undone_by_reset() {
+fn committed_snapshot_uses_reflog_order_and_keeps_squash_merged_commits() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.root().join("bin/git")).unwrap();
     let git = |args: &[&str]| snapshot_git(&fixture, args, None);
@@ -5363,35 +5363,15 @@ fn committed_snapshot_uses_reflog_order_and_omits_commits_undone_by_reset() {
     let saved_at = fixture.state(&id)["commit_mark"]["at"].as_u64().unwrap();
     assert!((first_possible_mark..=now()).contains(&saved_at));
 
-    let kept = commit("ON ANOTHER BRANCH", None);
-    git(&["branch", "retained"]);
-    let undone = commit("RESET AWAY", None);
-    git(&["reset", "--hard", "HEAD~2"]);
-    let prompt = review(&mut peer);
-    assert!(prompt.contains(&kept[..12]));
-    assert!(!prompt.contains(&undone[..7]));
-
-    git(&["checkout", "-q", "--detach"]);
-    let replaced = commit("SOFT RESET AWAY", None);
-    git(&["reset", "--soft", "HEAD^"]);
-    git(&["commit", "-q", "-m", "Replacement commit"]);
-    let replacement = git(&["rev-parse", "HEAD"]);
-    let prompt = review(&mut peer);
-    assert!(prompt.contains(&replacement[..12]));
-    assert!(!prompt.contains(&replaced[..7]));
+    // A squash merge leaves the session's own commit on no branch.
+    git(&["branch", "upstream"]);
+    git(&["checkout", "-q", "-b", "feature"]);
+    let merged = commit("SQUASH MERGED", None);
+    git(&["checkout", "-q", "-"]);
+    git(&["reset", "--hard", "upstream"]);
+    git(&["branch", "-D", "feature"]);
+    assert!(review(&mut peer).contains(&merged[..12]));
     assert!(!review(&mut peer).contains("Committed since the last review"));
-
-    let earlier = commit("BEFORE FAILED REACHABILITY CHECK", None);
-    git(&["branch", "retained-on-failure"]);
-    git(&["reset", "--hard", "HEAD^"]);
-    let later = commit("AFTER FAILED REACHABILITY CHECK", None);
-    executable(
-        &fixture.root().join("bin/git"),
-        "#!/bin/sh\ncase \" $* \" in *\" rev-list \"*) exit 1 ;; esac\nexec /usr/bin/git \"$@\"\n",
-    );
-    let prompt = review(&mut peer);
-    assert!(prompt.contains(&later[..12]));
-    assert!(prompt.contains(&earlier[..7]));
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }
@@ -5416,9 +5396,6 @@ fn stashing_and_rebasing_keeps_the_original_commit_in_the_review() {
     append_claude_turn(&fixture, &path, "Review the starting point", "Done");
     peer.wait_reviews(&id, 1);
 
-    // A real reset in the window must not discard the original rebased work.
-    git(&["commit", "--allow-empty", "-qm", "scratch"]);
-    git(&["reset", "--hard", "HEAD^"]);
     fs::write(fixture.cwd.join("work.txt"), "ORIGINAL COMMITTED WORK\n").unwrap();
     git(&["add", "work.txt"]);
     git(&["commit", "-qm", "commit A"]);
