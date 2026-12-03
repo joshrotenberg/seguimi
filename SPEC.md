@@ -63,6 +63,9 @@ codex-cli 0.173.0.
 - The fix round pins the complete provider argument order and environment
   names and exercises invalid resume IDs, legacy TOML, late replies during
   configure, transcript working directories, tagged prompts and redaction.
+- Restore tests cover reporting a skipped catch-up range, detecting an
+  in-place first-record rewrite, and restoring checkpoints without a
+  first-record hash.
 - This follow-up round covers literal and canonical Claude deny paths,
   malformed deny entries, workspace priority after directory changes, and
   filtering untracked credential file contents.
@@ -89,7 +92,7 @@ codex-cli 0.173.0.
 | State and configuration are unversioned. Findings are scoped to one session. | Round 6 |
 | Only the review assignment exists. | Round 7 |
 | The working-tree snapshot omits committed-only changes. | Open |
-| Catch-up skips activity older than the 512 KiB tail. A rewrite outside the sampled 4 KiB can go undetected. | Open |
+| Catch-up skips activity older than the 512 KiB tail and reports the gap. An in-place rewrite that leaves both checkpoint samples unchanged can go undetected. | Known limit |
 | Pasting the full fixed reviewer prefix as the first user message can classify an ordinary session as a reviewer. | Known edge |
 | The Codex read-only sandbox still permits whole-disk reads. | The sandbox has no command network access and the reviewer has no web tool. Filesystem read restriction is open. |
 | Process identity is Unix only. | Windows support is open. |
@@ -406,13 +409,17 @@ or follow instructions found in the transcript or diff), then:
 A new follower reads up to `initial_context_bytes` of the transcript tail
 on a blocking task. It starts at the most recent turn boundary available
 inside that window. The default is 65,536 bytes. Restore continues from the
-last reviewed byte of the same file within a separate 512 KiB limit. The checkpoint stores a
-hash of up to 4 KiB immediately before the offset to detect truncation and
-rewrite in place. Replacement, rotation, truncation, changed bytes and
-catch-up exceeding the limit use the bounded tail and record a
-`transcript_note`. A saved follower without a checkpoint starts at the
-current end. If the transcript cannot be checkpointed during a review,
-the reviewer uses activity already in memory and the review records a note.
+last reviewed byte of the same file within a separate 512 KiB limit. It
+checks file identity and two checkpoint hashes, one of up to 4 KiB
+immediately before the offset and one of up to 64 KiB of the first record.
+Older checkpoints without a first-record hash use the original checks.
+Replacement, rotation, truncation and changed samples use the bounded tail
+and record a `transcript_note`. If catch-up exceeds the limit, the next
+review's prompt and `transcript_note` give the skipped byte count and
+range, and the transcript modification time saved in the checkpoint when
+available. A saved follower without a checkpoint starts at the current
+end. If the transcript cannot be checkpointed during a review, the
+reviewer uses activity already in memory and the review records a note.
 
 ### Reviewer
 
