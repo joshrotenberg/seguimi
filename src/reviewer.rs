@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     io::Read,
     path::{Path, PathBuf},
@@ -12,8 +12,7 @@ use std::{
 
 use claude_wrapper::{Claude, OutputFormat, QueryCommand};
 use codex_wrapper::{
-    Codex, CodexBuilder, CodexCommand, ExecCommand, ExecResumeCommand, SandboxMode, VersionCommand,
-    exec,
+    Codex, CodexBuilder, CodexCommand, ExecCommand, ExecResumeCommand, VersionCommand, exec,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
@@ -152,7 +151,7 @@ impl Launcher {
                 }
                 .await
             }
-            Provider::Codex => Self::codex(plan, cwd, &command, &env, turn, stop).await,
+            Provider::Codex => self.codex(plan, cwd, &command, &env, turn, stop).await,
         };
         if command.registration.is_some()
             && let Err(error) = store.finish_review_process(turn.follower).await
@@ -181,6 +180,7 @@ impl Launcher {
     }
 
     async fn codex(
+        &self,
         plan: &ReviewerPlan,
         cwd: &Path,
         program: &ReviewCommand,
@@ -188,6 +188,8 @@ impl Launcher {
         turn: Turn<'_>,
         stop: impl Future<Output = ()> + Send,
     ) -> Result<Reply> {
+        let (permissions, default_permissions) =
+            codex_permissions(cwd, &self.state_dir, self.config_path.as_deref())?;
         let temporary = tempfile::Builder::new()
             .prefix("seguimi-review-")
             .tempdir()?;
@@ -218,7 +220,9 @@ impl Launcher {
             .disable("goals")
             .config(r#"web_search="disabled""#)
             .config("agents.enabled=false")
-            .config(r#"approval_policy="never""#);
+            .config(r#"approval_policy="never""#)
+            .config(permissions)
+            .config(default_permissions);
         let config = if let Some(effort) = plan.effort {
             config.config(format!("model_reasoning_effort={}", effort.name()))
         } else {
@@ -237,15 +241,11 @@ impl Launcher {
             if let Some(model) = &plan.model {
                 command = command.model(model);
             }
-            // Sandbox is an exec option. Put it before the resume subcommand.
-            let mut args = command.args();
-            args.splice(1..1, ["--sandbox".into(), "read-only".into()]);
-            args
+            command.args()
         } else {
             let mut command = ExecCommand::from_stdin(turn.prompt)
                 .ignore_user_config()
                 .ignore_rules()
-                .sandbox(SandboxMode::ReadOnly)
                 .skip_git_repo_check()
                 .json()
                 .output_last_message(output)
@@ -679,6 +679,86 @@ fn codex_model(id: &str) -> Option<String> {
     })
 }
 
+struct PrivatePaths {
+    claude_home: PathBuf,
+    paths: Vec<(PathBuf, bool)>,
+}
+
+fn private_paths(
+    reviewer: &str,
+    cwd: &Path,
+    state_dir: &Path,
+    config_path: Option<&Path>,
+    claude_config_dir: Option<PathBuf>,
+) -> Result<PrivatePaths> {
+    let home = std::env::home_dir()
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| format!("{reviewer} reviewer requires an absolute home directory."))?;
+    let claude_home = claude_config_dir
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| home.join(".claude"));
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| home.join(".codex"), PathBuf::from);
+    let mut paths = PRIVATE_PATHS
+        .iter()
+        .map(|(path, directory)| (home.join(path), *directory))
+        .collect::<Vec<_>>();
+    // Protect native data even when a provider's home is overridden.
+    let claude_home = cwd.join(claude_home);
+    let codex_home = cwd.join(codex_home);
+    paths.extend([
+        (claude_home.join(".credentials.json"), false),
+        (claude_home.join(".claude.json"), false),
+        (claude_home.join("projects"), true),
+        (claude_home.join("history.jsonl"), false),
+        (claude_home.join("file-history"), true),
+        (codex_home.join("auth.json"), false),
+        (codex_home.join("sessions"), true),
+        (codex_home.join("history.jsonl"), false),
+        (codex_home.join("archived_sessions"), true),
+        (state_dir.to_owned(), true),
+    ]);
+    if let Some(path) = config_path {
+        paths.push((path.to_owned(), false));
+    }
+    // Shell history is often linked to /dev/null. Denying that breaks Git.
+    paths.retain(|(path, _)| {
+        !path
+            .canonicalize()
+            .is_ok_and(|path| path == Path::new("/dev/null"))
+    });
+    Ok(PrivatePaths { claude_home, paths })
+}
+
+fn codex_permissions(
+    cwd: &Path,
+    state_dir: &Path,
+    config_path: Option<&Path>,
+) -> Result<(String, String)> {
+    let private = private_paths(
+        "Codex",
+        cwd,
+        state_dir,
+        config_path,
+        std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+    )?;
+    let mut deny = BTreeSet::new();
+    for (path, _) in private.paths {
+        for path in literal_and_canonical(&path) {
+            deny.insert(codex_deny_path(&path)?.to_owned());
+        }
+    }
+    deny.extend(ENV_PATTERNS.map(|pattern| format!("/{pattern}")));
+    let profile = format!("seguimi_{}", Uuid::new_v4().simple());
+    let mut filesystem = format!(r#"permissions.{profile}.filesystem={{":root"="read""#);
+    for path in deny {
+        filesystem.push_str(&format!(r#",{}="deny""#, json!(path)));
+    }
+    filesystem.push('}');
+    Ok((filesystem, format!(r#"default_permissions="{profile}""#)))
+}
+
 fn claude_settings(
     cwd: &Path,
     state_dir: &Path,
@@ -691,20 +771,17 @@ fn claude_settings(
     #[cfg(not(unix))]
     let uid: u32 = return Err("The Claude reviewer sandbox requires Unix.".into());
 
-    let home = std::env::home_dir()
-        .filter(|path| path.is_absolute())
-        .ok_or("Claude reviewer requires an absolute home directory.")?;
-    let claude_home = env
-        .get("CLAUDE_CONFIG_DIR")
-        .filter(|path| !path.is_empty())
-        .map_or_else(|| home.join(".claude"), PathBuf::from);
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .filter(|path| !path.is_empty())
-        .map_or_else(|| home.join(".codex"), PathBuf::from);
+    let PrivatePaths { claude_home, paths } = private_paths(
+        "Claude",
+        cwd,
+        state_dir,
+        config_path,
+        env.get("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+    )?;
     let mut read = Vec::new();
     let mut fixed_deny = Vec::new();
-    let mut add = |path: &Path, directory: bool| -> Result<()> {
-        for path in literal_and_canonical(path) {
+    for (path, directory) in paths {
+        for path in literal_and_canonical(&path) {
             let path = claude_path_pattern(&path)?;
             if !read.contains(&path) {
                 fixed_deny.push(if directory {
@@ -716,32 +793,8 @@ fn claude_settings(
                 read.push(path);
             }
         }
-        Ok(())
-    };
-    for (path, directory) in CLAUDE_PRIVATE_PATHS {
-        add(&home.join(path), *directory)?;
     }
-    // Protect native data even when a provider's home is overridden.
-    let claude_home = cwd.join(claude_home);
-    let codex_home = cwd.join(codex_home);
-    for (path, directory) in [
-        (claude_home.join(".credentials.json"), false),
-        (claude_home.join(".claude.json"), false),
-        (claude_home.join("projects"), true),
-        (claude_home.join("history.jsonl"), false),
-        (claude_home.join("file-history"), true),
-        (codex_home.join("auth.json"), false),
-        (codex_home.join("sessions"), true),
-        (codex_home.join("history.jsonl"), false),
-        (codex_home.join("archived_sessions"), true),
-    ] {
-        add(&path, directory)?;
-    }
-    add(state_dir, true)?;
-    if let Some(path) = config_path {
-        add(path, false)?;
-    }
-    for pattern in ["**/.env", "**/.env.*", "**/.envrc"] {
+    for pattern in ENV_PATTERNS {
         read.push(pattern.to_owned());
         fixed_deny.push(format!("Read({pattern})"));
     }
@@ -867,11 +920,32 @@ fn literal_and_canonical(path: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     std::iter::once(path.to_owned()).chain(canonical)
 }
 
+fn path_error(reviewer: &str, path: &Path, reason: &str) -> String {
+    let path = findings::bounded_redaction(&path.to_string_lossy(), 512);
+    format!("{reviewer} reviewer cannot run here. {reason} ({path:?}).")
+}
+
+fn codex_deny_path(path: &Path) -> Result<&str> {
+    let absolute = path
+        .to_str()
+        .filter(|_| path.is_absolute())
+        .ok_or_else(|| path_error("Codex", path, "Path must be absolute and valid UTF-8"))?;
+    if let Some(character) = absolute
+        .chars()
+        .find(|character| GLOB_CHARACTERS.contains(character) || character.is_control())
+    {
+        return Err(path_error(
+            "Codex",
+            path,
+            &format!("Path contains unsupported character {character:?}"),
+        )
+        .into());
+    }
+    Ok(absolute)
+}
+
 fn claude_path_pattern(path: &Path) -> Result<String> {
-    let error = |reason: &str| {
-        let path = findings::bounded_redaction(&path.to_string_lossy(), 512);
-        format!("Claude reviewer cannot run here. {reason} ({path:?}).")
-    };
+    let error = |reason: &str| path_error("Claude", path, reason);
     let absolute = path
         .to_str()
         .ok_or_else(|| error("Path must be valid UTF-8"))?
@@ -883,7 +957,7 @@ fn claude_path_pattern(path: &Path) -> Result<String> {
             '(' => depth += 1,
             ')' if depth > 0 => depth -= 1,
             ')' => return Err(error("Path contains an unbalanced ')'").into()),
-            '*' | '?' | '[' | ']' | '{' | '}' | '\\' => {
+            character if GLOB_CHARACTERS.contains(&character) => {
                 return Err(error(&format!(
                     "Path contains unsupported character {character:?}"
                 ))
@@ -999,7 +1073,9 @@ fn read_deny_rules(path: &Path) -> std::result::Result<Option<Value>, &'static s
         .map_err(|_| "invalid JSON. Deny rules ignored.")
 }
 
-const CLAUDE_PRIVATE_PATHS: &[(&str, bool)] = &[
+const GLOB_CHARACTERS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
+const ENV_PATTERNS: [&str; 3] = ["**/.env", "**/.env.*", "**/.envrc"];
+const PRIVATE_PATHS: &[(&str, bool)] = &[
     (".ssh", true),
     (".aws", true),
     (".gnupg", true),

@@ -487,13 +487,11 @@ impl Drop for OwnedChild {
 
 fn start_hook(command: &mut Command, payload: &str) -> OwnedChild {
     let mut child = OwnedChild(command.spawn().unwrap());
-    child
-        .0
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
+    let written = child.0.stdin.take().unwrap().write_all(payload.as_bytes());
+    // A hook with nothing to do can exit without reading its payload.
+    if let Err(error) = written {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
     child
 }
 
@@ -1971,8 +1969,29 @@ fn new_finding_reply(fixture: &Fixture) {
 fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    let codex_home = fixture.root().join("custom-codex (\"local\")");
+    let claude_home = fixture.cwd.join("custom-claude");
+    let ssh_store = fixture.root().join("managed-ssh");
+    fs::create_dir(&ssh_store).unwrap();
+    std::os::unix::fs::symlink(&ssh_store, fixture.root().join("home/.ssh")).unwrap();
+    let no_history = fixture.root().join("home/.bash_history");
+    std::os::unix::fs::symlink("/dev/null", &no_history).unwrap();
+    let user_denied = claude_home.join("user-denied");
+    let project_denied = fixture.cwd.join("project-denied");
+    for (path, name) in [
+        (claude_home.join("settings.json"), "user-denied"),
+        (fixture.cwd.join(".claude/settings.json"), "project-denied"),
+    ] {
+        write_json(
+            &path,
+            json!({"permissions":{"deny":[format!("Read(/{name})")]}}),
+        );
+    }
     let mut peer = Peer::start(&fixture, |command| {
         command
+            .env("CODEX_HOME", &codex_home)
+            .env("CLAUDE_CONFIG_DIR", &claude_home)
             .env("OPENAI_API_KEY", "synthetic-openai-key")
             .env("OPENAI_BASE_URL", "https://codex.example")
             .env("ANTHROPIC_API_KEY", "synthetic-anthropic-key")
@@ -1986,6 +2005,7 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
         "fixture-codex-model"
     );
     let launches = fixture.launches("codex");
+    let mut profiles = Vec::new();
     for (index, launch) in launches.iter().enumerate() {
         let args = launch.argv();
         let schema = argument(&args, "--output-schema");
@@ -1995,6 +2015,69 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
             Path::new(schema).with_file_name("reply.json"),
             Path::new(output)
         );
+        let permissions = args
+            .iter()
+            .find(|arg| arg.starts_with("permissions."))
+            .unwrap();
+        let selection = args
+            .iter()
+            .find(|arg| arg.starts_with("default_permissions="))
+            .unwrap();
+        let selected = toml::from_str::<toml::Table>(selection).unwrap();
+        let profile = selected["default_permissions"].as_str().unwrap();
+        let uuid = uuid::Uuid::parse_str(profile.strip_prefix("seguimi_").unwrap()).unwrap();
+        assert_eq!(uuid.get_version_num(), 4);
+        profiles.push(uuid);
+        let policy = toml::from_str::<toml::Table>(permissions).unwrap();
+        let filesystem = policy["permissions"][profile]["filesystem"]
+            .as_table()
+            .unwrap();
+        assert_eq!(filesystem[":root"].as_str(), Some("read"));
+        assert!(
+            filesystem
+                .iter()
+                .all(|(path, mode)| path == ":root" || mode.as_str() == Some("deny"))
+        );
+        for path in [
+            fixture.root().join("home/.ssh"),
+            ssh_store.clone(),
+            fixture.root().join("home/.aws"),
+            fixture.root().join("home/.claude/projects"),
+            fixture.root().join("home/.codex/auth.json"),
+            fixture.root().join("home/.codex/sessions"),
+            codex_home.join("auth.json"),
+            codex_home.join("sessions"),
+            codex_home.join("history.jsonl"),
+            codex_home.join("archived_sessions"),
+            claude_home.join(".credentials.json"),
+            claude_home.join(".claude.json"),
+            claude_home.join("projects"),
+            claude_home.join("history.jsonl"),
+            claude_home.join("file-history"),
+            fixture.root().join("state"),
+            fixture.root().join("seguimi.toml"),
+            "/**/.env".into(),
+            "/**/.env.*".into(),
+            "/**/.envrc".into(),
+        ] {
+            assert_eq!(
+                filesystem
+                    .get(path.to_str().unwrap())
+                    .and_then(toml::Value::as_str),
+                Some("deny"),
+                "{path:?}"
+            );
+        }
+        for path in [
+            fixture.root().join("home/.codex"),
+            codex_home.clone(),
+            user_denied.clone(),
+            project_denied.clone(),
+            no_history.clone(),
+            "/dev/null".into(),
+        ] {
+            assert!(!filesystem.contains_key(path.to_str().unwrap()), "{path:?}");
+        }
         let mut expected = vec![
             "--disable",
             "plugins",
@@ -2023,21 +2106,19 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
             "-c",
             r#"approval_policy="never""#,
             "-c",
+            permissions,
+            "-c",
+            selection,
+            "-c",
             "model_reasoning_effort=medium",
             "exec",
         ];
-        if index == 0 {
-            expected.extend(["--model", "requested-test-model", "--sandbox", "read-only"]);
-        } else {
-            expected.extend([
-                "--sandbox",
-                "read-only",
-                "resume",
-                "--model",
-                "requested-test-model",
-            ]);
+        if index != 0 {
+            expected.push("resume");
         }
         expected.extend([
+            "--model",
+            "requested-test-model",
             "--skip-git-repo-check",
             "--ignore-user-config",
             "--ignore-rules",
@@ -2052,9 +2133,10 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
         }
         expected.push("-");
         assert_eq!(args, expected);
-        assert_env_names(launch, &["OPENAI_API_KEY", "OPENAI_BASE_URL"]);
+        assert_env_names(launch, &["CODEX_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL"]);
         assert_schema(launch);
     }
+    assert_ne!(profiles[0], profiles[1]);
     assert_eq!(
         peer.follower(&id)["last_review"]["provenance"]["cli"]["version"],
         "0.173.0"
@@ -2068,6 +2150,37 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
     );
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
+}
+
+#[test]
+fn codex_refuses_glob_characters_in_protected_paths() {
+    for canonical in [false, true] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        fixture.hook("claude", "SessionStart");
+        let protected = fixture.root().join("private [profile]");
+        let codex_home = if canonical {
+            fs::create_dir_all(protected.join("sessions")).unwrap();
+            let link = fixture.root().join("codex-home-link");
+            std::os::unix::fs::symlink(&protected, &link).unwrap();
+            link
+        } else {
+            protected.clone()
+        };
+        let mut peer = Peer::start(&fixture, |command| {
+            command.env("CODEX_HOME", &codex_home);
+        });
+        let id = peer.follow(json!({"session":ID, "reviewer":"codex", "capture_diff":false}));
+        append_claude_turn(&fixture, &path, "Review unsafe protected path", "Ready");
+        wait_until(|| peer.follower(&id)["last_review"]["error"].is_string());
+        let follower = peer.follower(&id);
+        let error = follower["last_review"]["error"].as_str().unwrap();
+        assert!(error.contains("Codex reviewer cannot run here"), "{error}");
+        assert!(error.contains(protected.to_str().unwrap()), "{error}");
+        assert!(error.contains("unsupported character '['"), "{error}");
+        assert!(fixture.launches("codex").is_empty());
+        assert!(peer.close().unwrap().success());
+    }
 }
 
 #[test]
