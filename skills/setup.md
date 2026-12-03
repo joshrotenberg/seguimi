@@ -17,7 +17,7 @@ The user decides whether this project gets reviewers. None is a fine answer.
    Say which one you recommend and why. Also tell the user that:
    - reviews use their Claude Code or Codex account
    - with both CLIs installed, the reviewer is the other provider, so that provider sees the code. `reviewer` picks one.
-   - a Claude reviewer may not be able to read files outside the session's working directory. A Codex reviewer can. Neither reads credentials or `.env` files.
+   - a Claude reviewer can be refused when it searches outside the session's working directory. A Codex reviewer reads files there too. Neither reads credentials or `.env` files.
 4. **Create what they chose** with one `follow` call per reviewer. Tell them they can change it with `configure`, pause it with `pause` or remove it with `unfollow`, which also deletes its findings.
 5. **Offer to record the choice** in the project's instructions file, so later sessions do not ask. Write it only if they agree. For example:
    - `At the start of a session, call seguimi's followers tool. If no active reviewer covers tests and error handling, call follow with {"focus":"Tests and error handling"}.`

@@ -26,10 +26,10 @@ A focus can only use files the reviewer can read:
 
 | Reviewer | Can read |
 | --- | --- |
-| Claude | The session's working directory. Calls outside it can be denied. |
+| Claude | The session's working directory. Searches outside it can be refused. |
 | Codex | Also files outside the working directory. |
 
-Neither reads credentials, `.env` files or session transcripts. Denied calls appear under `warnings` in `followers` with `detail:true`.
+Neither reads credentials, `.env` files or session transcripts. Refused calls appear under `warnings` in `followers` with `detail:true`.
 
 ## Several reviewers
 
