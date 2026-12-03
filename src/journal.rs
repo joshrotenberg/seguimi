@@ -5,14 +5,15 @@
 
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
 
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    config::DbConfig, params,
 };
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -30,14 +31,35 @@ const HOOK_WAIT: Duration = Duration::from_millis(50);
 
 pub struct Journal {
     path: PathBuf,
+    hook: bool,
     /// Each operation takes a connection, so a store call made inside an
     /// update reads the last commit instead of waiting for itself. A write
     /// there always finds the journal busy.
     idle: Mutex<Vec<Connection>>,
 }
 
+/// A hook finds no journal, or one with another schema version.
+#[derive(Debug)]
+pub struct Unavailable;
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("The journal is not available.")
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// Callers retry on this kind, as they do for a busy lock file.
+pub fn busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "The follower store is busy. Try again.",
+    )
+}
+
 /// A follower as documents.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Follower {
     pub doc: Map<String, Value>,
     pub items: BTreeMap<usize, Value>,
@@ -72,8 +94,24 @@ impl Journal {
         };
         Ok(Self {
             path,
+            hook: false,
             idle: Mutex::new(vec![connection]),
         })
+    }
+
+    /// Opens the journal for a hook, which never creates or migrates it.
+    pub fn open_for_hook(path: PathBuf) -> Result<Self> {
+        let connection = connect_hook(&path).map_err(|error| explain(&path, error))?;
+        Ok(Self {
+            path,
+            hook: true,
+            idle: Mutex::new(vec![connection]),
+        })
+    }
+
+    /// Fails when a newer server has migrated the journal.
+    pub fn check_version(&self) -> Result<()> {
+        self.read(|transaction| known(version(transaction)?))
     }
 
     pub fn create(&self, id: Uuid, follower: &Follower) -> Result<()> {
@@ -148,6 +186,12 @@ impl Journal {
         })
     }
 
+    /// Saves what a hook changed in one transaction. `None` means that the
+    /// journal was busy.
+    pub fn batch<T>(&self, work: impl FnOnce(&Rows) -> Result<T>) -> Result<Option<T>> {
+        self.write(false, |transaction| work(&Rows(transaction)).map(Some))
+    }
+
     /// Hides a follower from every read. Its history stays for the report.
     pub fn remove(&self, id: Uuid) -> Result<()> {
         self.write(true, |transaction| {
@@ -169,6 +213,7 @@ impl Journal {
         let idle = self.idle.lock().unwrap().pop();
         let mut connection = match idle {
             Some(connection) => connection,
+            None if self.hook => connect_hook(&self.path)?,
             None => connect(&self.path)?,
         };
         connection.busy_timeout(wait)?;
@@ -194,10 +239,7 @@ impl Journal {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // Another server can migrate the journal while this one runs.
-            let version = version(&transaction)?;
-            if version != VERSION {
-                return Err(newer(version));
-            }
+            known(version(&transaction)?)?;
             let result = work(&transaction)?;
             if result.is_some() {
                 transaction.commit()?;
@@ -208,6 +250,20 @@ impl Journal {
             Err(error) if !blocking && code(&error) == Some(ErrorCode::DatabaseBusy) => Ok(None),
             result => result.map_err(|error| explain(&self.path, error)),
         }
+    }
+}
+
+/// The followers inside a write transaction.
+pub struct Rows<'a>(&'a Transaction<'a>);
+
+impl Rows<'_> {
+    pub fn get(&self, id: Uuid) -> Result<Option<Follower>> {
+        Ok(load(self.0, id)?.map(|(follower, _)| follower))
+    }
+
+    pub fn put(&self, id: Uuid, follower: &Follower) -> Result<()> {
+        let (_, stored) = load(self.0, id)?.ok_or("unknown follower ID")?;
+        save(self.0, id, follower, &stored)
     }
 }
 
@@ -228,12 +284,15 @@ fn create_private(path: &Path) -> io::Result<()> {
     }
 }
 
+fn existing(path: &Path, wait: Duration) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(path, flags)?;
+    connection.busy_timeout(wait)?;
+    Ok(connection)
+}
+
 fn connect(path: &Path) -> Result<Connection> {
-    let mut connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    connection.busy_timeout(WAIT)?;
+    let mut connection = existing(path, WAIT)?;
     let mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     if mode != "wal" {
         return Err(format!(
@@ -244,6 +303,20 @@ fn connect(path: &Path) -> Result<Connection> {
     }
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     migrate(&mut connection)?;
+    Ok(connection)
+}
+
+fn connect_hook(path: &Path) -> Result<Connection> {
+    if !path.try_exists()? {
+        return Err(Unavailable.into());
+    }
+    let connection = existing(path, HOOK_WAIT)?;
+    // Servers move the write-ahead log into the database, so hooks stay short.
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    connection.pragma_update(None, "wal_autocheckpoint", 0)?;
+    if version(&connection)? != VERSION {
+        return Err(Unavailable.into());
+    }
     Ok(connection)
 }
 
@@ -268,11 +341,14 @@ fn version(connection: &Connection) -> rusqlite::Result<i64> {
     connection.query_row("PRAGMA user_version", [], |row| row.get(0))
 }
 
-fn newer(version: i64) -> crate::Error {
-    format!(
+fn known(version: i64) -> Result<()> {
+    if version == VERSION {
+        return Ok(());
+    }
+    Err(format!(
         "The journal has schema version {version} and this server knows version {VERSION}. Reload the session to use the installed build."
     )
-    .into()
+    .into())
 }
 
 fn code(error: &crate::Error) -> Option<ErrorCode> {
@@ -283,10 +359,7 @@ fn code(error: &crate::Error) -> Option<ErrorCode> {
 
 fn explain(path: &Path, error: crate::Error) -> crate::Error {
     match code(&error) {
-        // Callers retry on this kind, as they do for a busy lock file.
-        Some(ErrorCode::DatabaseBusy) => {
-            io::Error::new(io::ErrorKind::WouldBlock, "follower store stayed busy").into()
-        }
+        Some(ErrorCode::DatabaseBusy) => busy().into(),
         Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => format!(
             "The journal at {path} is damaged ({error}). Close every session that uses seguimi, move {path}, {path}-wal and {path}-shm to another folder, then start a session to create a new journal. To restore followers as they were when they were imported, first move their files from followers/imported/ back to followers/.",
             path = path.display()

@@ -806,19 +806,17 @@ impl Task {
             return Ok(());
         };
         let error = bounded_redaction(&error, 1024);
-        let mut attempts = 5;
-        loop {
-            let recorded = store.update(id, true, |definition| {
+        let recorded = store
+            .update_patiently(id, |definition| {
                 definition.error = Some(error.clone());
                 definition.health.task_ended();
                 Ok(Some(()))
-            });
-            attempts -= 1;
-            if recorded.is_ok() || attempts == 0 {
-                return recorded.map(drop);
-            }
-            tokio::time::sleep(POLL).await;
+            })
+            .await;
+        if recorded.is_err() {
+            eprintln!("seguimi: follower {id} ended: {error}");
         }
+        recorded.map(drop)
     }
 
     async fn poll(&mut self) -> Result<()> {
@@ -865,11 +863,12 @@ impl Task {
         if let Some(directory) = directory.filter(|directory| *directory != self.cwd) {
             self.cwd = directory;
             self.last_diff = None;
-            self.store.update(self.id, true, |definition| {
+            let moved = self.store.update_patiently(self.id, |definition| {
                 definition.target.cwd = Some(self.cwd.clone());
                 definition.started_in = Some(self.started_in.clone());
                 Ok(Some(()))
-            })?;
+            });
+            unless_busy(self.id, moved.await)?;
         }
         Ok(())
     }
@@ -914,7 +913,7 @@ impl Task {
         reason: &'static str,
         position: u64,
     ) -> Result<()> {
-        let Some(definition) = self.store.get(self.id)? else {
+        let Some(definition) = unless_busy(self.id, self.store.get(self.id))?.flatten() else {
             return Ok(());
         };
         if definition.review_generation != control.generation {
@@ -1047,7 +1046,7 @@ impl Task {
         entry.duration_ms = state::now_ms().saturating_sub(entry.started_at);
         let Some(completed) = completed else {
             self.restore_trigger(control, trigger);
-            self.record_cancelled(entry);
+            self.record_cancelled(entry).await;
             return Ok(());
         };
         entry.error = completed.failure;
@@ -1064,7 +1063,7 @@ impl Task {
         };
         let mut failures = None;
         let read_at = completed.review.read_at.unwrap_or_default();
-        let committed = self.store.update(self.id, true, |definition| {
+        let saved = self.store.update_patiently(self.id, |definition| {
             if definition.review_generation != control.generation {
                 return Ok(None);
             }
@@ -1142,10 +1141,18 @@ impl Task {
             }
             definition.last_review = Some(review);
             Ok(Some(()))
-        })?;
+        });
+        let Some(committed) = unless_busy(self.id, saved.await)? else {
+            // The next review covers the same activity. This one still counts,
+            // so a store that stays busy cannot start one after another.
+            entry.outcome = Outcome::Failed;
+            entry.error.get_or_insert(ErrorClass::Other);
+            self.log(entry);
+            return Ok(());
+        };
         if committed.is_none() {
             self.restore_trigger(control, trigger);
-            self.record_cancelled(entry);
+            self.record_cancelled(entry).await;
             return Ok(());
         }
         self.log(entry);
@@ -1198,16 +1205,17 @@ impl Task {
         self.log(entry);
     }
 
-    fn record_cancelled(&self, mut entry: log::Review) {
+    async fn record_cancelled(&self, mut entry: log::Review) {
         entry.outcome = Outcome::Cancelled;
         entry.findings.clear();
-        let recorded = self.store.update(self.id, true, |definition| {
+        let recorded = self.store.update_patiently(self.id, |definition| {
             definition
                 .health
                 .record(Outcome::Cancelled, state::now_ms());
             definition.tell_later(entry.clone());
             Ok(Some(()))
         });
+        let recorded = recorded.await;
         self.log(entry);
         if let Err(error) = recorded {
             eprintln!(
@@ -1433,15 +1441,15 @@ impl Task {
         let rotated = review.rotation_reason.is_some();
         if rotated {
             // Discard the old conversation even if this launch fails.
-            let cleared = self.store.update(self.id, true, |definition| {
+            let cleared = self.store.update_patiently(self.id, |definition| {
                 if definition.review_generation != control.generation {
                     return Ok(None);
                 }
                 definition.saved_session = None;
                 definition.reviewer_reviews = 0;
                 Ok(Some(()))
-            })?;
-            if cleared.is_none() {
+            });
+            if unless_busy(self.id, cleared.await)?.flatten().is_none() {
                 return Ok(None);
             }
         }
@@ -1644,6 +1652,17 @@ struct CompletedReview {
 }
 
 /// Why a follower's task ended, unless it was asked to stop.
+/// A busy store does not end the follower. `None` means that nothing was saved.
+fn unless_busy<T>(id: Uuid, result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(error) if state::is_busy(&error) => {
+            eprintln!("seguimi: follower {id} could not save its state: {error}");
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
 fn end_error(ended: std::result::Result<Result<()>, JoinError>) -> Option<String> {
     match ended {
         Ok(result) => result.err().map(|error| error.to_string()),

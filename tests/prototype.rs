@@ -383,6 +383,20 @@ esac
         file
     }
 
+    /// Keeps changes of the follower waiting until the result is dropped.
+    fn hold_store(&self, id: &str) -> Box<dyn std::any::Any> {
+        if JOURNAL {
+            let journal = self.journal();
+            journal.execute_batch("BEGIN IMMEDIATE").unwrap();
+            return Box::new(journal);
+        }
+        let stripe = uuid::Uuid::parse_str(id).unwrap().as_bytes()[0] % 64;
+        let path = format!("state/followers/stripe-{stripe}.lock");
+        let lock = fs::File::create(self.root().join(path)).unwrap();
+        lock.lock().unwrap();
+        Box::new(lock)
+    }
+
     fn review_process_file(&self, id: &str) -> PathBuf {
         self.root()
             .join(format!("state/followers/leases/{id}.review.json"))
@@ -8300,6 +8314,83 @@ fn pausing_during_the_first_reviewer_turn_suppresses_the_json_retry() {
     assert_eq!(fixture.launches("codex").len(), 1);
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
+}
+
+#[test]
+fn a_busy_store_delays_a_review_and_does_not_end_the_follower() {
+    for (hold, reviews) in [(1, 1), (7, 2)] {
+        let fixture = Fixture::new();
+        let transcript = fixture.transcript("claude");
+        let provider = fixture.root().join("codex");
+        fs::write(provider.join("gate-review-reply"), "").unwrap();
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID,"provider":"claude","capture_diff":false}));
+        append_claude_turn(&fixture, &transcript, "Review this", "First pass");
+        wait_until(|| fixture.launches("codex").len() == 1);
+        let held = fixture.hold_store(&id);
+        fs::write(provider.join("release-review"), "").unwrap();
+        thread::sleep(Duration::from_secs(hold));
+        drop(held);
+        if reviews == 2 {
+            // It gave up after 5 seconds, and the next review covers the same work.
+            assert_eq!(peer.follower(&id)["active"], true);
+            assert_eq!(peer.follower(&id)["items"]["total"], 0);
+            append_claude_turn(&fixture, &transcript, "Go on", "Second pass");
+        }
+        peer.wait_reviews(&id, 1);
+        assert_eq!(fixture.launches("codex").len(), reviews);
+        assert!(
+            fixture
+                .last_launch("codex")
+                .read("stdin")
+                .contains("First pass")
+        );
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped("codex");
+    }
+}
+
+#[test]
+fn a_hook_without_a_usable_journal_says_nothing_and_leaves_it_alone() {
+    if !JOURNAL {
+        return;
+    }
+    let fixture = Fixture::new();
+    let record = fixture.root().join("state/reviewer-sessions/claude");
+    fs::create_dir_all(&record).unwrap();
+    let record = record.join(format!("{ID}.json"));
+    let reviewer = json!({"followers":{OTHER:1},"seen_at":u64::MAX});
+    fs::write(&record, reviewer.to_string()).unwrap();
+    let hook = || fixture.hook("claude", "PostToolUse");
+    // It may be a reviewer, so it is not registered either.
+    assert!(hook().is_none());
+    assert!(fixture.registered().is_empty());
+    fs::remove_file(record).unwrap();
+    assert!(hook().is_none());
+    assert_eq!(fixture.registered().len(), 1);
+    assert!(!fixture.root().join("state/journal.db").exists());
+
+    fixture.seed("push", 1);
+    let journal = fixture.journal();
+    for version in [0, 2] {
+        journal
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        assert!(hook().is_none());
+        let now: i64 = journal
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(now, version);
+    }
+    let mut peer = Peer::start(&fixture, |_| {});
+    let warnings = peer.tool("followers", json!({}))["warnings"].to_string();
+    assert!(warnings.contains("Reload the session"), "{warnings}");
+    assert!(peer.close().unwrap().success());
+    journal.pragma_update(None, "user_version", 1).unwrap();
+    let held = fixture.hold_store(ID);
+    assert!(hook().is_none());
+    drop(held);
+    assert!(added_context(&hook().unwrap()).contains("Marker 01"));
 }
 
 /// A host CLI that records its plugin commands and lists what they installed.

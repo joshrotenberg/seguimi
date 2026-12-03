@@ -33,6 +33,7 @@ both_stores!(
     a_lease_needs_a_saved_follower_and_excludes_others,
     a_changed_finding_list_is_announced,
     concurrent_changes_are_not_lost,
+    a_batch_keeps_the_changes_that_return_a_value,
 );
 
 fn key(id: &str) -> SessionKey {
@@ -333,6 +334,51 @@ fn an_unreadable_follower_is_skipped_without_blocking(journal: bool) {
     assert!(store.update(definition.id, true, change).is_err());
     assert!(store.get(definition.id).is_err());
     assert!(store.get_readable(definition.id).is_none());
+}
+
+fn a_batch_keeps_the_changes_that_return_a_value(journal: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path(), journal);
+    let ids = ["a", "b"].map(|session| {
+        let definition = definition(session, &[]);
+        store.create(&definition).unwrap();
+        definition.id
+    });
+    let seen = store.batch(|batch| {
+        for id in ids {
+            batch.update(id, |definition| {
+                definition.cursor = 5;
+                Ok(Some(()))
+            })?;
+        }
+        batch.update(ids[0], |definition| {
+            definition.cursor += 1;
+            Ok(None::<()>)
+        })?;
+        batch.update(ids[0], |definition| {
+            definition.paused = true;
+            Ok(Some(definition.cursor))
+        })
+    });
+    assert_eq!(seen.unwrap(), Some(Some(5)));
+    for id in ids {
+        assert_eq!(store.get(id).unwrap().unwrap().cursor, 5);
+    }
+    assert!(store.get(ids[0]).unwrap().unwrap().paused);
+}
+
+#[test]
+fn a_hook_waits_for_the_journal_only_to_save_a_change() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path(), true);
+    let definition = definition("a", &[]);
+    store.create(&definition).unwrap();
+    let other = rusqlite::Connection::open(root.path().join("journal.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for changes in [false, true] {
+        let saved = store.batch(|batch| batch.update(definition.id, |_| Ok(changes.then_some(()))));
+        assert_eq!(saved.unwrap().is_none(), changes);
+    }
 }
 
 fn a_lease_needs_a_saved_follower_and_excludes_others(journal: bool) {

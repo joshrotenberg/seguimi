@@ -937,8 +937,15 @@ impl App {
         if inactive.len() > INACTIVE_FOLLOWERS {
             output["more_inactive"] = json!(inactive.len() - INACTIVE_FOLLOWERS);
         }
-        if !self.config.warnings.is_empty() {
-            output["warnings"] = json!(self.config.warnings);
+        let warnings: Vec<_> = self
+            .config
+            .warnings
+            .iter()
+            .cloned()
+            .chain(self.store.warning())
+            .collect();
+        if !warnings.is_empty() {
+            output["warnings"] = json!(warnings);
         }
         if input.detail {
             output["build"] = build_info();
@@ -1340,14 +1347,14 @@ impl App {
 
     async fn configure(&self, input: Configure) -> Result<Value> {
         let id = self.mutation_id(&input.id, AccessFollower::Restore).await?;
-        let mut keys = Vec::new();
-        let (response, stopped) = {
+        let (keys, response, stopped) = {
             let live = self.live.lock().unwrap();
-            let mut control = None;
+            // It can search PATH, which must not keep the store busy. Settings
+            // only change under the lock on `live`.
+            let saved = self.store.get(id)?.ok_or("unknown follower ID")?;
+            let mut changed = self.patch_control(&saved, &saved.target, input.patch)?;
+            let keys = changed_keys(&saved.settings, &changed.settings);
             let response = self.update(id, |definition| {
-                let mut changed =
-                    self.patch_control(definition, &definition.target, input.patch)?;
-                keys = changed_keys(&definition.settings, &changed.settings);
                 definition.review_generation = definition.review_generation.wrapping_add(1);
                 changed.generation = definition.review_generation;
                 definition.settings = changed.settings.clone();
@@ -1362,7 +1369,6 @@ impl App {
                 definition.reviewer = changed.reviewer.clone();
                 definition.reviewer_timeout = Some(changed.timeout);
                 definition.health.clear_failures(crate::state::now_ms());
-                control = Some(changed);
                 Ok(confirmation(
                     id,
                     if definition.paused { "paused" } else { "idle" },
@@ -1371,9 +1377,8 @@ impl App {
             let stopped = live
                 .followers
                 .get(&id)
-                .zip(control)
-                .map(|(follower, control)| follower.configure(control));
-            (response, stopped)
+                .map(|follower| follower.configure(changed));
+            (keys, response, stopped)
         };
         if let Some(stopped) = stopped {
             stopped.await;
@@ -1697,13 +1702,7 @@ impl App {
             Ok(Some(lease)) => lease,
             Ok(None) if self.store.get_readable(id).is_some() => return Ok(RestoreOutcome::Busy),
             Ok(None) => return Ok(RestoreOutcome::Skipped),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
-            {
-                return Ok(RestoreOutcome::Busy);
-            }
+            Err(error) if crate::state::is_busy(&error) => return Ok(RestoreOutcome::Busy),
             Err(error) => return Err(error),
         };
         let Some(definition) = self

@@ -14,9 +14,10 @@ use crate::{
     Result,
     config::{self, Config, Delivery, TellUser},
     findings::{Id, Status},
+    journal::Unavailable,
     log::{self, Size},
     process,
-    state::{Definition, Owner, SessionKey, Store, Target},
+    state::{Batch, Definition, Owner, SessionKey, Store, Target},
 };
 
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
@@ -108,7 +109,7 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Val
             transcript_path: path,
             cwd: Some(payload.cwd),
         });
-    let store = Store::new(config::state_dir()?);
+    let store = Store::for_hook(config::state_dir()?);
     if !matches!(
         payload.hook_event_name,
         Event::SessionStart | Event::SessionEnd
@@ -137,10 +138,15 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Val
             }
             Ok(None)
         }
-        Event::UserPromptSubmit => deliver(&store, &key, "UserPromptSubmit"),
-        Event::PostToolUse => deliver(&store, &key, "PostToolUse"),
-        Event::Stop => stop(&store, &key),
+        Event::UserPromptSubmit => quiet(deliver(&store, &key, "UserPromptSubmit")),
+        Event::PostToolUse => quiet(deliver(&store, &key, "PostToolUse")),
+        Event::Stop => quiet(stop(&store, &key)),
     }
+}
+
+/// Without a journal there is nothing to say.
+fn quiet(output: Result<Option<Value>>) -> Result<Option<Value>> {
+    output.or_else(|error| error.is::<Unavailable>().then_some(None).ok_or(error))
 }
 
 fn infer_provider(path: Option<&std::path::Path>) -> Result<Provider> {
@@ -206,16 +212,50 @@ fn with_user_text(output: Option<Value>, text: String) -> Option<Value> {
     Some(output)
 }
 
+/// The lines of a hook, and what to log about them once they are saved.
+#[derive(Default)]
+struct Lines {
+    text: String,
+    user: String,
+    added: BTreeMap<Uuid, (usize, Size)>,
+}
+
+impl Lines {
+    fn log(&self, store: &Store, key: &SessionKey, event: &str) {
+        for (follower, (findings, size)) in &self.added {
+            log_delivery(store, key, Some(*follower), event, *findings, *size);
+        }
+    }
+}
+
 fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
+    let Some(mut lines) = store.batch(|batch| stop_lines(store, key, batch))? else {
+        return Ok(None);
+    };
+    if lines.text.is_empty() {
+        return Ok(with_user_text(None, lines.user));
+    }
+    const ACTIONS: &str = "[seguimi] Use the `item` tool with each item ID and an action of `ack`, `dismiss` or `resolve` before stopping.";
+    lines.log(store, key, "Stop");
+    log_delivery(store, key, None, "Stop", 0, Size::of(ACTIONS));
+    lines.text.push('\n');
+    lines.text.push_str(ACTIONS);
+    Ok(with_user_text(
+        Some(json!({"decision":"block", "reason":lines.text})),
+        lines.user,
+    ))
+}
+
+fn stop_lines(store: &Store, key: &SessionKey, batch: &mut Batch) -> Result<Lines> {
+    let mut lines = Lines::default();
     let mut choices = Vec::new();
-    let mut user = String::new();
     for follower in store.session_followers(key)? {
         let Some(definition) = store.get_readable(follower) else {
             continue;
         };
         if !definition.untold.is_empty() && definition.target.key == *key {
-            store.update(follower, false, |definition| {
-                Ok(tell(definition, &mut user).then_some(()))
+            batch.update(follower, |definition| {
+                Ok(tell(definition, &mut lines.user).then_some(()))
             })?;
         }
         if !can_block(&definition, key) || !store.is_leased(follower)? {
@@ -232,12 +272,10 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
         }
     }
     choices.sort_by_key(|(severity, _)| std::cmp::Reverse(*severity));
-    let mut reason = String::new();
     let mut selected = 0;
     let mut level = None;
-    let mut added = BTreeMap::<Uuid, (usize, Size)>::new();
     for (_, id) in choices {
-        store.update(id.follower, false, |definition| {
+        batch.update(id.follower, |definition| {
             if !can_block(definition, key) || !store.is_leased(id.follower)? {
                 return Ok(None);
             }
@@ -256,12 +294,12 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
             if level != Some(tell_user) {
                 note = format!("{}\n{note}", tell_line(tell_user));
             }
-            if !append_note(&mut reason, &note, MAX_CONTEXT_BYTES) {
+            if !append_note(&mut lines.text, &note, MAX_CONTEXT_BYTES) {
                 return Ok(None);
             }
             level = Some(tell_user);
             selected += 1;
-            let (findings, size) = added.entry(id.follower).or_default();
+            let (findings, size) = lines.added.entry(id.follower).or_default();
             *findings += 1;
             *size += Size::of(&note);
             if record.status() == Status::New {
@@ -273,20 +311,7 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
             break;
         }
     }
-    if selected == 0 {
-        return Ok(with_user_text(None, user));
-    }
-    const ACTIONS: &str = "[seguimi] Use the `item` tool with each item ID and an action of `ack`, `dismiss` or `resolve` before stopping.";
-    reason.push('\n');
-    reason.push_str(ACTIONS);
-    for (follower, (findings, size)) in added {
-        log_delivery(store, key, Some(follower), "Stop", findings, size);
-    }
-    log_delivery(store, key, None, "Stop", 0, Size::of(ACTIONS));
-    Ok(with_user_text(
-        Some(json!({"decision":"block", "reason":reason})),
-        user,
-    ))
+    Ok(lines)
 }
 
 fn log_delivery(
@@ -306,15 +331,27 @@ fn log_delivery(
 }
 
 fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>> {
-    let mut notes = String::new();
+    let Some(lines) = store.batch(|batch| new_lines(store, key, event, batch))? else {
+        return Ok(None);
+    };
+    lines.log(store, key, event);
+    let output = (!lines.text.is_empty()).then(|| {
+        json!({
+            "hookSpecificOutput": { "hookEventName": event, "additionalContext": lines.text }
+        })
+    });
+    Ok(with_user_text(output, lines.user))
+}
+
+fn new_lines(store: &Store, key: &SessionKey, event: &str, batch: &mut Batch) -> Result<Lines> {
+    let mut lines = Lines::default();
     let followers = store.session_followers(key)?;
     let mut told = event != "UserPromptSubmit";
     let mut level = None;
-    let mut user = String::new();
     for &id in &followers {
-        let remaining =
-            MAX_CONTEXT_BYTES.saturating_sub(notes.len() + usize::from(!notes.is_empty()));
-        let Some((note, findings)) = store.update(id, false, |definition| {
+        let remaining = MAX_CONTEXT_BYTES
+            .saturating_sub(lines.text.len() + usize::from(!lines.text.is_empty()));
+        let Some((note, findings)) = batch.update(id, |definition| {
             if definition.target.key != *key {
                 return Ok(None);
             }
@@ -337,7 +374,7 @@ fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>
                 .flatten()
                 .collect::<Vec<_>>()
                 .join("\n");
-            let changed = tell(definition, &mut user) || !note.is_empty();
+            let changed = tell(definition, &mut lines.user) || !note.is_empty();
             Ok(changed.then_some((note, findings.unwrap_or(0))))
         })?
         else {
@@ -346,18 +383,13 @@ fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>
         if note.is_empty() {
             continue;
         }
-        log_delivery(store, key, Some(id), event, findings, Size::of(&note));
-        if !notes.is_empty() {
-            notes.push('\n');
+        lines.added.insert(id, (findings, Size::of(&note)));
+        if !lines.text.is_empty() {
+            lines.text.push('\n');
         }
-        notes.push_str(&note);
+        lines.text.push_str(&note);
     }
-    let output = (!notes.is_empty()).then(|| {
-        json!({
-            "hookSpecificOutput": { "hookEventName": event, "additionalContext": notes }
-        })
-    });
-    Ok(with_user_text(output, user))
+    Ok(lines)
 }
 
 /// The line about a follower that no longer works, for the session that owns

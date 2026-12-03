@@ -840,6 +840,8 @@ pub struct Store {
     list_changed: Arc<Notify>,
     /// Set when followers are stored in the journal instead of files.
     journal: Option<Arc<OnceLock<Journal>>>,
+    /// A hook does not create or migrate the journal.
+    hook: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -884,6 +886,14 @@ impl Store {
             changed: Arc::new(Notify::new()),
             list_changed: Arc::new(Notify::new()),
             journal: journal.then(Default::default),
+            hook: false,
+        }
+    }
+
+    pub fn for_hook(root: PathBuf) -> Self {
+        Self {
+            hook: true,
+            ..Self::new(root)
         }
     }
 
@@ -1417,9 +1427,17 @@ impl Store {
 
     pub fn get_readable(&self, id: Uuid) -> Option<Definition> {
         self.get(id).unwrap_or_else(|error| {
-            log_unreadable(&self.path(id), &error);
+            log_unreadable(&self.saved_at(id), &error);
             None
         })
+    }
+
+    /// Where a message says that a follower is stored.
+    fn saved_at(&self, id: Uuid) -> PathBuf {
+        match &self.journal {
+            Some(_) => self.journal_path().join(id.to_string()),
+            None => self.path(id),
+        }
     }
 
     pub fn last_active(&self, definition: &Definition) -> u64 {
@@ -1519,6 +1537,28 @@ impl Store {
         Ok(result)
     }
 
+    /// Like `update`, but waits for a busy store without holding the thread.
+    pub async fn update_patiently<T>(
+        &self,
+        id: Uuid,
+        change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        const PATIENCE: Duration = Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
+        let mut change = Some(change);
+        loop {
+            let result = self.update(id, true, |definition| {
+                change.take().expect("runs once")(definition)
+            });
+            match result {
+                Err(error) if is_busy(&error) && change.is_some() && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     fn remove_from_index(&self, id: Uuid, key: &SessionKey) -> io::Result<()> {
         let dir = self.session_dir(key);
         remove_file(&dir.join(format!("{id}.json")))
@@ -1574,6 +1614,12 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
+}
+
+pub fn is_busy(error: &crate::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock)
 }
 
 fn log_unreadable(path: &Path, error: &crate::Error) {
@@ -1646,10 +1692,7 @@ fn lock(path: &Path, blocking: bool) -> io::Result<Option<File>> {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "follower store stayed busy",
-                ));
+                return Err(crate::journal::busy());
             }
             Err(TryLockError::Error(error)) => return Err(error),
         }
@@ -1678,6 +1721,7 @@ pub fn now_ms() -> u64 {
 }
 
 mod journaled;
+pub use journaled::Batch;
 #[cfg(test)]
 mod store_tests;
 

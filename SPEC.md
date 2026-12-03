@@ -289,6 +289,20 @@ On macOS with Claude Code 2.1.335 and codex-cli 0.173.0.
   missing reflogs, suppressed Git signature output, and ID filtering for mixed, unreadable and oversized
   diffs.
 
+### Hook times with the journal
+
+Measured on 2026-12-03 on macOS with an optimized build of the `feat/journal`
+branch, 3 followers with 500 items of 1,500 bytes each, and 60 runs of
+`seguimi hook` per case. Times are in milliseconds and include starting the
+process.
+
+| Case | Files, median | Journal, median | Journal, worst |
+| --- | --- | --- | --- |
+| Nothing to print | 12 | 14 | 62 |
+| Prints 3 lines | 35 | 33 | 42 |
+| Nothing to print, write lock held | | 10 | 11 |
+| Lines refused, write lock held | | 77 | 83 |
+
 ### Closed findings
 
 | Finding | Resolution |
@@ -1695,11 +1709,12 @@ JSON documents with generated columns for what is queried.
   cannot be read. The follower's server counts user prompts since an item was
   pushed, from the transcript.
 - **Servers.** A server runs on one thread, so a single attempt waits at most
-  100 ms for the store. The follower task retries a failed write for up to 5
-  seconds without blocking, and does not end. A tool call reports that the
-  store is busy. The import and the retention pass commit one follower at a
-  time. Hook time under a held write lock is measured and recorded under
-  Status.
+  100 ms for the store. The follower task retries a busy store for up to 5
+  seconds without blocking, and does not end. A review that still cannot be
+  saved counts against `reviews_per_hour`, and the next one covers the same
+  activity. A tool call reports that the store is busy. The import and the
+  retention pass commit one follower at a time. Hook time under a held write
+  lock is measured and recorded under Status.
 - **Files.** `journal.db` and its `-wal` and `-shm` files have mode 0600, like
   the follower files. A damaged journal is left in place, and the error says
   how to move it aside and how to bring back imported followers.
