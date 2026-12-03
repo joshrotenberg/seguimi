@@ -889,5 +889,5 @@ anything.
 
 The repository builds and tests independently with its own lockfile and
 one-shot provider fixtures. CI runs formatting, Clippy and tests on Linux
-and macOS, and checks Rust 1.90. The Status section tracks live work after
+and macOS, with stable Rust and with Rust 1.90. The Status section tracks live work after
 the split.
