@@ -559,7 +559,8 @@ impl History {
         Ok(())
     }
 
-    fn poll(&mut self) -> std::io::Result<()> {
+    /// Returns whether it read everything there is.
+    fn poll(&mut self) -> std::io::Result<bool> {
         if !self.opened {
             self.initialize(None)?;
         }
@@ -572,12 +573,12 @@ impl History {
                 .transpose()?
                 .flatten()
             else {
-                break;
+                return Ok(true);
             };
             self.last_activity = Some(Instant::now());
             self.record(event);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn cwd(&self) -> Option<&Path> {
@@ -832,11 +833,14 @@ impl Task {
                 changed = self.settings.changed() => { if changed.is_err() { return Ok(()) } }
             }
             let mut control = self.settings.borrow_and_update().clone();
-            self.read_at = (Instant::now(), state::now_ms());
-            if let Err(error) = self.history.poll()
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(error.into());
+            let now = (Instant::now(), state::now_ms());
+            match self.history.poll() {
+                Ok(true) => self.read_at = now,
+                // A requested review includes the latest work.
+                Ok(false) if self.schedule.lock().unwrap().manual.is_some() => continue,
+                Ok(false) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.read_at = now,
+                Err(error) => return Err(error.into()),
             }
             if let Some(position) = self.history.position()
                 && let Some(reason) = self.trigger(&control)
@@ -1143,6 +1147,9 @@ impl Task {
             // The next review covers the same activity, so this one is free.
             schedule.reviews.pop_back();
             return Ok(());
+        }
+        if !schedule.available(control.settings.reviews_per_hour) {
+            schedule.manual = None;
         }
         drop(schedule);
         self.attempted_rechecks

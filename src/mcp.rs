@@ -1925,7 +1925,7 @@ fn changed_keys(before: &Settings, after: &Settings) -> Vec<String> {
             _ => Map::new(),
         };
         if let Some(Value::Object(reviewer)) = values.remove("tool_reviewer") {
-            values.extend(reviewer);
+            values.extend(reviewer.into_iter().filter(|(_, value)| !value.is_null()));
         }
         values
     };

@@ -203,7 +203,7 @@ On macOS with real hosts. The Claude Code version was 2.1.335.
   replaced and continued its reviewer conversation. Two followers that return
   together are covered only by tests with fake providers.
 
-### Live results for builds `03e3965` and `f401cae`
+### Live results for builds `03e3965`, `f401cae` and `457f06b`
 
 On macOS with Claude Code 2.1.335 and codex-cli 0.173.0.
 
@@ -216,7 +216,9 @@ On macOS with Claude Code 2.1.335 and codex-cli 0.173.0.
   for the Read tool and for sandboxed `cat`. A file without a rule was readable.
 - Without a move, `Read(notes.key)` blocked the Read tool on `sub/notes.key` and
   did not block sandboxed `cat` (issue 101). An untracked file that a deny rule
-  blocks was sent in the prompt (issue 102).
+  blocks was sent in the prompt (issue 102). With build `457f06b`, sandboxed
+  `cat sub/notes.key` was denied, and the prompt listed the blocked untracked
+  files by name without their contents.
 - The reviewer saw the working-directory marker error after successful commands,
   ignored it and used the output (issue 91).
 - With build `f401cae`, a Codex reviewer ran a fresh and a resumed review.
@@ -311,7 +313,7 @@ On macOS with Claude Code 2.1.335 and codex-cli 0.173.0.
 | --- | --- |
 | Native launcher | Seeded fallback for a failed resume, and cancellation with real providers. |
 | Review failures | The error text of each CLI for a missing sign-in, a rejected option, a missing sandbox and a usage limit. Text seguimi does not recognize is treated as transient. The fields that report denied calls, and what Claude's `Read` and sandboxed commands can read outside the working directory. |
-| Deny rules | Whether the shell of a reviewer in an unmoved session is denied a bare name in subdirectories, as a file and as a directory (issue 101). |
+| Deny rules | Whether the shell of a reviewer in an unmoved session is denied a directory named by a bare name, in subdirectories (issue 101). Files are confirmed. |
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
 | Messages to the user | In Codex, whether a hook's `systemMessage` is shown and stays out of the agent's context (`tell_user = "verbose"`). Confirmed for Claude Code in print mode. |
 | Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
