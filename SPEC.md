@@ -1581,6 +1581,42 @@ A3 holds the numbers per review, per hook output and per tool result, and
 - **Subagents.** Work done by a session's subagents is not in the activity.
   Its file changes appear in the snapshot. This stays a known limit.
 
+#### Layers
+
+seguimi runs a loop, not a single agent turn. An event arrives, context is
+gathered, a reviewer takes a turn on standing instructions, and the result
+is recorded and the session made aware of it. The code is to be organised in
+four layers, so that a new feature has an obvious place.
+
+| Layer | Responsibility | Today |
+| --- | --- | --- |
+| Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs` |
+| Role | Standing instructions, what context a turn needs, the reply format, and what a reply means | Parts of `follower.rs`, `findings.rs` |
+| Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | Parts of `follower.rs`, `hook.rs` and `state.rs` |
+| Runner | One agent turn with one provider under a fixed policy | `reviewer.rs` |
+
+- A layer may use the layers below it and never one above it. Transcript
+  reading, redaction, configuration and storage primitives serve all four.
+- The advisor is the only role. It reads and reports. A role that does work
+  in the session, a worker or a peer, is parked (issue 26).
+- The limits on what reaches the session belong to the loop, so that no role
+  can go around them.
+- The reviewer policy belongs to the runner. A role that may write would need
+  a policy of its own, with its own decision and live probes. It would not be
+  a setting of the advisor.
+
+The current code does not follow this everywhere. `follower.rs`, `state.rs`
+and `findings.rs` use each other, `Task::check` mixes pacing with diffs,
+rechecks and findings, and the runner reads the reply schema from
+`findings.rs`.
+
+1. From now on, new code follows the layers. Existing code moves when a
+   round changes it anyway.
+2. Between rounds A5 and A6, the loop is separated from the advisor inside
+   the crate, with no change in behaviour. Round A6 builds its pacing on it.
+3. The loop and the runner become a workspace crate when there is a second
+   use for them, such as outside events (issue 23) or a second role.
+
 #### Work streams
 
 Three streams run side by side.
@@ -1596,6 +1632,7 @@ progress.
 | A3. Measurement | The review log and `seguimi report` (Measurement). `review_now` with `wait_seconds` and the provider in `follow` results (issue 66). A baseline with today's defaults is recorded under Status. |
 | A4. Names and parking | The rename. The `version` field. `text` and `ids` on closing actions (issue 68). The Stop block and rechecks off by default, with the reopen by fingerprint and its limit. |
 | A5. What a follower says | The fixed head and the guard. The instructions and the `Trigger:` line. The reply schema, changed once after a live probe with both CLIs (issue 64). `max_items`. Coverage. The "Already raised" block and the record of dropped repeats. The `items` guide. |
+| Loop | The loop is separated from the advisor, with no change in behaviour (Layers). |
 | A6. When it runs and what arrives | The floor, the gap, the budget and held triggers. The line limits and the waiting line. The first-review line. Back-off. The tuning table in the guides. |
 
 New stored fields are additions to the follower files: the last outcome,
@@ -1683,6 +1720,8 @@ Decided by the owner on 2026-12-03:
 - A list of supported CLI versions is release work.
 - `adopt` stays, because it is the only way to take over an inactive
   follower.
+- The code is organised in layers (Layers). The advisor is the only role until
+  it is solid. A worker or peer role is parked.
 
 Design choices made in this document, confirmed with it:
 
