@@ -1436,6 +1436,10 @@ what seguimi put into the session. Until it merges, the review log of round
 A3 holds the numbers per review, per hook output and per tool result, and
 `seguimi report` reads that log and the follower files.
 
+`src/journal.rs` has the schema, the version policy and the follower
+operations. Nothing uses it yet. Followers, items and reviews are stored as
+JSON documents with generated columns for what is queried.
+
 | Table | Rows |
 | --- | --- |
 | `followers` | Definition, owner, target, settings, saved reviewer conversation, transcript checkpoint, commit mark and pause flag. |
@@ -1448,8 +1452,11 @@ A3 holds the numbers per review, per hook output and per tool result, and
 - **Pointers, not copies.** An item and a review store the transcript range
   they came from. The journal does not copy the ask or any transcript text.
 - **Version.** The schema version is SQLite's `user_version`. Migrations run
-  forward only. A binary that finds a newer version than it knows does not
-  write and says so in `followers` and on standard error.
+  forward only, and only servers run them. The version is read again in every
+  write transaction, because a newer server can migrate the journal while an
+  older one runs. A server that finds a newer version than it knows does not
+  write and says so in `followers` and on standard error. Version 1 is fixed
+  when the branch merges.
 - **Memory and back-off.** They read the journal instead of the follower
   files. Their content and rules do not change.
 - **Catch-up.** A fresh reviewer conversation also gets the follower's last
@@ -1459,44 +1466,68 @@ A3 holds the numbers per review, per hook output and per tool result, and
   (default 30) are removed at server start. An item that was never pushed,
   and a finding left `delivered`, become `expired` after `retention_days`. A
   follower with no activity for `retention_days` is removed with its
-  history. These replace the cap of 500 findings.
-- **Report.** `seguimi report` reads the journal instead of the review log
-  and the follower files. Its figures do not change.
+  history. `reviews`, `follower_events` and `session_io` rows follow the same
+  limit, except the last ten reviews of each follower. These replace the cap
+  of 500 findings. `unfollow` hides the follower from every read, and
+  retention deletes its rows, so the report keeps its figures.
+- **Report.** `seguimi report` reads the journal instead of the follower
+  files, and the review log only for lines older than the journal. The log is
+  not imported. Its figures do not change.
 - **What stays in files.** Registrations, breadcrumbs, `servers/`,
   `reviewer-sessions/`, review-process records, the auto-follow lock and
   leases. `followers/leases/` and its lock files
   keep their paths, so a lease held by an older server still excludes a new
-  one. The per-session index and the stripe locks go: a query and the
-  store's own locking replace them. The four places that test whether a
+  one. A query replaces the per-session index, and the store's own locking
+  replaces the stripe locks. The import still takes the old stripe lock of
+  each follower, because an older server edits an inactive follower under
+  that lock alone. Hooks still read the old index, to find follower files
+  that are not imported. The four places that test whether a
   follower file exists become journal lookups: three for reviewer records,
-  one of them on the hook path, and one in `try_lease`. Session identity is the class of defect that has returned most
+  one of them on the hook path, and one in `try_lease`. The journal also
+  stores the time of the last write, which `last_active` reads from the file
+  today. Session identity is the class of defect that has returned most
   often, so registrations do not move in the same change.
 - **Hooks.** A hook opens the journal without creating or migrating it. It
-  writes only when it has lines to mark as delivered, in one `BEGIN
-  IMMEDIATE` transaction with a 50 ms busy timeout. If the journal is
-  absent, newer or busy, the hook prints no item lines and exits 0. The
-  reload line of the upgrade table is the one exception: a breadcrumb file
-  records that it was sent, and it is sent at most once an hour per session. A server waits
-  up to 5 seconds for the store and retries a failed commit instead of
-  ending the follower task. The import and the retention pass commit one
-  follower at a time. Hook time under a held write lock is measured and
-  recorded under Status.
+  writes only when it prints something, in one `BEGIN IMMEDIATE` transaction
+  with a 50 ms busy timeout. If the journal is absent, older, newer or busy,
+  the hook prints no item lines and exits 0. The reload line of the upgrade
+  table is the one exception: the file that records status lines for the
+  session records that it was sent, and it is sent at most once an hour per
+  session. A session with a reviewer record gets no output when the journal
+  cannot be read. The follower's server counts user prompts since an item was
+  pushed, from the transcript.
+- **Servers.** A server runs on one thread, so a single attempt waits at most
+  100 ms for the store. The follower task retries a failed write for up to 5
+  seconds without blocking, and does not end. A tool call reports that the
+  store is busy. The import and the retention pass commit one follower at a
+  time. Hook time under a held write lock is measured and recorded under
+  Status.
+- **Files.** `journal.db` and its `-wal` and `-shm` files have mode 0600, like
+  the follower files. A damaged journal is left in place, and the error says
+  how to move it aside and how to bring back imported followers.
 - **Upgrade.** A server started by a build with the journal imports every
   follower file the journal does not know, under an exclusive lock, one
   follower per transaction, holding that follower's lease. It moves each imported file to
-  `followers/imported/`. An imported follower is marked as not yet activated
-  since the import. Hooks run the installed binary, so they read the journal
+  `followers/imported/`. The startup pass retries a file whose lease is held.
+  Until it is imported, it counts as a saved follower for auto-follow and
+  `followers` shows it as `leased_elsewhere`. An imported follower is marked
+  as not yet activated since the import. The owning session's next server
+  clears the mark of all its followers, restored or not. Hooks run the installed binary, so they read the journal
   from the moment of the install. The intended results:
 
   | Case | Result |
   | --- | --- |
   | A session reloads after the install | Its server imports, restores its followers and clears the mark. |
-  | A session has not reloaded | Its older server keeps its lease and its files. Its reviews are not delivered. A hook that sees a follower file for its session that the journal does not know, or an imported follower still marked, prints one status line asking for a reload. This line repeats until the reload, at most once an hour. |
+  | A session has not reloaded | Its older server keeps its lease and its files. Its reviews are not delivered. A hook that sees a follower file owned by its session that the journal does not know, or an imported follower of that session still marked, prints one status line asking for a reload. This line repeats until the reload, at most once an hour. |
   | `follow` on an older server after the import | It writes a follower file. The next new server imports it. |
   | A hook runs before any new server has started | The journal is absent. The hook prints the reload line if its session has follower files, and nothing else. |
 
   `dev/migrate.py` asserts each row with state written by the last build
   before the journal.
+- **Rollback.** An older build does not see imported followers. Close every
+  session that uses seguimi, install the older build, and move the files in
+  `followers/imported/` back to `followers/`. The followers return as they
+  were at the import. Later changes are lost. `dev/migrate.py` tests this once.
 
 #### Trustworthy silence
 
