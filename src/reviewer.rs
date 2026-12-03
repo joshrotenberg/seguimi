@@ -307,10 +307,7 @@ impl Launcher {
                     }
                     reply.model = event["model"].as_str().map(str::to_owned);
                 }
-                Some("turn.completed") => {
-                    completed = true;
-                    reply.set_usage(&event["usage"]);
-                }
+                Some("turn.completed") => completed = true,
                 Some("turn.failed") => {
                     reply.error = Some(
                         event["error"]["message"]
@@ -334,18 +331,19 @@ impl Launcher {
                 .into());
         }
         reply.text = read_reply(&output_path)?;
-        // Exec JSON has no model field on current native builds. Read the
-        // bounded tail of the same thread's rollout for its turn context.
-        if reply.model.is_none()
-            && let Some(id) = reply.session_id.as_deref()
-        {
+        // Exec JSON reports thread totals. Read the rollout for this turn's
+        // usage and the model when absent from stdout.
+        if let Some(id) = reply.session_id.as_deref() {
             let id = id.to_owned();
-            let lookup = tokio::task::spawn_blocking(move || codex_model(&id));
-            reply.model = tokio::time::timeout(Duration::from_millis(250), lookup)
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .flatten();
+            let resumed = turn.resume.is_some();
+            let lookup = tokio::task::spawn_blocking(move || codex_rollout(&id, resumed));
+            if let Ok(Ok(Some((model, input, output)))) =
+                tokio::time::timeout(Duration::from_millis(250), lookup).await
+            {
+                reply.model = reply.model.or(model);
+                reply.input_tokens = input;
+                reply.output_tokens = output;
+            }
         }
         Ok(reply)
     }
@@ -447,11 +445,6 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn set_usage(&mut self, usage: &Value) {
-        self.input_tokens = usage["input_tokens"].as_u64();
-        self.output_tokens = usage["output_tokens"].as_u64();
-    }
-
     pub fn provenance(&self, plan: &ReviewerPlan) -> Value {
         let (configured_source, cli_source) = match plan.provider {
             Provider::Claude => (
@@ -566,7 +559,17 @@ async fn claude(
             }
             (Some("result"), _) => {
                 reply.session_id = record["session_id"].as_str().map(str::to_owned);
-                reply.set_usage(&record["usage"]);
+                let usage = &record["usage"];
+                reply.input_tokens = usage["iterations"]
+                    .as_array()
+                    .and_then(|iterations| iterations.last())
+                    .and_then(|last| {
+                        last["input_tokens"]
+                            .as_u64()?
+                            .checked_add(last["cache_read_input_tokens"].as_u64()?)?
+                            .checked_add(last["cache_creation_input_tokens"].as_u64()?)
+                    });
+                reply.output_tokens = usage["output_tokens"].as_u64();
                 if let Some(models) = record["modelUsage"]
                     .as_object()
                     .filter(|models| models.len() == 1)
@@ -668,15 +671,55 @@ fn read_reply(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-fn codex_model(id: &str) -> Option<String> {
+fn codex_rollout(id: &str, resumed: bool) -> Option<(Option<String>, Option<u64>, Option<u64>)> {
     let file = session::find_active(&session::Roots::from_env(), Provider::Codex, id).ok()?;
     let (tail, _) = session::transcript_tail(&file, 512 * 1024).ok()?;
-    tail.rsplit(|byte| *byte == b'\n').find_map(|line| {
-        let record = serde_json::from_slice::<Value>(line).ok()?;
-        (record["type"] == "turn_context")
-            .then(|| record["payload"]["model"].as_str().map(str::to_owned))
-            .flatten()
-    })
+    let mut model = None;
+    let mut usage = None;
+    let mut previous = None;
+    let mut before_turn = false;
+    for line in tail.rsplit(|byte| *byte == b'\n') {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let payload = &record["payload"];
+        match (record["type"].as_str(), payload["type"].as_str()) {
+            (Some("turn_context"), _) if model.is_none() => {
+                model = payload["model"].as_str().map(str::to_owned);
+            }
+            (Some("event_msg"), Some("task_started")) => before_turn = true,
+            (Some("event_msg"), Some("token_count")) if payload["info"].is_object() => {
+                if before_turn {
+                    if previous.is_none() {
+                        previous = Some(payload["info"]["total_token_usage"].clone());
+                    }
+                } else if usage.is_none() {
+                    usage = Some(payload["info"].clone());
+                }
+            }
+            _ => {}
+        }
+        if before_turn && model.is_some() && (!resumed || previous.is_some() || usage.is_none()) {
+            break;
+        }
+    }
+    let Some(usage) = usage else {
+        return Some((model, None, None));
+    };
+    let total = &usage["total_token_usage"];
+    // A rate-limit event can repeat the restored usage before any new call.
+    if previous.as_ref() == Some(total) && total.is_object() {
+        return Some((model, None, None));
+    }
+    let input = usage["last_token_usage"]["input_tokens"].as_u64();
+    let baseline = if resumed {
+        previous.and_then(|previous| previous["output_tokens"].as_u64())
+    } else {
+        Some(0)
+    };
+    let output =
+        baseline.and_then(|baseline| total["output_tokens"].as_u64()?.checked_sub(baseline));
+    Some((model, input, output))
 }
 
 fn claude_settings(

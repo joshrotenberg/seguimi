@@ -166,9 +166,9 @@ pub struct Review {
     /// Whether the reviewer was asked once to correct invalid JSON.
     #[serde(default)]
     pub retried: bool,
-    /// Largest reported input token count across the review's native turns.
+    /// Input context of the review's last model call, including cached tokens.
     pub input_tokens: Option<u64>,
-    /// Largest reported output token count across the review's native turns.
+    /// Reported output tokens for the review.
     pub output_tokens: Option<u64>,
     /// Whether the review ended because its timeout expired.
     #[serde(default)]
@@ -815,7 +815,8 @@ impl Store {
         })
     }
 
-    pub fn record_reviewer(&self, follower: Uuid, key: &SessionKey, depth: u64) -> Result<()> {
+    // The follower stripe is held by the caller, as it is during removal.
+    fn record_reviewer(&self, follower: Uuid, key: &SessionKey, depth: u64) -> Result<()> {
         let Some(path) = self.reviewer_path(key) else {
             // This ID is also ineligible as a target or host registration.
             return Ok(());
@@ -847,7 +848,15 @@ impl Store {
     }
 
     pub fn record_reviewer_logged(&self, follower: Uuid, key: &SessionKey, depth: u64) -> bool {
-        if let Err(error) = self.record_reviewer(follower, key, depth) {
+        let result = (|| {
+            let _lock = lock(&self.lock_path(follower), true)?;
+            self.record_reviewer(follower, key, depth)
+        })();
+        Self::log_reviewer_record(follower, result)
+    }
+
+    fn log_reviewer_record(follower: Uuid, result: Result<()>) -> bool {
+        if let Err(error) = result {
             eprintln!(
                 "seguimi: could not record reviewer for follower {follower}: {}",
                 bounded_redaction(&error.to_string(), 256)
@@ -1171,10 +1180,9 @@ impl Store {
                         .as_ref()
                         .map(SavedReviewer::session_key)
                         .is_none_or(|key| {
-                            self.record_reviewer_logged(
+                            Self::log_reviewer_record(
                                 id,
-                                &key,
-                                definition.depth.saturating_add(1),
+                                self.record_reviewer(id, &key, definition.depth.saturating_add(1)),
                             )
                         });
                 if migrated || capped {
@@ -1510,6 +1518,31 @@ mod tests {
             update_log: None,
             update_events: Default::default(),
         }
+    }
+
+    #[test]
+    fn recording_a_reviewer_uses_the_follower_removal_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_owned());
+        let definition = definition();
+        let id = definition.id;
+        let _lease = store.create(&definition).unwrap();
+        let key = SessionKey {
+            provider: Provider::Codex,
+            id: Uuid::new_v4().to_string(),
+        };
+        let path = store.reviewer_path(&key).unwrap();
+        let removal_lock = lock(&store.lock_path(id), true).unwrap().unwrap();
+        assert!(!store.record_reviewer_logged(id, &key, 1));
+        assert!(!path.exists());
+        drop(removal_lock);
+
+        assert!(store.record_reviewer_logged(id, &key, 1));
+        assert!(path.exists());
+        store.remove(id).unwrap();
+        assert!(!path.exists());
+        assert!(store.record_reviewer_logged(id, &key, 1));
+        assert!(!path.exists());
     }
 
     #[tokio::test]
