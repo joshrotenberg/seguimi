@@ -12,6 +12,7 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command, time::Instant};
 
 use crate::{
+    deny::DeniedFiles,
     findings::{self, bounded_redaction},
     session::redact,
     state::{self, CommitMark},
@@ -54,7 +55,47 @@ pub async fn review_directory(started_in: &Path, current: &Path, named: &Path) -
     (Instant::now() < deadline).then(|| directory.to_owned())
 }
 
-pub async fn capture_diff(cwd: &Path) -> Option<Captured> {
+/// The files whose contents stay out of the prompt.
+#[derive(Clone, Default)]
+struct Withheld {
+    denied: DeniedFiles,
+    /// The working tree, when there are rules to check.
+    root: Option<PathBuf>,
+}
+
+impl Withheld {
+    async fn new(cwd: &Path, denied: &DeniedFiles, deadline: Instant) -> Self {
+        let root = if denied.is_empty() {
+            None
+        } else {
+            working_tree(cwd, deadline).await
+        };
+        Self {
+            denied: denied.clone(),
+            root,
+        }
+    }
+
+    /// `path` is relative to the working tree, as Git prints it.
+    fn contains(&self, path: &str) -> bool {
+        // Git ends a name that has spaces with a tab and quotes one that has
+        // control characters, quotes or backslashes.
+        let path = path.trim_end_matches('\t');
+        private_name(file_name(path.trim_matches('"')))
+            || !self.denied.is_empty()
+                && (path.starts_with('"')
+                    || self
+                        .root
+                        .as_deref()
+                        .is_none_or(|root| self.denied.contains(&root.join(path))))
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+pub async fn capture_diff(cwd: &Path, denied: &DeniedFiles) -> Option<Captured> {
     const UNTRACKED_LIMIT: usize = 8 * 1024;
     let deadline = Instant::now() + Duration::from_secs(2);
     let status = git_output(
@@ -96,18 +137,20 @@ pub async fn capture_diff(cwd: &Path) -> Option<Captured> {
     if tracked.is_none() && status.is_none() {
         return None;
     }
+    let withheld = Withheld::new(cwd, denied, deadline).await;
     let (mut text, mut cut) = Captured::default();
     if let Some((bytes, truncated)) = tracked {
         (text, cut) = if truncated {
             ("[tracked diff exceeded the capture limit]".into(), true)
         } else {
-            redact_working_tree_diff(bytes, tracked_limit).await?
+            redact_working_tree_diff(bytes, tracked_limit, withheld.clone()).await?
         };
     }
     if untracked {
         let root = working_tree(cwd, deadline).await;
         let untracked = tokio::task::spawn_blocking(move || {
-            describe_untracked(root.as_deref(), &paths, UNTRACKED_LIMIT, status_truncated)
+            let root = root.as_deref();
+            describe_untracked(root, &paths, UNTRACKED_LIMIT, status_truncated, &withheld)
         })
         .await
         .ok()?;
@@ -117,10 +160,16 @@ pub async fn capture_diff(cwd: &Path) -> Option<Captured> {
     Some((text, cut))
 }
 
-async fn redact_working_tree_diff(bytes: Vec<u8>, limit: usize) -> Option<Captured> {
-    tokio::task::spawn_blocking(move || tracked_diff(&String::from_utf8_lossy(&bytes), limit))
-        .await
-        .ok()
+async fn redact_working_tree_diff(
+    bytes: Vec<u8>,
+    limit: usize,
+    withheld: Withheld,
+) -> Option<Captured> {
+    tokio::task::spawn_blocking(move || {
+        tracked_diff(&String::from_utf8_lossy(&bytes), limit, &withheld)
+    })
+    .await
+    .ok()
 }
 
 fn reflog_fields(line: &str) -> Option<(&str, u64, &str)> {
@@ -178,6 +227,7 @@ pub async fn capture_commits(
     cwd: &Path,
     mark: &CommitMark,
     limit: usize,
+    denied: &DeniedFiles,
 ) -> (Option<CommitMark>, Option<Captured>) {
     let deadline = Instant::now() + Duration::from_secs(2);
     let args = [
@@ -229,7 +279,7 @@ pub async fn capture_commits(
         reflog_entry: Some(state::content_hash(first.as_bytes())),
     };
     let commits = commits_since(text, mark);
-    let shown = committed_diff(cwd, &commits, limit, deadline).await;
+    let shown = committed_diff(cwd, &commits, limit, deadline, denied).await;
     (Some(next_mark), shown)
 }
 
@@ -238,6 +288,7 @@ async fn committed_diff(
     commits: &[&str],
     limit: usize,
     deadline: Instant,
+    denied: &DeniedFiles,
 ) -> Option<Captured> {
     const MAX_COMMITS: usize = 50;
     if commits.is_empty() {
@@ -262,12 +313,14 @@ async fn committed_diff(
     args.extend_from_slice(&commits[omitted..]);
     // With a path, Git leaves out commits that change nothing.
     args.extend(["--", ":(top)"]);
+    let withheld = Withheld::new(cwd, denied, deadline).await;
     let unreadable = "[committed diff could not be read]";
     let note = match git_output(cwd, &args, 4 * 1024 * 1024, deadline).await {
         Some((bytes, false)) if bytes.is_empty() => return None,
         Some((bytes, false)) => {
+            let withheld = withheld.clone();
             if let Ok(diff) = tokio::task::spawn_blocking(move || {
-                format_committed_diff(&bytes, omitted, limit, None)
+                format_committed_diff(&bytes, omitted, limit, None, &withheld)
             })
             .await
             {
@@ -288,7 +341,7 @@ async fn committed_diff(
     .await
     .filter(|(_, truncated)| !truncated)
     .map_or_else(Vec::new, |(bytes, _)| bytes);
-    format_committed_diff(&names, omitted, limit, Some(note))
+    format_committed_diff(&names, omitted, limit, Some(note), &withheld)
 }
 
 fn format_committed_diff(
@@ -296,6 +349,7 @@ fn format_committed_diff(
     omitted: usize,
     limit: usize,
     note: Option<&str>,
+    withheld: &Withheld,
 ) -> Option<Captured> {
     let shown = String::from_utf8_lossy(bytes);
     let mut commits: Vec<(&str, &str, String)> = Vec::new();
@@ -314,9 +368,9 @@ fn format_committed_diff(
     let mut diff = String::with_capacity(shown.len());
     for (id, subject, changes) in &commits {
         let (changes, private) = if note.is_some() {
-            (String::new(), only_private_names(changes))
+            (String::new(), only_withheld_names(changes, withheld))
         } else {
-            withhold_private_files(changes)
+            withhold_files(changes, withheld)
         };
         if !private {
             ids.push(*id);
@@ -347,9 +401,9 @@ fn format_committed_diff(
 }
 
 /// Keeps only the first line of each file section whose old or new name is
-/// private, and says whether that was every section. A Git pathspec would show
+/// withheld, and says whether that was every section. A Git pathspec would show
 /// a renamed private file as a new one.
-fn withhold_private_files(diff: &str) -> (String, bool) {
+fn withhold_files(diff: &str, files: &Withheld) -> (String, bool) {
     let mut output = String::with_capacity(diff.len());
     let mut section = String::new();
     let mut withheld = false;
@@ -358,22 +412,8 @@ fn withhold_private_files(diff: &str) -> (String, bool) {
         let private = section
             .lines()
             .take_while(|line| !line.starts_with("@@"))
-            .filter_map(|line| {
-                [
-                    // The only names for a binary file or a new mode.
-                    "diff --git ",
-                    "diff --cc ",
-                    "--- ",
-                    "+++ ",
-                    "rename from ",
-                    "rename to ",
-                    "copy from ",
-                    "copy to ",
-                ]
-                .iter()
-                .find_map(|prefix| line.strip_prefix(prefix))
-            })
-            .any(private_path);
+            .filter_map(changed_path)
+            .any(|path| files.contains(path));
         if private {
             withheld = true;
             output.push_str(section.lines().next().unwrap_or_default());
@@ -394,20 +434,48 @@ fn withhold_private_files(diff: &str) -> (String, bool) {
     (output, withheld && !shown)
 }
 
+/// The path in a header line of a diff.
+fn changed_path(line: &str) -> Option<&str> {
+    if let Some(names) = line.strip_prefix("diff --git ") {
+        // The only names for a binary file or a new mode. They are the same then.
+        if names.starts_with('"') {
+            return Some(names);
+        }
+        let half = names.len() / 2;
+        return match (names.get(..half), names.get(half + 1..)) {
+            (Some(old), Some(new)) if old.get(2..) == new.get(2..) => old.get(2..),
+            _ => Some(names),
+        };
+    }
+    if let Some(path) = ["--- ", "+++ "]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+    {
+        return ["a/", "b/"]
+            .iter()
+            .find_map(|side| path.strip_prefix(side))
+            .or(Some(path).filter(|path| *path != "/dev/null"));
+    }
+    [
+        "diff --cc ",
+        "rename from ",
+        "rename to ",
+        "copy from ",
+        "copy to ",
+    ]
+    .iter()
+    .find_map(|prefix| line.strip_prefix(prefix))
+}
+
 /// The same check for the output of `--name-status`.
-fn only_private_names(changes: &str) -> bool {
+fn only_withheld_names(changes: &str, withheld: &Withheld) -> bool {
     let mut files = changes.lines().filter(|line| !line.is_empty()).peekable();
-    files.peek().is_some() && files.all(|line| line.split('\t').skip(1).any(private_path))
+    files.peek().is_some()
+        && files.all(|line| line.split('\t').skip(1).any(|path| withheld.contains(path)))
 }
 
-fn private_path(path: &str) -> bool {
-    // Git ends a name that has spaces with a tab and quotes others.
-    let path = path.trim_end_matches('\t').trim_matches('"');
-    private_name(path.rsplit('/').next().unwrap_or(path))
-}
-
-fn tracked_diff(diff: &str, limit: usize) -> Captured {
-    cut_to_size(&withhold_private_files(diff).0, limit)
+fn tracked_diff(diff: &str, limit: usize, withheld: &Withheld) -> Captured {
+    cut_to_size(&withhold_files(diff, withheld).0, limit)
 }
 
 fn cut_to_size(diff: &str, limit: usize) -> Captured {
@@ -444,6 +512,7 @@ fn describe_untracked(
     paths: &[Vec<u8>],
     limit: usize,
     truncated: bool,
+    withheld: &Withheld,
 ) -> Captured {
     const PATHS_CUT: &str = "[untracked paths truncated]\n";
     const CONTENTS_CUT: &str = "\n[untracked file contents truncated]\n";
@@ -458,7 +527,11 @@ fn describe_untracked(
             "{:?}",
             bounded_redaction(&String::from_utf8_lossy(path), 1024)
         );
-        if root.as_deref().is_some_and(|root| too_large(root, path)) {
+        let path = std::str::from_utf8(path)
+            .ok()
+            .filter(|path| !withheld.contains(path));
+        let file = root.as_deref().zip(path);
+        if file.is_some_and(|(root, path)| too_large(&root.join(path))) {
             label.push_str(" [contents left out]");
             large = true;
         }
@@ -469,9 +542,7 @@ fn describe_untracked(
         output.push_str(&label);
         output.push('\n');
         if contents.len() < limit
-            && let Some(text) = root
-                .as_deref()
-                .and_then(|root| untracked_file(root, Path::new(std::str::from_utf8(path).ok()?)))
+            && let Some(text) = file.and_then(|(root, path)| untracked_file(root, Path::new(path)))
         {
             contents.push_str(&format!("\nUntracked file {label}\n{text}\n"));
         }
@@ -493,15 +564,9 @@ fn describe_untracked(
 
 const MAX_UNTRACKED_FILE: u64 = 4096;
 
-/// A file withheld for its name does not count: its size changes nothing.
-fn too_large(root: &Path, path: &[u8]) -> bool {
-    std::str::from_utf8(path).is_ok_and(|path| {
-        !private_name(path.rsplit('/').next().unwrap_or(path))
-            && root
-                .join(path)
-                .symlink_metadata()
-                .is_ok_and(|file| file.is_file() && file.len() > MAX_UNTRACKED_FILE)
-    })
+fn too_large(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|file| file.is_file() && file.len() > MAX_UNTRACKED_FILE)
 }
 
 /// File names whose contents are withheld, as globs matched without regard to
@@ -556,9 +621,6 @@ fn private_name(name: &str) -> bool {
 }
 
 fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
-    if private_name(relative.file_name()?.to_str()?) {
-        return None;
-    }
     if !relative
         .components()
         .all(|component| matches!(component, Component::Normal(_)))
@@ -608,6 +670,7 @@ async fn git_output(
     }
     let mut git = Command::new("git");
     git.args(["--no-pager", "-c", "core.fsmonitor=false"])
+        .args(["-c", "core.quotePath=false", "-c", "diff.relative=false"])
         .args(args)
         .current_dir(cwd)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -657,7 +720,7 @@ mod tests {
             "{first}\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nSYNTHETIC\n{}\n-----END PGP PRIVATE KEY BLOCK-----\nvisible end",
             "z".repeat(DIFF_LIMIT)
         );
-        let (captured, _) = tracked_diff(&diff, DIFF_LIMIT);
+        let (captured, _) = tracked_diff(&diff, DIFF_LIMIT, &Withheld::default());
         assert!(captured.contains("[redacted:private_key]"));
         assert!(captured.ends_with("visible end"));
         assert!(!captured.contains("SYNTHETIC"));
@@ -671,7 +734,11 @@ mod tests {
             "+SYNTHETIC\n".repeat(DIFF_LIMIT)
         );
         let ordinary = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n+visible\n";
-        let (captured, cut) = tracked_diff(&format!("{private}{ordinary}"), DIFF_LIMIT);
+        let (captured, cut) = tracked_diff(
+            &format!("{private}{ordinary}"),
+            DIFF_LIMIT,
+            &Withheld::default(),
+        );
         assert!(!cut);
         assert_eq!(
             captured,
@@ -680,7 +747,7 @@ mod tests {
 
         // A cut after the withheld section keeps its contents out too.
         let long = format!("{private}{ordinary}{}", "+more\n".repeat(DIFF_LIMIT));
-        let (captured, cut) = tracked_diff(&long, DIFF_LIMIT);
+        let (captured, cut) = tracked_diff(&long, DIFF_LIMIT, &Withheld::default());
         assert!(cut);
         assert!(captured.contains("[contents withheld]"));
         assert!(!captured.contains("SYNTHETIC"));
@@ -729,7 +796,8 @@ mod tests {
 
                 let mut diff = std::pin::pin!(redact_working_tree_diff(
                     b"+https://user:synthetic-secret@example.com".to_vec(),
-                    DIFF_LIMIT
+                    DIFF_LIMIT,
+                    Withheld::default()
                 ));
                 let first_poll =
                     std::future::poll_fn(|cx| std::task::Poll::Ready(diff.as_mut().poll(cx))).await;
