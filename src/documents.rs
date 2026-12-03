@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::{
     findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Severity, Status},
-    follower::Budget,
+    follower::{Budget, ReviewNow},
     state::{Review, SessionKey, UpdateEvent},
 };
 
@@ -252,6 +252,9 @@ pub struct FollowerDocument<'a> {
     pub budget: Budget,
     /// Last review summary, or its complete record in a detailed view.
     pub last_review: LastReview<'a>,
+    /// Unix milliseconds when a manual review was last skipped because nothing was new.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_review_skip_at: Option<u64>,
     /// Configuration, reviewer choices, ownership and runtime details.
     #[serde(flatten)]
     pub detail: Option<FollowerDetail>,
@@ -334,6 +337,16 @@ pub struct Confirmation {
     /// Candidates to adopt, when explicitly applicable to a new follow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<Value>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ReviewNowConfirmation {
+    /// Follower ID.
+    pub id: String,
+    /// Manual review request outcome.
+    pub state: ReviewNow,
+    /// Response time in Unix milliseconds.
+    pub updated_at: u64,
 }
 
 pub const SCHEMAS: [&str; 5] = ["finding", "follower", "findings-index", "update", "review"];
