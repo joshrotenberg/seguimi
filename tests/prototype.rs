@@ -1862,7 +1862,6 @@ fn inactive_followers_are_readable_but_only_adoption_can_make_them_mutable() {
         ("resume", json!({"id":ID})),
         ("configure", json!({"id":ID,"focus":"change"})),
         ("review_now", json!({"id":ID})),
-        ("unfollow", json!({"id":ID})),
     ] {
         let result = peer.tool_reply(tool, args);
         assert_eq!(result["isError"], true);
@@ -1982,10 +1981,6 @@ fn stdio_current_session_registration_and_delayed_auto_follow() {
     assert_eq!(inactive["state"], "inactive");
     assert_eq!(inactive["restored"], false);
     assert_eq!(inactive["owner"]["session"]["id"], ID);
-    let remove = restarted.tool_reply("unfollow", json!({"id":id}));
-    assert_eq!(remove["isError"], true);
-    assert!(remove.to_string().contains("inactive"));
-    assert!(remove.to_string().contains("adopt"));
     assert_eq!(restarted.follow(json!({"adopt":id})), id);
     assert!(restarted.tool("unfollow", json!({"id": id}))["state"] == "removed");
     assert!(
@@ -3906,6 +3901,83 @@ fn stdio_follow_suggests_inactive_followers_in_the_same_workspace() {
     );
     fixture.assert_no_provider();
     assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn old_followers_are_bounded_in_results_and_can_be_removed() {
+    let fixture = Fixture::new();
+    let uuid = |n: usize| format!("00000000-0000-4000-8000-{n:012}");
+    for n in 1..=12 {
+        fixture.seed_follower(&uuid(n), "quiet", 0);
+        fixture.set_owner(&uuid(n), OTHER);
+        fixture.edit_state(&uuid(n), |state| {
+            state["activated_at"] = json!(1_764_000_000_000_u64 + n as u64);
+        });
+    }
+    // The oldest one belongs to this session and is still listed.
+    fixture.set_owner(&uuid(1), ID);
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |command| {
+        command.env("SEGUIMI_RESTORE", "false");
+    });
+    for args in [json!({}), json!({"all":true})] {
+        let page = peer.tool("followers", args);
+        let listed: Vec<_> = page["followers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|follower| follower["id"].as_str().unwrap().to_owned())
+            .collect();
+        let expected: Vec<_> = [1].into_iter().chain((4..=12).rev()).map(uuid).collect();
+        assert_eq!(listed, expected);
+        assert_eq!(page["more_inactive"], 2);
+    }
+
+    let followed = peer.tool("follow", json!({}));
+    let hint = &followed["hint"];
+    let hinted = hint["followers"].as_array().unwrap();
+    assert_eq!(hinted.len(), 3);
+    assert_eq!(hinted[0]["id"], uuid(12));
+    assert_eq!(hint["more"], 9);
+
+    // Another server can hold the lease. Without one, any of them can go.
+    let lease = fixture.hold_lease(&uuid(12));
+    let held = peer.tool_reply("unfollow", json!({"id":uuid(12)}));
+    assert_eq!(held["isError"], true);
+    assert!(fixture.state_file(&uuid(12)).exists());
+    drop(lease);
+    for n in [12, 11, 10] {
+        let reply = peer.tool("unfollow", json!({"id":uuid(n)}));
+        assert_eq!(reply["state"], "removed");
+        assert!(!fixture.state_file(&uuid(n)).exists());
+    }
+    let page = peer.tool("followers", json!({}));
+    assert_eq!(page["followers"].as_array().unwrap().len(), 10);
+    assert!(page.get("more_inactive").is_none());
+    assert_eq!(page["followers"][0]["id"], followed["id"]);
+    let again = peer.tool_reply("unfollow", json!({"id":uuid(12)}));
+    assert!(again.to_string().contains("unknown follower ID"));
+    fixture.assert_no_provider();
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn a_session_outside_a_git_repository_is_reviewed_from_its_activity() {
+    let fixture = Fixture::new();
+    // This test needs the real Git, so drop the stand-in.
+    fs::remove_file(fixture.root().join("bin/git")).unwrap();
+    let path = fixture.transcript("claude");
+    fs::write(fixture.cwd.join("notes.txt"), "UNSEEN FILE\n").unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID,"provider":"claude"}));
+    append_claude_turn(&fixture, &path, "Write the notes", "Notes are written");
+    let follower = peer.wait_reviews(&id, 1);
+    assert!(follower.get("failures").is_none(), "{follower}");
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("Notes are written"));
+    assert!(!prompt.contains("UNSEEN FILE"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
 }
 
 #[test]

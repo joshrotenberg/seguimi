@@ -321,6 +321,9 @@ pub struct FollowersPage<'a> {
     pub version: &'static str,
     /// Followers in scope for the requesting server.
     pub followers: Vec<FollowerDocument<'a>>,
+    /// Inactive followers left out of the list, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more_inactive: Option<usize>,
     /// Retired configuration keys that were ignored, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,

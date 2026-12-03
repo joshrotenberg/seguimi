@@ -2,6 +2,7 @@
 mod resources;
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -167,6 +168,11 @@ enum StartupProgress {
     WaitingForFollowers,
     Complete,
 }
+
+/// Inactive followers that one `followers` result lists.
+const INACTIVE_FOLLOWERS: usize = 10;
+/// Inactive followers that the hint of one `follow` result names.
+const HINTED_FOLLOWERS: usize = 3;
 
 #[derive(Clone, Copy)]
 enum AccessFollower {
@@ -414,16 +420,26 @@ impl App {
                 && !self.reviewer_target(&definition.target)?
                 && !self.store.is_leased(id)?
             {
-                candidates.push(json!({
-                    "id": id,
-                    "owner": definition.owner,
-                    "findings": finding_counts(&definition),
-                }));
+                candidates.push((self.store.last_active(&definition), definition));
             }
         }
-        Ok((!candidates.is_empty()).then(|| json!({
+        candidates.sort_unstable_by_key(|(at, item)| Reverse((*at, item.id)));
+        let more = candidates.len().saturating_sub(HINTED_FOLLOWERS);
+        let followers: Vec<_> = candidates
+            .iter()
+            .take(HINTED_FOLLOWERS)
+            .map(|(_, item)| {
+                json!({
+                    "id": item.id,
+                    "owner": item.owner,
+                    "findings": finding_counts(item),
+                })
+            })
+            .collect();
+        Ok((!followers.is_empty()).then(|| json!({
             "message": "Inactive followers share this working directory. Use follow with adopt to take one over. It keeps following its earlier session unless you also pass session. If both then follow the same session, unfollow the new one.",
-            "followers": candidates,
+            "followers": followers,
+            "more": more,
         })))
     }
 
@@ -838,19 +854,37 @@ impl App {
 
     fn followers(&self, input: FollowersInput) -> Result<Value> {
         let cwd = self.visible_cwd(input.all)?;
+        let registrations = self.registrations()?;
+        let current = Self::current(&registrations).ok().flatten();
         let live = self.live.lock().unwrap();
         let mut followers = Vec::new();
+        let mut inactive = Vec::new();
         for id in self.store.ids()? {
             let Some(definition) = self.store.get_readable(id) else {
                 continue;
             };
             let worker = live.followers.get(&id);
-            if Self::visible(input.all, cwd.as_deref(), &definition, worker) {
-                followers.push(self.describe_follower(&definition, worker, input.detail)?);
+            if !Self::visible(input.all, cwd.as_deref(), &definition, worker) {
+                continue;
             }
+            if worker.is_some() || self.store.is_leased(id)? {
+                followers.push(self.describe_follower(&definition, worker, input.detail)?);
+            } else {
+                // The session's own followers come first, then the latest ones.
+                let owned = self.owns(current.map(|target| &target.key), &definition);
+                let rank = Reverse((owned, self.store.last_active(&definition), id));
+                inactive.push((rank, definition));
+            }
+        }
+        inactive.sort_unstable_by_key(|(rank, _)| *rank);
+        for (_, definition) in inactive.iter().take(INACTIVE_FOLLOWERS) {
+            followers.push(self.describe_follower(definition, None, input.detail)?);
         }
         // Always present and short, so a caller can tell which build answered.
         let mut output = json!({"version": build_label(), "followers": followers});
+        if inactive.len() > INACTIVE_FOLLOWERS {
+            output["more_inactive"] = json!(inactive.len() - INACTIVE_FOLLOWERS);
+        }
         if !self.config.warnings.is_empty() {
             output["warnings"] = json!(self.config.warnings);
         }
@@ -1183,9 +1217,17 @@ impl App {
     }
 
     async fn unfollow(&self, input: FollowerId) -> Result<Value> {
-        let id = self
-            .mutation_id(&input.id, AccessFollower::LiveOnly)
-            .await?;
+        let id = input.id.parse().map_err(|_| "invalid follower ID")?;
+        if self.store.get(id)?.is_none() {
+            return Err("unknown follower ID".into());
+        }
+        let active = |live: &LiveFollowers| live.followers.get(&id).is_some_and(Live::active);
+        // The lease keeps other servers from starting an inactive follower.
+        let _lease = if active(&self.live.lock().unwrap()) {
+            None
+        } else {
+            Some(self.lease(id).await?)
+        };
         self.store.remove(id)?;
         self.notify_resource_list();
         let follower = {
@@ -1193,7 +1235,7 @@ impl App {
             live.provisional.remove(&id);
             live.followers.remove(&id)
         };
-        if let Some(follower) = follower {
+        if let Some(follower) = follower.filter(Live::active) {
             follower.stop().await?;
         }
         Ok(confirmation(id, "removed"))
@@ -1331,7 +1373,7 @@ impl App {
             .filter(|item| self.config.restore && item.owner.as_ref() == Some(&owner))
             .map(|item| (self.store.last_active(&item), item))
             .collect();
-        saved.sort_unstable_by_key(|(at, item)| std::cmp::Reverse((*at, item.id)));
+        saved.sort_unstable_by_key(|(at, item)| Reverse((*at, item.id)));
 
         let mut settled = true;
         let mut followed = false;
@@ -1833,7 +1875,7 @@ fn router(app: Arc<App>) -> McpRouter {
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<Configure>| async move {
                 response(app.configure(input).await)
             }).build())
-        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and remove its saved findings.")
+        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and remove its saved findings. Also removes an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app, |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
                 response(app.unfollow(input).await)

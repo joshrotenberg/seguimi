@@ -145,7 +145,7 @@ These are MCP tools. Ask the session's agent to use them.
 | `review_now` | Request a review now. |
 | `pause`, `resume` | Stop and restart automatic reviews. |
 | `configure` | Change the settings of one reviewer. |
-| `unfollow` | Remove an active reviewer and its findings. |
+| `unfollow` | Remove a reviewer and its findings. |
 
 | Command | Purpose |
 | --- | --- |

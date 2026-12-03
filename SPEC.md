@@ -468,14 +468,14 @@ at depth 0 until the record or the full prefix in the first user message is read
 
 | Tool | Input | Result |
 | --- | --- | --- |
-| `follow` | Optional `session`, `provider`, `adopt` follower id and settings (section 10). | Short confirmation. Implicit follow can include a `hint` with inactive followers in the same working directory. |
-| `followers` | Optional `all` and `detail`, both false by default. | Live followers and inactive followers in the current session's working directory. `all` includes every stored follower. |
+| `follow` | Optional `session`, `provider`, `adopt` follower id and settings (section 10). | Short confirmation. Implicit follow can include a `hint` with inactive followers in the same working directory: the latest three, and how many `more` there are. |
+| `followers` | Optional `all` and `detail`, both false by default. | Live followers, and inactive followers in the current session's working directory. `all` includes other directories. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest. |
 | `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | A page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `detail` includes evidence and explanation. |
 | `finding` | `id`, `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `note`), `text` for `note`; optional `fields`, `max_chars`, `notes_limit` and `rechecks_limit` for `get`. | A document for `get`, a short confirmation for mutations. |
 | `review_now` | `id`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. An exhausted budget reports the next available time, or says the budget is disabled. |
 | `pause`, `resume` | `id`. | Suspends or resumes triggers. A running review finishes. |
 | `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
-| `unfollow` | `id`. | Stops the follower, cancels its active review and deletes its state. |
+| `unfollow` | `id`. | Stops the follower, cancels its active review and deletes its state. An inactive follower is removed if its lease is free, whichever session owns it. |
 
 Compact follower rows include id, state (`idle`, `reviewing`, `paused`,
 `error`, `inactive`), target provider, id and working directory, focus
@@ -546,9 +546,9 @@ both end up on the same session.
 
 All three data templates accept explicit IDs for live and inactive
 followers, regardless of owner. `resources/list` accepts a request without
-params. It uses the same default visibility as `followers`, limited to
-follower documents, their indexes and up to 50 of the newest live
-findings. Clients using raw MCP can pass `{"cursor":"all"}` to include
+params. It uses the same default visibility as `followers` without the limit
+on inactive ones, and lists follower documents, their indexes and up to 50
+of the newest live findings. Clients using raw MCP can pass `{"cursor":"all"}` to include
 follower documents and indexes across projects. Schemas are always
 listed on enabled servers. Tools advertise output schemas.
 
@@ -1181,7 +1181,7 @@ goes to a feature branch (see Work streams).
 | Memory of what was raised and how it ended, and back-off when reviews are rejected. Built on the follower files. | The default follower |
 | Recorded outcomes, error classes with retry, marked cuts and coverage. | Trustworthy silence |
 | Every follower of a session returns after a reload. Registration does not depend on one hook. | Sessions and followers |
-| A focus, live tuning with `configure`, two or three followers, both hosts. | Built, except the reload of every follower |
+| A focus, live tuning with `configure`, two or three followers, both hosts. | Built |
 | A review log, `seguimi report`, a `review_now` that can wait, and closing several items in one call. | Measurement, Trustworthy silence, Items |
 | The item envelope and its names. A version field in the follower files. | Items |
 
