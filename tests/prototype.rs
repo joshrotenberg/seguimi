@@ -2819,6 +2819,7 @@ fn timed_out_reviewer_rotates_and_seeds_a_fresh_conversation() {
 
     new_finding_reply(&fixture);
     append_claude_turn(&fixture, &path, "Review again", "Next pass");
+    peer.tool("review_now", json!({"id":id}));
     wait_until(|| peer.follower(&id)["last_review"]["reviewer_start"] == "rotated");
     let last = peer.wait_reviews(&id, 2);
     let starts = fresh_launches(&fixture.launches("codex"));
@@ -2852,22 +2853,27 @@ fn a_failed_review_keeps_activity_and_diff_for_manual_retry_without_spending_int
     }));
     append_claude_turn(&fixture, &path, "Unavailable model", "Failed activity");
     wait_until(|| peer.follower(&id)["last_review"]["error"].is_string());
-    assert_eq!(
-        fixture.state(&id)["transcript"]["position"],
-        path.metadata().unwrap().len()
-    );
+    assert_eq!(fixture.state(&id)["transcript"]["position"], 0);
     let failed = fixture.last_launch("codex");
     assert!(failed.prompt.contains("Failed activity"));
     assert!(failed.prompt.contains("+Failed review diff"));
 
     thread::sleep(Duration::from_millis(2300));
-    assert_eq!(peer.follower(&id)["budget"]["used"], 1);
+    let follower = peer.follower(&id);
+    assert_eq!(follower["state"], "idle");
+    assert_eq!(follower["budget"]["used"], 0);
+    assert_eq!(follower["last_outcome"]["outcome"], "failed");
+    assert_eq!(follower["failures"]["count"], 1);
+    assert_eq!(follower["failures"]["class"], "other");
     assert_eq!(fixture.launches("codex").len(), 1);
     fs::remove_file(failure).unwrap();
     assert_eq!(peer.tool("review_now", json!({"id":id}))["state"], "queued");
     wait_until(|| peer.follower(&id)["findings"]["total"] == 1);
     let review = peer.wait_reviews(&id, 1);
     assert_eq!(review["last_review"]["reason"], "manual");
+    assert_eq!(review["last_outcome"]["outcome"], "items");
+    assert!(review["failures"].is_null());
+    assert_eq!(review["budget"]["used"], 1);
     let retried = fixture.last_launch("codex");
     assert!(retried.prompt.contains("Failed activity"));
     assert!(retried.prompt.contains("+Failed review diff"));
@@ -3371,6 +3377,7 @@ fn stdio_failed_first_review_keeps_the_saved_reviewer_for_another_resume_attempt
 
     new_finding_reply(&fixture);
     append_claude_turn(&fixture, &path, "Retry", "Retry activity");
+    restarted.tool("review_now", json!({"id":id}));
     wait_until(|| {
         let view = restarted.follower(&id);
         view["findings"]["total"] == 2
@@ -4387,7 +4394,7 @@ fn a_failed_launch_reports_the_providers_own_error() {
         let mut peer = Peer::start(&fixture, |_| {});
         let id = peer.follow(json!({"session":ID,"reviewer":provider,"capture_diff":false}));
         append_claude_turn(&fixture, &path, "Review this", "Ready");
-        wait_until(|| peer.follower(&id)["state"] == "error");
+        wait_until(|| peer.follower(&id)["last_review"]["error"].is_string());
         let error = peer.follower(&id)["last_review"]["error"].clone();
         let error = error.as_str().unwrap();
         assert!(!error.contains("seguimi-review-exec"), "{error}");
@@ -4774,7 +4781,7 @@ fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
     // A failed review does not use up the notice.
     fixture.fixture_reply("No structured output.");
     let mut restarted = Peer::start(&fixture, |_| {});
-    wait_until(|| restarted.follower(&id)["state"] == "error");
+    wait_until(|| restarted.follower(&id)["last_outcome"]["outcome"] == "failed");
     assert_eq!(fixture.state(&id)["transcript"], saved);
     let failed_note = restarted.follower(&id)["last_review"]["transcript_note"].clone();
     assert!(restarted.close().unwrap().success());
@@ -4782,6 +4789,8 @@ fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
     append_claude_turn(&fixture, &path, "Next ask", "Activity after failure");
     append(&path, &[json!({"type":"system","subtype":"turn_duration"})]);
     let mut restarted = Peer::start(&fixture, |_| {});
+    wait_until(|| restarted.follower(&id)["restored"] == true);
+    restarted.tool("review_now", json!({"id":id}));
     wait_until(|| restarted.follower(&id)["findings"]["total"] == 2);
     let review = restarted.follower(&id)["last_review"].clone();
     let note = format!(
@@ -4939,6 +4948,148 @@ fn shortened_prompt_text_is_marked_and_recorded_as_a_warning() {
         )])
     );
     assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+fn status_lines(output: Option<Value>) -> Vec<String> {
+    output
+        .iter()
+        .flat_map(|output| added_context(output).lines())
+        .filter(|line| line.starts_with("[seguimi] status"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn permanent_review_errors_stop_the_follower_and_tell_the_session_once() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    assert!(fixture.hook("claude", "SessionStart").is_none());
+    let reviewer = fixture.root().join("bin/claude");
+    executable(
+        &reviewer,
+        "#!/bin/sh\necho run >> \"$0.runs\"\necho 'Not logged in. Please run /login' >&2\nexit 1\n",
+    );
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"reviewer":"claude","capture_diff":false,"delivery":"quiet"}));
+    append_claude_turn(&fixture, &path, "First ask", "First answer");
+    wait_until(|| peer.follower(&id)["failures"]["count"] == 1);
+    assert_eq!(peer.follower(&id)["state"], "idle");
+    assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
+
+    append_claude_turn(&fixture, &path, "Second ask", "Second answer");
+    wait_until(|| peer.follower(&id)["state"] == "error");
+    let row = peer.tool("followers", json!({}))["followers"][0].clone();
+    assert_eq!(row["last_outcome"]["outcome"], "failed");
+    assert_eq!(row["failures"]["count"], 2);
+    assert_eq!(row["failures"]["class"], "sign_in");
+    assert_eq!(row["budget"]["used"], 0);
+
+    let runs = || fs::read_to_string(reviewer.with_extension("runs")).unwrap();
+    let stopped = runs();
+    append_claude_turn(&fixture, &path, "Third ask", "Third answer");
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(runs(), stopped);
+
+    assert!(fixture.hook("claude", "PostToolUse").is_none());
+    assert_eq!(
+        status_lines(fixture.hook("claude", "UserPromptSubmit")),
+        [format!(
+            "[seguimi] status, not a review item. Follower {id} stopped after failed reviews (sign-in). Tell the user."
+        )]
+    );
+    assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
+
+    executable(&reviewer, include_str!("fixtures/reviewer.sh"));
+    assert_eq!(peer.tool("resume", json!({"id":id}))["state"], "idle");
+    wait_until(|| peer.follower(&id)["last_outcome"]["outcome"] == "items");
+    let follower = peer.follower(&id);
+    assert!(follower["failures"].is_null());
+    assert_eq!(follower["findings"]["total"], 1);
+    let prompt = fixture.last_launch("claude").prompt;
+    for answer in ["First answer", "Second answer", "Third answer"] {
+        assert!(prompt.contains(answer), "{prompt}");
+    }
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("claude");
+}
+
+#[test]
+fn a_follower_task_that_ends_is_reported_to_the_session_that_owns_it() {
+    let fixture = Fixture::new();
+    let (mut peer, id, path) = start_reviewed_follower(&fixture);
+    peer.tool("configure", json!({"id":id,"delivery":"quiet"}));
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    wait_until(|| peer.follower(&id)["state"] == "error");
+    fixture.set_owner(&id, OTHER);
+    assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
+    fixture.set_owner(&id, ID);
+    assert_eq!(
+        status_lines(fixture.hook("claude", "UserPromptSubmit")),
+        [format!(
+            "[seguimi] status, not a review item. Follower {id} ended unexpectedly. Tell the user."
+        )]
+    );
+    assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn status_lines_are_limited_to_one_a_prompt_and_four_an_hour() {
+    let fixture = Fixture::new();
+    for index in 0..6 {
+        let id = format!("20000000-0000-4000-8000-00000000000{index}");
+        fixture.seed_follower(&id, "push", 1);
+        fixture.set_owner(&id, ID);
+        fixture.edit_state(&id, |state| {
+            state["health"] = json!({"ended":{"active":true}});
+        });
+    }
+    for _ in 0..4 {
+        assert_eq!(
+            status_lines(fixture.hook("claude", "UserPromptSubmit")).len(),
+            1
+        );
+    }
+    assert!(status_lines(fixture.hook("claude", "UserPromptSubmit")).is_empty());
+    let told = "20000000-0000-4000-8000-000000000000";
+    fixture.edit_state(told, |state| {
+        state["health"]["ended"]["told_at"] = json!(1);
+    });
+    assert_eq!(
+        status_lines(fixture.hook("claude", "UserPromptSubmit")).len(),
+        1
+    );
+}
+
+#[test]
+fn a_restart_repeats_the_activity_of_a_failed_first_review() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    assert!(fixture.hook("claude", "SessionStart").is_none());
+    let failure = fixture.root().join("codex/fail-review");
+    fs::write(&failure, "").unwrap();
+    let mut first = Peer::start(&fixture, |_| {});
+    let id = first.follow(json!({"capture_diff":false}));
+    append_claude_turn(&fixture, &path, "First ask", "Unreviewed answer");
+    wait_until(|| first.follower(&id)["failures"]["count"] == 1);
+    assert!(first.close().unwrap().success());
+    fs::remove_file(failure).unwrap();
+
+    let mut restarted = Peer::start(&fixture, |_| {});
+    wait_until(|| restarted.follower(&id)["restored"] == true);
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(fixture.launches("codex").len(), 1);
+    restarted.tool("review_now", json!({"id":id}));
+    wait_until(|| restarted.follower(&id)["findings"]["total"] == 1);
+    assert!(
+        fixture
+            .last_launch("codex")
+            .prompt
+            .contains("Unreviewed answer")
+    );
+    assert!(restarted.close().unwrap().success());
     fixture.assert_stopped("codex");
 }
 
@@ -5699,7 +5850,7 @@ fn review_keeps_valid_items_and_includes_small_untracked_text() {
             claude_end("two"),
         ],
     );
-    wait_until(|| peer.follower(&id)["state"] == "error");
+    wait_until(|| peer.follower(&id)["last_review"]["error"].is_string());
     assert_eq!(
         peer.follower(&id)["last_review"]["error"],
         "No JSON in reviewer reply"
@@ -6211,7 +6362,7 @@ fn a_reply_cannot_restore_the_old_id_after_the_configuration_write() {
         state["reviewer_reviews"] = 0.into();
     });
     fs::remove_file(hold).unwrap();
-    wait_until(|| peer.follower(&id)["state"] == "idle");
+    wait_until(|| peer.follower(&id)["last_outcome"]["outcome"] == "cancelled");
     assert!(fixture.state(&id)["saved_session"].is_null());
     assert_eq!(fixture.state(&id)["last_review"]["id"], before);
     assert!(peer.close().unwrap().success());
@@ -7162,7 +7313,7 @@ fn a_second_unreadable_reply_reports_its_syntax_error() {
         "{error}"
     );
     assert_eq!(view["last_review"]["retried"], true);
-    assert_eq!(view["budget"]["used"], 1);
+    assert_eq!(view["budget"]["used"], 0);
     assert_eq!(fixture.launches("codex").len(), 2);
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");

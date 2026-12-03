@@ -29,6 +29,7 @@ use crate::{
     },
     findings::{Id, Status, bounded_redaction},
     follower::{Control, HISTORY_LIMIT, History, Live},
+    health::Failures,
     process,
     reviewer::Launcher,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target},
@@ -573,6 +574,7 @@ impl App {
             paused: false,
             error: None,
             restore_error: None,
+            health: Default::default(),
             last_review: None,
             cursor: 0,
             findings: Default::default(),
@@ -739,6 +741,10 @@ impl App {
             stored.reviewer_timeout = Some(control.timeout);
             stored.error = None;
             stored.restore_error = None;
+            stored.health.task_started(restored_at);
+            if matches!(activation, Activation::Adopt) {
+                stored.health.clear_failures(restored_at);
+            }
             Ok(Some(()))
         })?;
         if updated.is_none() {
@@ -1150,6 +1156,9 @@ impl App {
             .ok_or("Follower is inactive. Use follow with adopt to start it.")?;
         let response = self.update(id, |definition| {
             definition.paused = paused;
+            if !paused {
+                definition.health.clear_failures(crate::state::now_ms());
+            }
             Ok(confirmation(id, if paused { "paused" } else { "idle" }))
         })?;
         follower.set_paused(paused);
@@ -1177,6 +1186,7 @@ impl App {
                 }
                 definition.reviewer = changed.reviewer.clone();
                 definition.reviewer_timeout = Some(changed.timeout);
+                definition.health.clear_failures(crate::state::now_ms());
                 control = Some(changed);
                 Ok(confirmation(
                     id,
@@ -1587,14 +1597,11 @@ fn follower_document(
     leased_elsewhere: bool,
 ) -> Value {
     let active = worker.is_some_and(Live::active);
+    let failures = definition.health.failures;
     let state = if worker.is_some_and(Live::reviewing) {
         "reviewing"
     } else if worker.is_some() && definition.error.is_some()
-        || active
-            && definition
-                .last_review
-                .as_ref()
-                .is_some_and(|review| review.error.is_some())
+        || active && failures.is_some_and(Failures::stopped)
     {
         "error"
     } else if !active {
@@ -1632,6 +1639,8 @@ fn follower_document(
                 failed: review.error.is_some(),
             }))
         },
+        last_outcome: definition.health.last_outcome,
+        failures,
         last_review_skip_at: worker.and_then(Live::last_review_skip_at),
         findings: finding_counts(definition),
         budget: worker.filter(|worker| worker.active()).map_or_else(

@@ -17,7 +17,7 @@ use tokio::{
     io::AsyncReadExt,
     process::Command,
     sync::{Mutex as AsyncMutex, Notify, watch},
-    task::JoinHandle,
+    task::{JoinError, JoinHandle},
     time::{Instant, MissedTickBehavior},
 };
 use uuid::Uuid;
@@ -26,6 +26,7 @@ use crate::{
     Result,
     config::{ReviewerPlan, Settings},
     findings::{self, Attribution, Range, ReviewReply, bounded_redaction},
+    health::{ErrorClass, Failures, Outcome},
     reviewer::{Launcher, Turn},
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
@@ -79,6 +80,7 @@ struct Schedule {
     manual: Option<watch::Sender<bool>>,
     last_review_skip_at: Option<u64>,
     reviews: VecDeque<ReviewUse>,
+    failures: Option<Failures>,
 }
 
 #[derive(Clone, Copy, serde::Serialize, schemars::JsonSchema)]
@@ -166,7 +168,10 @@ impl Live {
         });
         let (stop, stopped) = watch::channel(false);
         let reviewing_process = Arc::new(AsyncMutex::new(()));
-        let schedule = Arc::new(Mutex::new(Schedule::default()));
+        let schedule = Arc::new(Mutex::new(Schedule {
+            failures: definition.health.failures,
+            ..Schedule::default()
+        }));
         let manual_requested = Arc::new(Notify::new());
         let reviewing = Arc::new(AtomicBool::new(false));
         let last_position = history.start;
@@ -175,7 +180,6 @@ impl Live {
             store,
             id: definition.id,
             depth: definition.depth,
-            _lease: lease,
             stopped,
             reviewing_process: reviewing_process.clone(),
             history,
@@ -190,7 +194,7 @@ impl Live {
             restarting: restored_at.is_some(),
             last_position,
         };
-        let join = tokio::spawn(task.run());
+        let join = tokio::spawn(task.run(lease));
         Self {
             control,
             schedule,
@@ -244,9 +248,13 @@ impl Live {
     }
 
     pub fn set_paused(&self, paused: bool) {
+        let mut schedule = self.schedule.lock().unwrap();
         if paused {
-            self.schedule.lock().unwrap().manual = None;
+            schedule.manual = None;
+        } else {
+            schedule.failures = None;
         }
+        drop(schedule);
         self.control.send_modify(|control| {
             if paused && !control.paused {
                 control.pause_epoch = control.pause_epoch.wrapping_add(1);
@@ -263,6 +271,7 @@ impl Live {
         if !schedule.available(control.settings.reviews_per_hour) {
             schedule.manual = None;
         }
+        schedule.failures = None;
         drop(schedule);
         self.control.send_replace(control);
         let reviewing_process = self.reviewing_process.clone();
@@ -703,7 +712,6 @@ struct Task {
     store: Store,
     id: Uuid,
     depth: u64,
-    _lease: Lease,
     stopped: watch::Receiver<bool>,
     reviewing_process: Arc<AsyncMutex<()>>,
     history: History,
@@ -726,16 +734,28 @@ struct ConsumedTrigger {
 }
 
 impl Task {
-    async fn run(mut self) -> Result<()> {
-        let running = self.poll().await;
-        self.reviewing.store(false, Ordering::Relaxed);
-        if let Err(error) = running {
-            self.store.update(self.id, true, |definition| {
-                definition.error = Some(bounded_redaction(&error.to_string(), 1024));
+    async fn run(mut self, _lease: Lease) -> Result<()> {
+        let (store, id) = (self.store.clone(), self.id);
+        let reviewing = self.reviewing.clone();
+        let ended = tokio::spawn(async move { self.poll().await }).await;
+        reviewing.store(false, Ordering::Relaxed);
+        let Some(error) = end_error(ended) else {
+            return Ok(());
+        };
+        let error = bounded_redaction(&error, 1024);
+        let mut attempts = 5;
+        loop {
+            let recorded = store.update(id, true, |definition| {
+                definition.error = Some(error.clone());
+                definition.health.task_ended();
                 Ok(Some(()))
-            })?;
+            });
+            attempts -= 1;
+            if recorded.is_ok() || attempts == 0 {
+                return recorded.map(drop);
+            }
+            tokio::time::sleep(POLL).await;
         }
-        Ok(())
     }
 
     async fn poll(&mut self) -> Result<()> {
@@ -771,6 +791,12 @@ impl Task {
         }
         if schedule.manual.is_some() {
             return Some("manual");
+        }
+        if schedule
+            .failures
+            .is_some_and(|failures| failures.held(state::now_ms()))
+        {
+            return None;
         }
         let now = Instant::now();
         if settings.turn_end && self.history.ended {
@@ -922,14 +948,37 @@ impl Task {
         self.reviewing.store(false, Ordering::Relaxed);
         let Some(completed) = result? else {
             self.restore_trigger(control, trigger);
+            self.record_cancelled();
             return Ok(());
         };
-        let succeeded = completed.review.error.is_none();
+        let succeeded = completed.failure.is_none();
+        // With nothing saved yet, a restart repeats the activity of a failed
+        // review. An archive can only be resumed at its end.
+        let checkpoint = if succeeded || self.history.file.compressed {
+            checkpoint
+        } else {
+            Checkpoint::read(&self.history.file, range.start_byte)
+        };
+        let mut failures = None;
         let committed = self.store.update(self.id, true, |definition| {
             if definition.review_generation != control.generation {
                 return Ok(None);
             }
+            let updates = definition.update_count();
             definition.apply_review(&rechecks, completed.reply, &completed.attribution, range);
+            let at = completed.attribution.completed_at;
+            if let Some(class) = completed.failure {
+                definition.health.failed(class, at);
+            } else {
+                definition.health.clear_failures(at);
+                let outcome = if definition.update_count() > updates {
+                    Outcome::Items
+                } else {
+                    Outcome::Nothing
+                };
+                definition.health.record(outcome, at);
+            }
+            failures = definition.health.failures;
             if completed.review.reviewer_session.is_some() {
                 let fresh = matches!(
                     completed.review.reviewer_start,
@@ -961,30 +1010,55 @@ impl Task {
             definition
                 .attempted_rechecks
                 .clone_from(&self.attempted_rechecks);
-            definition
-                .attempted_rechecks
-                .extend(rechecks.iter().map(|recheck| recheck.token));
+            if succeeded {
+                definition
+                    .attempted_rechecks
+                    .extend(rechecks.iter().map(|recheck| recheck.token));
+            }
             definition.last_review = Some(completed.review);
             Ok(Some(()))
         })?;
         if committed.is_none() {
             self.restore_trigger(control, trigger);
+            self.record_cancelled();
             return Ok(());
         }
+        let mut schedule = self.schedule.lock().unwrap();
+        schedule.failures = failures;
+        if !succeeded {
+            // The next review covers the same activity, so this one is free.
+            schedule.reviews.pop_back();
+            return Ok(());
+        }
+        drop(schedule);
         self.attempted_rechecks
             .extend(rechecks.iter().map(|recheck| recheck.token));
         if let Some((diff, _)) = diff {
             self.last_diff = Some(diff);
         }
         self.reviewed = true;
-        if succeeded {
-            self.last_position = position;
-            self.history.clear_activity();
-            self.restarting = false;
-            self.history.transcript_note = None;
-        }
+        self.last_position = position;
+        self.history.clear_activity();
+        self.restarting = false;
+        self.history.transcript_note = None;
         self.history.dirty = false;
         Ok(())
+    }
+
+    fn record_cancelled(&self) {
+        let recorded = self.store.update(self.id, true, |definition| {
+            definition
+                .health
+                .record(Outcome::Cancelled, state::now_ms());
+            Ok(Some(()))
+        });
+        if let Err(error) = recorded {
+            eprintln!(
+                "seguimi: could not record a cancelled review of {}: {}",
+                self.id,
+                bounded_redaction(&error.to_string(), 256)
+            );
+        }
     }
 
     fn consume_trigger(&mut self, reason: &str, skipped: bool) -> ConsumedTrigger {
@@ -1142,14 +1216,25 @@ impl Task {
             warnings: cuts.into_iter().collect(),
             unknown: Default::default(),
         };
+        let mut failure = None;
         let (reply, saved) = match self.perform(control, &mut review, prompt, definition).await {
             Ok(Some(result)) => result,
             Ok(None) => return Ok(None),
             Err(error) => {
-                review.error = Some(bounded_redaction(&error.to_string(), 1024));
+                let error = error.to_string();
+                failure = Some(if review.timed_out {
+                    ErrorClass::Timeout
+                } else {
+                    ErrorClass::of(&error)
+                });
+                review.error = Some(bounded_redaction(&error, 1024));
                 (ReviewReply::default(), None)
             }
         };
+        // The text of an unreadable reply says nothing about the reviewer CLI.
+        if review.error.is_some() {
+            failure = failure.or(Some(ErrorClass::Other));
+        }
         review.duration_ms = Some(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
         let completed_at = state::now_ms();
         review.completed_at = Some(completed_at);
@@ -1169,6 +1254,7 @@ impl Task {
             reply,
             attribution,
             saved,
+            failure,
         }))
     }
 
@@ -1253,8 +1339,7 @@ impl Task {
             }
             review.timed_out = native.timed_out;
             if let Some(error) = native.error {
-                review.error = Some(bounded_redaction(&error, 1024));
-                return Ok(Some((ReviewReply::default(), None)));
+                return Err(error.into());
             }
             let parsed = if let Some(structured) = &native.structured {
                 findings::parse_structured(structured)
@@ -1371,6 +1456,17 @@ struct CompletedReview {
     reply: ReviewReply,
     attribution: Attribution,
     saved: Option<SavedReviewer>,
+    failure: Option<ErrorClass>,
+}
+
+/// Why a follower's task ended, unless it was asked to stop.
+fn end_error(ended: std::result::Result<Result<()>, JoinError>) -> Option<String> {
+    match ended {
+        Ok(result) => result.err().map(|error| error.to_string()),
+        Err(error) => error
+            .is_panic()
+            .then(|| "The follower task panicked.".to_owned()),
+    }
 }
 
 fn rotation_reason(last: Option<&Review>, threshold: u64) -> Option<RotationReason> {
@@ -1993,6 +2089,17 @@ c HEAD@{19} commit: before capture";
             reflog_entry: Some(1),
         };
         assert_eq!(commits_since(reflog, &mark), ["e"]);
+    }
+
+    #[tokio::test]
+    async fn a_panic_ends_a_follower_with_an_error() {
+        let stopped = tokio::spawn(async { Ok(()) }).await;
+        assert_eq!(end_error(stopped), None);
+        let panicked = tokio::spawn(async { panic!("expected by this test") }).await;
+        assert_eq!(
+            end_error(panicked).as_deref(),
+            Some("The follower task panicked.")
+        );
     }
 
     #[test]

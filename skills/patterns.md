@@ -22,6 +22,15 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 
 Name what to check and what to leave out. "Report only problems in the code under `src/`" keeps a reviewer from commenting on notes and reports.
 
+A focus can only use files the reviewer can read:
+
+| Reviewer | Can read |
+| --- | --- |
+| Claude | The session's working directory. Calls outside it can be denied. |
+| Codex | Also files outside the working directory. |
+
+Neither reads credentials, `.env` files or session transcripts. Denied calls appear under `warnings` in `followers` with `detail:true`.
+
 ## Several reviewers
 
 Call `follow` once for each, with a different `focus`. Two or three is usually enough, because each one uses its own review budget.

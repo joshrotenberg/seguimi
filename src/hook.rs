@@ -7,6 +7,7 @@ use crate::session::Provider;
 use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::{
     Result,
@@ -208,13 +209,26 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
 
 fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>> {
     let mut notes = String::new();
-    for id in store.session_followers(key)? {
+    let followers = store.session_followers(key)?;
+    let mut told = event != "UserPromptSubmit";
+    for &id in &followers {
         let remaining =
             MAX_CONTEXT_BYTES.saturating_sub(notes.len() + usize::from(!notes.is_empty()));
         let Some(note) = store.update(id, false, |definition| {
-            Ok((definition.target.key == *key)
-                .then(|| note_for(definition, key, remaining))
-                .flatten())
+            if definition.target.key != *key {
+                return Ok(None);
+            }
+            let status = (!told)
+                .then(|| status_line(store, definition, key, &followers, remaining))
+                .flatten();
+            told |= status.is_some();
+            let remaining =
+                remaining.saturating_sub(status.as_ref().map_or(0, |status| status.len() + 1));
+            let lines = [status, note_for(definition, key, remaining)];
+            Ok(lines
+                .into_iter()
+                .flatten()
+                .reduce(|status, items| status + "\n" + &items))
         })?
         else {
             continue;
@@ -229,6 +243,32 @@ fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>
             "hookSpecificOutput": { "hookEventName": event, "additionalContext": notes }
         })
     }))
+}
+
+/// The line about a follower that no longer works, for the session that owns
+/// it. `quiet` delivery gets it too, because nothing else would report it.
+fn status_line(
+    store: &Store,
+    definition: &mut Definition,
+    session: &SessionKey,
+    followers: &[Uuid],
+    limit: usize,
+) -> Option<String> {
+    const PER_HOUR: usize = 4;
+    if !matches!(&definition.owner, Some(Owner::Session(owner)) if owner == session) {
+        return None;
+    }
+    let now = crate::state::now_ms();
+    let (id, paused) = (definition.id, definition.paused);
+    let own = definition.health.told_within_hour(now);
+    definition.health.tell(id, paused, now, |line| {
+        let others = followers
+            .iter()
+            .filter(|other| **other != id)
+            .filter_map(|other| store.get_readable(*other))
+            .map(|other| other.health.told_within_hour(now));
+        line.len() <= limit && own + others.sum::<usize>() < PER_HOUR
+    })
 }
 
 fn append_note(notes: &mut String, note: &str, limit: usize) -> bool {

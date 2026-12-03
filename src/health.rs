@@ -1,0 +1,444 @@
+//! How a follower's reviews end, when a failed one runs again, and what the
+//! session is told about it.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::state::Unknown;
+
+const MINUTE: u64 = 60 * 1000;
+pub const HOUR: u64 = 60 * MINUTE;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorClass {
+    SignIn,
+    Cli,
+    Sandbox,
+    Path,
+    Timeout,
+    Limit,
+    Network,
+    /// Anything else, including a class written by another build.
+    #[serde(other)]
+    Other,
+}
+
+impl ErrorClass {
+    /// The class of a reviewer's error text. CLIs report most failures only as
+    /// text, so a reworded message becomes `Other`, which is retried.
+    pub fn of(error: &str) -> Self {
+        const SIGNS: &[(ErrorClass, &[&str])] = &[
+            (ErrorClass::Path, &["reviewer cannot run here"]),
+            (
+                ErrorClass::Cli,
+                &[
+                    "cannot find binary path",
+                    "binary not found in path",
+                    "unknown option",
+                    "unexpected argument",
+                    "codex rejected the configuration",
+                    "issue with the selected model",
+                ],
+            ),
+            (
+                ErrorClass::Sandbox,
+                &[
+                    "sandbox required",
+                    "sandbox requires",
+                    "sandbox is required",
+                    "sandbox unavailable",
+                    "sandbox is unavailable",
+                    "sandbox is not available",
+                ],
+            ),
+            (
+                ErrorClass::SignIn,
+                &[
+                    "codex authentication failed",
+                    "401 unauthorized",
+                    "missing bearer or basic authentication",
+                    "authentication_error",
+                    "invalid api key",
+                    "not logged in",
+                    "run /login",
+                    "claude login",
+                    "codex login",
+                    "oauth token has expired",
+                ],
+            ),
+            (
+                ErrorClass::Limit,
+                &[
+                    "rate limit",
+                    "rate_limit",
+                    "usage limit",
+                    "hit your limit",
+                    "limit reached",
+                    "too many requests",
+                    "quota",
+                    "overloaded",
+                ],
+            ),
+            (
+                ErrorClass::Network,
+                &[
+                    "connection error",
+                    "connection refused",
+                    "connection reset",
+                    "could not resolve",
+                    "error sending request",
+                    "stream disconnected",
+                    "fetch failed",
+                    "econn",
+                    "enotfound",
+                    "network error",
+                    "service unavailable",
+                ],
+            ),
+        ];
+        let text = diagnostics(error).to_ascii_lowercase();
+        SIGNS
+            .iter()
+            .find(|(_, signs)| signs.iter().any(|sign| text.contains(sign)))
+            .map_or(Self::Other, |(class, _)| *class)
+    }
+
+    /// Whether the same review fails again until someone changes something.
+    fn permanent(self) -> bool {
+        matches!(self, Self::SignIn | Self::Cli | Self::Sandbox | Self::Path)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::SignIn => "sign-in",
+            Self::Cli => "reviewer CLI or its options",
+            Self::Sandbox => "missing sandbox",
+            Self::Path => "unsafe path",
+            Self::Timeout => "timeout",
+            Self::Limit => "rate or usage limit",
+            Self::Network => "network",
+            Self::Other => "unrecognized error",
+        }
+    }
+}
+
+/// Leave out everything but the errors from lines that are JSON events. The
+/// rest can quote files and command output the reviewer read.
+fn diagnostics(error: &str) -> String {
+    let mut text = String::new();
+    for line in error.lines() {
+        match serde_json::from_str::<Value>(line) {
+            Ok(Value::Array(events)) => events
+                .iter()
+                .for_each(|event| event_error(event, &mut text)),
+            Ok(event @ Value::Object(_)) => event_error(&event, &mut text),
+            _ => push_line(line, &mut text),
+        }
+    }
+    text
+}
+
+fn event_error(event: &Value, text: &mut String) {
+    let failed = event["is_error"] == true;
+    let message = event["type"] == "error";
+    let errors = event["errors"].as_array().filter(|_| failed);
+    [
+        event["result"].as_str().filter(|_| failed),
+        event["message"].as_str().filter(|_| message),
+        event["error"].as_str(),
+        event["error"]["message"].as_str(),
+    ]
+    .into_iter()
+    .chain(errors.into_iter().flatten().map(Value::as_str))
+    .flatten()
+    .for_each(|error| push_line(error, text));
+}
+
+fn push_line(line: &str, text: &mut String) {
+    text.push_str(line);
+    text.push('\n');
+}
+
+/// Reviews that failed since the last one that worked.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct Failures {
+    /// Failed reviews in a row.
+    pub count: u32,
+    /// Class of the last error.
+    pub class: ErrorClass,
+    /// Time of the last failure in Unix milliseconds.
+    pub at: u64,
+}
+
+impl Failures {
+    /// Whether the follower waits for `configure`, `resume` or `review_now`.
+    pub fn stopped(self) -> bool {
+        self.count > 1 && self.class.permanent()
+    }
+
+    /// Whether automatic reviews wait. A manual review never does.
+    pub fn held(self, now: u64) -> bool {
+        if self.class.permanent() {
+            return self.stopped();
+        }
+        let delay = match self.count {
+            1 => 5,
+            2 => 15,
+            _ => 60,
+        };
+        now.checked_sub(self.at)
+            .is_some_and(|elapsed| elapsed < delay * MINUTE)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// The review added something to `updates`.
+    Items,
+    Nothing,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
+pub struct LastOutcome {
+    pub outcome: Outcome,
+    /// When the review ended, in Unix milliseconds.
+    pub at: u64,
+}
+
+/// Something the session is told once, until it clears.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Condition {
+    active: bool,
+    told: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    told_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleared_at: Option<u64>,
+}
+
+impl Condition {
+    fn clear(&mut self, now: u64) {
+        if self.told {
+            self.cleared_at = Some(now);
+        }
+        self.active = false;
+        self.told = false;
+    }
+
+    /// One that comes back soon after the session was told waits out the hour.
+    fn due(&self, now: u64) -> bool {
+        self.active && !self.told && !self.cleared_at.is_some_and(|at| within_hour(at, now))
+    }
+}
+
+fn within_hour(at: u64, now: u64) -> bool {
+    now.checked_sub(at).is_some_and(|elapsed| elapsed < HOUR)
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct Health {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<LastOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failures: Option<Failures>,
+    #[serde(default)]
+    failing: Condition,
+    #[serde(default)]
+    ended: Condition,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+impl Health {
+    pub fn record(&mut self, outcome: Outcome, at: u64) {
+        self.last_outcome = Some(LastOutcome { outcome, at });
+    }
+
+    pub fn failed(&mut self, class: ErrorClass, at: u64) {
+        self.record(Outcome::Failed, at);
+        let count = self.failures.map_or(0, |failures| failures.count) + 1;
+        self.failures = Some(Failures { count, class, at });
+        if count > 1 {
+            self.failing.active = true;
+        }
+    }
+
+    pub fn clear_failures(&mut self, now: u64) {
+        self.failures = None;
+        self.failing.clear(now);
+    }
+
+    pub fn task_ended(&mut self) {
+        self.ended.active = true;
+    }
+
+    pub fn task_started(&mut self, now: u64) {
+        self.ended.clear(now);
+    }
+
+    /// How many status lines about this follower went out in the last hour.
+    pub fn told_within_hour(&self, now: u64) -> usize {
+        [&self.failing, &self.ended]
+            .into_iter()
+            .filter(|condition| condition.told_at.is_some_and(|at| within_hour(at, now)))
+            .count()
+    }
+
+    /// The next status line and the condition it reports. Fixed text only.
+    fn due(&mut self, id: Uuid, paused: bool, now: u64) -> Option<(String, &mut Condition)> {
+        let (text, condition) = if self.ended.due(now) {
+            ("ended unexpectedly".to_owned(), &mut self.ended)
+        } else {
+            let failures = self.failures?;
+            if paused || !self.failing.due(now) {
+                return None;
+            }
+            let state = if failures.stopped() {
+                "stopped after failed reviews"
+            } else {
+                "keeps failing its reviews"
+            };
+            let text = format!("{state} ({})", failures.class.label());
+            (text, &mut self.failing)
+        };
+        let line =
+            format!("[seguimi] status, not a review item. Follower {id} {text}. Tell the user.");
+        Some((line, condition))
+    }
+
+    /// Takes the next status line when `allowed` accepts it.
+    pub fn tell(
+        &mut self,
+        id: Uuid,
+        paused: bool,
+        now: u64,
+        allowed: impl FnOnce(&str) -> bool,
+    ) -> Option<String> {
+        let (line, condition) = self.due(id, paused, now)?;
+        allowed(&line).then(|| {
+            condition.told = true;
+            condition.told_at = Some(now);
+            line
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_text_has_a_class() {
+        for (error, class) in [
+            (
+                "Claude reviewer cannot run here. Path must be absolute (\"x\").",
+                ErrorClass::Path,
+            ),
+            ("cannot find binary path", ErrorClass::Cli),
+            (
+                "claude exited with code 1\nerror: unknown option '--no-chrome'",
+                ErrorClass::Cli,
+            ),
+            (
+                "The Claude reviewer sandbox requires Unix.",
+                ErrorClass::Sandbox,
+            ),
+            ("Invalid API key · Please run /login", ErrorClass::SignIn),
+            (
+                "codex exited with code 1\n{\"type\":\"error\",\"message\":\"unexpected status 401 Unauthorized\"}",
+                ErrorClass::SignIn,
+            ),
+            (
+                "claude exited with code 1\n[{\"type\":\"result\",\"is_error\":true,\"result\":\"API Error: 429 rate_limit_error\"}]",
+                ErrorClass::Limit,
+            ),
+            (
+                "codex exited with code 1\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"stream disconnected before completion\"}}",
+                ErrorClass::Network,
+            ),
+            ("Codex review failed.", ErrorClass::Other),
+        ] {
+            assert_eq!(ErrorClass::of(error), class, "{error}");
+        }
+    }
+
+    #[test]
+    fn text_the_reviewer_read_does_not_set_the_class() {
+        let error = concat!(
+            "codex exited with code 1\n",
+            r#"{"type":"item.completed","item":{"aggregated_output":"401 Unauthorized, run /login"}}"#,
+            "\n",
+            r#"{"type":"result","is_error":false,"result":"unknown option"}"#,
+        );
+        assert_eq!(ErrorClass::of(error), ErrorClass::Other);
+    }
+
+    #[test]
+    fn a_class_from_another_build_is_readable() {
+        let class: ErrorClass = serde_json::from_str(r#""later""#).unwrap();
+        assert_eq!(class, ErrorClass::Other);
+    }
+
+    #[test]
+    fn transient_failures_wait_longer_each_time_and_permanent_ones_stop() {
+        let failed = |count, class| Failures {
+            count,
+            class,
+            at: 1000,
+        };
+        for (count, minutes) in [(1, 5), (2, 15), (3, 60), (9, 60)] {
+            let failures = failed(count, ErrorClass::Timeout);
+            assert!(failures.held(1000 + minutes * MINUTE - 1));
+            assert!(!failures.held(1000 + minutes * MINUTE));
+            assert!(!failures.stopped());
+        }
+        assert!(!failed(1, ErrorClass::SignIn).held(1000));
+        assert!(failed(2, ErrorClass::SignIn).held(1000 + 24 * HOUR));
+        assert!(failed(2, ErrorClass::SignIn).stopped());
+        // The clock was set back.
+        assert!(!failed(3, ErrorClass::Network).held(0));
+    }
+
+    #[test]
+    fn a_condition_is_told_once_and_waits_an_hour_when_it_returns() {
+        let mut health = Health::default();
+        let id = Uuid::nil();
+        health.failed(ErrorClass::SignIn, 1);
+        assert!(health.tell(id, false, 2, |_| true).is_none());
+        health.failed(ErrorClass::SignIn, 3);
+        assert!(health.tell(id, true, 4, |_| true).is_none());
+        assert!(health.tell(id, false, 4, |_| false).is_none());
+        assert_eq!(
+            health.tell(id, false, 5, |_| true).unwrap(),
+            "[seguimi] status, not a review item. Follower 00000000-0000-0000-0000-000000000000 stopped after failed reviews (sign-in). Tell the user."
+        );
+        assert!(health.tell(id, false, 6, |_| true).is_none());
+        assert_eq!(health.told_within_hour(6), 1);
+
+        health.clear_failures(10);
+        health.failed(ErrorClass::Timeout, 11);
+        health.failed(ErrorClass::Timeout, 12);
+        assert!(health.tell(id, false, 10 + HOUR - 1, |_| true).is_none());
+        assert!(
+            health
+                .tell(id, false, 10 + HOUR, |_| true)
+                .unwrap()
+                .contains("keeps failing its reviews (timeout)")
+        );
+
+        health.task_ended();
+        assert!(
+            health
+                .tell(id, true, 21, |_| true)
+                .unwrap()
+                .contains("ended unexpectedly")
+        );
+    }
+}

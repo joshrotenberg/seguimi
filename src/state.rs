@@ -20,6 +20,7 @@ use crate::{
     findings::{
         Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict, bounded_redaction,
     },
+    health::Health,
     process::{self, Identity},
 };
 
@@ -116,6 +117,8 @@ pub struct Definition {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_error: Option<String>,
+    #[serde(default)]
+    pub health: Health,
     pub cursor: usize,
     #[serde(deserialize_with = "records")]
     pub findings: BTreeMap<usize, Record>,
@@ -1511,6 +1514,7 @@ mod tests {
             last_review: None,
             error: None,
             restore_error: None,
+            health: Default::default(),
             cursor: 0,
             findings: BTreeMap::new(),
             next_finding: 0,
