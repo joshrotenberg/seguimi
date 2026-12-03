@@ -6264,7 +6264,6 @@ fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
     let root = |path: &Path| format!("/{}", path.display());
     let anchored = [
         format!("Read({}/secrets/**)", root(&fixture.cwd)),
-        format!("Read({}/**/secrets/**)", root(&fixture.cwd)),
         format!("Read({}/**/notes.key)", root(&fixture.cwd)),
         format!("Read({}/shared/**)", root(fixture.root())),
     ];

@@ -993,11 +993,12 @@ fn claude_settings(
                             limited = true;
                             continue;
                         }
-                        let anchored = if moved && !new {
-                            anchor_deny_rule(&rule, started_in)?
-                        } else {
-                            Vec::new()
-                        };
+                        let mut anchored = Vec::new();
+                        if moved && !new {
+                            for directory in literal_and_canonical(started_in) {
+                                anchored.extend(anchor_deny_rule(&rule, &directory)?);
+                            }
+                        }
                         if anchored
                             .iter()
                             .map(String::len)
@@ -1175,6 +1176,8 @@ fn anchor_deny_rule(rule: &str, root: &Path) -> Result<Vec<String>> {
     if pattern.starts_with(['/', '~']) {
         return Ok(Vec::new());
     }
+    // A name on its own matches at any depth.
+    let name_only = !pattern.trim_end_matches('/').contains('/');
     let mut base = root;
     loop {
         if let Some(rest) = pattern.strip_prefix("./") {
@@ -1190,8 +1193,7 @@ fn anchor_deny_rule(rule: &str, root: &Path) -> Result<Vec<String>> {
     let path = path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
     let mut rules = vec![format!("{name}({path}/{pattern})")];
-    // A name on its own matches at any depth.
-    if base == root && !pattern.starts_with("**") {
+    if name_only {
         rules.push(format!("{name}({path}/**/{pattern})"));
     }
     Ok(rules)

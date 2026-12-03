@@ -420,7 +420,9 @@ diff capture), `reviewer.rs` (one-shot launcher),
    told the existing findings. Claude deny rules are read from the new directory
    and from the one where reviews began (`started_in`). Relative Read, Glob and
    Grep rules that applied there also protect it after the move: seguimi adds
-   copies of them with absolute patterns. Records of subagents are
+   copies of them with absolute patterns. A copy also applies to a new directory
+   inside the first one, so a rule for `./.claude/worktrees/**` keeps the reviewer
+   out of the files of a worktree there. Records of subagents are
    ignored.
 
 ### Recursion and reviewer sessions
