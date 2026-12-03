@@ -38,6 +38,9 @@ This specification describes the standalone seguimi repository.
   `--ignore-user-config`, the same trusted project's MCP server did not start.
   A deny of all `~/.codex` blocked startup because Codex reads skills and
   `AGENTS.md` through a sandboxed helper.
+- Live reviews with Codex CLI 0.173.0 and Claude Code 2.1.335 reported the size
+  of the last model call: 11,659 tokens fresh and 12,216 resumed for Codex,
+  13,394 and 15,375 for Claude.
 - Claude Code 2.1.334 enforced the Read and sandbox deny patterns used
   here in CLI probes. Non-verbose JSON returned one result object including
   `modelUsage`.
