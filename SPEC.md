@@ -1644,19 +1644,40 @@ four layers, so that a new feature has an obvious place.
 | Layer | Responsibility | Today |
 | --- | --- | --- |
 | Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs` |
-| Role | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, parts of `follower.rs` and `state.rs` |
+| Advisor | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, parts of `follower.rs` and `state.rs` |
 | Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | Parts of `follower.rs`, `hook.rs` and `state.rs` |
 | Runner | One agent turn with one provider under a fixed policy | `reviewer.rs` |
 
 - A layer may use the layers below it and never one above it. Transcript
   reading, redaction, configuration and storage primitives serve all four.
-- The advisor is the only role. It reads and reports. A role that does work
-  in the session, a worker or a peer, is parked (issue 26).
-- The limits on what reaches the session belong to the loop, so that no role
-  can go around them.
-- The reviewer policy belongs to the runner. A role that may write would need
-  a policy of its own, with its own decision and live probes. It would not be
-  a setting of the advisor.
+- The loop and the runner together are the engine. It treats an agent turn as
+  a request and a response, started by an event. seguimi is an advisor built
+  on the engine: it reads and reports.
+- A worker, which does work in a session, would be a separate product on the
+  same engine. seguimi stays read-only.
+- The limits on what reaches the session belong to the loop, so that nothing
+  built on it can go around them.
+- The policy of a turn is fixed by the product, in code. seguimi has one, the
+  read-only reviewer policy, and no setting changes it.
+
+The interface of the engine is strict about what goes in and what comes out:
+
+| Request | Response |
+| --- | --- |
+| The event that started it, with bounded details | The outcome: replied, failed, skipped or cancelled |
+| Standing instructions | The reply, checked against the format the product asked for |
+| Named pieces of context, each with a size limit | Tokens, duration and warnings |
+| Provider, model, policy and limits | The provider conversation that the next turn can resume |
+
+Events can come from a host hook, a followed transcript, a timer or a request.
+Following a transcript needs a session format that seguimi can read. Other
+sources, such as a file change, a Git hook or a command, are issue 23.
+
+The engine is a library. It runs inside the process that uses it, which for
+seguimi is the MCP server of a session, so it runs only while that session is
+open. Events that arrive with no session open would need a service or a new
+process for each event. That is a choice for the product that needs them.
+seguimi does not.
 
 The current code does not follow this everywhere. `follower.rs`, `findings.rs`
 and `state.rs` depend on each other in a cycle, `Task::check` mixes pacing
@@ -1667,8 +1688,10 @@ with diffs, rechecks and findings, and the runner reads the reply schema from
    round changes it anyway.
 2. Between rounds A5 and A6, the loop is separated from the advisor inside
    the crate, with no change in behaviour. Round A6 builds its pacing on it.
-3. The loop and the runner become a workspace crate when there is a second
-   use for them, such as outside events (issue 23) or a second role.
+3. The engine becomes a workspace crate when there is a second use for it,
+   such as outside events (issue 23) or another product. Whether it then
+   shares code with Due, which can also run a single agent turn, is decided
+   at that point.
 
 #### Work streams
 
@@ -1772,8 +1795,9 @@ Decided by the owner on 2026-12-03:
 - A list of supported CLI versions is release work.
 - `adopt` stays, because it is the only way to take over an inactive
   follower.
-- The code is organised in layers (Layers). The advisor is the only role until
-  it is solid. A worker or peer role is parked.
+- The code is organised in layers (Layers), with an engine that seguimi uses as
+  an advisor. A worker would be a separate product, and seguimi stays
+  read-only.
 
 Design choices made in this document, confirmed with it:
 
@@ -1807,7 +1831,6 @@ These are not part of the first release. Each needs its own decision.
   context within the budget. `summary` keeps one living summary of the
   session. They add the item kinds `answer` and `summary`. Focused review
   presets are not planned: a focus is a prompt, and the guides give examples.
-- **Write access for followers (issue 26).**
 - **Support for other CLIs.** Being researched.
 - **General transcript handling.** Other projects of the author search and
   recall session transcripts in general (Due's recall). It may be useful

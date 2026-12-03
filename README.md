@@ -278,7 +278,6 @@ Possible:
 - Findings shared between sessions.
 - Asking a reviewer questions.
 - A running summary of a session.
-- Write access for followers.
 - Support for other CLIs.
 
 ## Contributing
