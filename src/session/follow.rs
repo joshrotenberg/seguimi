@@ -269,9 +269,10 @@ impl Follow {
     }
 
     /// The byte offset after the complete lines read so far. Returns `None`
-    /// while decoded items from those lines are still queued for delivery.
+    /// while anything decoded from those lines is still to be delivered: queued
+    /// items, or a turn ending held until the file settles.
     pub fn position(&self) -> Option<u64> {
-        self.ready.is_empty().then_some(self.offset)
+        (self.ready.is_empty() && !self.steps.has_ending()).then_some(self.offset)
     }
 
     /// Looks at the file once and queues what it finds. It reads one piece
@@ -484,6 +485,7 @@ mod tests {
             Some(Event::Started { .. })
         ));
         assert!(follow.next().unwrap().is_none());
+        assert_eq!(follow.position(), None);
         // Advance the observation time without blocking a test thread.
         follow.active -= SETTLE + Duration::from_millis(1);
         match follow.next().unwrap().expect("held end") {
@@ -493,6 +495,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        assert_eq!(follow.position(), Some(file.path.metadata().unwrap().len()));
     }
 
     #[test]

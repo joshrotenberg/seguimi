@@ -438,6 +438,10 @@ A follower runs one review at a time. The server admits up to
 consume budget and start their timeouts at admission. Zero disables the
 tool-count or interval trigger. A zero budget disables reviews.
 
+A Claude turn's final message can span several records, so its end is held
+until the transcript has been quiet for 400 ms. No review starts while an end
+is held, so the saved checkpoint never passes text the reviewer was not sent.
+
 The manual request waits up to 100 ms for the worker's change check. A
 later skip appears in `last_review_skip_at` and uses no review budget.
 Manual requests can also retry retained activity or diffs after a failure. A failed
