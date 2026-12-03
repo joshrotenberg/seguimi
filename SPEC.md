@@ -19,6 +19,22 @@ This specification describes the standalone seguimi repository.
 - Codex CLI 0.173.0 exposed web, image and goal tools with the initial
   standalone policy. The additional web and feature flags removed them
   from fresh and resumed runs in a live CLI probe.
+- On 2026-12-02, Codex CLI 0.173.0 on macOS enforced a named permissions
+  profile passed through `-c permissions.NAME.filesystem=...` and
+  `-c default_permissions=...` in both `exec` and `exec resume`, with the
+  other reviewer flags and with `--sandbox` omitted. The profile allowed
+  root reads and denied the listed paths, writes and command network access.
+  Directory denies covered descendants, symlink denies covered targets,
+  missing paths were accepted, and paths with spaces and parentheses worked.
+  The `.env` patterns were checked with absolute globs such as `/**/.env`
+  and `/**/.env.*`. Relative globs were rejected. A literal `[` was treated
+  as a glob and left the path readable.
+- In the same Codex probes, a trusted project's `.codex/config.toml` merged
+  into a profile of the same name when project config loaded. Its test MCP
+  server started with normal flags. With the reviewer flags, including
+  `--ignore-user-config`, the same trusted project's MCP server did not start.
+  A deny of all `~/.codex` blocked startup because Codex reads skills and
+  `AGENTS.md` through a sandboxed helper.
 - Claude Code 2.1.334 enforced the Read and sandbox deny patterns used
   here in CLI probes. Non-verbose JSON returned one result object including
   `modelUsage`.
@@ -98,6 +114,9 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 - The fix round pins the complete provider argument order and environment
   names and exercises invalid resume IDs, legacy TOML, late replies during
   configure, transcript working directories, tagged prompts and redaction.
+- Codex launch tests check the fixed filesystem denies and a distinct profile
+  name on fresh and resumed reviews, and refusal of protected paths with glob
+  characters.
 - Restore tests cover reporting a skipped catch-up range, detecting an
   in-place first-record rewrite, and restoring checkpoints without a
   first-record hash.
@@ -128,6 +147,7 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | --- | --- |
 | Codex reviewers could load MCP servers and spawn agents. | The one-shot launch ignores user config, disables `multi_agent`, and sets `agents.enabled=false`. The flags are covered by fixtures and the CLI probe above. |
 | Codex exposed outbound web, image and goal tools. | The launch disables web search and the corresponding feature flags on both command paths. |
+| The Codex read-only sandbox permitted whole-disk reads. | Both launch paths select a per-launch permissions profile with the same fixed private paths and `.env` patterns as Claude. |
 | Claude discarded user deny rules and could reach credential files. | The launch imports string deny rules and supplies fixed Read and sandbox deny rules. |
 | A saved native ID could be interpreted as an option. | Resume requires a hyphenated UUID and falls back to a seeded fresh review for an invalid stored ID. |
 | Claude tool output could exhaust the capture limit. | The launch requests compact result JSON and probes the CLI version separately. |
@@ -147,7 +167,6 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | Only the review assignment exists. | Round 7 |
 | Catch-up skips activity older than the 512 KiB tail and reports the gap. An in-place rewrite that leaves both checkpoint samples unchanged can go undetected. | Known limit |
 | A failed review saves its current checkpoint if there is no saved checkpoint yet. A restart after that failure loses the activity covered by the failed review. | Known limit |
-| The Codex read-only sandbox still permits whole-disk reads. | The sandbox has no command network access and the reviewer has no web tool. Filesystem read restriction is open. |
 | Process identity is Unix only. | Windows support is open. |
 
 ### Live integration verification pending
@@ -157,7 +176,7 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | Native launcher | Single-CLI availability, seeded fallback for a failed resume, and cancellation with real providers. |
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
 | Host behavior | Real hook delivery and Stop behavior, resource notifications and subscriptions, and ChatGPT desktop behavior. |
-| Platforms and scale | Live Linux, long-session state growth, hook latency and routine review spend. The sandbox `**/.env` glob is verified only on macOS. |
+| Platforms and scale | Live Linux, long-session state growth, hook latency and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
 
 ## 1. Purpose
 
@@ -553,12 +572,18 @@ reviewer uses activity already in memory and the review records a note.
   a build without this launch step its reviews fail until it restarts. Replace
   the binary by rename: macOS kills programs started from a file that was
   overwritten in place.
-- Codex uses `exec` or `exec resume` with the read-only sandbox, user
-  configuration and rules ignored, and approvals set to `never`. Global
-  options disable plugins, apps, hooks, `multi_agent`, image generation,
-  browser use, external browser use, computer use, the in-app browser and
-  goals. The launcher sets `agents.enabled=false` and
-  `web_search="disabled"`. The sandbox still permits whole-disk reads.
+- Codex uses `exec` or `exec resume` with a permissions profile selected by
+  `default_permissions`, user configuration and rules ignored, and approvals
+  set to `never`. Global options disable plugins, apps, hooks, `multi_agent`,
+  image generation, browser use, external browser use, computer use, the
+  in-app browser and goals. The launcher sets `agents.enabled=false` and
+  `web_search="disabled"`. Each launch generates a random profile name. The
+  profile allows root reads, denies writes and command network access, and
+  denies the fixed private paths listed below in literal and canonical form.
+  It also denies the absolute globs `/**/.env`, `/**/.env.*` and `/**/.envrc`.
+  Codex uses only the fixed filesystem denies. The review fails with a bounded,
+  redacted path error if a protected path is relative, is invalid UTF-8, or
+  contains glob metacharacters, a backslash, or a control character.
 - Claude uses print mode, strict MCP with an empty server list, empty
   setting sources, and `dontAsk` permissions. Its settings disable hooks
   and require the sandbox. The tools are Read, Glob, Grep, sandboxed Bash,

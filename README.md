@@ -303,11 +303,12 @@ with a JSON Schema for the final answer. Reviewers can read and run
 sandboxed commands. The fixed policy disables writes, MCP, agents and
 hooks.
 
-- Codex uses `exec` and `exec resume` with the read-only sandbox and approvals
-  set to `never`. It ignores user config and rules, disables plugins, apps,
-  hooks and `multi_agent`, and sets `agents.enabled=false`. Web search,
+- Codex uses `exec` and `exec resume` with a per-launch permissions profile and
+  approvals set to `never`. It ignores user config and rules, disables plugins,
+  apps, hooks and `multi_agent`, and sets `agents.enabled=false`. Web search,
   image generation, browser and computer use, and goal tools are disabled.
-  The sandbox still permits whole-disk reads.
+  The profile denies writes, command network access, and the same fixed
+  private paths and `.env` patterns as Claude Code.
 - Claude Code uses print mode with an empty strict MCP configuration, empty
   setting sources and `dontAsk` permissions. It requires the sandbox and
   exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The
