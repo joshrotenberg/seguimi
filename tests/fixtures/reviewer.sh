@@ -10,7 +10,12 @@ if [ "$depth" = 2 ] && [ -f "$root/codex/nested-probe" ]; then
     directory="$root/codex-level-two"
 fi
 if [ "${1:-}" = --version ]; then
-    printf 'codex-cli 0.173.0\n'
+    printf '.\n' >> "$directory/version-calls"
+    if [ "$provider" = claude ]; then
+        printf '2.1.334 (Claude Code)\n'
+    else
+        printf 'codex-cli 0.173.0\n'
+    fi
     exit 0
 fi
 
@@ -53,15 +58,20 @@ if [ "$provider" = codex ]; then
 else
     printf '%s\n' "$schema" > "$run/schema"
 fi
-native=${resume:-native-$provider}
-if [ "$depth" = 2 ]; then native=native-codex-level-two; fi
+if [ "$provider" = claude ]; then
+    first_native=10000000-0000-4000-8000-000000000001
+else
+    first_native=10000000-0000-4000-8000-000000000002
+fi
+native=${resume:-$first_native}
+if [ "$depth" = 2 ]; then native=10000000-0000-4000-8000-000000000004; fi
 if [ -f "$directory/fail-resume" ] && [ -z "$resume" ]; then
-    native="native-$provider-fresh"
+    native=10000000-0000-4000-8000-000000000003
 fi
 printf '%s\n' "$native" > "$run/native"
 /usr/bin/touch "$run/ready"
 
-if [ -f "$directory/fail-resume" ] && [ "$resume" = "native-$provider" ]; then
+if [ -f "$directory/fail-resume" ] && [ "$resume" = "$first_native" ]; then
     if [ "$provider" = codex ]; then
         printf '%s\n' '{"type":"turn.failed","error":{"message":"fixture resume rejected"}}'
     else
@@ -111,5 +121,9 @@ if [ "$provider" = codex ]; then
 else
     result='{"type":"result","subtype":"success","is_error":false,"result":'"$quoted"',"session_id":"'"$native"'","usage":{"input_tokens":10,"output_tokens":2}'
     if [ "$structured" = 1 ]; then result="$result,\"structured_output\":$reply"; fi
-    printf '%s\n' '[{"type":"system","subtype":"init","model":"fixture-claude-model","claude_code_version":"2.1.334"},'"$result"'}]'
+    if [ -f "$directory/array-reply" ]; then
+        printf '%s\n' '[{"type":"system","subtype":"init","model":"fixture-claude-model","claude_code_version":"2.1.000"},'"$result"'}]'
+    else
+        printf '%s\n' "$result"',"modelUsage":{"fixture-claude-model":{}}}'
+    fi
 fi

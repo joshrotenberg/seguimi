@@ -17,6 +17,9 @@ there, `follow {}` uses it. With several registrations, the error lists the
 candidate session IDs, providers, working directories and registration start
 times. Select one with `{"session":"SESSION_ID","provider":"codex"}`. With no
 registration, use the session ID from the provider or its transcript filename.
+Explicit follows require an absolute working directory from the transcript or
+a matching hook registration. Codex reads its first record up to 4 MiB.
+Claude checks the transcript tail first, then the first 4 MiB of records.
 
 ## Build and try by hand
 
@@ -25,9 +28,9 @@ The default reviewer selection falls back to the host's provider if only that
 CLI is on PATH.
 
 ```sh
-cargo build --offline
+cargo build --release
 export SEGUIMI_REPO="$PWD"
-export PATH="$SEGUIMI_REPO/target/debug:$PATH"
+export PATH="$SEGUIMI_REPO/target/release:$PATH"
 ```
 
 Run the following commands from the directory you want the host to work in.
@@ -101,12 +104,12 @@ tracks live verification.
 | Tool | Arguments and behavior |
 | --- | --- |
 | `follow` | `{}` selects the current session. The result can suggest inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
-| `followers` | Lists local live followers and inactive followers in the current session's working directory. Pass `all:true` for all stored followers. Default rows include id, state, target, focus (120 characters), finding counts, budget and last review summary. Pass `detail:true` for settings, reviewer provenance, warnings, ownership, restore and lease information, and build identity. |
+| `followers` | Lists local live followers and inactive followers in the current session's working directory. Pass `all:true` for all stored followers. Default rows include id, state, target, focus (120 characters), finding counts, budget and last review summary. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
 | `updates` | Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`. The result includes the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
 | `finding` | Pass `id` and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `note`. Pass `text` for a note. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `notes_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. |
 | `review_now` | Pass `id` to queue a review outside the automatic schedule. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. A resolution qualifies as a change until its first recheck. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
-| `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. |
+| `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
 | `unfollow` | Pass `id` to stop the follower, cancel any running review and remove its stored definition and findings. |
 
 State-changing calls return the id, resulting status or state, and
@@ -255,7 +258,9 @@ rotate_after_input_tokens = 200000
   provider's table, then `[defaults]`. A model in `[defaults]` applies to
   both providers as a fallback. Effort accepts `low`, `medium` or `high`.
   The default timeout is 120 seconds. The follower reports the resolved
-  model and effort with `model_source` and `effort_source`.
+  model and effort with `model_source` and `effort_source`. Old
+  `profile`, `[profiles]` and `native_args` entries are ignored, with one
+  warning per key in `followers`. Other unknown settings are errors.
 - `max_concurrent_reviews` limits processes across all followers in one
   server. Waiting reviews start their timeout and spend a budget slot when
   admitted. Each follower runs one review at a time.
@@ -298,14 +303,23 @@ hooks.
 
 - Codex uses `exec` and `exec resume` with the read-only sandbox and approvals
   set to `never`. It ignores user config and rules, disables plugins, apps,
-  hooks and `multi_agent`, and sets `agents.enabled=false`.
+  hooks and `multi_agent`, and sets `agents.enabled=false`. Web search,
+  image generation, browser and computer use, and goal tools are disabled.
+  The sandbox still permits whole-disk reads.
 - Claude Code uses print mode with an empty strict MCP configuration, empty
-  setting sources and `dontAsk` permissions. Its supplied settings disable
-  all hooks and require the sandbox. The exposed tools are Read, Glob,
-  Grep and sandboxed Bash.
+  setting sources and `dontAsk` permissions. It requires the sandbox and
+  exposes Read, Glob, Grep and sandboxed Bash. The launcher imports up to
+  500 string deny rules from the user and project settings. It also denies
+  Read and sandboxed file access to common credential paths, `.env` and
+  `.env.*`, Claude projects and active Codex sessions, and seguimi state
+  and configuration.
+  Invalid or oversized settings files appear in the review's warnings.
+  Claude returns compact JSON and reports the model when `modelUsage` has
+  one entry. The launcher caches the CLI version probe for each provider.
 - The child environment uses an allowlist for operating system settings and
-  certificates, the selected provider's sign-in and endpoint variables,
-  and Claude's cloud routing settings. The launcher supplies its own depth
+  certificates, plus the selected provider's sign-in and endpoint variables.
+  For Claude, enabled Bedrock and Vertex routing switches admit the
+  corresponding cloud credentials. The launcher supplies its own depth
   marker.
 
 ### Recursion depth
@@ -337,15 +351,16 @@ explicitly. These followers deliver through tools and resources only.
 
 Each review sends the latest user ask, bounded assistant text, tool calls
 and available results, the focus, and a bounded working-tree snapshot
-when it changes. Calls without a result in the activity are marked still
+when it changes. Tagged harness prompts do not replace the user's ask. Calls without a result in the activity are marked still
 running. A new follower starts at the latest turn boundary available in
 its `initial_context_bytes` tail, which defaults to 65,536 bytes. Restart
 catch-up uses a separate 512 KiB limit.
 Seguimi strips `[seguimi]` hook lines and Stop reasons from the activity and
 redacts common secret patterns before sending it. The snapshot includes
 the tracked diff against HEAD, untracked paths, and the contents of small
-untracked UTF-8 text files. A missing working directory or unavailable diff
-leaves transcript review available. Structured replies include `findings` and `rechecks` arrays. If the provider
+untracked UTF-8 text files. An unavailable diff leaves transcript review
+available. Seguimi redacts the tracked diff before clipping it to the
+prompt budget and omits tracked diffs that exceed the 4 MiB capture limit. Structured replies include `findings` and `rechecks` arrays. If the provider
 returns plain text, seguimi reads bare JSON and fenced
 blocks with an empty info string or `json` as its first word. The last
 fenced answer with a readable finding or recheck verdict wins, including
@@ -376,8 +391,9 @@ replacement and a fixed set of reusable locks protect cursors and delivery
 flags. Hooks read the follower index for the payload's session and skip busy
 or unreadable records. A follower keeps up to 500 findings, evicting the
 oldest dismissed or resolved findings first. The working-tree snapshot has a
-32 KiB limit and omits committed-only changes. Redaction recognizes common
-secret shapes. Review prompts can still contain private project content.
+32 KiB limit and omits committed-only changes. Redaction covers common
+secret shapes, including URL passwords, Basic authentication, password and
+token command flags, and PGP private key blocks. Review prompts can still contain private project content.
 
 ## Restart and adoption
 
@@ -430,7 +446,8 @@ The next review resumes the saved native conversation when available. A
 fresh reviewer after restart receives up to 50 of the newest open findings
 within 16 KiB, including acknowledged findings, and the number omitted.
 Older saved reviewer records supply the native ID, provider and working
-directory. If the provider rejects a resume, seguimi starts a fresh seeded
+directory. A stored native ID must be a hyphenated UUID. An invalid ID or
+a provider refusal records `resume_error` and starts a fresh seeded
 conversation. A failed review preserves a saved ID for the next attempt
 unless the conversation was rotated.
 Look in `last_review` for `reviewer_start` (`resumed`, `fresh_after_restart`,

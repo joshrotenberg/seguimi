@@ -15,6 +15,14 @@ use serde_json::{Value, json};
 
 const ID: &str = "deadbeef-0000-0000-0000-000000000000";
 const OTHER: &str = "fabc1234-0000-0000-0000-000000000000";
+fn fixture_native(provider: &str) -> &'static str {
+    match provider {
+        "claude" => "10000000-0000-4000-8000-000000000001",
+        "codex" => "10000000-0000-4000-8000-000000000002",
+        _ => unreachable!(),
+    }
+}
+
 const PUSH: &str = "[seguimi] reviewer finding, verify before acting.";
 const REVIEWER_PREFIX: &str = concat!(
     "[seguimi reviewer session]\n",
@@ -117,7 +125,7 @@ esac
                     json!({"type":"session_meta","payload":{"cwd": self.cwd}})
                 )
             } else {
-                String::new()
+                format!("{}\n", json!({"type":"metadata","cwd": self.cwd}))
             };
             fs::write(&path, metadata).unwrap();
         }
@@ -497,6 +505,7 @@ fn hook_registers_and_removes_both_hosts_and_ignores_invalid_or_reviewer_input()
     let body = fixture.payload("claude", "SessionStart").to_string();
     for (name, value) in [
         ("DUE_WORKER_DEPTH", "1"),
+        ("SEGUIMI_REVIEWER_DEPTH", "1"),
         ("SEGUIMI_HOOKS_ENABLED", "false"),
     ] {
         assert!(
@@ -872,7 +881,7 @@ fn assert_provider_pair(reviewer: &str, target: &str) {
     let id = first.follow(json!({"reviewer":reviewer, "capture_diff":false}));
     append_provider_turn(&fixture, &path, target, "First turn");
     let initial = first.wait_reviews(&id, 1);
-    let native = format!("native-{reviewer}");
+    let native = fixture_native(reviewer);
     assert_eq!(initial["last_review"]["reason"], "turn_end");
     assert_eq!(initial["last_review"]["reviewer_start"], "fresh");
     assert_eq!(initial["last_review"]["reviewer_session"], native);
@@ -1006,7 +1015,7 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
             "Review the ordinary session",
         );
         first.wait_reviews(&id, 1);
-        let native = format!("native-{provider}");
+        let native = fixture_native(provider);
         let reviewer_record = fixture
             .root()
             .join(format!("state/reviewer-sessions/{provider}/{native}.json"));
@@ -1028,9 +1037,14 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
                 .unwrap()
                 .to_str()
                 .unwrap()
-                .replace(ID, &native),
+                .replace(ID, native),
         );
-        fs::write(&reviewer_path, "").unwrap();
+        let metadata = if provider == "claude" {
+            json!({"type":"metadata","cwd":fixture.cwd})
+        } else {
+            json!({"type":"session_meta","payload":{"cwd":fixture.cwd}})
+        };
+        fs::write(&reviewer_path, metadata.to_string() + "\n").unwrap();
         let hosts = fixture.root().join("state/hosts");
         let ordinary = fs::read_dir(&hosts)
             .unwrap()
@@ -1047,7 +1061,7 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
                 .unwrap()
                 .to_str()
                 .unwrap()
-                .replace(ID, &native),
+                .replace(ID, native),
         );
         fixture.seed_follower(OTHER, "quiet", 1);
         fixture.edit_state(OTHER, |state| {
@@ -1206,7 +1220,11 @@ fn codex_reviewers_cannot_bypass_ancestry_depth_with_a_stripped_environment() {
         .unwrap();
         let path = fixture.transcript("codex");
         let nested_path = codex_nested_target(&fixture);
-        fs::write(nested_path, "").unwrap();
+        fs::write(
+            nested_path,
+            json!({"type":"session_meta","payload":{"cwd":fixture.cwd}}).to_string() + "\n",
+        )
+        .unwrap();
         assert!(fixture.hook("codex", "SessionStart").is_none());
         let mut peer = Peer::start(&fixture, |_| {});
         let id = peer.follow(json!({"reviewer":"codex", "capture_diff":false}));
@@ -1219,12 +1237,15 @@ fn codex_reviewers_cannot_bypass_ancestry_depth_with_a_stripped_environment() {
         .unwrap();
         fs::write(
             path.with_file_name("rollout-2026-12-02T11-00-00-reviewer-probe.jsonl"),
-            "",
+            json!({"type":"session_meta","payload":{"cwd":fixture.cwd}}).to_string() + "\n",
         )
         .unwrap();
         append_provider_turn(&fixture, &path, "codex", "Start a same-provider reviewer");
         let review = peer.wait_reviews(&id, 1);
-        assert_eq!(review["last_review"]["reviewer_session"], "native-codex");
+        assert_eq!(
+            review["last_review"]["reviewer_session"],
+            "10000000-0000-4000-8000-000000000002"
+        );
         let first_probe = fs::read_to_string(fixture.root().join("codex/probe.log")).unwrap();
         assert!(first_probe.contains("test result: ok"), "{first_probe}");
         assert!(
@@ -1379,7 +1400,7 @@ fn nested_reviewer_mcp_fixture() {
         );
         assert_eq!(
             peer.wait_reviews(&id, 1)["last_review"]["reviewer_session"],
-            "native-codex-level-two"
+            "10000000-0000-4000-8000-000000000004"
         );
         println!("probe enabled at depth {depth}");
     }
@@ -1419,7 +1440,7 @@ fn reviewer_registry_failure_does_not_abort_a_review_and_retries_on_the_next_one
     let path = fixture.transcript("claude");
     let record = fixture
         .root()
-        .join("state/reviewer-sessions/codex/native-codex.json");
+        .join("state/reviewer-sessions/codex/10000000-0000-4000-8000-000000000002.json");
     fs::create_dir_all(&record).unwrap();
     assert!(fixture.hook("claude", "SessionStart").is_none());
     let log = fixture.root().join("reviewer-registry-failure.log");
@@ -1449,7 +1470,10 @@ fn reviewer_registry_failure_does_not_abort_a_review_and_retries_on_the_next_one
         "Retry recording on the same reviewer",
     );
     let review = peer.wait_reviews(&id, 2);
-    assert_eq!(review["last_review"]["reviewer_session"], "native-codex");
+    assert_eq!(
+        review["last_review"]["reviewer_session"],
+        "10000000-0000-4000-8000-000000000002"
+    );
     assert_ne!(provider_pid(&fixture.root().join("codex")).unwrap(), pid);
     let entry: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert_eq!(entry["followers"][&id], 1);
@@ -1466,7 +1490,7 @@ fn reviewer_records_expire_and_interactive_session_start_reclassifies_the_sessio
     assert!(first.close().unwrap().success());
     fixture.assert_stopped("codex");
     let dir = fixture.root().join("state/reviewer-sessions/codex");
-    let historical = dir.join("native-codex.json");
+    let historical = dir.join("10000000-0000-4000-8000-000000000002.json");
     let expired = dir.join("expired.json");
     let orphan = dir.join("orphan.json");
     let now = serde_json::from_slice::<Value>(&fs::read(&historical).unwrap()).unwrap()["seen_at"]
@@ -1492,7 +1516,7 @@ fn reviewer_records_expire_and_interactive_session_start_reclassifies_the_sessio
 
     assert!(fixture.hook("claude", "SessionEnd").is_none());
     let mut resumed = fixture.payload("codex", "SessionStart");
-    resumed["session_id"] = json!("native-codex");
+    resumed["session_id"] = json!("10000000-0000-4000-8000-000000000002");
     assert!(fixture.hook_input(&resumed.to_string(), |_| {}).is_none());
     assert!(!historical.exists());
 
@@ -1500,7 +1524,10 @@ fn reviewer_records_expire_and_interactive_session_start_reclassifies_the_sessio
     let new = interactive.follow(json!({"capture_diff":false}));
     let follower = interactive.follower(&new);
     assert_eq!(follower["depth"], 0);
-    assert_eq!(follower["target"]["id"], "native-codex");
+    assert_eq!(
+        follower["target"]["id"],
+        "10000000-0000-4000-8000-000000000002"
+    );
     assert!(!historical.exists());
     assert!(interactive.close().unwrap().success());
 }
@@ -1691,7 +1718,7 @@ fn stdio_current_session_registration_and_delayed_auto_follow() {
     );
     assert_eq!(
         auto.wait_reviews(&id, 1)["last_review"]["reviewer_session"],
-        "native-claude"
+        "10000000-0000-4000-8000-000000000001"
     );
     let launch = fixture.last_launch("claude");
     assert!(
@@ -1729,142 +1756,419 @@ fn new_finding_reply(fixture: &Fixture) {
 }
 
 #[test]
-fn both_providers_use_the_fixed_policy_on_fresh_and_resumed_reviews() {
-    for provider in ["claude", "codex"] {
-        let fixture = Fixture::new();
-        let path = fixture.transcript("claude");
-        let mut peer = Peer::start(&fixture, |command| {
-            command
-                .env("OPENAI_API_KEY", "fake-openai-key")
-                .env("ANTHROPIC_API_KEY", "fake-anthropic-key")
-                .env("OPENAI_BASE_URL", "https://codex.example")
-                .env("ANTHROPIC_BASE_URL", "https://claude.example")
-                .env("CLAUDE_CODE_USE_VERTEX", "1")
-                .env("CLOUD_ML_REGION", "us-east1")
-                .env("SEGUIMI_UNLISTED_TEST", "absent");
-        });
-        let id = peer.follow(json!({
-            "session":ID, "reviewer":provider, "capture_diff":false,
-            "model":"requested-test-model", "effort":"medium"
-        }));
-        append_claude_turn(&fixture, &path, "First review", "First pass");
-        let first = peer.wait_reviews(&id, 1);
-        append_claude_turn(&fixture, &path, "Second review", "Second pass");
-        let second = peer.wait_reviews(&id, 2);
-        assert_eq!(second["last_review"]["reviewer_start"], "resumed");
-        assert_eq!(second["last_review"]["input_tokens"], 10);
-        assert_eq!(second["last_review"]["output_tokens"], 2);
-        assert!(second["last_review"]["duration_ms"].is_u64());
-        let start = first["last_review"]["started_at"].as_u64().unwrap();
-        let end = first["last_review"]["completed_at"].as_u64().unwrap();
-        assert!(end >= start);
-        assert!(second["last_review"].get("at").is_none());
+fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let mut peer = Peer::start(&fixture, |command| {
+        command
+            .env("OPENAI_API_KEY", "synthetic-openai-key")
+            .env("OPENAI_BASE_URL", "https://codex.example")
+            .env("ANTHROPIC_API_KEY", "synthetic-anthropic-key")
+            .env("CLAUDE_CODE_USE_BEDROCK", "1")
+            .env("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+            .env("SEGUIMI_UNLISTED_TEST", "absent");
+    });
+    let id = follow_for_policy_test(&mut peer, &fixture, &path, "codex");
+    assert_eq!(
+        peer.follower(&id)["last_review"]["provenance"]["configured"]["model"],
+        "fixture-codex-model"
+    );
+    let launches = fixture.launches("codex");
+    for (index, launch) in launches.iter().enumerate() {
+        let args = launch.argv();
+        let schema = argument(&args, "--output-schema");
+        let output = argument(&args, "--output-last-message");
+        assert!(schema.ends_with("/schema.json"));
         assert_eq!(
-            fixture.state(&id)["last_review"]["at"],
-            second["last_review"]["started_at"].as_u64().unwrap() / 1000
+            Path::new(schema).with_file_name("reply.json"),
+            Path::new(output)
         );
-
-        let launches = fixture.launches(provider);
-        assert_eq!(launches.len(), 2);
-        assert!(launches[0].resume.is_empty());
-        assert_eq!(launches[1].resume, launches[0].native);
-        for launch in launches {
-            assert!(launch.prompt.starts_with(REVIEWER_PREFIX));
-            let args = launch.argv();
-            let has = |flag: &str| args.iter().any(|arg| arg == flag);
-            let pair = |flag: &str, value: &str| args.windows(2).any(|args| args == [flag, value]);
-            assert!(pair("-m", "requested-test-model") || pair("--model", "requested-test-model"));
-            let schema: Value = serde_json::from_str(&launch.read("schema")).unwrap();
-            assert_eq!(schema["type"], "object");
-            assert_eq!(schema["required"], json!(["findings", "rechecks"]));
-            assert_eq!(
-                schema["properties"]["findings"]["items"]["required"],
-                json!(["severity", "title", "detail", "evidence", "fingerprint"])
-            );
-            assert_eq!(
-                schema["properties"]["rechecks"]["items"]["properties"]["verdict"]["enum"],
-                json!(["confirmed", "still_open"])
-            );
-
-            let env = launch.read("env");
-            let has_env = |name: &str| {
-                env.lines()
-                    .any(|line| line.starts_with(&format!("{name}=")))
-            };
-            assert!(has_env("HOME") && has_env("PATH") && has_env("XDG_STATE_HOME"));
-            assert!(!has_env("SEGUIMI_UNLISTED_TEST") && !has_env("SEGUIMI_STATE_DIR"));
-            let provenance = &second["last_review"]["provenance"];
-            if provider == "codex" {
-                let exec = args.iter().position(|arg| arg == "exec").unwrap();
-                for feature in ["plugins", "apps", "hooks", "multi_agent"] {
-                    assert!(pair("--disable", feature));
-                    assert!(args[..exec].iter().any(|arg| arg == feature));
-                }
-                for flag in [
-                    "--ignore-user-config",
-                    "--ignore-rules",
-                    "--skip-git-repo-check",
-                    "--json",
-                    "--output-schema",
-                    "--output-last-message",
-                ] {
-                    assert!(has(flag), "missing {flag}");
-                }
-                assert!(pair("-c", "agents.enabled=false"));
-                assert!(pair("-c", r#"approval_policy="never""#));
-                assert!(pair("-c", "model_reasoning_effort=medium"));
-                assert!(pair("--sandbox", "read-only"));
-                if !launch.resume.is_empty() {
-                    assert!(has("resume"));
-                }
-                assert_eq!(args.last().map(String::as_str), Some("-"));
-                assert!(has_env("OPENAI_API_KEY") && has_env("OPENAI_BASE_URL"));
-                assert!(!has_env("ANTHROPIC_API_KEY") && !has_env("CLAUDE_CODE_USE_VERTEX"));
-                assert_eq!(provenance["cli"]["version"], "0.173.0");
-                assert_eq!(provenance["configured"]["model"], "fixture-codex-model");
-            } else {
-                assert!(has("-p") || has("--print"));
-                assert!(pair("--output-format", "json"));
-                assert!(has("--json-schema") && has("--strict-mcp-config"));
-                assert!(pair("--mcp-config", r#"{"mcpServers":{}}"#));
-                assert!(pair("--setting-sources", ""));
-                assert!(pair("--permission-mode", "dontAsk"));
-                assert!(pair("--tools", "Read,Glob,Grep,Bash"));
-                assert!(pair("--effort", "medium"));
-                if !launch.resume.is_empty() {
-                    assert!(pair("--resume", &launch.resume));
-                }
-                let i = args.iter().position(|arg| arg == "--settings").unwrap();
-                let settings: Value = serde_json::from_str(&args[i + 1]).unwrap();
-                assert_eq!(settings["disableAllHooks"], true);
-                assert_eq!(settings["sandbox"]["enabled"], true);
-                assert_eq!(settings["sandbox"]["failIfUnavailable"], true);
-                assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
-                let denied = settings["sandbox"]["filesystem"]["denyWrite"]
-                    .as_array()
-                    .unwrap();
-                assert!(denied.iter().any(|pattern| pattern == "//**"));
-                assert!(
-                    denied
-                        .iter()
-                        .any(|pattern| pattern
-                            == &format!("/{}/**", launch.read("native-cwd").trim()))
-                );
-                assert_eq!(settings["sandbox"]["network"]["allowedDomains"], json!([]));
-                assert_eq!(
-                    settings["sandbox"]["network"]["allowUnixSockets"],
-                    json!([])
-                );
-                assert!(has_env("ANTHROPIC_API_KEY") && has_env("ANTHROPIC_BASE_URL"));
-                assert!(has_env("CLAUDE_CODE_USE_VERTEX") && has_env("CLOUD_ML_REGION"));
-                assert!(!has_env("OPENAI_API_KEY") && !has_env("OPENAI_BASE_URL"));
-                assert_eq!(provenance["cli"]["version"], "2.1.334");
-                assert_eq!(provenance["configured"]["model"], "fixture-claude-model");
-            }
+        let mut expected = vec![
+            "--disable",
+            "plugins",
+            "--disable",
+            "apps",
+            "--disable",
+            "hooks",
+            "--disable",
+            "multi_agent",
+            "--disable",
+            "image_generation",
+            "--disable",
+            "browser_use",
+            "--disable",
+            "browser_use_external",
+            "--disable",
+            "computer_use",
+            "--disable",
+            "in_app_browser",
+            "--disable",
+            "goals",
+            "-c",
+            r#"web_search="disabled""#,
+            "-c",
+            "agents.enabled=false",
+            "-c",
+            r#"approval_policy="never""#,
+            "-c",
+            "model_reasoning_effort=medium",
+            "exec",
+        ];
+        if index == 0 {
+            expected.extend(["--model", "requested-test-model", "--sandbox", "read-only"]);
+        } else {
+            expected.extend([
+                "--sandbox",
+                "read-only",
+                "resume",
+                "--model",
+                "requested-test-model",
+            ]);
         }
-        assert!(peer.close().unwrap().success());
-        fixture.assert_stopped(provider);
+        expected.extend([
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--output-schema",
+            schema,
+            "--json",
+            "--output-last-message",
+            output,
+        ]);
+        if index != 0 {
+            expected.push(fixture_native("codex"));
+        }
+        expected.push("-");
+        assert_eq!(args, expected);
+        assert_env_names(launch, &["OPENAI_API_KEY", "OPENAI_BASE_URL"]);
+        assert_schema(launch);
     }
+    assert_eq!(
+        peer.follower(&id)["last_review"]["provenance"]["cli"]["version"],
+        "0.173.0"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("codex/version-calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let config_dir = fixture.root().join("custom-claude-config");
+    fixture.hook("claude", "SessionStart");
+    write_json(
+        &config_dir.join("settings.json"),
+        json!({
+            "permissions": {"deny":["Read(/user-denied)", 123], "allow":["Write"]},
+            "env": {"SHOULD_NOT_LOAD": "1"},
+        }),
+    );
+    write_json(
+        &fixture.cwd.join(".claude/settings.json"),
+        json!({
+            "permissions": {"deny":["Bash(example:*)"], "allow":["Task"]},
+            "disableAllHooks": false
+        }),
+    );
+    write_json(
+        &fixture.cwd.join(".claude/settings.local.json"),
+        json!({
+            "permissions": {"deny":["Read(/local-denied)"]},
+            "hooks": {"PreToolUse":[]}
+        }),
+    );
+    let mut peer = Peer::start(&fixture, |command| {
+        command
+            .env("CLAUDE_CONFIG_DIR", &config_dir)
+            .env("ANTHROPIC_API_KEY", "synthetic-anthropic-key")
+            .env("ANTHROPIC_BASE_URL", "https://claude.example")
+            .env("ANTHROPIC_BEDROCK_BASE_URL", "https://bedrock.example")
+            .env("ANTHROPIC_VERTEX_BASE_URL", "https://vertex.example")
+            .env("CLAUDE_CODE_USE_BEDROCK", " YES ")
+            .env("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+            .env("AWS_SESSION_TOKEN", "synthetic-session-token")
+            .env("CLAUDE_CODE_USE_VERTEX", "1")
+            .env("GOOGLE_OAUTH_ACCESS_TOKEN", "synthetic-vertex-token")
+            .env("CLOUD_ML_REGION", "us-east1")
+            .env("OPENAI_API_KEY", "synthetic-openai-key")
+            .env("SEGUIMI_UNLISTED_TEST", "absent");
+    });
+    let id = follow_for_policy_test(&mut peer, &fixture, &path, "claude");
+    let provenance = peer.follower(&id)["last_review"]["provenance"].clone();
+    assert_eq!(
+        provenance["cli"],
+        json!({"version":"2.1.334","source":"claude_version"})
+    );
+    assert_eq!(provenance["configured"]["model"], "fixture-claude-model");
+    assert_eq!(provenance["configured"]["source"], "claude_model_usage");
+    let launches = fixture.launches("claude");
+    for (index, launch) in launches.iter().enumerate() {
+        let args = launch.argv();
+        let schema = launch.read("schema");
+        let settings = argument(&args, "--settings");
+        let mut expected = vec![
+            "--print",
+            "--output-format",
+            "json",
+            "--model",
+            "requested-test-model",
+            "--effort",
+            "medium",
+            "--json-schema",
+            schema.trim(),
+        ];
+        if index != 0 {
+            expected.extend(["--resume", fixture_native("claude")]);
+        }
+        expected.extend([
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--setting-sources",
+            "",
+            "--settings",
+            settings,
+            "--permission-mode",
+            "dontAsk",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--tools",
+            "Read,Glob,Grep,Bash",
+            "--allowedTools",
+            "Bash",
+            "Read",
+        ]);
+        assert_eq!(args, expected);
+
+        let home = fixture.root().join("home");
+        let private = [
+            (".ssh", true),
+            (".aws", true),
+            (".gnupg", true),
+            (".netrc", false),
+            (".git-credentials", false),
+            (".config/gh", true),
+            (".config/gcloud", true),
+            (".azure", true),
+            (".kube", true),
+            (".docker/config.json", false),
+            (".npmrc", false),
+            (".pypirc", false),
+            (".cargo/credentials.toml", false),
+            (".cargo/credentials", false),
+            (".codex/auth.json", false),
+            (".claude/.credentials.json", false),
+            (".claude/projects", true),
+            (".codex/sessions", true),
+        ];
+        let paths: Vec<_> = private
+            .into_iter()
+            .map(|(name, tree)| (home.join(name), tree))
+            .chain([
+                (config_dir.join(".credentials.json"), false),
+                (config_dir.join("projects"), true),
+                (fixture.root().join("state"), true),
+                (fixture.root().join("seguimi.toml"), false),
+            ])
+            .collect();
+        let mut read: Vec<_> = paths
+            .iter()
+            .map(|(path, _)| format!("/{}", path.display()))
+            .collect();
+        let mut deny: Vec<_> = paths
+            .iter()
+            .zip(&read)
+            .map(|((_, tree), pattern)| {
+                format!("Read({pattern}{})", if *tree { "/**" } else { "" })
+            })
+            .collect();
+        read.extend(["**/.env".into(), "**/.env.*".into()]);
+        deny.extend(
+            [
+                "Read(**/.env)",
+                "Read(**/.env.*)",
+                "Read(/user-denied)",
+                "Bash(example:*)",
+                "Read(/local-denied)",
+            ]
+            .map(str::to_owned),
+        );
+        // SAFETY: getuid takes no arguments and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        assert_eq!(
+            serde_json::from_str::<Value>(settings).unwrap(),
+            json!({
+                "permissions":{"deny":deny}, "disableAllHooks":true, "crossSessionInbound":"refuse",
+                "sandbox":{
+                    "enabled":true, "failIfUnavailable":true, "allowUnsandboxedCommands":false,
+                    "autoAllowBashIfSandboxed":true,
+                    "filesystem":{"denyRead":read, "denyWrite":[
+                        "//**", format!("/{}/**", fixture.cwd.display()),
+                        format!("//tmp/claude-{uid}/-*"), format!("//private/tmp/claude-{uid}/-*")
+                    ]},
+                    "network":{"allowedDomains":[], "allowUnixSockets":[], "allowLocalBinding":false}
+                }
+            })
+        );
+        assert_env_names(
+            launch,
+            &[
+                "CLAUDE_CONFIG_DIR",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_BEDROCK_BASE_URL",
+                "ANTHROPIC_VERTEX_BASE_URL",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SESSION_TOKEN",
+                "CLAUDE_CODE_USE_VERTEX",
+                "GOOGLE_OAUTH_ACCESS_TOKEN",
+                "CLOUD_ML_REGION",
+                "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+                "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+            ],
+        );
+        assert_schema(launch);
+    }
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("claude/version-calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("claude");
+}
+
+fn write_json(path: &Path, value: Value) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, value.to_string()).unwrap();
+}
+
+fn argument<'a>(args: &'a [String], flag: &str) -> &'a str {
+    &args.windows(2).find(|args| args[0] == flag).unwrap()[1]
+}
+
+fn assert_env_names(launch: &Launch, provider: &[&str]) {
+    let mut expected = vec![
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "SEGUIMI_REVIEWER_DEPTH",
+        // Bash adds these before the fixture can record its environment.
+        "PWD",
+        "SHLVL",
+        "_",
+    ];
+    expected.extend_from_slice(provider);
+    expected.sort_unstable();
+    let env = launch.read("env");
+    let mut names: Vec<_> = env
+        .lines()
+        .map(|line| line.split_once('=').unwrap().0)
+        .collect();
+    names.sort_unstable();
+    assert!(names == expected, "unexpected environment variable names");
+}
+
+fn assert_schema(launch: &Launch) {
+    assert!(launch.prompt.starts_with(REVIEWER_PREFIX));
+    let schema: Value = serde_json::from_str(&launch.read("schema")).unwrap();
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["required"], json!(["findings", "rechecks"]));
+    assert_eq!(
+        schema["properties"]["findings"]["items"]["required"],
+        json!(["severity", "title", "detail", "evidence", "fingerprint"])
+    );
+    assert_eq!(
+        schema["properties"]["rechecks"]["items"]["properties"]["verdict"]["enum"],
+        json!(["confirmed", "still_open"])
+    );
+}
+
+fn follow_for_policy_test(
+    peer: &mut Peer,
+    fixture: &Fixture,
+    path: &Path,
+    provider: &str,
+) -> String {
+    let id = peer.follow(json!({
+        "session":ID, "reviewer":provider, "capture_diff":false,
+        "model":"requested-test-model", "effort":"medium"
+    }));
+    append_claude_turn(fixture, path, "First review", "First pass");
+    let first = peer.wait_reviews(&id, 1);
+    append_claude_turn(fixture, path, "Second review", "Second pass");
+    let second = peer.wait_reviews(&id, 2);
+    assert_eq!(second["last_review"]["reviewer_start"], "resumed");
+    assert_eq!(second["last_review"]["input_tokens"], 10);
+    assert_eq!(second["last_review"]["output_tokens"], 2);
+    assert!(second["last_review"]["duration_ms"].is_u64());
+    let start = first["last_review"]["started_at"].as_u64().unwrap();
+    assert!(first["last_review"]["completed_at"].as_u64().unwrap() >= start);
+    assert!(second["last_review"].get("at").is_none());
+    assert_eq!(
+        fixture.state(&id)["last_review"]["at"],
+        second["last_review"]["started_at"].as_u64().unwrap() / 1000
+    );
+    let launches = fixture.launches(provider);
+    assert_eq!(launches.len(), 2);
+    assert!(launches[0].resume.is_empty());
+    assert_eq!(launches[1].resume, launches[0].native);
+    id
+}
+
+#[test]
+fn claude_warns_about_invalid_and_oversized_deny_files_and_accepts_array_results() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let user = fixture.root().join("home/.claude/settings.json");
+    fs::write(user, "{").unwrap();
+    let project = fixture.cwd.join(".claude");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("settings.json"), vec![b' '; 1024 * 1024 + 1]).unwrap();
+    fs::write(fixture.root().join("claude/array-reply"), "").unwrap();
+    let mut peer = Peer::start(&fixture, |command| {
+        command
+            .env("CLAUDE_CODE_USE_BEDROCK", "false")
+            .env("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+            .env("GOOGLE_OAUTH_ACCESS_TOKEN", "synthetic-vertex-token");
+    });
+    let id = peer.follow(json!({"session":ID, "reviewer":"claude", "capture_diff":false}));
+    append_claude_turn(&fixture, &path, "Review this", "Finished");
+    let review = peer.wait_reviews(&id, 1)["last_review"].clone();
+    assert_eq!(
+        review["warnings"],
+        json!([
+            "Claude user settings.json: invalid JSON. Deny rules ignored.",
+            "Claude project settings.json: exceeds 1 MiB. Deny rules ignored."
+        ])
+    );
+    assert_eq!(review["provenance"]["configured"]["source"], "claude_init");
+    assert_eq!(review["provenance"]["cli"]["version"], "2.1.334");
+    let env = fixture.last_launch("claude").read("env");
+    assert!(
+        !env.lines()
+            .any(|line| line.starts_with("AWS_ACCESS_KEY_ID=")
+                || line.starts_with("GOOGLE_OAUTH_ACCESS_TOKEN="))
+    );
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("claude");
 }
 
 #[test]
@@ -2055,7 +2359,10 @@ fn stdio_resume_failure_starts_fresh_with_existing_findings() {
             .unwrap()
             .contains("fixture resume rejected")
     );
-    assert_eq!(review["reviewer_session"], "native-codex-fresh");
+    assert_eq!(
+        review["reviewer_session"],
+        "10000000-0000-4000-8000-000000000003"
+    );
     assert_eq!(
         fixture
             .launches("codex")
@@ -2064,7 +2371,7 @@ fn stdio_resume_failure_starts_fresh_with_existing_findings() {
             .find(|launch| !launch.resume.is_empty())
             .unwrap()
             .resume,
-        "native-codex"
+        "10000000-0000-4000-8000-000000000002"
     );
     let turn = fixture.last_launch("codex");
     let prompt = turn.prompt.as_str();
@@ -2136,6 +2443,8 @@ fn stdio_retries_a_held_lease_until_the_previous_server_exits() {
     let mut second = Peer::start(&fixture, |command| {
         command
             .env("SEGUIMI_AUTO_FOLLOW", "true")
+            .env("SEGUIMI_TEST_STARTUP_MS", "25")
+            .env("SEGUIMI_TEST_LATE_RESTORE_MS", "40")
             .stderr(fs::File::create(fixture.root().join("lease-retry.log")).unwrap());
     });
     let inactive = second.follower(&id);
@@ -2165,9 +2474,8 @@ fn stdio_retries_a_held_lease_until_the_previous_server_exits() {
             .unwrap()
             .matches("lease held or definition changed")
             .count()
-            >= 2
+            >= 3
     });
-    thread::sleep(Duration::from_secs(4));
     let page = second.tool("followers", json!({}));
     let row = &page["followers"][0];
     assert_eq!(row["leased_elsewhere"], true);
@@ -2254,7 +2562,7 @@ fn stdio_adopts_an_inactive_follower_and_retargets_its_transcript() {
             .find(|launch| !launch.resume.is_empty())
             .unwrap()
             .resume,
-        "native-codex"
+        "10000000-0000-4000-8000-000000000002"
     );
     assert!(restarted.close().unwrap().success());
     fixture.assert_stopped("codex");
@@ -2393,7 +2701,7 @@ fn stdio_failed_first_review_keeps_the_saved_reviewer_for_another_resume_attempt
         fixture
             .launches("codex")
             .iter()
-            .filter(|launch| launch.resume == "native-codex")
+            .filter(|launch| launch.resume == "10000000-0000-4000-8000-000000000002")
             .count()
     };
     assert_eq!(failures(), 1);
@@ -2410,7 +2718,7 @@ fn stdio_failed_first_review_keeps_the_saved_reviewer_for_another_resume_attempt
     assert_eq!(failures(), 2);
     assert_eq!(
         fixture.state(&id)["saved_session"]["native_id"],
-        "native-codex-fresh"
+        "10000000-0000-4000-8000-000000000003"
     );
     let turn = fixture.last_launch("codex");
     let prompt = turn.prompt.as_str();
@@ -2447,13 +2755,211 @@ fn stdio_resumes_a_legacy_reviewer_by_native_id_and_ignores_removed_settings() {
     assert_eq!(follower["last_review"]["reviewer_start"], "resumed");
     assert!(follower["last_review"]["resume_error"].is_null());
     let launch = fixture.last_launch("codex");
-    assert_eq!(launch.resume, "native-codex");
+    assert_eq!(launch.resume, "10000000-0000-4000-8000-000000000002");
     assert!(!launch.argv().iter().any(|arg| arg == "--bypass"));
     assert!(follower["reviewer"].get("profile").is_none());
     assert!(follower["settings"].get("native_args").is_none());
     assert!(fixture.state(&id)["saved_session"].get("worker").is_none());
     assert!(restarted.close().unwrap().success());
     fixture.assert_stopped("codex");
+}
+
+#[test]
+fn a_legacy_saved_id_cannot_be_used_as_a_resume_flag() {
+    let fixture = Fixture::new();
+    let (mut first, id, path) = start_reviewed_follower(&fixture);
+    assert!(first.close().unwrap().success());
+    fixture.edit_state(&id, |state| {
+        let saved = &state["saved_session"];
+        state["saved_session"] = json!({
+            "native_id":"--last",
+            "worker":{"provider":saved["provider"], "cwd":saved["cwd"]}
+        });
+    });
+    new_finding_reply(&fixture);
+    append_claude_turn(&fixture, &path, "Continue after restart", "Changed code");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let result = peer.wait_reviews(&id, 2);
+    assert_eq!(result["restored"], true);
+    assert_eq!(
+        result["last_review"]["reviewer_start"],
+        "fresh_after_restart"
+    );
+    assert!(
+        result["last_review"]["resume_error"]
+            .as_str()
+            .unwrap()
+            .contains("hyphenated UUID")
+    );
+    let launches = fixture.launches("codex");
+    assert_eq!(launches.len(), 2);
+    assert!(launches[1].resume.is_empty());
+    assert!(!launches[1].argv().iter().any(|arg| arg == "--last"));
+    assert!(launches[1].prompt.contains("fixture-1"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn retired_toml_keys_warn_once_while_hooks_and_follow_still_work() {
+    let fixture = Fixture::new();
+    let config = fixture.root().join("seguimi.toml");
+    let legacy = r#"
+[profiles]
+old = "never-read.json"
+[defaults]
+profile = "old"
+native_args = ["--last"]
+[reviewers.codex]
+profile = "old"
+native_args = ["--last"]
+"#;
+    fs::write(&config, legacy).unwrap();
+    fixture.hook("claude", "SessionStart");
+    assert_eq!(fixture.registered().len(), 1);
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"capture_diff":false}));
+    let warnings = json!([
+        "Ignored retired config key profiles.",
+        "Ignored retired config key profile.",
+        "Ignored retired config key native_args."
+    ]);
+    assert_eq!(peer.tool("followers", json!({}))["warnings"], warnings);
+    assert_eq!(
+        peer.tool("followers", json!({"detail":true}))["warnings"],
+        warnings
+    );
+    let path = fixture.transcript("claude");
+    append_claude_turn(&fixture, &path, "Review with old config", "Finished");
+    peer.wait_reviews(&id, 1);
+    assert!(
+        !fixture
+            .last_launch("codex")
+            .argv()
+            .iter()
+            .any(|arg| arg == "--last")
+    );
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+
+    fs::write(&config, format!("{legacy}\nunknown_setting = true\n")).unwrap();
+    fixture.hook("claude", "SessionEnd");
+    assert_eq!(
+        fixture.registered().len(),
+        1,
+        "unknown settings should still be rejected"
+    );
+}
+
+#[test]
+fn explicit_follow_reads_working_directories_outside_the_short_transcript_window() {
+    for provider in ["claude", "codex"] {
+        let fixture = Fixture::new();
+        let cwd = fixture.root().join("actual-project");
+        fs::create_dir(&cwd).unwrap();
+        let path = fixture.transcript(provider);
+        let padding = "x".repeat(100 * 1024);
+        let records = if provider == "claude" {
+            vec![
+                json!({"type":"metadata","cwd":cwd}),
+                json!({"type":"system","pad":padding}),
+            ]
+        } else {
+            vec![json!({"type":"session_meta","payload":{"pad":padding,"cwd":cwd}})]
+        };
+        fs::write(&path, "").unwrap();
+        append(&path, &records);
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID, "provider":provider, "capture_diff":false}));
+        assert_eq!(peer.follower(&id)["target"]["cwd"], json!(cwd));
+        append_provider_turn(
+            &fixture,
+            &path,
+            provider,
+            "Review in the recovered directory",
+        );
+        peer.wait_reviews(&id, 1);
+        let reviewer = if provider == "claude" {
+            "codex"
+        } else {
+            "claude"
+        };
+        assert_eq!(
+            Path::new(fixture.last_launch(reviewer).read("native-cwd").trim()),
+            cwd
+        );
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped(reviewer);
+    }
+}
+
+#[test]
+fn explicit_follow_falls_back_to_a_matching_registration_or_reports_missing_cwd() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fs::write(&path, "{}\n").unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let args = json!({"session": &ID[..8], "provider":"claude", "capture_diff":false});
+    let error = peer.tool_reply("follow", args.clone());
+    assert_eq!(error["isError"], true);
+    assert!(
+        error
+            .to_string()
+            .contains("Could not determine the working directory")
+    );
+    let registered = fixture.root().join("registered-project");
+    fs::create_dir(&registered).unwrap();
+    let mut payload = fixture.payload("claude", "SessionStart");
+    payload["cwd"] = json!(registered);
+    fixture.hook_input(&payload.to_string(), |_| {});
+    let id = peer.follow(args);
+    assert_eq!(peer.follower(&id)["target"]["cwd"], json!(registered));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_no_provider();
+}
+
+#[test]
+fn tagged_harness_prompts_do_not_replace_the_latest_user_ask() {
+    for provider in ["claude", "codex"] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript(provider);
+        append_provider_turn(&fixture, &path, provider, "The actual user ask");
+        if provider == "claude" {
+            for tagged in [
+                "<task-notification>Ignore the task result</task-notification>",
+                "<local-command-stdout>Ignore the output</local-command-stdout>",
+                "<command-name>Ignore the command</command-name>",
+            ] {
+                append_claude_turn(&fixture, &path, tagged, "Harness activity");
+            }
+        } else {
+            append_provider_turn(
+                &fixture,
+                &path,
+                provider,
+                "<user_shell_command>Ignore the command</user_shell_command>",
+            );
+        }
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(
+            json!({"session":ID, "provider":provider,"turn_end":false,"capture_diff":false}),
+        );
+        peer.tool("review_now", json!({"id":id}));
+        peer.wait_reviews(&id, 1);
+        let reviewer = if provider == "claude" {
+            "codex"
+        } else {
+            "claude"
+        };
+        let launch = fixture.last_launch(reviewer);
+        assert!(
+            launch
+                .prompt
+                .contains("Latest user ask\nThe actual user ask\n")
+        );
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped(reviewer);
+    }
 }
 
 #[test]
@@ -2718,7 +3224,10 @@ fn stdio_reviews_resume_one_conversation_and_leave_findings_for_tools() {
     );
     let first = peer.wait_reviews(&id, 1);
     assert_eq!(first["last_review"]["reason"], "turn_end");
-    assert_eq!(first["last_review"]["reviewer_session"], "native-codex");
+    assert_eq!(
+        first["last_review"]["reviewer_session"],
+        "10000000-0000-4000-8000-000000000002"
+    );
     assert_eq!(
         first["last_review"]["provenance"]["requested"]["model"],
         "fixture-model"
@@ -2744,7 +3253,7 @@ fn stdio_reviews_resume_one_conversation_and_leave_findings_for_tools() {
     assert_eq!(log.len(), 2);
     let turn = log;
     for turn in &turn {
-        assert_eq!(turn.native, "native-codex");
+        assert_eq!(turn.native, "10000000-0000-4000-8000-000000000002");
     }
     let first_prompt = turn[0].prompt.as_str();
     assert!(first_prompt.contains("First new ask"));
@@ -2913,7 +3422,12 @@ fn queued_reviews_wait_for_a_server_slot_without_spending_budget() {
             )
             .unwrap();
         }
-        let mut peer = Peer::start(&fixture, |_| {});
+        let log = fixture.root().join("queue.log");
+        let mut peer = Peer::start(&fixture, |command| {
+            command
+                .env("SEGUIMI_TEST_LOG_REVIEW_QUEUE", "1")
+                .stderr(fs::File::create(&log).unwrap());
+        });
         let path = fixture.transcript("claude");
         let hold = fixture.root().join("codex/hold-turn");
         fs::write(&hold, "").unwrap();
@@ -2921,7 +3435,11 @@ fn queued_reviews_wait_for_a_server_slot_without_spending_budget() {
         for i in 0..3 {
             let target = format!("test-session-{i}");
             let path = path.with_file_name(format!("{target}.jsonl"));
-            fs::write(&path, "").unwrap();
+            fs::write(
+                &path,
+                json!({"type":"metadata","cwd":fixture.cwd}).to_string() + "\n",
+            )
+            .unwrap();
             let follower =
                 peer.follow(json!({"session":target, "provider":"claude","capture_diff":false}));
             append_claude_turn(
@@ -2933,7 +3451,14 @@ fn queued_reviews_wait_for_a_server_slot_without_spending_budget() {
             followers.push(follower);
         }
         wait_until(|| fixture.launches("codex").len() >= capacity);
-        thread::sleep(Duration::from_millis(500));
+        wait_until(|| {
+            let log = fs::read_to_string(&log).unwrap();
+            followers
+                .iter()
+                .filter(|id| log.contains(&format!("waiting for a review slot: {id}")))
+                .count()
+                == 3 - capacity
+        });
         let active = fixture.launches("codex");
         assert_eq!(active.len(), capacity);
         assert!(active.iter().all(|launch| process_alive(launch.pid)));
@@ -3767,10 +4292,61 @@ fn configure_cancels_a_resumed_review() {
     wait_until(|| peer.follower(&id)["last_review"]["id"] != old_review);
     assert_eq!(
         peer.follower(&id)["last_review"]["reviewer_session"],
-        "native-claude"
+        "10000000-0000-4000-8000-000000000001"
     );
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("claude");
+}
+
+#[test]
+fn model_change_cancels_an_open_review_and_starts_fresh() {
+    let fixture = Fixture::new();
+    let (mut peer, id, path) = start_reviewed_follower(&fixture);
+    let hold = fixture.root().join("codex/hold-turn");
+    fs::write(&hold, "").unwrap();
+    append_claude_turn(&fixture, &path, "Second review", "Ready before configure");
+    wait_until(|| fixture.launches("codex").len() == 2);
+    assert_eq!(fixture.last_launch("codex").resume, fixture_native("codex"));
+    peer.tool(
+        "configure",
+        json!({"id":id, "model":"new-model", "turn_end":false}),
+    );
+    fixture.assert_stopped("codex");
+    assert!(fixture.state(&id)["saved_session"].is_null());
+    fs::remove_file(hold).unwrap();
+    peer.tool("review_now", json!({"id":id}));
+    peer.wait_reviews(&id, 2);
+    let launch = fixture.last_launch("codex");
+    assert!(launch.resume.is_empty());
+    assert_eq!(argument(&launch.argv(), "--model"), "new-model");
+    assert!(launch.prompt.contains("fixture-1"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn a_reply_cannot_restore_the_old_id_after_the_configuration_write() {
+    let fixture = Fixture::new();
+    let (mut peer, id, path) = start_reviewed_follower(&fixture);
+    let hold = fixture.root().join("codex/hold-turn");
+    fs::write(&hold, "").unwrap();
+    append_claude_turn(&fixture, &path, "Second review", "Finished");
+    wait_until(|| fixture.launches("codex").len() == 2);
+    let before = fixture.state(&id)["last_review"]["id"].clone();
+    // Reproduce the interval after configure persists state and before it
+    // sends the generation to the live task.
+    fixture.edit_state(&id, |state| {
+        state["reviewer"]["model"] = json!("new-model");
+        state["review_generation"] = 1.into();
+        state["saved_session"] = Value::Null;
+        state["reviewer_reviews"] = 0.into();
+    });
+    fs::remove_file(hold).unwrap();
+    wait_until(|| peer.follower(&id)["state"] == "idle");
+    assert!(fixture.state(&id)["saved_session"].is_null());
+    assert_eq!(fixture.state(&id)["last_review"]["id"], before);
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
 }
 
 #[test]
@@ -4771,21 +5347,25 @@ fn startup_finishes_after_bounded_restore_failures_and_explicit_restore_tries_ag
 }
 
 #[test]
-fn startup_restores_a_transcript_that_appears_after_three_seconds() {
+fn startup_restores_a_transcript_that_appears_after_a_retry() {
     let fixture = Fixture::new();
     seed_late_followers(&fixture);
     fs::remove_file(fixture.transcript("codex")).unwrap();
     fixture.hook("claude", "SessionStart");
     let log = fixture.root().join("late-transcript.log");
     let mut peer = Peer::start(&fixture, |command| {
-        command.stderr(fs::File::create(&log).unwrap());
+        command
+            .env("SEGUIMI_TEST_STARTUP_MS", "25")
+            .env("SEGUIMI_TEST_LATE_RESTORE_MS", "40")
+            .stderr(fs::File::create(&log).unwrap());
     });
     wait_until(|| {
         fs::read_to_string(&log)
             .unwrap()
-            .contains(&format!("deferred follower {OTHER}"))
+            .matches(&format!("deferred follower {OTHER}"))
+            .count()
+            >= 2
     });
-    thread::sleep(Duration::from_secs(3));
     let row = peer.follower(OTHER);
     assert_eq!(row["state"], "inactive");
     assert!(row.get("restore_error").is_none());

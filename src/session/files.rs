@@ -407,27 +407,58 @@ fn find_in(
 
 /// Read the working directory from recent Claude records or Codex metadata.
 pub fn session_cwd(file: &SessionFile, tail_limit: usize) -> io::Result<Option<PathBuf>> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    if !file.path.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular transcript",
+        ));
+    }
+    let absolute = |cwd: &Value| {
+        cwd.as_str()
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
     if file.provider == Provider::Claude {
         let (tail, _) = super::transcript_tail(file, tail_limit)?;
-        return Ok(tail
-            .rsplit(|byte| *byte == b'\n')
-            .find_map(|line| {
-                let record: Value = serde_json::from_slice(line).ok()?;
-                record["cwd"].as_str().map(PathBuf::from)
-            })
-            .filter(|path| path.is_absolute()));
-    }
-    let mut cwd = None;
-    file.lines_from(0, 64 * 1024, |line, complete| {
-        if complete
-            && let Ok(record) = serde_json::from_slice::<Value>(line)
-            && record["type"] == "session_meta"
-        {
-            cwd = record["payload"]["cwd"].as_str().map(PathBuf::from);
+        let latest = tail.rsplit(|byte| *byte == b'\n').find_map(|line| {
+            let record: Value = serde_json::from_slice(line).ok()?;
+            absolute(&record["cwd"])
+        });
+        if latest.is_some() {
+            return Ok(latest);
         }
-        ControlFlow::Break(())
-    })?;
-    Ok(cwd.filter(|path| path.is_absolute()))
+    }
+    let source = fs::File::open(&file.path)?;
+    let reader: Box<dyn Read> = if file.compressed {
+        Box::new(zstd::Decoder::new(source)?)
+    } else {
+        Box::new(source)
+    };
+    let mut reader = BufReader::new(reader.take(LIMIT + 1));
+    let mut consumed = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let size = reader.read_until(b'\n', &mut line)?;
+        consumed += size as u64;
+        if size == 0 || consumed > LIMIT {
+            return Ok(None);
+        }
+        let record = serde_json::from_slice::<Value>(&line).ok();
+        match file.provider {
+            Provider::Codex => {
+                return Ok(record
+                    .filter(|record| record["type"] == "session_meta")
+                    .and_then(|record| absolute(&record["payload"]["cwd"])));
+            }
+            Provider::Claude => {
+                if let Some(cwd) = record.and_then(|record| absolute(&record["cwd"])) {
+                    return Ok(Some(cwd));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

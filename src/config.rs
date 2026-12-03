@@ -65,6 +65,8 @@ pub struct Config {
     #[serde(deserialize_with = "strict_settings")]
     pub defaults: Settings,
     reviewers: ProviderDefaults,
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -77,6 +79,7 @@ impl Default for Config {
             hooks: Hooks::default(),
             defaults: Settings::default(),
             reviewers: ProviderDefaults::default(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -338,7 +341,7 @@ impl Config {
 
     pub fn load_at(path: Option<&Path>, use_env: bool) -> Result<Self> {
         let mut config: Self = match path.map(read_text).transpose() {
-            Ok(Some(contents)) => toml::from_str(&contents)?,
+            Ok(Some(contents)) => Self::parse(&contents)?,
             Ok(None) => Self::default(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error.into()),
@@ -383,6 +386,50 @@ impl Config {
         }
         config.defaults = serde_json::from_value(Value::Object(settings))?;
         config.defaults.validate()?;
+        Ok(config)
+    }
+
+    fn parse(contents: &str) -> Result<Self> {
+        let mut table: toml::Table = toml::from_str(contents)?;
+        let profiles = table.remove("profiles").is_some();
+        let mut retired = [false; 2];
+        let mut remove_retired = |table: &mut toml::Table| {
+            for (present, name) in retired.iter_mut().zip(["profile", "native_args"]) {
+                *present |= table.remove(name).is_some();
+            }
+        };
+        remove_retired(&mut table);
+        if let Some(defaults) = table
+            .get_mut("defaults")
+            .and_then(toml::Value::as_table_mut)
+        {
+            remove_retired(defaults);
+        }
+        if let Some(reviewers) = table
+            .get_mut("reviewers")
+            .and_then(toml::Value::as_table_mut)
+        {
+            for provider in ["claude", "codex"] {
+                if let Some(settings) = reviewers
+                    .get_mut(provider)
+                    .and_then(toml::Value::as_table_mut)
+                {
+                    remove_retired(settings);
+                }
+            }
+        }
+        let mut config: Self = toml::Value::Table(table).try_into()?;
+        for (present, name) in [profiles, retired[0], retired[1]].into_iter().zip([
+            "profiles",
+            "profile",
+            "native_args",
+        ]) {
+            if present {
+                config
+                    .warnings
+                    .push(format!("Ignored retired config key {name}."));
+            }
+        }
         Ok(config)
     }
 

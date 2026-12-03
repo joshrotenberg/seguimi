@@ -35,6 +35,7 @@ pub struct SessionKey {
 impl SessionKey {
     pub fn valid_id(id: &str) -> bool {
         !id.is_empty()
+            && !id.starts_with('-')
             && id.len() <= 200
             && id
                 .bytes()
@@ -78,6 +79,10 @@ pub enum Owner {
     Process(Identity),
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Definition {
     pub id: Uuid,
@@ -90,6 +95,8 @@ pub struct Definition {
     pub reviewer_timeout: Option<Duration>,
     #[serde(default, deserialize_with = "saved_reviewer")]
     pub saved_session: Option<SavedReviewer>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub review_generation: u64,
     #[serde(default)]
     pub reviewer_indexed: bool,
     #[serde(default)]
@@ -911,6 +918,23 @@ impl Store {
         Ok(registrations)
     }
 
+    pub fn registered_cwd(&self, key: &SessionKey) -> Result<Option<PathBuf>> {
+        Ok(dir_entries(&self.hosts())?
+            .into_iter()
+            .filter_map(|entry| {
+                let host = registration_host(entry.file_name().to_str()?)?;
+                if !process::live(host) {
+                    return None;
+                }
+                let registration = read_logged::<Registration>(&entry.path())?;
+                let cwd = registration.target.cwd?;
+                (registration.target.key == *key && cwd.is_absolute())
+                    .then_some((registration.started_at, cwd))
+            })
+            .max()
+            .map(|(_, cwd)| cwd))
+    }
+
     pub fn unregister(&self, identity: Identity, key: &SessionKey) -> Result<()> {
         let hosts = self.hosts();
         if !hosts.is_dir() {
@@ -1326,6 +1350,7 @@ mod tests {
                 .0,
             reviewer_timeout: None,
             saved_session: None,
+            review_generation: 0,
             reviewer_indexed: true,
             reviewer_reviews: 0,
             activated_at: None,

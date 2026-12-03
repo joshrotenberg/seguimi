@@ -115,7 +115,9 @@ pub fn first_prompt(file: &SessionFile) -> io::Result<Option<String>> {
         if complete {
             steps.line(&String::from_utf8_lossy(line), &mut events);
             prompt = events.drain(..).find_map(|event| match event {
-                Event::Prompt { text, .. } => Some(text),
+                Event::Prompt {
+                    text, tag: None, ..
+                } => Some(text),
                 _ => None,
             });
         }
@@ -159,12 +161,20 @@ fn tail(file: &SessionFile, limit: usize, at_turn: bool) -> io::Result<(Vec<u8>,
     let mut steps = Steps::for_turn_starts(file.provider);
     let mut events = Vec::new();
     let mut position = start;
+    let mut last_user = None;
     for line in bytes.split_inclusive(|byte| *byte == b'\n') {
         steps.line_at(&String::from_utf8_lossy(line), position, &mut events);
-        events.clear();
+        if events
+            .drain(..)
+            .any(|event| matches!(event, Event::Prompt { tag: None, .. }))
+        {
+            last_user = Some(position);
+        }
         position += line.len() as u64;
     }
+    // A harness-only turn can begin after the last genuine ask.
     let from = steps.context_offset().unwrap_or(start);
+    let from = from.min(last_user.unwrap_or(from));
     bytes.drain(..(from - start) as usize);
     Ok((bytes, from))
 }

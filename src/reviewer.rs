@@ -31,14 +31,18 @@ const STOP_GRACE: Duration = Duration::from_secs(1);
 
 pub struct Launcher {
     pub slots: Semaphore,
-    codex_version: Mutex<Option<(PathBuf, String)>>,
+    versions: [Mutex<Option<(PathBuf, String)>>; 2],
+    state_dir: PathBuf,
+    config_path: Option<PathBuf>,
 }
 
 impl Launcher {
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize, state_dir: PathBuf, config_path: Option<PathBuf>) -> Self {
         Self {
             slots: Semaphore::new(capacity),
-            codex_version: Mutex::default(),
+            versions: Default::default(),
+            state_dir,
+            config_path,
         }
     }
 
@@ -51,15 +55,46 @@ impl Launcher {
         stop: impl Future<Output = ()> + Send,
     ) -> Result<Reply> {
         validate_model(plan.model.as_deref())?;
-        if turn.resume.is_some_and(|id| !SessionKey::valid_id(id)) {
-            return Err("Invalid native reviewer session ID.".into());
+        if turn
+            .resume
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_err() || id.len() != 36)
+        {
+            return Err("Invalid native reviewer session ID. Expected a hyphenated UUID.".into());
         }
         let binary = which::which(plan.provider.name())?;
         let env = child_env(plan.provider, depth);
-        let result = match plan.provider {
-            Provider::Claude => claude(plan, cwd, &binary, &env, turn, stop).await?,
-            Provider::Codex => self.codex(plan, cwd, &binary, &env, turn, stop).await?,
+        let cancelled = AtomicBool::new(false);
+        let mut stop = std::pin::pin!(async {
+            stop.await;
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        let version = self
+            .version(
+                plan.provider,
+                cwd,
+                &binary,
+                &env,
+                turn.deadline,
+                stop.as_mut(),
+            )
+            .await;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Review cancelled.".into());
+        }
+        let mut result = match plan.provider {
+            Provider::Claude => {
+                let (settings, warnings) =
+                    claude_settings(cwd, &self.state_dir, self.config_path.as_deref(), &env)?;
+                let mut reply = claude(plan, cwd, &binary, &env, turn, &settings, stop).await?;
+                reply.warnings = warnings;
+                reply
+            }
+            Provider::Codex => Self::codex(plan, cwd, &binary, &env, turn, stop).await?,
         };
+        if version.is_some() {
+            result.version = version;
+            result.version_from_probe = true;
+        }
         if let Some(id) = &result.session_id
             && (!SessionKey::valid_id(id) || turn.resume.is_some_and(|expected| id != expected))
         {
@@ -69,7 +104,6 @@ impl Launcher {
     }
 
     async fn codex(
-        &self,
         plan: &ReviewerPlan,
         cwd: &Path,
         binary: &Path,
@@ -89,22 +123,18 @@ impl Launcher {
         let output = output_path
             .to_str()
             .ok_or("Codex requires a UTF-8 reply path.")?;
-        let cancelled = AtomicBool::new(false);
-        let mut stop = std::pin::pin!(async {
-            stop.await;
-            cancelled.store(true, Ordering::Relaxed);
-        });
-        let version = self
-            .codex_version(cwd, binary, env, turn.deadline, stop.as_mut())
-            .await;
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("Codex review cancelled.".into());
-        }
         let config = codex_client(cwd, binary, env)
             .disable("plugins")
             .disable("apps")
             .disable("hooks")
             .disable("multi_agent")
+            .disable("image_generation")
+            .disable("browser_use")
+            .disable("browser_use_external")
+            .disable("computer_use")
+            .disable("in_app_browser")
+            .disable("goals")
+            .config(r#"web_search="disabled""#)
             .config("agents.enabled=false")
             .config(r#"approval_policy="never""#);
         let config = if let Some(effort) = plan.effort {
@@ -146,25 +176,16 @@ impl Launcher {
         let timeout = turn.deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
             return Ok(Reply {
-                version,
                 timed_out: true,
                 error: Some("Codex review deadline elapsed before launch.".into()),
                 ..Reply::default()
             });
         }
         let client = config.timeout(timeout).output_limit(OUTPUT_LIMIT).build()?;
-        let output = exec::run_codex_with_stdin_prompt_cancellable(
-            &client,
-            args,
-            turn.prompt,
-            stop.as_mut(),
-        )
-        .await;
+        let output =
+            exec::run_codex_with_stdin_prompt_cancellable(&client, args, turn.prompt, stop).await;
 
-        let mut reply = Reply {
-            version,
-            ..Reply::default()
-        };
+        let mut reply = Reply::default();
         let stdout = match output {
             Ok(output) => output.stdout,
             Err(error) => {
@@ -240,8 +261,9 @@ impl Launcher {
         Ok(reply)
     }
 
-    async fn codex_version(
+    async fn version(
         &self,
+        provider: Provider,
         cwd: &Path,
         binary: &Path,
         env: &Environment,
@@ -250,26 +272,54 @@ impl Launcher {
     ) -> Option<String> {
         let limit =
             Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now()) / 4);
+        let index = match provider {
+            Provider::Claude => 0,
+            Provider::Codex => 1,
+        };
         let mut cached = tokio::select! {
             biased;
             () = &mut stop => return None,
-            entry = tokio::time::timeout(limit, self.codex_version.lock()) => entry.ok()?,
+            entry = tokio::time::timeout(limit, self.versions[index].lock()) => entry.ok()?,
         };
         if let Some((path, version)) = &*cached
             && path == binary
         {
             return Some(version.clone());
         }
-        let client = codex_client(cwd, binary, env)
-            .timeout(limit)
-            .termination_grace(Duration::ZERO)
-            .output_limit(4096)
-            .build()
-            .ok()?;
-        let output = exec::run_codex_cancellable(&client, VersionCommand::new().args(), &mut stop)
-            .await
-            .ok()?;
-        let version = output.stdout.trim().strip_prefix("codex-cli ")?;
+        let stdout = match provider {
+            Provider::Codex => {
+                let client = codex_client(cwd, binary, env)
+                    .timeout(limit)
+                    .termination_grace(Duration::ZERO)
+                    .output_limit(4096)
+                    .build()
+                    .ok()?;
+                exec::run_codex_cancellable(&client, VersionCommand::new().args(), &mut stop)
+                    .await
+                    .ok()?
+                    .stdout
+            }
+            Provider::Claude => {
+                let client = claude_client(cwd, binary, env)
+                    .timeout(limit)
+                    .kill_grace(Duration::ZERO)
+                    .output_limit(4096)
+                    .build()
+                    .ok()?;
+                claude_wrapper::exec::run_claude_cancellable(
+                    &client,
+                    vec!["--version".into()],
+                    &mut stop,
+                )
+                .await
+                .ok()?
+                .stdout
+            }
+        };
+        let version = match provider {
+            Provider::Codex => stdout.trim().strip_prefix("codex-cli ")?,
+            Provider::Claude => stdout.split_ascii_whitespace().next()?,
+        };
         if version.is_empty()
             || version.len() > 64
             || !version
@@ -297,6 +347,9 @@ pub struct Reply {
     pub structured: Option<Value>,
     model: Option<String>,
     version: Option<String>,
+    version_from_probe: bool,
+    model_from_usage: bool,
+    pub warnings: Vec<String>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub timed_out: bool,
@@ -311,7 +364,18 @@ impl Reply {
 
     pub fn provenance(&self, plan: &ReviewerPlan) -> Value {
         let (configured_source, cli_source) = match plan.provider {
-            Provider::Claude => ("claude_init", "claude_init"),
+            Provider::Claude => (
+                if self.model_from_usage {
+                    "claude_model_usage"
+                } else {
+                    "claude_init"
+                },
+                if self.version_from_probe {
+                    "claude_version"
+                } else {
+                    "claude_init"
+                },
+            ),
             Provider::Codex => ("codex_turn_context", "codex_version"),
         };
         json!({
@@ -328,13 +392,12 @@ async fn claude(
     binary: &Path,
     env: &Environment,
     turn: Turn<'_>,
+    settings: &str,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<Reply> {
-    let settings = claude_settings(cwd)?;
     let mut command = QueryCommand::new(turn.prompt)
         .prompt_via_stdin(true)
         .output_format(OutputFormat::Json)
-        .verbose(true)
         .json_schema(findings::reply_schema().to_string())
         .extra_args([
             "--strict-mcp-config",
@@ -343,7 +406,7 @@ async fn claude(
             "--setting-sources",
             "",
             "--settings",
-            &settings,
+            settings,
             "--permission-mode",
             "dontAsk",
             "--disable-slash-commands",
@@ -367,16 +430,8 @@ async fn claude(
     if let Some(id) = turn.resume {
         command = command.resume(id);
     }
-    let client = Claude::builder()
-        .binary(binary)
-        .working_dir(cwd)
-        .clear_env()
-        .envs(env)
-        .process_group(true)
-        .die_with_parent(true)
+    let client = claude_client(cwd, binary, env)
         .output_limit(OUTPUT_LIMIT)
-        .termination_signal(claude_wrapper::TerminationSignal::Interrupt)
-        .kill_grace(STOP_GRACE)
         .timeout(turn.deadline.saturating_duration_since(Instant::now()))
         .build()?;
     let output = match command.execute_cancellable(&client, stop).await {
@@ -389,11 +444,17 @@ async fn claude(
             });
         }
     };
-    let value: Value = serde_json::from_str(&output.stdout)?;
+    let mut reply = Reply::default();
+    let value: Value = match serde_json::from_str(&output.stdout) {
+        Ok(value) => value,
+        Err(error) => {
+            reply.error = Some(format!("Invalid Claude result JSON: {error}"));
+            return Ok(reply);
+        }
+    };
     let records = value
         .as_array()
         .map_or(std::slice::from_ref(&value), Vec::as_slice);
-    let mut reply = Reply::default();
     for record in records {
         match (record["type"].as_str(), record["subtype"].as_str()) {
             (Some("system"), Some("init")) if record["parent_tool_use_id"].is_null() => {
@@ -403,6 +464,13 @@ async fn claude(
             (Some("result"), _) => {
                 reply.session_id = record["session_id"].as_str().map(str::to_owned);
                 reply.set_usage(&record["usage"]);
+                if let Some(models) = record["modelUsage"]
+                    .as_object()
+                    .filter(|models| models.len() == 1)
+                {
+                    reply.model = models.keys().next().cloned();
+                    reply.model_from_usage = true;
+                }
                 if record["is_error"] == true {
                     reply.error = Some(
                         record["result"]
@@ -425,9 +493,22 @@ async fn claude(
         }
     }
     if reply.error.is_none() && reply.session_id.is_none() {
-        return Err("Claude did not report a completed review and native session ID.".into());
+        reply.error =
+            Some("Claude did not report a completed review and native session ID.".into());
     }
     Ok(reply)
+}
+
+fn claude_client(cwd: &Path, binary: &Path, env: &Environment) -> claude_wrapper::ClaudeBuilder {
+    Claude::builder()
+        .binary(binary)
+        .working_dir(cwd)
+        .clear_env()
+        .envs(env)
+        .process_group(true)
+        .die_with_parent(true)
+        .termination_signal(claude_wrapper::TerminationSignal::Interrupt)
+        .kill_grace(STOP_GRACE)
 }
 
 fn codex_client(cwd: &Path, binary: &Path, env: &Environment) -> CodexBuilder {
@@ -482,7 +563,12 @@ fn codex_model(id: &str) -> Option<String> {
     })
 }
 
-fn claude_settings(cwd: &Path) -> Result<String> {
+fn claude_settings(
+    cwd: &Path,
+    state_dir: &Path,
+    config_path: Option<&Path>,
+    env: &Environment,
+) -> Result<(String, Vec<String>)> {
     let directory = cwd
         .to_str()
         .ok_or("Claude requires a UTF-8 working directory path.")?;
@@ -497,7 +583,97 @@ fn claude_settings(cwd: &Path) -> Result<String> {
     #[cfg(not(unix))]
     let uid: u32 = return Err("The Claude reviewer sandbox requires Unix.".into());
 
-    Ok(json!({
+    let home = std::env::home_dir()
+        .filter(|path| path.is_absolute())
+        .ok_or("Claude reviewer requires an absolute home directory.")?;
+    let claude_home = env
+        .get("CLAUDE_CONFIG_DIR")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| home.join(".claude"), PathBuf::from);
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| home.join(".codex"), PathBuf::from);
+    let mut read = Vec::new();
+    let mut deny = Vec::new();
+    let mut add = |path: &Path, directory: bool| -> Result<()> {
+        let path = path
+            .to_str()
+            .and_then(|path| path.strip_prefix('/'))
+            .filter(|path| {
+                !path.is_empty() && !path.contains(['*', '?', '[', ']', '{', '}', '\\', '(', ')'])
+            })
+            .ok_or("Claude sandbox cannot quote a protected path.")?;
+        let path = format!("//{path}");
+        if !read.contains(&path) {
+            deny.push(if directory {
+                format!("Read({path}/**)")
+            } else {
+                format!("Read({path})")
+            });
+            read.push(path);
+        }
+        Ok(())
+    };
+    for (path, directory) in CLAUDE_PRIVATE_PATHS {
+        add(&home.join(path), *directory)?;
+    }
+    // Protect native data even when a provider's home is overridden.
+    let claude_home = cwd.join(claude_home);
+    let codex_home = cwd.join(codex_home);
+    for (path, directory) in [
+        (claude_home.join(".credentials.json"), false),
+        (claude_home.join("projects"), true),
+        (codex_home.join("auth.json"), false),
+        (codex_home.join("sessions"), true),
+    ] {
+        add(&path, directory)?;
+    }
+    add(state_dir, true)?;
+    if let Some(path) = config_path {
+        add(path, false)?;
+    }
+    for pattern in ["**/.env", "**/.env.*"] {
+        read.push(pattern.to_owned());
+        deny.push(format!("Read({pattern})"));
+    }
+    let mut warnings = Vec::new();
+    let mut budget = 64 * 1024;
+    let mut remaining = 500;
+    for (label, path) in [
+        ("user settings.json", claude_home.join("settings.json")),
+        ("project settings.json", cwd.join(".claude/settings.json")),
+        (
+            "project settings.local.json",
+            cwd.join(".claude/settings.local.json"),
+        ),
+    ] {
+        match read_deny_rules(&path) {
+            Ok(Some(settings)) => {
+                if let Some(rules) = settings
+                    .pointer("/permissions/deny")
+                    .and_then(Value::as_array)
+                {
+                    for rule in rules.iter().filter(|rule| rule.is_string()) {
+                        let bytes = rule.to_string().len() + 1;
+                        if remaining == 0 || bytes > budget {
+                            warnings.push(format!(
+                                "Claude {label}: deny rules exceeded the launch limit."
+                            ));
+                            break;
+                        }
+                        deny.push(rule.as_str().unwrap_or_default().to_owned());
+                        remaining -= 1;
+                        budget -= bytes;
+                    }
+                }
+            }
+            Err(reason) => warnings.push(format!("Claude {label}: {reason}")),
+            Ok(None) => {}
+        }
+    }
+
+    let settings = json!({
+        "permissions": {"deny": deny},
         "disableAllHooks": true,
         "crossSessionInbound": "refuse",
         "sandbox": {
@@ -505,7 +681,7 @@ fn claude_settings(cwd: &Path) -> Result<String> {
             "failIfUnavailable": true,
             "allowUnsandboxedCommands": false,
             "autoAllowBashIfSandboxed": true,
-            "filesystem": {"denyWrite": [
+            "filesystem": {"denyRead": read, "denyWrite": [
                 "//**",
                 format!("/{}/**", directory.trim_end_matches('/')),
                 format!("//tmp/claude-{uid}/-*"),
@@ -514,18 +690,85 @@ fn claude_settings(cwd: &Path) -> Result<String> {
             "network": {"allowedDomains": [], "allowUnixSockets": [], "allowLocalBinding": false}
         }
     })
-    .to_string())
+    .to_string();
+    if settings.len() >= 128 * 1024 {
+        return Err("Claude reviewer settings exceed the launch argument limit.".into());
+    }
+    Ok((settings, warnings))
 }
+
+fn read_deny_rules(path: &Path) -> std::result::Result<Option<Value>, &'static str> {
+    const LIMIT: u64 = 1024 * 1024;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(path) else {
+        return Ok(None);
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    if file.take(LIMIT + 1).read_to_end(&mut bytes).is_err() {
+        return Ok(None);
+    }
+    if bytes.len() as u64 > LIMIT {
+        return Err("exceeds 1 MiB. Deny rules ignored.");
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| "invalid JSON. Deny rules ignored.")
+}
+
+const CLAUDE_PRIVATE_PATHS: &[(&str, bool)] = &[
+    (".ssh", true),
+    (".aws", true),
+    (".gnupg", true),
+    (".netrc", false),
+    (".git-credentials", false),
+    (".config/gh", true),
+    (".config/gcloud", true),
+    (".azure", true),
+    (".kube", true),
+    (".docker/config.json", false),
+    (".npmrc", false),
+    (".pypirc", false),
+    (".cargo/credentials.toml", false),
+    (".cargo/credentials", false),
+    (".codex/auth.json", false),
+    (".claude/.credentials.json", false),
+    (".claude/projects", true),
+    (".codex/sessions", true),
+];
 
 type Environment = BTreeMap<String, String>;
 
 fn child_env(provider: Provider, depth: u64) -> Environment {
+    let cloud_auth: Vec<_> = CLOUD_AUTH
+        .iter()
+        .filter(|(switch, _)| {
+            provider == Provider::Claude
+                && std::env::var(switch).is_ok_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+        })
+        .flat_map(|(_, names)| names.iter().copied())
+        .collect();
     let mut vars: Environment = std::env::vars_os()
         .filter_map(|(key, value)| {
             let key = key.into_string().ok()?;
             let value = value.into_string().ok()?;
             let auth = match provider {
-                Provider::Claude => CLAUDE_AUTH.contains(&key.as_str()),
+                Provider::Claude => {
+                    CLAUDE_AUTH.contains(&key.as_str()) || cloud_auth.contains(&key.as_str())
+                }
                 Provider::Codex => {
                     codex_wrapper::auth::AUTH_ENV_VARS.contains(&key.as_str())
                         || key == "OPENAI_BASE_URL"
@@ -562,6 +805,8 @@ const CLAUDE_AUTH: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
     "CLAUDE_CODE_OAUTH_TOKEN",
 ];
 const CLAUDE_ROUTING: &[&str] = &[
@@ -643,3 +888,32 @@ fn url_has_password(value: &str) -> bool {
         })
     })
 }
+const CLOUD_AUTH: &[(&str, &[&str])] = &[
+    (
+        "CLAUDE_CODE_USE_BEDROCK",
+        &[
+            "AWS_ACCESS_KEY_ID",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SECURITY_TOKEN",
+            "AWS_SESSION_TOKEN",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+        ],
+    ),
+    (
+        "CLAUDE_CODE_USE_VERTEX",
+        &[
+            "CLOUDSDK_AUTH_ACCESS_TOKEN",
+            "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+            "CLOUDSDK_AUTH_AUTHORIZATION_TOKEN_FILE",
+            "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+        ],
+    ),
+];

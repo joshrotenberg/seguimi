@@ -27,8 +27,23 @@ fn rules() -> &'static [Rule] {
         vec![
             rule(
                 "private_key",
-                r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+                r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
                 0,
+            ),
+            rule(
+                "url_password",
+                r#"(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@?#<>"'\\]*:)([^\s/?#<>"'\\]+)(@)"#,
+                1,
+            ),
+            rule(
+                "basic_auth",
+                r#"(?i)(\bauthorization["']?[ \t]*:[ \t]*["']?basic[ \t]+)([A-Za-z0-9+/=]+)"#,
+                1,
+            ),
+            rule(
+                "flag_value",
+                r#"(?i)(--(?:password|token)[ \t]+)("(?:[^"\\\r\n]|\\[^\r\n])*"|'[^'\r\n]*'|(?:\\[^\r\n]|[^\s"'<>;|&\\])+)"#,
+                1,
             ),
             rule("anthropic", r"sk-ant-[A-Za-z0-9_-]{20,}", 0),
             rule("openai", r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}", 0),
@@ -53,8 +68,7 @@ fn rules() -> &'static [Rule] {
             rule(
                 "assignment",
                 // The name may be quoted, and the quotes escaped, as in JSON tool arguments
-                // and JSON inside a string; unquoted names alone let `"password": "..."`
-                // through (#23). The value stops at a backslash for the escaped form.
+                // or inside a JSON string. The value stops at a backslash for the escaped form.
                 r#"(?i)(\b[A-Z0-9_.-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_.-]*(?:\\?["'])?\s*[=:]\s*(?:\\?["'])?)([^\s"'`,;\\]{6,})"#,
                 1,
             ),
@@ -86,7 +100,8 @@ pub fn redact_str(text: &str) -> Cow<'_, str> {
                 let prefix: String = (1..=rule.keep)
                     .filter_map(|i| c.get(i).map(|m| m.as_str()))
                     .collect();
-                format!("{prefix}[redacted:{}]", rule.kind)
+                let suffix = c.get(rule.keep + 2).map_or("", |capture| capture.as_str());
+                format!("{prefix}[redacted:{}]{suffix}", rule.kind)
             })
             .into_owned();
         out = Cow::Owned(replaced);
@@ -96,8 +111,7 @@ pub fn redact_str(text: &str) -> Cow<'_, str> {
 
 /// A key that names a secret: one ending in a secret word, optionally plural (`DB_PASSWORD`,
 /// `apiKey`, `client_secret`, `tokens`). A key with a word after it describes a secret
-/// rather than holding one (`token_type`, `secret_name`, `private_key_path`, `tokenizer`),
-/// and blanking those broke schemas for no gain (found in review).
+/// rather than holding one (`token_type`, `secret_name`, `private_key_path`, `tokenizer`).
 pub fn names_a_secret(key: &str) -> bool {
     static NAME: OnceLock<Regex> = OnceLock::new();
     NAME.get_or_init(|| {
@@ -234,6 +248,48 @@ mod tests {
     }
 
     #[test]
+    fn credentials_in_urls_keep_the_username_and_host() {
+        assert_eq!(
+            r("postgresql+tls://alice:p%40ss@db.example:5432/app"),
+            "postgresql+tls://alice:[redacted:url_password]@db.example:5432/app"
+        );
+        assert_eq!(
+            r("https://example.test:443/path"),
+            "https://example.test:443/path"
+        );
+        assert_eq!(
+            r("https://:secret@with-at@example.test/path"),
+            "https://:[redacted:url_password]@example.test/path"
+        );
+    }
+
+    #[test]
+    fn basic_authorization_is_redacted() {
+        assert_eq!(
+            r("authorization: Basic dXNlcjpwdw=="),
+            "authorization: Basic [redacted:basic_auth]"
+        );
+    }
+
+    #[test]
+    fn space_separated_flag_values_are_redacted() {
+        assert_eq!(
+            r("cli --password 42 --token 'two words' --other keep"),
+            "cli --password [redacted:flag_value] --token [redacted:flag_value] --other keep"
+        );
+    }
+
+    #[test]
+    fn pgp_private_key_blocks_are_redacted() {
+        assert_eq!(
+            r(
+                "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: test\nSYNTHETIC\n-----END PGP PRIVATE KEY BLOCK-----\nafter"
+            ),
+            "before\n[redacted:private_key]\nafter"
+        );
+    }
+
+    #[test]
     fn quoted_and_escaped_json_fields_are_redacted() {
         let cases = [
             (
@@ -278,7 +334,7 @@ mod tests {
         for s in [
             "27d1f434-b559-4583-8026-7c2ba30ac060",
             "commit 3214f33a9c0e1b2d4f5a6b7c8d9e0f1a2b3c4d5e",
-            "/Users/me/Code/github.com/joshrotenberg/trovador/src/redact.rs",
+            "/workspace/src/redact.rs",
             "max_tokens: 4000",
             "TOKEN_COUNT=123456",
             "\"input_tokens\":12345678",
@@ -339,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn trovadors_own_field_names_are_left_alone() {
+    fn legitimate_field_names_are_left_alone() {
         let mut v = serde_json::json!({"session_id": "a1", "next_offset": 3,
             "usage": {"cache_creation_input_tokens": 24897, "output_tokens": 470}});
         let before = v.clone();

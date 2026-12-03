@@ -211,10 +211,9 @@ pub(crate) fn cut(line: &str, units: usize) -> String {
     kept + "..."
 }
 
-/// Who wrote a prompt. Claude Code writes much of what the harness tells
-/// the model as user records: a finished background task, a CI event, the
-/// output of a local command. Each begins with a tag, after any system
-/// reminders.
+/// Harness records share the user role with genuine prompts. Claude uses
+/// tags for task notifications and local commands. Codex uses
+/// `<user_shell_command>` for shell command activity.
 ///
 /// Gives the name of the tag the text is wrapped in, and the text: as it
 /// is for plain text, the summary for tagged text that has one, and the
@@ -840,11 +839,12 @@ fn tool_value(value: Option<&Value>) -> Option<String> {
 }
 
 /// How the user messages that Codex writes itself begin.
-const CODEX_OWN: [&str; 5] = [
+const CODEX_OWN: [&str; 6] = [
     "<environment_context>",
     "<user_instructions>",
     "<INSTRUCTIONS>",
     "<turn_aborted>",
+    "<user_shell_command>",
     "# AGENTS.md instructions",
 ];
 

@@ -2,5 +2,5 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "seguimi",
   "version": "0.1.0",
-  "description": "Follow a coding session with a resident reviewer and deliver findings."
+  "description": "Follow a coding session with a independent reviewer and deliver findings."
 }

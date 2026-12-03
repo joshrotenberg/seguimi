@@ -57,7 +57,6 @@ pub struct Control {
     pub cwd: PathBuf,
     pub timeout: Duration,
     pub paused: bool,
-    pub has_target_cwd: bool,
     pub generation: u64,
     pub pause_epoch: u64,
 }
@@ -150,7 +149,10 @@ impl Live {
         lease: Lease,
         restored_at: Option<u64>,
     ) -> Self {
-        let (control, settings) = watch::channel(control);
+        let (control, settings) = watch::channel(Control {
+            generation: definition.review_generation,
+            ..control
+        });
         let (stop, stopped) = watch::channel(false);
         let reviewing_process = Arc::new(AsyncMutex::new(()));
         let schedule = Arc::new(Mutex::new(Schedule::default()));
@@ -224,7 +226,6 @@ impl Live {
 
     pub fn configure(&self, mut control: Control) -> impl std::future::Future<Output = ()> + use<> {
         let previous = self.control.borrow();
-        control.generation = previous.generation.wrapping_add(1);
         control.pause_epoch = previous.pause_epoch;
         drop(previous);
         let mut schedule = self.schedule.lock().unwrap();
@@ -435,7 +436,16 @@ impl History {
         };
         self.opened = true;
         for event in events {
-            if self.baseline && matches!(event, Event::Prompt { during: None, .. }) {
+            if self.baseline
+                && matches!(
+                    event,
+                    Event::Prompt {
+                        during: None,
+                        tag: None,
+                        ..
+                    }
+                )
+            {
                 self.activity.clear();
                 self.bytes = 0;
             }
@@ -488,7 +498,9 @@ impl History {
         let mut call_id = None;
         let mut waiting = false;
         let entry = match event {
-            Event::Prompt { text, .. } => {
+            Event::Prompt {
+                text, tag: None, ..
+            } => {
                 let text = without_hook_lines(&text);
                 if text.trim().is_empty() {
                     return;
@@ -706,7 +718,7 @@ impl Task {
             control.settings.rotate_after_input_tokens,
         );
         self.last_check = Instant::now();
-        let diff = if control.settings.capture_diff && control.has_target_cwd {
+        let diff = if control.settings.capture_diff {
             capture_diff(&control.cwd).await
         } else {
             None
@@ -760,6 +772,12 @@ impl Task {
                 .wait_for(|latest| latest.paused || latest.generation != control.generation)
                 .await;
         };
+        #[cfg(debug_assertions)]
+        if launcher.slots.available_permits() == 0
+            && std::env::var_os("SEGUIMI_TEST_LOG_REVIEW_QUEUE").is_some()
+        {
+            eprintln!("seguimi test: waiting for a review slot: {}", self.id);
+        }
         let _slot = tokio::select! {
             biased;
             _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
@@ -787,22 +805,11 @@ impl Task {
         let Some(completed) = result? else {
             return Ok(());
         };
-        self.attempted_rechecks
-            .extend(rechecks.iter().map(|recheck| recheck.token));
-        self.last_position = position;
-        self.history.activity.clear();
-        self.history.bytes = 0;
-        self.history.dirty = false;
-        if let Some(diff) = diff {
-            self.last_diff = Some(diff);
-        }
-        self.reviewed = true;
         let succeeded = completed.review.error.is_none();
-        if succeeded {
-            self.restarting = false;
-        }
-        self.history.transcript_note = None;
-        self.store.update(self.id, true, |definition| {
+        let committed = self.store.update(self.id, true, |definition| {
+            if definition.review_generation != control.generation {
+                return Ok(None);
+            }
             definition.apply_review(&rechecks, completed.reply, &completed.attribution, range);
             if completed.review.reviewer_session.is_some() {
                 let fresh = matches!(
@@ -830,9 +837,29 @@ impl Task {
             definition
                 .attempted_rechecks
                 .clone_from(&self.attempted_rechecks);
+            definition
+                .attempted_rechecks
+                .extend(rechecks.iter().map(|recheck| recheck.token));
             definition.last_review = Some(completed.review);
             Ok(Some(()))
         })?;
+        if committed.is_none() {
+            return Ok(());
+        }
+        self.attempted_rechecks
+            .extend(rechecks.iter().map(|recheck| recheck.token));
+        self.last_position = position;
+        self.history.activity.clear();
+        self.history.bytes = 0;
+        self.history.dirty = false;
+        if let Some(diff) = diff {
+            self.last_diff = Some(diff);
+        }
+        self.reviewed = true;
+        if succeeded {
+            self.restarting = false;
+        }
+        self.history.transcript_note = None;
         Ok(())
     }
 
@@ -958,11 +985,17 @@ impl Task {
         let rotated = review.rotation_reason.is_some();
         if rotated {
             // Discard the old conversation even if this launch fails.
-            self.store.update(self.id, true, |definition| {
+            let cleared = self.store.update(self.id, true, |definition| {
+                if definition.review_generation != control.generation {
+                    return Ok(None);
+                }
                 definition.saved_session = None;
                 definition.reviewer_reviews = 0;
                 Ok(Some(()))
             })?;
+            if cleared.is_none() {
+                return Ok(None);
+            }
         }
         let saved = definition.saved_session.as_ref().filter(|saved| {
             !rotated && saved.provider == control.reviewer.provider && saved.cwd == control.cwd
@@ -996,7 +1029,7 @@ impl Task {
             } else {
                 ReviewerStart::Fresh
             });
-            if rotated || self.restarting || self.reviewed {
+            if rotated || self.restarting || self.reviewed || saved.is_some() {
                 prompt = format!("{}\n\n{prompt}", known_findings(definition));
             }
             deadline = Instant::now() + control.timeout;
@@ -1008,6 +1041,11 @@ impl Task {
         loop {
             review.reviewer_session.clone_from(&native.session_id);
             review.provenance = Some(native.provenance(&control.reviewer));
+            for warning in native.warnings {
+                if !review.warnings.contains(&warning) {
+                    review.warnings.push(warning);
+                }
+            }
             review.input_tokens = review.input_tokens.max(native.input_tokens);
             review.output_tokens = review.output_tokens.max(native.output_tokens);
             review.timed_out = native.timed_out;
@@ -1222,7 +1260,7 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
             "HEAD",
             "--",
         ],
-        tracked_limit,
+        4 * 1024 * 1024,
         deadline,
     )
     .await;
@@ -1231,12 +1269,11 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
     }
     let mut text = String::new();
     if let Some((bytes, truncated)) = tracked {
-        text = bounded_redaction(&String::from_utf8_lossy(&bytes), tracked_limit);
-        if truncated {
-            let marker = "\n[tracked diff truncated]";
-            text.truncate(findings::head(&text, tracked_limit - marker.len()).len());
-            text.push_str(marker);
-        }
+        text = if truncated {
+            "[tracked diff exceeded the capture limit]".into()
+        } else {
+            tracked_diff(&String::from_utf8_lossy(&bytes), tracked_limit)
+        };
     }
     if !paths.is_empty() {
         let root = git_output(cwd, &["rev-parse", "--show-toplevel"], 4096, deadline)
@@ -1254,6 +1291,18 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
         text.push_str(&untracked);
     }
     Some(text)
+}
+
+fn tracked_diff(diff: &str, limit: usize) -> String {
+    let redacted = redact::redact_str(diff);
+    if redacted.len() <= limit {
+        return redacted.into_owned();
+    }
+    let marker = "\n[tracked diff truncated]";
+    format!(
+        "{}{marker}",
+        findings::head(&redacted, limit - marker.len())
+    )
 }
 
 fn untracked_paths(status: &[u8]) -> Vec<Vec<u8>> {
@@ -1403,6 +1452,20 @@ async fn git_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_is_redacted_before_it_is_cut_to_size() {
+        let first = "x".repeat(DIFF_LIMIT - 40);
+        let diff = format!(
+            "{first}\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nSYNTHETIC\n{}\n-----END PGP PRIVATE KEY BLOCK-----\nvisible end",
+            "z".repeat(DIFF_LIMIT)
+        );
+        let captured = tracked_diff(&diff, DIFF_LIMIT);
+        assert!(captured.contains("[redacted:private_key]"));
+        assert!(captured.ends_with("visible end"));
+        assert!(!captured.contains("SYNTHETIC"));
+        assert!(captured.len() <= DIFF_LIMIT);
+    }
 
     #[test]
     fn retry_uses_the_review_deadline_unless_the_floor_is_larger() {

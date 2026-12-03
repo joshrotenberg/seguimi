@@ -51,7 +51,6 @@ struct App {
     depth: u64,
     config: Config,
     store: Store,
-    cwd: PathBuf,
     host: Option<process::Identity>,
     live: Mutex<LiveFollowers>,
     resources: resources::Subscriptions,
@@ -284,7 +283,7 @@ impl App {
 
     fn registrations(&self) -> Result<Vec<Registration>> {
         // A descendant server's host belongs to the reviewer launch tree,
-        // even before Due first observes the reviewer's native ID.
+        // even before seguimi observes the reviewer's native ID.
         if self.depth > 0 {
             return Ok(Vec::new());
         }
@@ -424,24 +423,41 @@ impl App {
             }
             return Ok(target.clone());
         };
+        if !SessionKey::valid_id(id) {
+            return Err("Invalid session ID or prefix.".into());
+        }
         let host_registrations = self.host_registrations()?;
         let mut exact = host_registrations
             .iter()
             .map(|registration| &registration.target)
             .filter(|target| target.key.id == id && matches_provider(target));
-        match (exact.next(), exact.next()) {
-            (Some(target), None) => Ok(target.clone()),
+        let registered = match (exact.next(), exact.next()) {
+            (Some(target), None) => Some(target.clone()),
             (Some(_), Some(_)) => {
-                Err("Multiple providers match this session ID. Pass 'provider'.".into())
+                return Err("Multiple providers match this session ID. Pass 'provider'.".into());
             }
-            _ => {
-                let id = id.to_owned();
-                tokio::task::spawn_blocking(move || {
-                    explicit_target(&id, provider, initial_limit.min(HISTORY_LIMIT))
-                })
-                .await?
+            _ => None,
+        };
+        let id = id.to_owned();
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut target = match registered {
+                Some(target) => target,
+                None => explicit_target(&id, provider)?,
+            };
+            let cwd = crate::session::session_cwd(&target.file(), initial_limit.min(HISTORY_LIMIT))
+                .ok()
+                .flatten();
+            target.cwd = match cwd.or(target.cwd.filter(|cwd| cwd.is_absolute())) {
+                Some(cwd) => Some(cwd),
+                None => store.registered_cwd(&target.key)?,
+            };
+            if target.cwd.is_none() {
+                return Err(missing_cwd(&target.key));
             }
-        }
+            Ok(target)
+        })
+        .await?
     }
 
     fn owner_for(&self, registrations: &[Registration], target: &Target) -> Option<Owner> {
@@ -503,6 +519,7 @@ impl App {
             reviewer: control.reviewer.clone(),
             reviewer_timeout: Some(control.timeout),
             saved_session: None,
+            review_generation: 0,
             reviewer_indexed: true,
             reviewer_reviews: 0,
             activated_at: Some(crate::state::now_ms()),
@@ -744,10 +761,13 @@ impl App {
         Ok(Control {
             settings,
             reviewer,
-            cwd: target.cwd.clone().unwrap_or_else(|| self.cwd.clone()),
+            cwd: target
+                .cwd
+                .clone()
+                .filter(|cwd| cwd.is_absolute())
+                .ok_or_else(|| missing_cwd(&target.key))?,
             timeout,
             paused,
-            has_target_cwd: target.cwd.is_some(),
             generation: 0,
             pause_epoch: 0,
         })
@@ -789,6 +809,9 @@ impl App {
         }
         // Always present and short, so a caller can tell which build answered.
         let mut output = json!({"version": build_label(), "followers": followers});
+        if !self.config.warnings.is_empty() {
+            output["warnings"] = json!(self.config.warnings);
+        }
         if input.detail {
             output["build"] = build_info();
         }
@@ -1077,7 +1100,10 @@ impl App {
             let live = self.live.lock().unwrap();
             let mut control = None;
             let response = self.update(id, |definition| {
-                let changed = self.patch_control(definition, &definition.target, input.patch)?;
+                let mut changed =
+                    self.patch_control(definition, &definition.target, input.patch)?;
+                definition.review_generation = definition.review_generation.wrapping_add(1);
+                changed.generation = definition.review_generation;
                 definition.settings = changed.settings.clone();
                 if definition.reviewer.provider != changed.reviewer.provider
                     || definition.reviewer.model != changed.reviewer.model
@@ -1633,13 +1659,17 @@ fn server_router() -> McpRouter {
     McpRouter::new()
         .server_info("seguimi", format!("{VERSION}+{}", build_commit()))
         .server_description(format!(
-            "Resident session reviews. Build commit {}",
+            "Independent session reviews. Build commit {}",
             build_commit()
         ))
 }
 
 fn missing_registration() -> crate::Error {
-    "No session is registered for the nearest host. Pass the session ID in 'session'. Find it in Due's SessionStart context or with due session list.".into()
+    "No session is registered for the nearest host. Pass the session ID in 'session'. Find it in the provider or in the transcript filename.".into()
+}
+
+fn missing_cwd(key: &SessionKey) -> crate::Error {
+    format!("Could not determine the working directory for {} session {} from its transcript or hook registration.", key.provider, key.id).into()
 }
 
 fn recovery_file(target: &Target) -> crate::session::SessionFile {
@@ -1667,11 +1697,7 @@ fn recovery_file(target: &Target) -> crate::session::SessionFile {
         .unwrap_or(file)
 }
 
-fn explicit_target(
-    id: &str,
-    provider: Option<crate::session::Provider>,
-    initial_limit: usize,
-) -> Result<Target> {
+fn explicit_target(id: &str, provider: Option<crate::session::Provider>) -> Result<Target> {
     let roots = crate::session::Roots::from_env();
     let file = match provider {
         Some(provider) => crate::session::find_by_provider(&roots, provider, id)?,
@@ -1680,15 +1706,13 @@ fn explicit_target(
     if !file.path.metadata()?.is_file() {
         return Err("session transcript must be a regular file".into());
     }
-    let cwd = crate::session::session_cwd(&file, initial_limit)?;
-
     Ok(Target {
         key: SessionKey {
             provider: file.provider,
             id: file.id,
         },
         transcript_path: file.path,
-        cwd,
+        cwd: None,
     })
 }
 
@@ -1807,23 +1831,27 @@ pub async fn serve() -> Result<()> {
     }
     let mut config = config.expect("loaded configuration for enabled server");
     config.max_depth = max_depth;
-    let _breadcrumb = crate::runtime::publish(depth, max_depth, state_dir.clone(), config_path)
-        .unwrap_or_else(|error| {
-            eprintln!("seguimi: could not publish server breadcrumb: {error}");
-            None
-        });
-    let store = Store::new(state_dir);
+    let _breadcrumb =
+        crate::runtime::publish(depth, max_depth, state_dir.clone(), config_path.clone())
+            .unwrap_or_else(|error| {
+                eprintln!("seguimi: could not publish server breadcrumb: {error}");
+                None
+            });
+    let store = Store::new(state_dir.clone());
     let _registration = store.enter_server(depth, max_depth).unwrap_or_else(|error| {
         eprintln!("seguimi: server registry unavailable at depth {depth}, using breadcrumb and worker depth: {error}");
         None
     });
     store.index_saved_followers()?;
     let app = Arc::new(App {
-        launcher: Arc::new(Launcher::new(config.max_concurrent_reviews)),
+        launcher: Arc::new(Launcher::new(
+            config.max_concurrent_reviews,
+            state_dir,
+            config_path,
+        )),
         depth,
         config,
         store,
-        cwd: std::env::current_dir()?,
         host: process::host(),
         live: Mutex::default(),
         resources: resources::Subscriptions::default(),

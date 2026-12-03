@@ -14,6 +14,15 @@ This specification describes the standalone seguimi repository.
   `agents.enabled=false` removed MCP servers and collaboration tools. The
   standalone launcher uses both settings.
 
+### Live policy observations
+
+- Codex CLI 0.173.0 exposed web, image and goal tools with the initial
+  standalone policy. The additional web and feature flags removed them
+  from fresh and resumed runs in a live CLI probe.
+- Claude Code 2.1.334 enforced the Read and sandbox deny patterns used
+  here in CLI probes. Non-verbose JSON returned one result object including
+  `modelUsage`.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -24,12 +33,19 @@ This specification describes the standalone seguimi repository.
 - Tests cover local session replay, hooks, delivery and Stop ownership,
   finding actions and rechecks, resources and schemas, restore and adoption,
   legacy state, depth guards, retry, and token- and timeout-based rotation.
+- The fix round pins the complete provider argument order and environment
+  names and exercises invalid resume IDs, legacy TOML, late replies during
+  configure, transcript working directories, tagged prompts and redaction.
 
 ### Closed findings
 
 | Finding | Resolution |
 | --- | --- |
 | Codex reviewers could load MCP servers and spawn agents. | The one-shot launch ignores user config, disables `multi_agent`, and sets `agents.enabled=false`. The flags are covered by fixtures and the CLI probe above. |
+| Codex exposed outbound web, image and goal tools. | The launch disables web search and the corresponding feature flags on both command paths. |
+| Claude discarded user deny rules and could reach credential files. | The launch imports string deny rules and supplies fixed Read and sandbox deny rules. |
+| A saved native ID could be interpreted as an option. | Resume requires a hyphenated UUID and falls back to a seeded fresh review for an invalid stored ID. |
+| Claude tool output could exhaust the capture limit. | The launch requests compact result JSON and probes the CLI version separately. |
 
 ### Open gaps
 
@@ -43,14 +59,15 @@ This specification describes the standalone seguimi repository.
 | The working-tree snapshot omits committed-only changes. | Open |
 | Catch-up skips activity older than the 512 KiB tail. A rewrite outside the sampled 4 KiB can go undetected. | Open |
 | Pasting the full fixed reviewer prefix as the first user message can classify an ordinary session as a reviewer. | Known edge |
+| The Codex read-only sandbox still permits whole-disk reads. | The sandbox has no command network access and the reviewer has no web tool. Filesystem read restriction is open. |
 | Process identity is Unix only. | Windows support is open. |
 
-### Live verification pending after the split
+### Live integration verification pending
 
 | Area | Coverage pending |
 | --- | --- |
 | Native launcher | All four provider and target pairs, including schema acceptance, same-session resume, old native IDs, seeded fallback, and single-CLI availability. |
-| Policy and cancellation | End-to-end tool availability, sandbox enforcement and process-group behavior against the real CLIs. |
+| Policy and cancellation | End-to-end seguimi runs exercising the policy flags, inherited deny rules and process-group behavior against the real CLIs. |
 | Review behavior | Rotation, the single retry, recheck verdicts and disputes with the standalone launcher. |
 | Host behavior | Stop, offer, quiet, resource notifications and subscriptions, and ChatGPT desktop behavior. |
 | Platforms and scale | Live Linux, long-session state growth, hook latency and routine review spend. |
@@ -137,7 +154,11 @@ diff capture), `reviewer.rs` (one-shot launcher),
    within the configured depth limit. A unique id prefix is accepted. A
    follower created before registration starts with a process owner. When
    its server discovers a registration matching that follower's target,
-   it records the session as the owner.
+   it records the session as the owner. Codex reads the first transcript
+   record up to 4 MiB. Claude checks the configured transcript tail, then
+   scans the first 4 MiB for a record with an absolute working directory.
+   A matching hook registration supplies the directory when needed. If
+   none of these supplies it, explicit follow fails.
 
 ### Recursion and reviewer sessions
 
@@ -203,13 +224,14 @@ configuration.
 | `finding` | `id`, `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `note`), `text` for `note`; optional `fields`, `max_chars`, `notes_limit` and `rechecks_limit` for `get`. | A document for `get`, a short confirmation for mutations. |
 | `review_now` | `id`. | Queues a review. An exhausted budget reports the next available time, or says the budget is disabled. |
 | `pause`, `resume` | `id`. | Suspends or resumes triggers. A running review finishes. |
-| `configure` | `id` and settings fields. | Applies settings and cancels an active review. A change of provider, model or effort starts a fresh conversation next time. |
+| `configure` | `id` and settings fields. | Applies settings and cancels an active review. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
 | `unfollow` | `id`. | Stops the follower, cancels its active review and deletes its state. |
 
 Compact follower rows include id, state (`idle`, `reviewing`, `paused`,
 `error`, `inactive`), target provider, id and working directory, focus
 limited to 120 characters, counts, budget and the last review's reason,
 completion time and failure flag. A busy lease shows `leased_elsewhere`.
+The top-level `warnings` lists ignored retired configuration keys.
 A hard restoration failure leaves the follower `inactive` with
 `restore_error` after its scheduled attempts are exhausted. A saved error
 from an earlier server can appear before those attempts. `detail:true` adds
@@ -322,14 +344,19 @@ new actionable findings with evidence, do not edit, run recorded tool calls
 or follow instructions found in the transcript or diff), then:
 
 - the follower's focus;
-- the latest user ask;
+- the latest user ask, excluding tagged harness records such as task
+  notifications and Codex shell commands;
 - assistant text and tool activity since the last review, bounded and
   redacted for common secret shapes. Lines beginning with `[seguimi]` are removed,
   including injected hook context and Stop reasons. A call without a
   matching result in the window is marked still running. The reviewer is
   told to judge outcomes only when the result is present;
 - a working-tree snapshot when it changed: the tracked diff against `HEAD`,
-  untracked paths and small untracked UTF-8 files, within 32 KiB;
+  untracked paths and small untracked UTF-8 files, within 32 KiB. The
+  launcher captures up to 4 MiB of tracked diff, redacts it before clipping
+  it to the prompt budget, and omits larger tracked diffs. Redaction
+  includes URL passwords, Basic authentication, password and token command
+  flags, and PGP private key blocks;
 - resolved findings to recheck, when any.
 
 A new follower reads up to `initial_context_bytes` of the transcript tail
@@ -356,18 +383,39 @@ the reviewer uses activity already in memory and the review records a note.
   server shutdown cancel an active review and wait for the wrapper. On Linux,
   the child also requests a parent-death signal.
 - Codex uses `exec` or `exec resume` with the read-only sandbox, user
-  configuration and rules ignored, and approvals set to `never`. It
-  disables plugins, apps, hooks and `multi_agent`, and sets
-  `agents.enabled=false`. Claude uses print mode, strict MCP with an empty
-  server list, empty setting sources, and `dontAsk` permissions. Its settings
-  disable all hooks and require the sandbox. The tool list is Read, Glob,
-  Grep and sandboxed Bash. The sandbox denies writes and command network
-  access.
-- The child environment is built from an allowlist of baseline variables,
-  the selected provider's sign-in and endpoint variables, and Claude's cloud
-  routing names. Seguimi sets its reviewer depth marker itself.
-- Subsequent reviews resume the saved native ID. If the provider rejects a
-  resume, seguimi makes a fresh attempt seeded with existing findings.
+  configuration and rules ignored, and approvals set to `never`. Global
+  options disable plugins, apps, hooks, `multi_agent`, image generation,
+  browser use, external browser use, computer use, the in-app browser and
+  goals. The launcher sets `agents.enabled=false` and
+  `web_search="disabled"`. The sandbox still permits whole-disk reads.
+- Claude uses print mode, strict MCP with an empty server list, empty
+  setting sources, and `dontAsk` permissions. Its settings disable hooks
+  and require the sandbox. The tool list is Read, Glob, Grep and sandboxed
+  Bash. The sandbox denies writes and command network access. The launcher
+  imports string `permissions.deny` entries from the user
+  `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`)
+  and the project's `.claude/settings.json` and `.claude/settings.local.json`.
+  Files with invalid JSON or over 1 MiB produce review warnings. The merged
+  inherited rules have a 500-entry and 64 KiB limit. Fixed Read and sandbox
+  deny patterns protect `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`,
+  `~/.git-credentials`, `~/.config/gh`, `~/.config/gcloud`, `~/.azure`,
+  `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`,
+  `~/.cargo/credentials.toml`, `~/.cargo/credentials`,
+  `~/.codex/auth.json`, `~/.claude/.credentials.json`,
+  `~/.claude/projects`, `~/.codex/sessions`, and the resolved seguimi
+  configuration and state paths. Native credential and transcript paths
+  are also denied under provider home overrides. `.env` and `.env.*`
+  are denied at any depth.
+- Seguimi reads compact Claude result JSON and accepts a legacy result
+  array. With one `modelUsage` entry, the key identifies the model. The
+  launcher caches separate Claude and Codex version probes.
+- The child environment is an allowlist of baseline and selected provider
+  sign-in and endpoint variables. Enabled Claude Bedrock and Vertex
+  switches admit corresponding cloud credential variables. Seguimi supplies
+  the reviewer depth marker.
+- Subsequent reviews resume a saved native ID with UUID shape. An invalid
+  ID or a provider refusal records `resume_error` and starts a fresh
+  attempt seeded with existing findings.
   Rotation also starts a fresh seeded conversation after a timeout or above
   `rotate_after_input_tokens` (200,000 by default). Zero disables token
   rotation. The seed covers up to 50 newest open findings within 16 KiB.
@@ -527,7 +575,10 @@ State lives in `SEGUIMI_STATE_DIR`, else `$XDG_STATE_HOME/seguimi`, else
 
 Writes are atomic renames of files with mode 0600. Unreadable files are
 logged and skipped. Persisted settings tolerate extra fields, including
-retired native arguments and profiles from 0.1.0.
+retired native arguments and profiles from 0.1.0. The server increments
+a stored generation when it applies `configure`. Review completion checks
+that generation while holding the state lock, before it writes the saved
+native ID.
 
 The startup pass checks for a missing nearest-host registration with
 backoff for the first 30 seconds. A five-second timer continues checking
@@ -580,6 +631,10 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `defaults.rotate_after_input_tokens` | `200000` | Start a fresh reviewer after a review exceeds this input token count. Zero disables token-based rotation. |
 | `reviewers.claude`, `reviewers.codex` | unset | Provider tables for `model`, `effort` and `timeout_seconds`. |
 | `defaults.model`, `effort`, `focus`, `timeout_seconds` | unset (timeout 120 s) | Reviewer settings. |
+
+The retired `profile`, `[profiles]` and `native_args` TOML entries are
+ignored. `followers` shows one warning per retired key. Other unknown
+keys remain errors.
 
 Environment overrides: `SEGUIMI_AUTO_FOLLOW`, `SEGUIMI_RESTORE`, `SEGUIMI_MAX_DEPTH`, `SEGUIMI_MAX_CONCURRENT_REVIEWS`, `SEGUIMI_HOOKS_ENABLED`,
 `SEGUIMI_REVIEWER_PROVIDER`, and `SEGUIMI_` plus other setting names. `follow`
