@@ -19,7 +19,8 @@ This specification describes the standalone seguimi repository.
 `seguimi plugin install` writes one local marketplace per host under
 `$XDG_DATA_HOME/seguimi/plugin/` (default `~/.local/share`) and registers it
 with `claude plugin` or `codex plugin`. Each package holds the MCP server entry
-and the five hooks, with the full path of the installing binary. Its version
+and the five hooks, with the full path of the installing binary, and a short
+skill that points to the guides. Its version
 includes a hash of that content, so a changed package replaces the host's cached
 copy. `plugin uninstall` removes the plugin, the marketplace and the package.
 
@@ -303,7 +304,7 @@ current-session resolution, restore, auto-follow), `follower.rs` (triggers, prom
 diff capture), `reviewer.rs` (one-shot launcher),
 `session/` (transcript reading), `findings.rs` (model and reply parsing),
 `resources.rs` (resources and subscriptions), `hook.rs` (hook adapter),
-`plugin.rs` (installation),
+`plugin.rs` (installation), `skills.rs` (guides),
 `state.rs` (store), `config.rs` (configuration), `process.rs` (process identity),
 `runtime.rs` (ancestor breadcrumbs), `documents.rs` (public views and schemas).
 
@@ -482,6 +483,7 @@ both end up on the same session.
 | `seguimi://findings/{id}` | One finding (section 8). Accepts the same view options as the tool, for example `?fields=title,detail&max_chars=400`. |
 | `seguimi://followers/{follower_id}` | Detailed follower document. A `fields` projection always includes `id` and `state`. |
 | `seguimi://followers/{follower_id}/findings` | Paged summary index, with `limit` (default 10) and `after` (a finding id). `next_after` is null on the final page. |
+| `seguimi://skills/{name}` | The bundled guides as Markdown: `setup`, `patterns` and `findings`. `seguimi skills` prints the same text. |
 | `seguimi://schemas/{name}` | Static JSON Schema resources: `finding`, `follower`, `findings-index`, `update` and `review`. |
 
 All three data templates accept explicit IDs for live and inactive

@@ -46,6 +46,11 @@ refuses if seguimi's hooks are already set up by hand.
 `seguimi plugin status` shows where seguimi is installed, and
 `seguimi plugin uninstall` removes it. Findings and settings are kept.
 
+The plugin includes a short skill. The first time you use seguimi in a project,
+the agent can offer to set up reviewers for it. The longer guides cover setup,
+reviewer patterns and handling findings. Read them with `seguimi skills list`
+and `seguimi skills show NAME`.
+
 ### Try it
 
 1. Sign in to the provider CLIs you plan to use.
@@ -96,7 +101,7 @@ finding this way leaves a pending recheck for the restored follower.
 
 `resources/list` uses the same project scope as `followers`. It lists
 follower documents, their findings indexes, up to 50 of the newest live
-findings, and the five schema resources. A raw MCP client can pass
+findings, the guides, and the five schema resources. A raw MCP client can pass
 `{"cursor":"all"}` to list follower documents and indexes across projects.
 Specific URIs and `finding get` can read any stored finding or follower.
 Tool and resource timestamps use Unix milliseconds. The store also writes
@@ -122,6 +127,7 @@ metadata, supply `SEGUIMI_BUILD_COMMIT` or `GITHUB_SHA`; otherwise it reports
 | `seguimi://findings/{id}` | The finding ID, follower, target session, severity, title, detail, evidence, fingerprint, status, timestamps, originating review, transcript range, notes and rechecks. Evidence is free text or a list of paths with optional line numbers. |
 | `seguimi://followers/{follower_id}` | Follower settings and target, reviewer and last review, state, finding counts, owner and restore information. |
 | `seguimi://followers/{follower_id}/findings` | Summary index with id, severity, status, title and URI. Use `?limit=10&after=FINDING_ID` to page. |
+| `seguimi://skills/{name}` | The `setup`, `patterns` and `findings` guides, as Markdown. |
 | `seguimi://schemas/{name}` | Static schemas for `finding`, `follower`, `findings-index`, `update` and `review`. |
 
 Read any of these with `resources/read`. Use the schema resources to

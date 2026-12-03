@@ -23,6 +23,7 @@ use crate::{
     Result,
     documents::{self, FindingsIndex, IndexEntry, Summary, View},
     findings::Id,
+    skills,
     state::Definition,
 };
 
@@ -207,6 +208,14 @@ pub(super) fn templates(mut router: McpRouter, app: &Arc<App>) -> McpRouter {
                 }
             })
             .build();
+        router = router.resource(resource);
+    }
+    for (name, text) in skills::GUIDES {
+        let resource = ResourceBuilder::new(format!("seguimi://skills/{name}"))
+            .name(format!("Seguimi {name} guide"))
+            .description(skills::description(text))
+            .mime_type("text/markdown")
+            .text(text);
         router = router.resource(resource);
     }
     for (name, pattern) in [

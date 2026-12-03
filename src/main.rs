@@ -9,6 +9,7 @@ mod process;
 mod reviewer;
 mod runtime;
 mod session;
+mod skills;
 mod state;
 
 use std::process::ExitCode;
@@ -40,6 +41,9 @@ enum Command {
     /// Install, remove or inspect seguimi in Claude Code and Codex.
     #[command(subcommand)]
     Plugin(plugin::PluginCommand),
+    /// Read the bundled guides.
+    #[command(subcommand)]
+    Skills(skills::SkillsCommand),
 }
 
 fn guarded() -> bool {
@@ -56,6 +60,7 @@ fn main() -> ExitCode {
         }
         Command::Mcp => serve(),
         Command::Plugin(command) => plugin::run(command),
+        Command::Skills(command) => skills::run(command),
     };
     #[cfg(unix)]
     let result = reviewer::exec_registered_review().unwrap_or_else(run);

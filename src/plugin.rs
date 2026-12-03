@@ -10,7 +10,7 @@ use std::{
 use clap::Subcommand;
 use serde_json::{Value, json};
 
-use crate::{Result, config, hook::HostProvider};
+use crate::{Result, config, hook::HostProvider, skills};
 
 const MARKETPLACE: &str = "seguimi-local";
 const PLUGIN: &str = "seguimi@seguimi-local";
@@ -110,7 +110,7 @@ impl Host {
     }
 
     /// The package files, relative to the marketplace, and their version.
-    fn package(&self) -> Result<(String, Vec<(&'static str, Value)>)> {
+    fn package(&self) -> Result<(String, Vec<(&'static str, String)>)> {
         let binary = binary()?;
         let binary = binary.to_str().ok_or("seguimi's path is not UTF-8")?;
         let command = format!(
@@ -137,7 +137,7 @@ impl Host {
         }});
         // Hosts cache a package by version, so a change needs a new one.
         let mut hash = DefaultHasher::new();
-        (hooks.to_string(), mcp.to_string()).hash(&mut hash);
+        (hooks.to_string(), mcp.to_string(), skills::OVERVIEW).hash(&mut hash);
         let version = format!("{}+{:016x}", env!("CARGO_PKG_VERSION"), hash.finish());
         let mut manifest = json!({
             "name": "seguimi", "version": version, "description": DESCRIPTION
@@ -156,6 +156,7 @@ impl Host {
             HostProvider::Codex => {
                 manifest["hooks"] = json!("./hooks/hooks.json");
                 manifest["mcpServers"] = json!("./.mcp.json");
+                manifest["skills"] = json!("./skills/");
                 (
                     (
                         ".agents/plugins/marketplace.json",
@@ -173,12 +174,18 @@ impl Host {
                 )
             }
         };
-        let files = vec![
+        let mut files = vec![(
+            "seguimi/skills/seguimi/SKILL.md",
+            skills::OVERVIEW.to_owned(),
+        )];
+        for (name, content) in [
             marketplace,
             manifest,
             ("seguimi/.mcp.json", mcp),
             ("seguimi/hooks/hooks.json", hooks),
-        ];
+        ] {
+            files.push((name, format!("{content:#}\n")));
+        }
         Ok((version, files))
     }
 
@@ -191,7 +198,7 @@ impl Host {
                 continue;
             }
             fs::create_dir_all(path.parent().expect("package files are in a directory"))?;
-            fs::write(path, serde_json::to_vec_pretty(&content)?)?;
+            fs::write(path, content)?;
         }
         let root = self.root.to_str().ok_or("the data path is not UTF-8")?;
         self.change(&["marketplace", "add", root], dry_run)?;
