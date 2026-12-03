@@ -4359,7 +4359,10 @@ fn tool_and_interval_triggers_share_the_hourly_budget() {
     );
     append(
         &path,
-        &[claude_prompt(&fixture.cwd, "Interval-triggered work")],
+        &[
+            claude_prompt(&fixture.cwd, "Interval-triggered work"),
+            claude_end("interval"),
+        ],
     );
     assert_eq!(
         peer.wait_reviews(&id, 2)["last_review"]["reason"],
@@ -6219,11 +6222,66 @@ fn reviews_follow_a_session_into_another_worktree_and_back() {
 }
 
 #[test]
+fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.root().join("bin/git")).unwrap();
+    let settings = fixture.cwd.join(".claude");
+    let inner = fixture.cwd.join("notes");
+    let other = fixture.root().join("other");
+    for directory in [&settings, &inner, &other] {
+        fs::create_dir(directory).unwrap();
+    }
+    let rule = "Read(//private/clients/**)";
+    fs::write(
+        settings.join("settings.local.json"),
+        json!({"permissions":{"deny":[rule]}}).to_string(),
+    )
+    .unwrap();
+    let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"reviewer":"claude","capture_diff":false}));
+    // Subdirectories of the first directory come back to it.
+    let visits = [
+        (&inner, &fixture.cwd),
+        (&other, &other),
+        (&fixture.root().to_owned(), &fixture.root().to_owned()),
+        (&inner, &fixture.cwd),
+        (&other, &other),
+    ]
+    .map(|(named, reviewed)| (named.clone(), reviewed.clone()));
+    for (index, (named, reviewed)) in visits.iter().enumerate() {
+        append_claude_turn_in(named, &path, &format!("Turn {index}"), "Done");
+        let view = peer.wait_reviews(&id, index + 1);
+        assert_eq!(view["target"]["cwd"], json!(reviewed), "visit {index}");
+        // The rules of the first directory stay in force.
+        let args = fixture.last_launch("claude").argv();
+        let settings: Value = serde_json::from_str(argument(&args, "--settings")).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.contains(&json!(rule)), "visit {index}");
+    }
+    assert!(peer.close().unwrap().success());
+
+    // Naming the session on adoption keeps the directory and the conversation.
+    let mut peer = Peer::start(&fixture, |command| {
+        command.env("SEGUIMI_RESTORE", "false");
+    });
+    peer.follow(json!({"adopt":id,"session":ID}));
+    append_claude_turn_in(&other, &path, "After adoption", "Done");
+    let view = peer.wait_reviews(&id, visits.len() + 1);
+    assert_eq!(view["target"]["cwd"], json!(other));
+    assert_eq!(view["last_review"]["reviewer_start"], "resumed");
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("claude");
+}
+
+#[test]
 fn a_turn_that_only_handles_findings_waits_for_the_next_review() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({"session":ID, "capture_diff":false}));
+    let id = peer
+        .follow(json!({"session":ID, "capture_diff":false, "interval_seconds":1, "tool_calls":1}));
     let turn = |ask: &str, tools: &[&str]| {
         let calls: Vec<_> = tools
             .iter()
@@ -6276,14 +6334,21 @@ fn a_codex_turn_that_only_handles_findings_waits_for_the_next_review() {
         );
     };
     let call = |space: &str, name: &str| json!({"type":"function_call","name":name,"namespace":space,"call_id":name,"arguments":"{}"});
-    turn("Ack it", call("mcp__seguimi__", "finding"));
-    std::thread::sleep(Duration::from_millis(1200));
-    assert!(fixture.launches("codex").is_empty());
     turn("Look it up", call("mcp__docs", "search"));
     peer.wait_reviews(&id, 1);
+    turn("Ack it", call("mcp__seguimi__", "finding"));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(fixture.launches("codex").len(), 1);
+    let patch = json!({"type":"custom_tool_call","name":"apply_patch","call_id":"patch","input":"+\"uri\":\"seguimi://x\""});
+    turn("Patch it", patch);
+    peer.wait_reviews(&id, 2);
     let prompt = fixture.last_launch("codex").prompt;
     assert!(prompt.contains("Tool mcp__seguimi__finding"));
-    assert!(prompt.contains("Tool mcp__docs__search"));
+    assert!(
+        fixture.launches("codex")[0]
+            .prompt
+            .contains("Tool mcp__docs__search")
+    );
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }

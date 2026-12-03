@@ -32,20 +32,23 @@ async fn working_tree(cwd: &Path, deadline: Instant) -> Option<PathBuf> {
         .filter(|root| root.is_absolute())
 }
 
-/// Whether a session that went from one directory to another needs its reviews
-/// to follow. A subdirectory of the same working tree is already covered.
-pub async fn has_moved(from: &Path, to: &Path) -> bool {
-    let Some(to) = to.canonicalize().ok().filter(|to| to.is_dir()) else {
-        return false;
-    };
-    let Ok(from) = from.canonicalize() else {
-        return true;
-    };
-    if !to.starts_with(&from) {
-        return true;
-    }
+/// The directory to review for a session that is in `named`. Subdirectories of
+/// a working tree are reviewed with it. `None` leaves things as they are.
+pub async fn review_directory(started_in: &Path, current: &Path, named: &Path) -> Option<PathBuf> {
+    let to = named.canonicalize().ok().filter(|to| to.is_dir())?;
     let deadline = Instant::now() + Duration::from_secs(2);
-    to != from && working_tree(&to, deadline).await != working_tree(&from, deadline).await
+    let tree = working_tree(&to, deadline).await;
+    for (directory, plain) in [(started_in, true), (current, false)] {
+        // Without Git, only the first directory keeps its subdirectories.
+        if (plain || tree.is_some())
+            && let Ok(from) = directory.canonicalize()
+            && to.starts_with(&from)
+            && (to == from || working_tree(&from, deadline).await == tree)
+        {
+            return Some(directory.to_owned());
+        }
+    }
+    Some(named.to_owned())
 }
 
 pub async fn capture_diff(cwd: &Path) -> Option<Captured> {

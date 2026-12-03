@@ -156,8 +156,13 @@ impl Launcher {
         let result = match plan.provider {
             Provider::Claude => {
                 async {
-                    let (settings, warnings) =
-                        claude_settings(cwd, &self.state_dir, self.config_path.as_deref(), &env)?;
+                    let (settings, warnings) = claude_settings(
+                        cwd,
+                        turn.started_in,
+                        &self.state_dir,
+                        self.config_path.as_deref(),
+                        &env,
+                    )?;
                     let mut reply =
                         claude(plan, cwd, &command, &env, turn, &settings, stop).await?;
                     reply.warnings.extend(warnings);
@@ -444,6 +449,8 @@ impl Launcher {
 pub struct Turn<'a> {
     pub follower: Uuid,
     pub prompt: &'a str,
+    /// Its Claude deny rules apply as well as those of the working directory.
+    pub started_in: &'a Path,
     pub resume: Option<&'a str>,
     pub deadline: Instant,
 }
@@ -885,6 +892,7 @@ fn codex_permissions(
 
 fn claude_settings(
     cwd: &Path,
+    started_in: &Path,
     state_dir: &Path,
     config_path: Option<&Path>,
     env: &Environment,
@@ -936,23 +944,28 @@ fn claude_settings(
     // Preserve source limits and fail if rewriting makes accepted rules too large.
     let mut source_budget = budget;
     let mut remaining = 500;
-    for (label, path, root) in [
-        (
-            "user settings.json",
-            claude_home.join("settings.json"),
-            claude_home.as_path(),
-        ),
-        (
-            "project settings.json",
-            cwd.join(".claude/settings.json"),
-            cwd,
-        ),
-        (
-            "project settings.local.json",
-            cwd.join(".claude/settings.local.json"),
-            cwd,
-        ),
-    ] {
+    let mut sources = vec![(
+        "user settings.json",
+        claude_home.join("settings.json"),
+        claude_home.as_path(),
+    )];
+    // A session that moved on is still bound by the rules it started with.
+    let projects = [Some(started_in), Some(cwd).filter(|cwd| *cwd != started_in)];
+    for root in projects.into_iter().flatten() {
+        sources.extend([
+            (
+                "project settings.json",
+                root.join(".claude/settings.json"),
+                root,
+            ),
+            (
+                "project settings.local.json",
+                root.join(".claude/settings.local.json"),
+                root,
+            ),
+        ]);
+    }
+    for (label, path, root) in sources {
         match read_deny_rules(&path) {
             Ok(Some(settings)) => {
                 if let Some(rules) = settings

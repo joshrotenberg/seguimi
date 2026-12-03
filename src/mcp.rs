@@ -569,6 +569,7 @@ impl App {
             owner,
             depth,
             target,
+            started_in: None,
             settings: control.settings.clone(),
             reviewer: control.reviewer.clone(),
             reviewer_timeout: Some(control.timeout),
@@ -636,13 +637,19 @@ impl App {
         let lease = self.lease(id).await?;
         let definition = self.store.get(id)?.ok_or("unknown follower ID")?;
         let target = if session.is_some() {
-            self.target(
-                registrations,
-                session,
-                provider,
-                definition.settings.initial_context_bytes,
-            )
-            .await?
+            let mut target = self
+                .target(
+                    registrations,
+                    session,
+                    provider,
+                    definition.settings.initial_context_bytes,
+                )
+                .await?;
+            let saved = &definition.target;
+            if saved.key == target.key && saved.cwd.as_ref().is_some_and(|cwd| cwd.is_dir()) {
+                target.cwd.clone_from(&saved.cwd);
+            }
+            target
         } else {
             Self::current(registrations)?.ok_or_else(missing_registration)?;
             if provider.is_some_and(|provider| provider != definition.target.key.provider) {
@@ -717,6 +724,7 @@ impl App {
                 }
                 stored.transcript = None;
                 stored.commit_mark = None;
+                stored.started_in = None;
             }
             stored.target = target;
             stored.settings = control.settings.clone();

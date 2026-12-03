@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, has_moved},
+    changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, review_directory},
     config::{ReviewerPlan, Settings},
     findings::{self, Attribution, Range, ReviewReply, bounded_redaction},
     health::{ErrorClass, Failures, Outcome},
@@ -183,6 +183,10 @@ impl Live {
             attempted_rechecks: definition.attempted_rechecks.clone(),
             last_check: Instant::now(),
             last_diff: None,
+            started_in: definition
+                .started_in
+                .clone()
+                .unwrap_or_else(|| control.borrow().cwd.clone()),
             cwd: control.borrow().cwd.clone(),
             reviewed: definition.last_review.is_some(),
             restarting: restored_at.is_some(),
@@ -437,7 +441,11 @@ impl History {
             dirty: false,
             ended: false,
             tools: 0,
-            turn: TurnWork::default(),
+            // The start of the first turn may not be in what is read.
+            turn: TurnWork {
+                worked: true,
+                ..TurnWork::default()
+            },
             last_activity: None,
             archive_position: None,
             start: 0,
@@ -599,9 +607,9 @@ impl History {
             } => {
                 if is_own_call(&name, input.as_deref()) {
                     self.turn.handled = true;
-                } else {
+                } else if name != "ToolSearch" {
                     // Claude Code searches for a tool before its first use.
-                    self.turn.worked |= name != "ToolSearch";
+                    self.turn.worked = true;
                     self.tools = self.tools.saturating_add(1);
                 }
                 let args = input.as_deref().map(shorten_tool).unwrap_or_default();
@@ -692,7 +700,8 @@ fn is_own_call(name: &str, input: Option<&str>) -> bool {
         && parts
             .next()
             .is_some_and(|server| server == "seguimi" || server.ends_with("_seguimi"))
-        || input.is_some_and(|input| input.contains(r#""uri":"seguimi://"#))
+        || matches!(name, "ReadMcpResourceTool" | "read_mcp_resource")
+            && input.is_some_and(|input| input.contains("seguimi://"))
 }
 
 fn without_hook_lines(text: &str) -> Cow<'_, str> {
@@ -761,6 +770,7 @@ struct Task {
     last_diff: Option<String>,
     /// The directory under review. It replaces the one in the settings.
     cwd: PathBuf,
+    started_in: PathBuf,
     reviewed: bool,
     restarting: bool,
     last_position: u64,
@@ -829,16 +839,17 @@ impl Task {
         let Some(named) = self.history.cwd().filter(|named| *named != self.cwd) else {
             return Ok(());
         };
-        let moved = tokio::select! {
+        let directory = tokio::select! {
             biased;
             _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
-            moved = has_moved(&self.cwd, named) => moved,
+            directory = review_directory(&self.started_in, &self.cwd, named) => directory,
         };
-        if moved {
-            self.cwd = named.to_owned();
+        if let Some(directory) = directory.filter(|directory| *directory != self.cwd) {
+            self.cwd = directory;
             self.last_diff = None;
             self.store.update(self.id, true, |definition| {
                 definition.target.cwd = Some(self.cwd.clone());
+                definition.started_in = Some(self.started_in.clone());
                 Ok(Some(()))
             })?;
         }
@@ -923,8 +934,10 @@ impl Task {
         let fresh_recheck = pending
             .iter()
             .any(|token| !self.attempted_rechecks.contains(token));
-        if !self.history.dirty && !diff_changed && !first_manual && !fresh_recheck && !retry_failed
-        {
+        // A turn that has only handled findings so far can wait.
+        let dirty = self.history.dirty
+            && (reason != "interval" || self.history.turn.dirty || self.history.turn.worked);
+        if !dirty && !diff_changed && !first_manual && !fresh_recheck && !retry_failed {
             if !self.settings.has_changed().unwrap_or(true) {
                 self.consume_trigger(reason, true);
             }
@@ -1104,7 +1117,7 @@ impl Task {
         self.restarting = false;
         self.history.transcript_note = None;
         self.history.dirty = false;
-        self.history.turn.dirty = false;
+        self.history.turn = TurnWork::default();
         Ok(())
     }
 
@@ -1493,6 +1506,7 @@ impl Task {
                 Turn {
                     follower: self.id,
                     prompt: &prompt,
+                    started_in: &self.started_in,
                     resume,
                     deadline,
                 },

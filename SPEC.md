@@ -411,10 +411,14 @@ diff capture), `reviewer.rs` (one-shot launcher),
 5. Reviews follow the session to the directory named in its latest transcript
    record. Before each review, seguimi compares that directory with the one
    under review. A subdirectory of it in the same working tree does not count
-   as a move, and neither does a directory that does not exist. A move changes
+   as a move, and neither does a directory that does not exist. Anywhere below
+   the directory where reviews began leads back to that directory, also without
+   Git, unless it is another working tree. A move changes
    the snapshot, the reviewer's working directory and sandbox root, and
    `target.cwd` of the follower. The reviewer conversation starts again and is
-   told the existing findings. Records of subagents are ignored.
+   told the existing findings. Claude deny rules are read from the new directory
+   and from the one where reviews began (`started_in`). Records of subagents are
+   ignored.
 
 ### Recursion and reviewer sessions
 
@@ -492,7 +496,7 @@ at depth 0 until the record or the full prefix in the first user message is read
 | Tool | Input | Result |
 | --- | --- | --- |
 | `follow` | Optional `session`, `provider`, `adopt` follower id and settings (section 10). | Short confirmation. Implicit follow can include a `hint` with inactive followers in the same working directory: the latest three, and how many `more` there are. |
-| `followers` | Optional `all` and `detail`, both false by default. | Live followers, and inactive followers in the current session's working directory. `all` includes other directories. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest. |
+| `followers` | Optional `all` and `detail`, both false by default. | Live followers, the session's own inactive ones, and inactive followers in its working directory. `all` includes other directories. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest. |
 | `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | A page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `detail` includes evidence and explanation. |
 | `finding` | `id`, `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `note`), `text` for `note`; optional `fields`, `max_chars`, `notes_limit` and `rechecks_limit` for `get`. | A document for `get`, a short confirmation for mutations. |
 | `review_now` | `id`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. An exhausted budget reports the next available time, or says the budget is disabled. |
@@ -617,7 +621,9 @@ attempted, and wait after a failed review (see Failed reviews):
 
 A turn whose only tool calls are seguimi's own, including reads of its
 resources, does not start a review. Its activity goes with the next one.
-Claude Code's `ToolSearch` does not count either way.
+Claude Code's `ToolSearch` does not count either way. The interval trigger
+waits until the turn has called another tool or has ended, because a prompt
+alone does not show what the turn will do.
 
 A follower runs one review at a time. The server admits up to
 `max_concurrent_reviews` reviews at once, two by default. Queued reviews
@@ -797,7 +803,8 @@ reviewer uses activity already in memory and the review records a note.
   and source entries over 1024 bytes are rejected.
   Imported file rules with a single leading slash are rewritten to absolute
   `//` patterns rooted at the Claude configuration directory for user
-  settings and the working directory for project and local settings.
+  settings and the project's directory for project and local settings (the
+  working directory, and the one where reviews began).
   Command patterns such as `Bash(/usr/bin/x)` pass through as written.
   Imported path negations (`!path` and `./!path`) are dropped, which can make
   the reviewer's permissions stricter. The fixed permission rules follow the imported
