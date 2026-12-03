@@ -1273,9 +1273,7 @@ one line.
 The prompt body gains two things the text relies on. A `Trigger:` line says
 which trigger started the review and whether the turn is still running. And
 every place where seguimi shortened a message, a tool result, the activity
-or the diff is marked with what was left out. Today the cuts to messages,
-tool results and the activity are silent. The cuts to the diff are already
-marked.
+or the diff is marked. The marks are in place, the `Trigger:` line is not.
 
 **When a review runs.** These are starting values. The trial sets the final
 ones from measured cost and outcomes.
