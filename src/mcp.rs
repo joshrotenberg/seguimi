@@ -1708,7 +1708,7 @@ fn build_info() -> Value {
 }
 
 /// The same text `seguimi --version` prints after the name.
-fn build_label() -> &'static str {
+pub fn build_label() -> &'static str {
     concat!(
         env!("CARGO_PKG_VERSION"),
         " (",

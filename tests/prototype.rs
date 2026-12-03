@@ -7982,7 +7982,15 @@ fn plugin_install_status_and_uninstall_cover_both_hosts() {
     }
     let (_, status) = plugin(&fixture, &["status"]);
     assert_eq!(status.matches(": installed ").count(), 2, "{status}");
-    assert!(!status.contains("another build"), "{status}");
+    assert_eq!(status.matches(", current").count(), 2, "{status}");
+    assert!(
+        status
+            .lines()
+            .next()
+            .unwrap()
+            .contains(concat!(" ", env!("CARGO_PKG_VERSION"), " (")),
+        "{status}"
+    );
 
     let (ok, report) = plugin(&fixture, &["status", "--json"]);
     let report: Value = serde_json::from_str(&report).unwrap();
@@ -7991,7 +7999,34 @@ fn plugin_install_status_and_uninstall_cover_both_hosts() {
     assert_eq!(report["hosts"][0]["host"], "claude");
     assert_eq!(report["hosts"][0]["installed"], true);
     assert_eq!(report["hosts"][0]["enabled"], true);
+    assert_eq!(report["hosts"][0]["current"], true);
     assert!(report["hosts"][1]["version"].is_string());
+
+    // The package on disk answers for a host whose CLI fails.
+    let manifest = data.join("seguimi/plugin/claude/seguimi/.claude-plugin/plugin.json");
+    let written = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        written.replace(concat!(env!("CARGO_PKG_VERSION"), "+"), "0.0.9+"),
+    )
+    .unwrap();
+    let claude = fixture.root().join("bin/claude");
+    executable(
+        &claude,
+        "#!/bin/sh\necho 'settings could not be loaded' >&2\nexit 1\n",
+    );
+    let (ok, status) = plugin(&fixture, &["status"]);
+    assert!(
+        ok && status.contains("claude: unknown, its CLI failed. The package on disk is 0.0.9+")
+    );
+    assert!(status.contains(", outdated."), "{status}");
+    assert!(status.contains("settings could not be loaded"), "{status}");
+    let (_, report) = plugin(&fixture, &["status", "--json"]);
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["hosts"][0]["current"], false);
+    assert_eq!(report["hosts"][1]["current"], true);
+    executable(&claude, PLUGIN_HOST);
+    fs::write(&manifest, written).unwrap();
 
     // A failed removal can be tried again.
     fs::write(data.join("locked"), "").unwrap();
