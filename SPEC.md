@@ -229,8 +229,8 @@ and performs no registry writes, lock waits, auto-follow or restore.
 Seguimi records reviewer sessions by provider and native ID at the
 follower's depth plus one. It prunes records after 30 days and when their
 followers are removed. Failures to record a reviewer are logged and retried
-on a later review. A review that times out returns no session ID, so its
-session gets no record and only the prompt prefix applies to it. A live reviewer record excludes the session from hook
+on a later review. A first review that times out, or whose server is
+killed, returns no session ID, so its session gets no record and only the prompt prefix applies to it. A live reviewer record excludes the session from hook
 finding delivery, current-session resolution, auto-follow, restore and adoption
 hints. SessionEnd can remove an older host registration. A first user message
 beginning with `[seguimi reviewer session]` followed by seguimi's fixed review
