@@ -5115,7 +5115,7 @@ fn committed_snapshot_uses_reflog_order_and_omits_commits_undone_by_reset() {
     );
     let prompt = review(&mut peer);
     assert!(prompt.contains(&later[..12]));
-    assert!(!prompt.contains(&earlier[..7]));
+    assert!(prompt.contains(&earlier[..7]));
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }

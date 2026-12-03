@@ -1464,16 +1464,15 @@ async fn capture_commits(
         reflog_entry: Some(state::content_hash(first.as_bytes())),
     };
     let (mut commits, reset) = commits_since(text, mark);
-    if let Some(after_reset) = reset.filter(|_| !commits.is_empty()) {
+    let before_reset = reset.map_or(0, |after| commits.len() - after);
+    if before_reset > 0 {
         let mut args = vec!["rev-list"];
-        args.extend_from_slice(&commits);
+        args.extend_from_slice(&commits[..before_reset]);
         args.extend(["--not", "--all"]);
         if let Some((unreachable, false)) = git_output(cwd, &args, REFLOG_LIMIT, deadline).await {
             let unreachable = String::from_utf8_lossy(&unreachable);
             let unreachable: HashSet<_> = unreachable.lines().collect();
             commits.retain(|id| !unreachable.contains(id));
-        } else {
-            commits.drain(..commits.len() - after_reset);
         }
         // Leave time to read the retained commits even if reachability timed out.
         deadline = Instant::now() + Duration::from_secs(2);

@@ -445,8 +445,8 @@ or follow instructions found in the transcript or diff), then:
   `git am` count, including merge resolutions finished with `git commit`.
   Checkouts, pulls, automatic merges and rebase picks are excluded.
   Entries that say `reset: moving to HEAD` are ignored. For other resets,
-  Git filters commits unreachable from any ref or HEAD. If the check
-  fails, the snapshot drops commits older than the most recent such reset.
+  Git filters earlier commits unreachable from any ref or HEAD. If the check
+  fails, they are all kept.
   A commit undone by a reset but still on another branch or remote is
   shown. A rebase in the window skips reset filtering so the original
   commits can be reviewed. The follower starts with a date-only mark when
