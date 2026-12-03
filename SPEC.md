@@ -1716,6 +1716,7 @@ These are not part of the first release. Each needs its own decision.
   session. They add the item kinds `answer` and `summary`. Focused review
   presets are not planned: a focus is a prompt, and the guides give examples.
 - **Write access for followers (issue 26).**
+- **Support for other CLIs.** Being researched.
 - **General transcript handling.** Other projects of the author search and
   recall session transcripts in general (Due's recall). It may be useful
   here later, for example to let a follower look further back than its

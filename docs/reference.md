@@ -17,7 +17,7 @@ use. The [specification](../SPEC.md) has the design and its current status.
 
 On macOS and Linux, SessionStart registers each session under the nearest
 non-shell host's PID and process start time. Claude Code sessions started
-with `--agent` are not registered. SessionEnd removes that session's
+with `--agent` are not registered. SessionEnd removes the ending session's
 registration. SessionStart also prunes registrations for hosts that are gone.
 
 Codex 0.173 can run several TUI sessions through one app-server daemon.

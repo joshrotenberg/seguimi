@@ -102,6 +102,8 @@ With both installed, name the provider to keep the reviewer on the session's own
 - In Claude Code: `follow {"reviewer":"claude"}`
 - In Codex: `follow {"reviewer":"codex"}`
 
+The CLI you name must be installed, or its reviews fail.
+
 To use one provider for every new reviewer, in both hosts, set it in
 `~/.config/seguimi/config.toml`:
 
@@ -109,6 +111,9 @@ To use one provider for every new reviewer, in both hosts, set it in
 [defaults]
 reviewer = "claude"
 ```
+
+Restart open sessions after editing the file. To change an existing reviewer, use
+`configure {"id":"FOLLOWER_ID","reviewer":"claude"}`.
 
 ## How it works
 
@@ -125,8 +130,9 @@ reviewer = "claude"
 5. The agent answers a finding with `resolve`, `dismiss` or `ack`. The next review
    checks a resolved finding and can reopen it.
 
-A finding of `high` or `critical` severity blocks the end of a turn once. It does
-so again on later turns until the agent answers it.
+With `push` delivery, the default, a finding of `high` or `critical` severity
+blocks the end of a turn once. It does so again on later turns until the agent
+answers it.
 
 A follower belongs to one session. When you resume that session, its most
 recently active follower comes back with its findings and its conversation.
@@ -174,7 +180,7 @@ Under `[defaults]`:
 | `model`, `effort` | provider's default | Model name, and `low`, `medium` or `high` effort. To set them per provider, use `[reviewers.claude]` and `[reviewers.codex]`. |
 | `delivery` | `"push"` | `push` sends findings to the agent, `offer` announces them, `quiet` waits for `updates`. |
 | `min_severity` | `"low"` | Lowest severity sent with prompts and tool calls. |
-| `block_severity` | `"high"` | Lowest severity that can stop a turn from ending. |
+| `block_severity` | `"high"` | Lowest severity that can stop a turn from ending, with `push` delivery. |
 | `turn_end` | `true` | Review when a turn ends. |
 | `tool_calls` | `15` | Review after this many tool calls. `0` turns it off. |
 | `interval_seconds` | `300` | Review at this interval during activity. `0` turns it off. |
