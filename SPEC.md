@@ -166,6 +166,30 @@ sessions registered. `follow {}` selected the calling session, and a reload
 restored its follower on the first seguimi call. The build before the change
 failed with the candidate list.
 
+### Live smoke matrix for build `c768d3a`
+
+Run on 2026-12-03 on macOS with Claude Code 2.1.335 and codex-cli 0.173.0, with
+`dev/host-smoke.py` and scratch state. Each pair ran in a real host on the
+user's sign-in: `follow`, two small turns, a reload of the same session in a new
+host process, and a third turn.
+
+| Pair | Two turn-end reviews | After the reload | Third review |
+| --- | --- | --- | --- |
+| Claude follows Codex | one native conversation | same follower id, `restored: true` | resumed, same native id |
+| Codex follows Claude | one native conversation | same follower id, `restored: true` | resumed, same native id |
+| Claude follows Claude | one native conversation | same follower id, `restored: true` | resumed, same native id |
+| Codex follows Codex | one native conversation | same follower id, `restored: true` | resumed, same native id |
+
+- The two same-provider pairs ran again with a focus that asked the reviewer for
+  its tools. Neither reviewer saw an MCP server or an agent tool. Claude listed
+  Bash, Glob, Grep, Read and StructuredOutput. Codex listed its command, patch,
+  image, clock, user-message and MCP resource tools.
+- In Claude Code, hooks delivered the reviewer's findings. The Codex host ran
+  with hooks off, and `seguimi hook` registered its session from the MCP server's
+  start script, so this run does not cover Codex hook delivery.
+- The build used the release profile with debug assertions, because a plain
+  release build ignores `SEGUIMI_RUNTIME_DIR`.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
