@@ -24,68 +24,39 @@ to 4 MiB. Claude looks for the first recorded directory within 4 MiB,
 then checks the transcript tail. The follow fails if it cannot resolve
 an absolute directory.
 
-## Build and try by hand
+## Install
 
-Build from this checkout with Rust 1.90 or newer. Sign in to the provider CLIs you plan to use.
-The default reviewer selection falls back to the host's provider if only that
-CLI is on PATH.
+Build from this checkout with Rust 1.90 or newer, then set up Claude Code and
+Codex.
 
 ```sh
-cargo build --release
-export SEGUIMI_REPO="$PWD"
-export PATH="$SEGUIMI_REPO/target/release:$PATH"
+cargo install --path . --locked
+seguimi plugin install
 ```
 
-Run the following commands from the directory you want the host to work in.
+`plugin install` sets up every host whose CLI is on `PATH`. Use
+`--host claude` or `--host codex` for one host, and `--dry-run` to see the
+files and commands first. It uses each host's own plugin commands and the full
+path of the `seguimi` that runs it, so run it again if that file moves. It
+refuses if seguimi's hooks are already set up by hand.
 
-### Claude Code
+- **Claude Code:** restart open sessions.
+- **Codex:** trust seguimi's hooks in `/hooks`, then restart open sessions.
 
-1. Start Claude Code with the bundled plugin.
+`seguimi plugin status` shows where seguimi is installed, and
+`seguimi plugin uninstall` removes it. Findings and settings are kept.
 
-   ```sh
-   claude --plugin-dir "$SEGUIMI_REPO/plugin"
-   ```
+### Try it
 
-2. Ask Claude to call seguimi's `follow` tool with `{}`, then give it a task
-   that makes a small tracked edit. With both CLIs installed, the default
-   reviewer is Codex.
-3. On the next prompt, ask Claude to call `followers` and then `updates` with
-   the returned follower ID. A completed review can return an empty findings
-   page. Pass `detail:true` to `followers` to inspect the review reason, native reviewer session
-   and any error.
-
-### Codex
-
-1. Add the MCP server.
-
-   ```sh
-   codex mcp add seguimi -- seguimi mcp
-   ```
-
-   The same registration can be written in the Codex configuration.
-
-   ```toml
-   [mcp_servers.seguimi]
-   command = "seguimi"
-   args = ["mcp"]
-   ```
-
-2. Copy the supplied hooks into your Codex home if it has no hooks file.
-   If the file already exists, merge the five event groups from the example
-   into its `hooks` object.
-
-   ```sh
-   mkdir -p "${CODEX_HOME:-$HOME/.codex}"
-   cp -n "$SEGUIMI_REPO/plugin/codex/hooks.json" "${CODEX_HOME:-$HOME/.codex}/hooks.json"
-   codex
-   ```
-
-3. Review and trust the seguimi definitions in `/hooks`, then restart Codex so
-   SessionStart runs with the trusted hook. Ask Codex to call seguimi's
-   `follow` tool with `{}` and then make a small tracked edit. With both CLIs
-   installed, the default reviewer is Claude Code.
-4. On the next prompt, ask Codex to call `followers` and `updates` with the
-   follower ID.
+1. Sign in to the provider CLIs you plan to use.
+2. Ask the session to call seguimi's `follow` tool with `{}`, then give it a
+   task that makes a small tracked edit. With both CLIs installed, the reviewer
+   is the other provider. `{"reviewer":"claude"}` or `{"reviewer":"codex"}`
+   selects one.
+3. On the next prompt, ask it to call `followers` and then `updates` with the
+   returned follower ID. A completed review can return an empty findings page.
+   Pass `detail:true` to `followers` to inspect the review reason, native
+   reviewer session and any error.
 
 ### Live smoke checklist
 

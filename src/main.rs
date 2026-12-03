@@ -4,6 +4,7 @@ mod findings;
 mod follower;
 mod hook;
 mod mcp;
+mod plugin;
 mod process;
 mod reviewer;
 mod runtime;
@@ -36,6 +37,9 @@ enum Command {
     },
     /// Serve the session tools over stdio.
     Mcp,
+    /// Install, remove or inspect seguimi in Claude Code and Codex.
+    #[command(subcommand)]
+    Plugin(plugin::PluginCommand),
 }
 
 fn guarded() -> bool {
@@ -51,6 +55,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::Mcp => serve(),
+        Command::Plugin(command) => plugin::run(command),
     };
     #[cfg(unix)]
     let result = reviewer::exec_registered_review().unwrap_or_else(run);
