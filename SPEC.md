@@ -62,6 +62,10 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
   follower, and the next review resumed the same native conversation.
 - The Claude sandbox denied a write and both ways of reading `.env`. The Codex
   reviewer declined to try either, so this run does not show its sandbox.
+- The combined build of pull requests #44 to #46 repeated the two pairs in a
+  directory named `proj (one)` whose project settings contained `Read(!.env)`
+  and `Read(./!.env)`. The Claude reviewer tried `.env` with Read and Bash and
+  was refused both times, and a write was refused.
 
 ### Verified with fake providers
 
