@@ -3667,10 +3667,7 @@ fn a_failed_launch_reports_the_providers_own_error() {
         let error = peer.follower(&id)["last_review"]["error"].clone();
         let error = error.as_str().unwrap();
         assert!(!error.contains("seguimi-review-exec"), "{error}");
-        assert!(
-            error.contains("REAL REASON") || provider == "claude",
-            "{error}"
-        );
+        assert!(error.contains("REAL REASON"), "{error}");
         assert!(peer.close().unwrap().success());
     }
 }
