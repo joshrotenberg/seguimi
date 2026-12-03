@@ -22,6 +22,24 @@ This specification describes the standalone seguimi repository.
 - Claude Code 2.1.334 enforced the Read and sandbox deny patterns used
   here in CLI probes. Non-verbose JSON returned one result object including
   `modelUsage`.
+- On 2026-12-02, Claude Code 2.1.335 on macOS applied `Read(/secrets/**)`
+  to the project directory from `.claude/settings.json`. Inline `--settings`
+  with the same rule left that path readable. `Read(./secrets/**)` in
+  `--settings` blocked it. The documented root for a single slash is the
+  working directory for project and local settings and the Claude
+  configuration directory for user settings. `//path` anchors at the
+  filesystem root, `~/path` at home, and `path` or `./path` at the current
+  directory. [Claude Code permissions](https://code.claude.com/docs/en/permissions#read-and-edit-rules)
+- In the same probes, `Read(//abs/dir/**)` from inline `--settings` also
+  blocked sandboxed `cat` without a matching `denyRead` entry.
+- Placing `Read(!.env)` after `Read(**/.env)` let the Read tool access
+  `.env`. Placing it first kept Read blocked. The fixed `denyRead` blocked
+  sandboxed `cat` in both cases. The earlier build appended imported rules,
+  so an imported negation could cancel a fixed Read rule.
+- Balanced parentheses worked unescaped in a directory path in Read,
+  `denyRead` and `denyWrite` patterns, and the working directory stayed
+  write-protected. Brackets and braces required escapes in Read patterns
+  and literal characters in `denyRead`.
 
 ### Live integration results for build `154d0bc`
 
@@ -82,6 +100,9 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 - This follow-up round covers literal and canonical Claude deny paths,
   malformed deny entries, workspace priority after directory changes, and
   filtering untracked credential file contents.
+- Claude launch tests cover imported rule roots, negation filtering, fixed
+  rule order, import limits and path errors. A worker test checks that
+  working-tree diff redaction runs on the blocking pool.
 - Restart tests kill the MCP server during a held review, check that lease
   recovery clears the previous reviewer before resuming, and check that a
   recorded start time mismatch leaves the other process running.
@@ -104,7 +125,7 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | Gap | Plan |
 | --- | --- |
 | A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
-| A protected path or working directory whose literal or canonical form contains `( ) [ ] { } * ?` or `\` makes every Claude review fail, for example a dotfile symlinked into `~/Dropbox (Personal)`. | Fails closed. #36 tracks a clearer error and quoting. |
+| Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
 | Several sessions registered to one Codex daemon make automatic restore and implicit follow ambiguous. | Select a session explicitly or adopt the follower. |
 | Workers outside seguimi ancestry can register as ordinary sessions if the hook environment omits their depth marker. | Open |
 | Installation uses manual Codex setup or Claude Code's `--plugin-dir`. | Open |
@@ -430,8 +451,9 @@ or follow instructions found in the transcript or diff), then:
   matched without regard to ASCII case: `.env`, `.env.*`, `.envrc`,
   `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`,
   `id_ed25519*`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`,
-  `credentials`, `credentials.*`, and `*.kdbx`. The launcher captures up to 4 MiB of tracked diff, redacts it before clipping
-  it to the prompt budget, and omits larger tracked diffs. Redaction
+  `credentials`, `credentials.*`, and `*.kdbx`. The launcher captures up to
+  4 MiB of tracked diff, redacts it on a blocking task before clipping it to
+  the prompt budget, and omits larger tracked diffs. Redaction
   includes URL passwords, Basic authentication, password and token command
   flags, and PGP private key blocks;
 - the diffs of commits made since the last successful review, in what remains
@@ -503,11 +525,21 @@ reviewer uses activity already in memory and the review records a note.
   balanced parentheses extending to the end. Tool names start with an
   ASCII letter and use ASCII letters, digits and underscores. An `mcp__`
   name can also use dots, hyphens and `*` after its prefix. Control characters
-  and entries over 1024 bytes are rejected. Each file with dropped
-  entries contributes one review warning. Invalid JSON and files over
-  1 MiB also produce warnings. The inherited rules have a combined
-  500-entry and 64 KiB limit. Fixed Read and sandbox
-  deny patterns protect `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`,
+  and source entries over 1024 bytes are rejected.
+  Imported file rules with a single leading slash are rewritten to absolute
+  `//` patterns rooted at the Claude configuration directory for user
+  settings and the working directory for project and local settings.
+  Command patterns such as `Bash(/usr/bin/x)` pass through as written.
+  Imported path negations (`!path` and `./!path`) are dropped, which can make
+  the reviewer's permissions stricter. The fixed permission rules follow the imported
+  rules. Claude Code 2.1.335 applies absolute Read denials from
+  `permissions.deny` to sandboxed `cat`, so the launcher relies on those
+  imported rules for their own paths. Each file with dropped entries
+  contributes one review warning. Invalid JSON and files over 1 MiB also
+  produce warnings. The imported rules have a combined 500-entry and
+  64 KiB serialized limit. If rewriting would push an accepted rule past
+  1024 bytes or the combined rules past 64 KiB, the review fails. Fixed Read
+  and sandbox deny patterns protect `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`,
   `~/.git-credentials`, `~/.config/gh`, `~/.config/gcloud`, `~/.azure`,
   `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`,
   `~/.cargo/credentials.toml`, `~/.cargo/credentials`,
@@ -521,6 +553,8 @@ reviewer uses activity already in memory and the review records a note.
   under `CLAUDE_CONFIG_DIR` and `CODEX_HOME` when those are overridden.
   Read and sandbox rules include both literal and canonical forms when
   they differ. The working-directory write denial does the same.
+  Balanced parentheses are supported. If a required path or import root
+  cannot be quoted, the review fails with a bounded, redacted path error.
   `.env`, `.env.*` and `.envrc` are denied at any depth. Additional
   permission rules deny `Bash(security:*)`, `Bash(gh auth:*)`, and
   `Bash(git credential:*)`. These are prefix matches and only a first

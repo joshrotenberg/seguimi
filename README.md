@@ -312,13 +312,17 @@ hooks.
   setting sources and `dontAsk` permissions. It requires the sandbox and
   exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The
   launcher imports up to 500 valid deny rules from user and project
-  settings. Each file with malformed rules contributes a review warning,
-  as does invalid JSON or a file over 1 MiB. Fixed Read and sandbox rules
+  settings. Single-slash file patterns keep their source directory. The
+  launcher drops path negations and appends the fixed rules after imports.
+  A file with skipped rules, invalid JSON, or more than 1 MiB produces a
+  review warning. Fixed Read and sandbox rules
   deny access to credential and history files, `.env`, `.env.*`,
   `.envrc`, native transcript directories, and seguimi state and
   configuration. The launcher denies both literal and canonical forms of
   protected paths and covers both forms of the working directory in its
-  write rules. Bash permissions also deny commands starting with
+  write rules. Balanced parentheses work in these paths. If a path cannot
+  be quoted, the follower reports the path and why the review cannot run.
+  Bash permissions also deny commands starting with
   `security`, `gh auth`, and `git credential` (a prefix match, so not a
   complete barrier).
   Claude returns compact JSON and reports the model when `modelUsage` has
