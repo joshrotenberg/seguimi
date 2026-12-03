@@ -487,13 +487,11 @@ impl Drop for OwnedChild {
 
 fn start_hook(command: &mut Command, payload: &str) -> OwnedChild {
     let mut child = OwnedChild(command.spawn().unwrap());
-    child
-        .0
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
+    let written = child.0.stdin.take().unwrap().write_all(payload.as_bytes());
+    // A hook with nothing to do can exit without reading its payload.
+    if let Err(error) = written {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
     child
 }
 
