@@ -156,7 +156,12 @@ impl DeniedFiles {
     /// Adds an absolute pattern, also with the symbolic links before its first
     /// wildcard resolved, because Git names files by their resolved path.
     fn add(&mut self, pattern: &str) {
-        let pattern = &without_braces(pattern);
+        for pattern in expand_braces(pattern) {
+            self.add_expanded(&pattern);
+        }
+    }
+
+    fn add_expanded(&mut self, pattern: &str) {
         let literal = pattern.find(['*', '?', '[', '\\']).unwrap_or(pattern.len());
         let literal = &pattern[..pattern[..literal].rfind('/').unwrap_or(0)];
         let resolved = Path::new(literal).ancestors().find_map(|known| {
@@ -166,7 +171,7 @@ impl DeniedFiles {
         let resolved = resolved
             .filter(|resolved| resolved != Path::new(literal))
             .map(|resolved| format!("{}{}", resolved.display(), &pattern[literal.len()..]));
-        for pattern in resolved.iter().chain([pattern]) {
+        for pattern in resolved.as_deref().into_iter().chain([pattern]) {
             let mut names: Vec<_> = names(pattern).map(str::to_lowercase).collect();
             while names.pop_if(|name| name == "**").is_some() {}
             if !self.patterns.contains(&names) {
@@ -202,35 +207,56 @@ fn names(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|name| !name.is_empty())
 }
 
-/// Widens `{a,b}` to `*`. When a slash is inside, the pattern ends before that
-/// name and covers everything there.
-fn without_braces(pattern: &str) -> String {
-    let mut output = String::with_capacity(pattern.len());
-    let mut depth = 0;
-    let mut characters = pattern.chars();
-    while let Some(next) = characters.next() {
+/// The pattern as it is and with every choice of `{a,b}`. A pattern with too
+/// many choices covers the whole directory they are in.
+fn expand_braces(pattern: &str) -> Vec<String> {
+    const LIMIT: usize = 64;
+    let mut patterns = vec![pattern.to_owned()];
+    let mut pending = patterns.clone();
+    while let Some(pattern) = pending.pop() {
+        let Some((before, choices, after)) = first_braces(&pattern) else {
+            patterns.push(pattern);
+            continue;
+        };
+        if patterns.len() + pending.len() + choices.len() > LIMIT {
+            patterns.push(before[..before.rfind('/').unwrap_or(0)].to_owned());
+        } else {
+            pending.extend(
+                choices
+                    .iter()
+                    .map(|choice| [before, choice, after].concat()),
+            );
+        }
+    }
+    patterns
+}
+
+fn first_braces(pattern: &str) -> Option<(&str, Vec<&str>, &str)> {
+    let mut choices = Vec::new();
+    let (mut open, mut start, mut depth) = (0, 0, 0);
+    let mut characters = pattern.char_indices();
+    while let Some((index, next)) = characters.next() {
         match next {
-            '{' => {
-                if depth == 0 {
-                    output.push('*');
-                }
-                depth += 1;
-            }
-            '}' if depth > 0 => depth -= 1,
-            '/' if depth > 0 => {
-                output.truncate(output.rfind('/').unwrap_or(0));
-                break;
-            }
-            '\\' if depth == 0 => {
-                output.push(next);
-                output.extend(characters.next());
-            }
             '\\' => drop(characters.next()),
-            _ if depth == 0 => output.push(next),
+            '{' => {
+                depth += 1;
+                if depth == 1 {
+                    (open, start) = (index, index + 1);
+                }
+            }
+            ',' if depth == 1 => {
+                choices.push(&pattern[start..index]);
+                start = index + 1;
+            }
+            '}' if depth == 1 => {
+                choices.push(&pattern[start..index]);
+                return Some((&pattern[..open], choices, &pattern[index + 1..]));
+            }
+            '}' if depth > 1 => depth -= 1,
             _ => {}
         }
     }
-    output
+    None
 }
 
 /// Character classes match any character, so they can block too much.
@@ -451,7 +477,9 @@ mod tests {
             ("Read(./a/**)", "/nowhere/repo/a/b/c"),
             ("Read(a/**/z.md)", "/nowhere/repo/a/z.md"),
             ("Read(a/**/z.md)", "/nowhere/repo/a/b/c/z.md"),
-            ("Read(./{prod,\\{x}.json)", "/nowhere/repo/prod.json"),
+            ("Read(*.{pem,key})", "/nowhere/repo/a/b.key"),
+            ("Read(./{a,b{c,d}}/**)", "/nowhere/repo/bd/x"),
+            ("Read(a[{]b)", "/nowhere/repo/a{b"),
             ("Read(./a/{b/c,d}/x)", "/nowhere/repo/a/d/x"),
             ("Read(*.[mt][!a]?)", "/nowhere/repo/x.txt"),
             ("Read(a[]]b)", "/nowhere/repo/a]b"),
@@ -461,6 +489,10 @@ mod tests {
         ] {
             assert!(denied(rule, path), "{rule} {path}");
         }
+        // Too many choices widen the rule instead of being dropped.
+        let many = format!("Read(./a/{})", "{b,c}".repeat(7));
+        assert!(denied(&many, "/nowhere/repo/a/bcbcbcb"));
+        assert!(!denied(&many, "/nowhere/repo/b"));
         for (rule, path) in [
             ("Edit(notes.txt)", "/nowhere/repo/notes.txt"),
             ("Bash(cat:*)", "/nowhere/repo/notes.txt"),
@@ -468,7 +500,8 @@ mod tests {
             ("Read(notes.txt)", "/nowhere/notes.txt"),
             ("Read(./a/**)", "/nowhere/repo/b/a/c"),
             ("Read(a/*.md)", "/nowhere/repo/a/b/c.md"),
-            ("Read(./{a,b}.json)", "/nowhere/repo/a.txt"),
+            ("Read(*.{pem,key})", "/nowhere/repo/main.rs"),
+            ("Read(./{a,b{c,d}}/**)", "/nowhere/repo/b/x"),
             ("Read(./a/{b/c,d}/x)", "/nowhere/repo/e/x"),
             ("Read(a\\*b)", "/nowhere/repo/axb"),
         ] {
