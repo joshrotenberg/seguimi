@@ -13,7 +13,7 @@ use std::{
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tower_mcp::{
     CallToolResult, McpRouter, ProtocolSupport, StdioTransport, ToolBuilder,
@@ -55,6 +55,8 @@ struct App {
     host: Option<process::Identity>,
     live: Mutex<LiveFollowers>,
     resources: resources::Subscriptions,
+    /// The registered Codex session that last named itself in a tool call.
+    caller: Mutex<Option<SessionKey>>,
     startup_complete: AtomicBool,
     startup_lock: tokio::sync::Mutex<StartupAttempts>,
 }
@@ -86,6 +88,7 @@ impl LiveFollowers {
 
 #[derive(Default)]
 struct StartupAttempts {
+    session: Option<SessionKey>,
     logged_duplicates: HashSet<Uuid>,
     followers: HashMap<Uuid, StartupAttempt>,
     auto_follow: StartupAttempt,
@@ -283,6 +286,14 @@ impl App {
     }
 
     fn registrations(&self) -> Result<Vec<Registration>> {
+        let mut registrations = self.ordinary_registrations()?;
+        if let Some(caller) = &*self.caller.lock().unwrap() {
+            registrations.retain(|registration| registration.target.key == *caller);
+        }
+        Ok(registrations)
+    }
+
+    fn ordinary_registrations(&self) -> Result<Vec<Registration>> {
         // A descendant server's host belongs to the reviewer launch tree,
         // even before seguimi observes the reviewer's native ID.
         if self.depth > 0 {
@@ -335,6 +346,39 @@ impl App {
                 Err(AmbiguousSession(candidates).into())
             }
         }
+    }
+
+    /// Codex names the calling session in each tool call. One daemon can host
+    /// several sessions, so this picks among those registered to it.
+    pub fn note_caller(&self, meta: &Map<String, Value>) -> Result<()> {
+        let id = |key| meta.get(key).and_then(Value::as_str);
+        let Some(id) = id("sessionId").or_else(|| id("threadId")) else {
+            return Ok(());
+        };
+        // A subagent's thread differs from its session.
+        if meta
+            .get("threadId")
+            .and_then(Value::as_str)
+            .is_some_and(|thread| thread != id)
+            || self
+                .caller
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|key| key.id == id)
+        {
+            return Ok(());
+        }
+        let Some(registration) = self.ordinary_registrations()?.into_iter().find(|item| {
+            item.target.key.provider == crate::session::Provider::Codex && item.target.key.id == id
+        }) else {
+            return Ok(());
+        };
+        let mut caller = self.caller.lock().unwrap();
+        *caller = Some(registration.target.key);
+        // Startup may have run for another session that registered first.
+        self.startup_complete.store(false, Ordering::Release);
+        Ok(())
     }
 
     async fn follow(&self, input: FollowInput) -> Result<Value> {
@@ -403,7 +447,7 @@ impl App {
             }
         }
         Ok((!candidates.is_empty()).then(|| json!({
-            "message": "Inactive followers share this working directory. Use follow with adopt to take one over. It keeps following its earlier session unless you also pass session. If you do, unfollow the new follower.",
+            "message": "Inactive followers share this working directory. Use follow with adopt to take one over. It keeps following its earlier session unless you also pass session. If both then follow the same session, unfollow the new one.",
             "followers": candidates,
         })))
     }
@@ -1256,18 +1300,30 @@ impl App {
             return Ok(StartupProgress::Complete);
         }
         let mut attempts = self.startup_lock.lock().await;
-        let registrations = self.registrations()?;
-        self.claim_process_followers(&registrations)?;
+        self.claim_process_followers(&self.ordinary_registrations()?)?;
         if self.startup_complete.load(Ordering::Acquire) {
             return Ok(StartupProgress::Complete);
         }
+        let registrations = self.registrations()?;
         let Some(target) = Self::current(&registrations)? else {
             return Ok(StartupProgress::WaitingForRegistration);
         };
+        if attempts.session.as_ref() != Some(&target.key) {
+            *attempts = StartupAttempts {
+                session: Some(target.key.clone()),
+                ..StartupAttempts::default()
+            };
+        }
         if !self.startup_pass(target, &mut attempts).await? {
             return Ok(StartupProgress::WaitingForFollowers);
         }
-        self.startup_complete.store(true, Ordering::Release);
+        {
+            let caller = self.caller.lock().unwrap();
+            if caller.as_ref().is_some_and(|key| *key != target.key) {
+                return Ok(StartupProgress::WaitingForFollowers);
+            }
+            self.startup_complete.store(true, Ordering::Release);
+        }
         eprintln!("seguimi startup: restore and auto-follow complete");
         Ok(StartupProgress::Complete)
     }
@@ -1277,7 +1333,7 @@ impl App {
         let mut delay = Duration::from_millis(50);
         loop {
             let pending = match timeout_at(deadline, self.startup_step()).await {
-                Ok(Ok(StartupProgress::Complete)) => return,
+                Ok(Ok(StartupProgress::Complete)) => break,
                 Ok(Ok(StartupProgress::WaitingForRegistration)) => {
                     "waiting for the nearest host's session registration"
                 }
@@ -1300,7 +1356,8 @@ impl App {
         }
 
         let interval = test_interval("SEGUIMI_TEST_LATE_RESTORE_MS", Duration::from_secs(5));
-        while !self.startup_complete.load(Ordering::Acquire) {
+        // A later tool call can name another session and reopen startup.
+        loop {
             tokio::time::sleep(interval).await;
             self.restore_pending().await;
         }
@@ -1911,6 +1968,7 @@ pub async fn serve() -> Result<()> {
         host: process::host(),
         live: Mutex::default(),
         resources: resources::Subscriptions::default(),
+        caller: Mutex::default(),
         startup_complete: AtomicBool::new(false),
         startup_lock: tokio::sync::Mutex::default(),
     });

@@ -1062,7 +1062,7 @@ fn reviewer_activity_omits_hook_context_and_stop_reasons() {
         assert!(prompt.contains(kept), "{prompt}");
     }
     assert!(!prompt.contains("[seguimi]"), "{prompt}");
-    assert!(prompt.contains("Those messages are removed from the activity above."));
+    assert!(prompt.contains("are removed from the activity above."));
     assert!(!prompt.contains("hidden"), "{prompt}");
     assert!(!prompt.contains("hook_prompt"), "{prompt}");
     assert!(peer.close().unwrap().success());
@@ -5115,6 +5115,14 @@ fn shared_host_keeps_both_registrations_and_lists_candidates() {
             .iter()
             .all(|item| item["started_at"].as_u64().unwrap() > 0)
     );
+    for id in ["feedface-0000-0000-0000-000000000000", "deadbeef"] {
+        let unknown = peer.call(
+            "tools/call",
+            json!({"name":"follow", "arguments":{}, "_meta":{"sessionId":id}}),
+        );
+        assert_eq!(unknown["isError"], true);
+        assert_eq!(unknown["structuredContent"]["candidates"], *candidates);
+    }
     let explicit = peer.follow(json!({"session":OTHER, "provider":"codex"}));
     assert_eq!(peer.follower(&explicit)["target"]["id"], OTHER);
 
@@ -5123,6 +5131,119 @@ fn shared_host_keeps_both_registrations_and_lists_candidates() {
     assert_eq!(fixture.registered().len(), 1);
     let now_unique = peer.follow(json!({}));
     assert_eq!(peer.follower(&now_unique)["target"]["id"], ID);
+    assert!(peer.close().unwrap().success());
+    fixture.assert_no_provider();
+}
+
+#[test]
+fn shared_host_tool_metadata_selects_the_calling_session() {
+    for meta in [
+        json!({"sessionId":OTHER, "threadId":OTHER}),
+        json!({"sessionId":OTHER}),
+        json!({"threadId":OTHER}),
+    ] {
+        let fixture = Fixture::new();
+        fixture.hook("codex", "SessionStart");
+        let mut second = fixture.payload("codex", "SessionStart");
+        second["session_id"] = json!(OTHER);
+        fixture.hook_input(&second.to_string(), |_| {});
+        let mut peer = Peer::start(&fixture, |_| {});
+        let mut follow = |meta: Value| {
+            peer.call(
+                "tools/call",
+                json!({"name":"follow", "arguments":{}, "_meta":meta}),
+            )
+        };
+        // A subagent's thread is not its session.
+        let subagent = follow(json!({"sessionId":OTHER, "threadId":ID}));
+        assert_eq!(subagent["isError"], true);
+        let reply = follow(meta);
+        assert_ne!(reply["isError"], true, "{reply}");
+        let id = reply["structuredContent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let follower = peer.follower(&id);
+        assert_eq!(follower["target"]["id"], OTHER);
+        assert_eq!(follower["owner"]["session"]["id"], OTHER);
+
+        // The selection does not move to the session that is left.
+        second["hook_event_name"] = json!("SessionEnd");
+        fixture.hook_input(&second.to_string(), |_| {});
+        assert_eq!(fixture.registered().len(), 1);
+        assert_eq!(peer.tool_reply("follow", json!({}))["isError"], true);
+        assert!(peer.close().unwrap().success());
+        fixture.assert_no_provider();
+    }
+}
+
+#[test]
+fn shared_host_restores_the_caller_after_startup_ran_for_another_session() {
+    let fixture = Fixture::new();
+    fixture.hook("codex", "SessionStart");
+    fixture.seed_follower(OTHER, "quiet", 1);
+    fixture.edit_state(OTHER, |state| {
+        state["owner"] = json!({"session":{"provider":"codex","id":OTHER}});
+        state["paused"] = true.into();
+    });
+    let mut peer = Peer::start(&fixture, |command| {
+        command.env("SEGUIMI_TEST_STARTUP_MS", "25");
+    });
+    assert_eq!(peer.follower(OTHER)["state"], "inactive");
+    let mut second = fixture.payload("codex", "SessionStart");
+    second["session_id"] = json!(OTHER);
+    fixture.hook_input(&second.to_string(), |_| {});
+    peer.call(
+        "tools/call",
+        json!({"name":"followers", "arguments":{}, "_meta":{"sessionId":OTHER, "threadId":OTHER}}),
+    );
+    assert_eq!(peer.follower(OTHER)["state"], "paused");
+    assert!(peer.close().unwrap().success());
+    fixture.assert_no_provider();
+}
+
+#[test]
+fn shared_host_first_matching_tool_call_restores_and_timer_retries() {
+    let fixture = Fixture::new();
+    fixture.hook("codex", "SessionStart");
+    let mut second = fixture.payload("codex", "SessionStart");
+    second["session_id"] = json!(OTHER);
+    fixture.hook_input(&second.to_string(), |_| {});
+    for id in [ID, OTHER] {
+        fixture.seed_follower(id, "quiet", 1);
+        fixture.edit_state(id, |state| {
+            state["owner"] = json!({"session":{"provider":"codex","id":OTHER}});
+            state["paused"] = true.into();
+        });
+    }
+    fixture.edit_state(OTHER, |state| {
+        state["target"]["provider"] = "codex".into();
+        state["target"]["transcript_path"] = json!(fixture.transcript("codex"));
+    });
+    let lease = fixture.hold_lease(OTHER);
+    let mut peer = Peer::start(&fixture, |command| {
+        command
+            .env("SEGUIMI_TEST_STARTUP_MS", "25")
+            .env("SEGUIMI_TEST_LATE_RESTORE_MS", "40");
+    });
+    assert_eq!(peer.follower(ID)["state"], "inactive");
+    peer.call("tools/list", json!({"_meta":{"sessionId":OTHER}}));
+    assert!(fixture.state(ID)["activated_at"].is_null());
+    let reply = peer.call(
+        "tools/call",
+        json!({
+            "name":"followers",
+            "arguments":{"all":true, "detail":true},
+            "_meta":{"sessionId":OTHER},
+        }),
+    );
+    let rows = reply["structuredContent"]["followers"].as_array().unwrap();
+    let restored = rows.iter().find(|row| row["id"] == ID).unwrap();
+    assert_eq!(restored["restored"], true);
+    assert_eq!(restored["state"], "paused");
+    assert!(fixture.state(OTHER)["activated_at"].is_null());
+    drop(lease);
+    wait_until(|| fixture.state(OTHER)["activated_at"].is_u64());
     assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
 }

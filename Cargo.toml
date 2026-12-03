@@ -19,7 +19,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "signal", "sync", "time"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 tower = { version = "0.5.3", default-features = false }
-tower-mcp = { version = "=0.30.0", default-features = false, features = ["stateless"] }
+tower-mcp = { git = "https://github.com/joshrotenberg/tower-mcp", rev = "7601f0702c06f8bc6d58900f66b9bd6b4b50b6f1", default-features = false, features = ["stateless"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 which = "8"
 zstd = "0.14"

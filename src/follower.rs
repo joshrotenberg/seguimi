@@ -1041,7 +1041,7 @@ impl Task {
         }
         prompt.push_str(concat!(
             "\n\nseguimi delivers findings to the session and asks it to handle them. ",
-            "Those messages are removed from the activity above. ",
+            "Those messages, and the reasons other Stop hooks gave in Codex, are removed from the activity above. ",
             "Do not report the session for referring to one of them."
         ));
         prompt.push_str("\n\nReturn only a JSON object with findings and rechecks arrays. Use empty arrays when there are no findings or rechecks. Use null for an unspecified evidence line.");
