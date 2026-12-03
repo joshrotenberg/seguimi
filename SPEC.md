@@ -441,8 +441,8 @@ consume budget and start their timeouts at admission. Zero disables the
 tool-count or interval trigger. A zero budget disables reviews.
 
 A Claude turn's final message can span several records, so its end is held
-until a record from outside that message arrives or the transcript has been
-quiet or missing for 400 ms. No review starts while an end is held, so the
+until the session's next user, system or assistant message arrives or the
+transcript has been quiet or missing for 400 ms. No review starts while an end is held, so the
 saved checkpoint never passes text the reviewer was not sent.
 
 The manual request waits up to 100 ms for the worker's change check. A
