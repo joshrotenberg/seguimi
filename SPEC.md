@@ -448,7 +448,10 @@ the reviewer uses activity already in memory and the review records a note.
   result. A new lease holder invalidates any pending launch
   and sends SIGKILL only if the recorded group leader still matches its
   start time. It waits up to one second for that leader to stop and fails
-  activation if the verified leader is still running at the deadline.
+  activation if the verified leader is still running at the deadline. On Linux, a
+  server whose binary was replaced while it runs starts reviews without a
+  record. On macOS it launches through the new binary, so after a rollback to
+  a build without this launch step its reviews fail until it restarts.
 - Codex uses `exec` or `exec resume` with the read-only sandbox, user
   configuration and rules ignored, and approvals set to `never`. Global
   options disable plugins, apps, hooks, `multi_agent`, image generation,

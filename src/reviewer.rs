@@ -114,9 +114,16 @@ impl Launcher {
             return Err("Review cancelled.".into());
         }
         let store = Store::new(self.state_dir.clone());
-        let command = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        // On Linux, the path no longer exists after the running binary is
+        // replaced. The review then runs without a process record.
+        let shim = std::env::current_exe()
+            .ok()
+            .filter(|path| cfg!(any(target_os = "linux", target_os = "macos")) && path.exists());
+        let command = if let Some(shim) = shim {
+            // Clear what a failed cleanup left, or it would block every review.
+            store.finish_review_process(turn.follower).await?;
             ReviewCommand {
-                binary: std::env::current_exe()?,
+                binary: shim,
                 registration: Some(serde_json::to_string(&ReviewLaunch {
                     state_dir: self.state_dir.as_os_str().as_encoded_bytes().into(),
                     binary: binary.as_os_str().as_encoded_bytes().into(),
