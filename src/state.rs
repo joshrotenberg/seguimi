@@ -52,7 +52,7 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn is_reviewer(&self) -> bool {
+    pub fn has_reviewer_prompt(&self) -> bool {
         crate::session::first_prompt(&self.file())
             .ok()
             .flatten()
@@ -753,19 +753,17 @@ impl Store {
         }
         let mut record = match read(&path)? {
             Some(StoredReviewer::Current(record)) => record,
-            stored => {
-                if self.is_registered(key)? {
-                    return Ok(());
-                }
-                let mut record = ReviewerRecord::default();
-                if let Some(StoredReviewer::Legacy(known)) = stored {
-                    record.followers.insert(follower, known);
-                }
-                record
-            }
+            Some(StoredReviewer::Legacy(known)) => ReviewerRecord {
+                followers: BTreeMap::from([(follower, known)]),
+                ..ReviewerRecord::default()
+            },
+            None => ReviewerRecord::default(),
         };
         let last_depth = record.followers.entry(follower).or_default();
         if *last_depth >= depth && now_ms().saturating_sub(record.seen_at) < 60 * 60 * 1000 {
+            return Ok(());
+        }
+        if self.is_registered(key)? {
             return Ok(());
         }
         *last_depth = (*last_depth).max(depth);
@@ -788,8 +786,9 @@ impl Store {
         for entry in dir_entries(&self.hosts())? {
             if let Some(identity) = entry.file_name().to_str().and_then(registration_host)
                 && process::live(identity)
-                && read_logged::<Registration>(&entry.path())
-                    .is_some_and(|registration| registration.target.key == *key)
+                && read_logged::<Registration>(&entry.path()).is_some_and(|registration| {
+                    registration.target.key == *key && !registration.target.has_reviewer_prompt()
+                })
             {
                 return Ok(true);
             }
@@ -859,6 +858,10 @@ impl Store {
     }
 
     pub fn register(&self, identity: Identity, target: Target) -> Result<()> {
+        let ordinary = !target.has_reviewer_prompt();
+        if !ordinary && self.reviewer_depth(&target.key)?.is_some() {
+            return Ok(());
+        }
         let hosts = self.hosts();
         fs::create_dir_all(&hosts)?;
         let guard = lock_briefly(&hosts.join("registry.lock"))?;
@@ -879,7 +882,6 @@ impl Store {
         let path = self.host_path(identity, &target.key);
         let started_at = read_logged::<Registration>(&path)
             .map_or_else(now_ms, |registration| registration.started_at);
-        let ordinary = !target.is_reviewer();
         let key = target.key.clone();
         write(&path, &Registration { target, started_at })?;
         drop(guard);

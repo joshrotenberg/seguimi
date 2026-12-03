@@ -1008,29 +1008,7 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
         assert!(fixture.hook(provider, "SessionStart").is_none());
         let mut first = Peer::start(&fixture, |_| {});
         let id = first.follow(json!({"reviewer":provider, "capture_diff":false}));
-        append_provider_turn(
-            &fixture,
-            &ordinary_path,
-            provider,
-            "Review the ordinary session",
-        );
-        first.wait_reviews(&id, 1);
         let native = fixture_native(provider);
-        let reviewer_record = fixture
-            .root()
-            .join(format!("state/reviewer-sessions/{provider}/{native}.json"));
-        let recorded: Value = serde_json::from_slice(&fs::read(&reviewer_record).unwrap()).unwrap();
-        assert_eq!(recorded["followers"][&id], 1);
-        assert!(first.close().unwrap().success());
-        fixture.assert_stopped(provider);
-        if provider == "claude" {
-            // Exercise upgrading a saved reviewer from before depth records.
-            fs::write(&reviewer_record, "1").unwrap();
-            fixture.edit_state(&id, |state| {
-                state.as_object_mut().unwrap().remove("reviewer_indexed");
-            });
-        }
-
         let reviewer_path = ordinary_path.with_file_name(
             ordinary_path
                 .file_name()
@@ -1044,6 +1022,55 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
         } else {
             json!({"type":"session_meta","payload":{"cwd":fixture.cwd}})
         };
+        fs::write(&reviewer_path, metadata.to_string() + "\n").unwrap();
+        append_provider_turn(
+            &fixture,
+            &reviewer_path,
+            provider,
+            &format!("{REVIEWER_PREFIX}Focus\nReview the work."),
+        );
+        let mut early_start = fixture.payload(provider, "SessionStart");
+        early_start["session_id"] = json!(native);
+        early_start["transcript_path"] = json!(reviewer_path);
+        assert!(
+            fixture
+                .hook_input(&early_start.to_string(), |_| {})
+                .is_none()
+        );
+        assert!(
+            fixture
+                .registered()
+                .iter()
+                .any(|entry| entry["id"] == native)
+        );
+        append_provider_turn(
+            &fixture,
+            &ordinary_path,
+            provider,
+            "Review the ordinary session",
+        );
+        first.wait_reviews(&id, 1);
+        let reviewer_record = fixture
+            .root()
+            .join(format!("state/reviewer-sessions/{provider}/{native}.json"));
+        let recorded: Value = serde_json::from_slice(&fs::read(&reviewer_record).unwrap()).unwrap();
+        assert_eq!(recorded["followers"][&id], 1);
+        early_start["hook_event_name"] = json!("SessionEnd");
+        assert!(
+            fixture
+                .hook_input(&early_start.to_string(), |_| {})
+                .is_none()
+        );
+        assert!(first.close().unwrap().success());
+        fixture.assert_stopped(provider);
+        if provider == "claude" {
+            // Exercise upgrading a saved reviewer from before depth records.
+            fs::write(&reviewer_record, "1").unwrap();
+            fixture.edit_state(&id, |state| {
+                state.as_object_mut().unwrap().remove("reviewer_indexed");
+            });
+        }
+
         fs::write(&reviewer_path, metadata.to_string() + "\n").unwrap();
         let hosts = fixture.root().join("state/hosts");
         let ordinary = fs::read_dir(&hosts)
@@ -1338,8 +1365,20 @@ fn nested_reviewer_mcp_fixture() {
     )
     .unwrap();
     assert!(!root.join("home/.local/state/seguimi").exists());
+    let native = if depth == 1 {
+        fixture_native("codex")
+    } else {
+        "10000000-0000-4000-8000-000000000004"
+    };
+    let record = root.join(format!("state/reviewer-sessions/codex/{native}.json"));
+    assert!(!record.exists());
     let mut reviewer_registration = fixture.payload("codex", "SessionStart");
-    reviewer_registration["session_id"] = json!("reviewer-hook-probe");
+    reviewer_registration["session_id"] = json!(native);
+    reviewer_registration["transcript_path"] = json!(
+        fixture
+            .transcript("codex")
+            .with_file_name(format!("rollout-2026-12-02T11-00-00-{native}.jsonl"))
+    );
     assert!(
         fixture
             .hook_input(&reviewer_registration.to_string(), |command| {
@@ -1356,7 +1395,7 @@ fn nested_reviewer_mcp_fixture() {
         !fixture
             .registered()
             .iter()
-            .any(|entry| entry["id"] == "reviewer-hook-probe")
+            .any(|entry| entry["id"] == native)
     );
     if depth > maximum {
         assert_empty_mcp(&mut peer);
@@ -1484,6 +1523,66 @@ fn reviewer_registry_failure_does_not_abort_a_review_and_retries_on_the_next_one
 }
 
 #[test]
+fn a_live_ordinary_registration_prevents_recording_a_reviewer() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    assert!(fixture.hook("claude", "SessionStart").is_none());
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"reviewer":"codex","capture_diff":false}));
+    let native = fixture_native("codex");
+    let mut registered = fixture.payload("codex", "SessionStart");
+    registered["session_id"] = json!(native);
+    append_provider_turn(
+        &fixture,
+        &fixture.transcript("codex"),
+        "codex",
+        "An ordinary session",
+    );
+    assert!(
+        fixture
+            .hook_input(&registered.to_string(), |_| {})
+            .is_none()
+    );
+    assert!(
+        fixture
+            .registered()
+            .iter()
+            .any(|entry| entry["id"] == native)
+    );
+
+    append_provider_turn(
+        &fixture,
+        &path,
+        "claude",
+        "Review with a registered native ID",
+    );
+    assert_eq!(
+        peer.wait_reviews(&id, 1)["last_review"]["reviewer_session"],
+        native
+    );
+    let record = fixture
+        .root()
+        .join(format!("state/reviewer-sessions/codex/{native}.json"));
+    assert!(!record.exists());
+
+    let stored = json!({"followers":{id.clone():1},"seen_at":1}).to_string();
+    fs::write(&record, &stored).unwrap();
+    append_provider_turn(
+        &fixture,
+        &path,
+        "claude",
+        "Review again with the registered ID",
+    );
+    assert_eq!(
+        peer.wait_reviews(&id, 2)["last_review"]["reviewer_session"],
+        native
+    );
+    assert_eq!(fs::read_to_string(&record).unwrap(), stored);
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn reviewer_records_expire_and_interactive_session_start_reclassifies_the_session() {
     let fixture = Fixture::new();
     let (mut first, id, _) = start_reviewed_follower(&fixture);
@@ -1530,6 +1629,51 @@ fn reviewer_records_expire_and_interactive_session_start_reclassifies_the_sessio
     );
     assert!(!historical.exists());
     assert!(interactive.close().unwrap().success());
+}
+
+#[test]
+fn recorded_reviewer_with_a_prompt_prefix_skips_session_start_and_delivery() {
+    let fixture = Fixture::new();
+    let (mut first, id, _) = start_reviewed_follower(&fixture);
+    assert!(first.close().unwrap().success());
+    fixture.assert_stopped("codex");
+    assert!(fixture.hook("claude", "SessionEnd").is_none());
+    let native = fixture_native("codex");
+    let historical = fixture
+        .root()
+        .join(format!("state/reviewer-sessions/codex/{native}.json"));
+    let recorded: Value = serde_json::from_slice(&fs::read(&historical).unwrap()).unwrap();
+    assert_eq!(recorded["followers"][&id], 1);
+    let mut payload = fixture.payload("codex", "SessionStart");
+    let path = fixture
+        .transcript("codex")
+        .with_file_name(format!("rollout-2026-12-02T11-00-00-{native}.jsonl"));
+    append_provider_turn(
+        &fixture,
+        &path,
+        "codex",
+        &format!("{REVIEWER_PREFIX}Focus\nReview the work."),
+    );
+    payload["session_id"] = json!(native);
+    payload["transcript_path"] = json!(path);
+    fixture.seed_follower(OTHER, "push", 1);
+    fixture.edit_state(OTHER, |state| {
+        state["owner"] = json!({"session":{"provider":"codex","id":native}});
+        state["target"] =
+            json!({"provider":"codex","id":native,"transcript_path":path,"cwd":fixture.cwd});
+    });
+    fixture.index("codex", native, OTHER);
+    let _lease = fixture.hold_lease(OTHER);
+
+    for event in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"] {
+        payload["hook_event_name"] = json!(event);
+        assert!(
+            fixture.hook_input(&payload.to_string(), |_| {}).is_none(),
+            "{event}"
+        );
+    }
+    assert!(fixture.registered().is_empty());
+    assert!(historical.exists());
 }
 
 #[test]
@@ -4644,7 +4788,7 @@ fn parent_records_from_the_legacy_state_directory_still_guard_hooks_and_mcp() {
 }
 
 #[test]
-fn transcript_sentinel_excludes_reviewers_without_ancestry_or_state_records() {
+fn a_pasted_reviewer_prompt_keeps_hook_delivery_and_only_raises_depth() {
     for provider in ["claude", "codex"] {
         let fixture = Fixture::new();
         let path = fixture.transcript(provider);
@@ -4657,61 +4801,48 @@ fn transcript_sentinel_excludes_reviewers_without_ancestry_or_state_records() {
         append_provider_turn(&fixture, &path, provider, "A later interactive prompt");
         fixture.seed("push", 1);
         fixture.edit_state(ID, |state| {
+            state["owner"] = json!({"session":{"provider":provider,"id":ID}});
             state["target"]["provider"] = provider.into();
             state["target"]["transcript_path"] = json!(path);
         });
-        let records = fixture
-            .root()
-            .join("state/reviewer-sessions")
-            .join(provider);
-        fs::create_dir_all(&records).unwrap();
-        let record = records.join(format!("{ID}.json"));
-        fs::write(
-            &record,
-            json!({"followers":{ID:1},"seen_at":u64::MAX}).to_string(),
-        )
-        .unwrap();
+        fixture.index(provider, ID, ID);
         fixture.hook(provider, "SessionStart");
-        assert!(
-            record.exists(),
-            "a sentinel session must stay classified as a reviewer"
-        );
-        fs::remove_file(record).unwrap();
-        assert!(fixture.hook(provider, "PostToolUse").is_none());
+        assert_eq!(fixture.registered().len(), 1);
+        let delivered = fixture.hook(provider, "PostToolUse").unwrap();
+        assert!(added_context(&delivered).contains("Marker 01"));
 
         let mut peer = Peer::start(&fixture, |command| {
-            command.env("SEGUIMI_AUTO_FOLLOW", "true");
+            command.env("SEGUIMI_RESTORE", "false");
         });
-        assert!(
-            peer.tool_reply("follow", json!({}))
-                .to_string()
-                .contains("No session is registered")
-        );
-        assert!(
-            peer.tool_reply("follow", json!({"session":ID,"provider":provider}))
-                .to_string()
-                .contains("Follower depth 1")
-        );
-        assert_eq!(peer.follower(ID)["state"], "inactive");
-        fixture.hook(provider, "SessionEnd");
-
-        let ordinary = path.with_file_name("ordinary.jsonl");
-        fs::write(&ordinary, "").unwrap();
-        let mut payload = fixture.payload("claude", "SessionStart");
-        payload["session_id"] = OTHER.into();
-        payload["transcript_path"] = json!(ordinary);
-        fixture.edit_state(ID, |state| {
-            state["owner"] = json!({"session":{"provider":"claude","id":OTHER}})
-        });
-        assert!(fixture.hook_input(&payload.to_string(), |_| {}).is_none());
+        for args in [json!({}), json!({"session":ID,"provider":provider})] {
+            let reply = peer.tool_reply("follow", args);
+            assert_eq!(reply["isError"], true);
+            assert!(
+                reply
+                    .to_string()
+                    .contains("Follower depth 1 exceeds max_depth 0"),
+                "{reply}"
+            );
+        }
         assert!(peer.close().unwrap().success());
-        let mut peer = Peer::start(&fixture, |_| {});
+
+        let mut peer = Peer::start(&fixture, |command| {
+            command.env("SEGUIMI_MAX_DEPTH", "1");
+        });
+        wait_until(|| peer.follower(ID)["restored"] == true);
+        assert_eq!(peer.follower(ID)["depth"], 1);
+        assert!(peer.close().unwrap().success());
+
+        let mut peer = Peer::start(&fixture, |command| {
+            command
+                .env("SEGUIMI_MAX_DEPTH", "1")
+                .env("SEGUIMI_RESTORE", "false");
+        });
         let followed = peer.tool("follow", json!({"capture_diff":false}));
-        assert!(
-            followed["hint"].is_null(),
-            "sentinel reviewer appeared in adopt hints"
-        );
-        assert_eq!(peer.follower(ID)["state"], "inactive");
+        assert_eq!(followed["hint"]["followers"][0]["id"], ID);
+        let follower = peer.follower(followed["id"].as_str().unwrap());
+        assert_eq!(follower["target"]["id"], ID);
+        assert_eq!(follower["depth"], 1);
         assert!(peer.close().unwrap().success());
         fixture.assert_no_provider();
     }
