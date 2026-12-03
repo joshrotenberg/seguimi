@@ -18,7 +18,7 @@ use crate::{
 pub struct View {
     pub fields: Option<Vec<String>>,
     pub max_chars: Option<usize>,
-    pub notes_limit: Option<usize>,
+    pub comments_limit: Option<usize>,
     pub rechecks_limit: Option<usize>,
 }
 
@@ -36,12 +36,21 @@ impl View {
     pub fn apply(&self, mut document: Value) -> Value {
         let object = document.as_object_mut().expect("document is an object");
         if let Some(fields) = &self.fields {
+            // The names before round A4 still select their field.
+            let fields: Vec<_> = fields
+                .iter()
+                .map(|field| match field.as_str() {
+                    "notes" => "comments",
+                    "findings" => "items",
+                    field => field,
+                })
+                .collect();
             object.retain(|key, _| {
                 matches!(key.as_str(), "id" | "status" | "state")
-                    || fields.contains(key)
+                    || fields.contains(&key.as_str())
                     || key
                         .strip_suffix("_remaining")
-                        .is_some_and(|key| fields.iter().any(|field| field == key))
+                        .is_some_and(|key| fields.contains(&key))
             });
         }
         if let Some(limit) = self.max_chars {
@@ -51,7 +60,7 @@ impl View {
                     truncated.insert(key, length);
                 }
             }
-            for (key, text) in [("notes", "text"), ("rechecks", "detail")] {
+            for (key, text) in [("comments", "text"), ("rechecks", "detail")] {
                 if let Some(entries) = object.get_mut(key).and_then(Value::as_array_mut) {
                     for entry in entries {
                         if let Some(length) =
@@ -72,13 +81,13 @@ impl View {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct FindingDocument<'a> {
-    /// Stable finding identifier.
+pub struct ItemDocument<'a> {
+    /// Stable item identifier.
     pub id: String,
-    /// Follower that created this finding.
+    /// Follower that created this item.
     #[schemars(with = "String")]
     pub follower: Uuid,
-    /// Session where the finding originated.
+    /// Session where the item originated.
     pub session: &'a SessionKey,
     /// Reviewer-assigned severity.
     pub severity: Severity,
@@ -96,14 +105,14 @@ pub struct FindingDocument<'a> {
     pub created_at: Option<u64>,
     /// Last change in Unix milliseconds.
     pub updated_at: Option<u64>,
-    /// Review that first identified this finding.
+    /// Review that first identified this item.
     pub review: Option<&'a Attribution>,
     /// Transcript byte range reviewed.
     pub range: Option<Range>,
-    /// Most recent notes, oldest first. Defaults to five.
-    pub notes: &'a [Note],
-    /// Number of earlier notes omitted.
-    pub notes_remaining: usize,
+    /// Most recent comments, oldest first. Defaults to five.
+    pub comments: &'a [Note],
+    /// Number of earlier comments omitted.
+    pub comments_remaining: usize,
     /// Most recent rechecks, oldest first. Defaults to five.
     pub rechecks: Vec<&'a Recheck>,
     /// Number of earlier rechecks omitted.
@@ -117,7 +126,7 @@ pub struct FindingDocument<'a> {
 
 #[derive(Serialize, JsonSchema)]
 pub struct Summary<'a> {
-    /// Stable finding identifier.
+    /// Stable item identifier.
     pub id: String,
     /// Reviewer-assigned severity.
     pub severity: Severity,
@@ -125,7 +134,7 @@ pub struct Summary<'a> {
     pub status: Status,
     /// Short description of the problem.
     pub title: &'a str,
-    /// Resource URI for the full finding.
+    /// Resource URI for the full item.
     pub uri: String,
 }
 
@@ -150,13 +159,13 @@ pub struct IndexEntry<'a> {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct FindingsIndex<'a> {
-    /// Owner of these findings.
+pub struct ItemsIndex<'a> {
+    /// Owner of these items.
     #[schemars(with = "String")]
     pub follower: Uuid,
-    /// Page of findings ordered by identifier.
-    pub findings: Vec<IndexEntry<'a>>,
-    /// Finding identifier to pass as after for the next page, if available.
+    /// Page of items ordered by identifier.
+    pub items: Vec<IndexEntry<'a>>,
+    /// Item identifier to pass as after for the next page, if available.
     pub next_after: Option<String>,
     /// Latest update cursor, including recheck verdicts.
     pub update_cursor: usize,
@@ -185,29 +194,29 @@ pub struct UpdatesPage<'a> {
     pub cursor: usize,
     /// Number of updates after this page.
     pub more: usize,
-    /// Page of finding change summaries.
+    /// Page of item change summaries.
     pub updates: Vec<Update<'a>>,
 }
 
 #[derive(Serialize, JsonSchema)]
 pub struct Counts {
-    /// Number of findings retained.
+    /// Number of items retained.
     pub total: usize,
-    /// Findings awaiting delivery or action.
+    /// Items awaiting delivery or action.
     pub new: usize,
-    /// Findings delivered by a hook.
+    /// Items delivered by a hook.
     pub delivered: usize,
-    /// Findings acknowledged by the session.
+    /// Items acknowledged by the session.
     pub acked: usize,
-    /// Findings intentionally dismissed.
+    /// Items intentionally dismissed.
     pub dismissed: usize,
-    /// Findings marked fixed.
+    /// Items marked fixed.
     pub resolved: usize,
-    /// Findings whose fix has repeatedly failed recheck.
+    /// Items whose fix has repeatedly failed recheck.
     pub disputed: usize,
-    /// Findings in any status other than dismissed or resolved.
+    /// Items in any status other than dismissed or resolved.
     pub open: usize,
-    /// Distinct findings with events after the shared cursor.
+    /// Distinct items with events after the shared cursor.
     pub unread: usize,
 }
 
@@ -250,7 +259,7 @@ pub struct FollowerDocument<'a> {
     /// Review focus limited to 120 characters in compact output.
     pub focus: String,
     /// Counts grouped by status and cursor.
-    pub findings: Counts,
+    pub items: Counts,
     /// Review limit, usage and next available time.
     pub budget: Budget,
     /// How the last review ended, including one that was cancelled.
@@ -287,6 +296,12 @@ impl Serialize for PublicReview<'_> {
             .as_object_mut()
             .expect("review object")
             .retain(|key, _| key != "at" && !self.0.unknown.contains_key(key));
+        if let Some(items) = document
+            .as_object_mut()
+            .and_then(|review| review.remove("findings"))
+        {
+            document["items"] = items;
+        }
         document.serialize(serializer)
     }
 }
@@ -336,12 +351,12 @@ pub struct FollowersPage<'a> {
 
 #[derive(Serialize, JsonSchema)]
 pub struct Confirmation {
-    /// ID of the follower or finding changed.
+    /// ID of the follower or item changed.
     pub id: String,
     /// New follower state, when a follower changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
-    /// New finding status, when a finding changed.
+    /// New item status, when an item changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
     /// Change time in Unix milliseconds.
@@ -362,6 +377,23 @@ pub struct ResolvedReviewer {
     pub selection: ReviewerSelection,
 }
 
+/// The result for one of several items.
+#[derive(Serialize, JsonSchema)]
+pub struct ChangedItem {
+    pub id: String,
+    /// New status, when the item changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+    /// Why the item did not change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ChangedItems {
+    pub items: Vec<ChangedItem>,
+}
+
 #[derive(Serialize, JsonSchema)]
 pub struct ReviewOutcome {
     /// Trigger for the review.
@@ -369,8 +401,8 @@ pub struct ReviewOutcome {
     /// Completion time in Unix milliseconds.
     pub completed_at: Option<u64>,
     pub failed: bool,
-    /// Findings it added or changed, by severity.
-    pub findings: BTreeMap<String, usize>,
+    /// Items it added or changed, by severity.
+    pub items: BTreeMap<String, usize>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -386,7 +418,7 @@ pub struct ReviewNowConfirmation {
     pub updated_at: u64,
 }
 
-pub const SCHEMAS: [&str; 5] = ["finding", "follower", "findings-index", "update", "review"];
+pub const SCHEMAS: [&str; 5] = ["item", "follower", "items-index", "update", "review"];
 
 pub fn schema<T: JsonSchema>() -> Value {
     serde_json::to_value(schemars::schema_for!(T)).expect("schema is JSON")
@@ -394,17 +426,21 @@ pub fn schema<T: JsonSchema>() -> Value {
 
 pub fn named_schema(name: &str) -> Value {
     match name {
-        "finding" => schema::<FindingDocument<'static>>(),
+        "item" => schema::<ItemDocument<'static>>(),
         "follower" => schema::<FollowerDocument<'static>>(),
-        "findings-index" => schema::<FindingsIndex<'static>>(),
+        "items-index" => schema::<ItemsIndex<'static>>(),
         "update" => schema::<Update<'static>>(),
         "review" => schema::<Review>(),
         _ => unreachable!("unknown schema resource"),
     }
 }
 
-pub fn finding_tool_schema() -> Value {
-    let mut schema = named_schema("finding");
-    schema["required"] = json!(["id", "status"]);
+pub fn item_tool_schema() -> Value {
+    let mut items = schema::<ChangedItems>();
+    let mut schema = named_schema("item");
+    // A call with ids returns one entry for each item instead of a document.
+    schema["required"] = json!([]);
+    schema["properties"]["items"] = items["properties"]["items"].take();
+    schema["$defs"]["ChangedItem"] = items["$defs"]["ChangedItem"].take();
     schema
 }

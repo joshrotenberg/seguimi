@@ -157,6 +157,7 @@ fn can_block(definition: &Definition, session: &SessionKey) -> bool {
     definition.target.key == *session
         && matches!(&definition.owner, Some(Owner::Session(owner)) if owner == session)
         && !definition.paused
+        && definition.settings.stop_block
         && matches!(definition.settings.delivery, Delivery::Push)
 }
 
@@ -164,16 +165,16 @@ fn can_block(definition: &Definition, session: &SessionKey) -> bool {
 fn tell_line(level: TellUser) -> &'static str {
     match level {
         TellUser::Never => {
-            "[seguimi] Do not mention these findings to the user, unless one needs their decision."
+            "[seguimi] Do not mention these items to the user, unless one needs their decision."
         }
         TellUser::Mention => {
-            "[seguimi] You may briefly tell the user \"the reviewer suggested X, so I did Y\". Ask them if a finding needs their decision."
+            "[seguimi] You may briefly tell the user \"the reviewer suggested X, so I did Y\". Ask them if an item needs their decision."
         }
         TellUser::Detailed => {
-            "[seguimi] Now and then, list these findings for the user with what you did and why. Ask them if one needs their decision."
+            "[seguimi] Now and then, list these items for the user with what you did and why. Ask them if one needs their decision."
         }
         TellUser::Verbose => {
-            "[seguimi] seguimi shows the user new findings. Ask them if one needs their decision."
+            "[seguimi] seguimi shows the user new items. Ask them if one needs their decision."
         }
     }
 }
@@ -222,6 +223,7 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
         }
         for (&index, record) in &definition.findings {
             if matches!(record.status(), Status::New | Status::Delivered)
+                && !record.stop_blocked
                 && record.is_from_current_target(key)
                 && record.finding.severity >= definition.settings.block_severity
             {
@@ -241,13 +243,15 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
             }
             let Some(record) = definition.findings.get_mut(&id.index).filter(|record| {
                 matches!(record.status(), Status::New | Status::Delivered)
+                    && !record.stop_blocked
                     && record.is_from_current_target(key)
                     && record.finding.severity >= definition.settings.block_severity
             }) else {
                 return Ok(None);
             };
-            let tell_user = definition.settings.tell_user;
-            let mut note = record.push_line(id);
+            let (version, tell_user) = (definition.version, definition.settings.tell_user);
+            record.stop_blocked = true;
+            let mut note = record.push_line(id, version);
             if level != Some(tell_user) {
                 note = format!("{}\n{note}", tell_line(tell_user));
             }
@@ -261,10 +265,8 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
             *size += Size::of(&note);
             if record.status() == Status::New {
                 record.set_status(Status::Delivered, crate::state::now_ms());
-                Ok(Some(()))
-            } else {
-                Ok(None)
             }
+            Ok(Some(()))
         })?;
         if selected == 5 {
             break;
@@ -273,7 +275,7 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
     if selected == 0 {
         return Ok(with_user_text(None, user));
     }
-    const ACTIONS: &str = "[seguimi] Use the `finding` tool with each finding ID and an action of `ack`, `dismiss` or `resolve` before stopping.";
+    const ACTIONS: &str = "[seguimi] Use the `item` tool with each item ID and an action of `ack`, `dismiss` or `resolve` before stopping.";
     reason.push('\n');
     reason.push_str(ACTIONS);
     for (follower, (findings, size)) in added {
@@ -402,6 +404,7 @@ fn note_for(
 ) -> Option<(String, usize)> {
     let settings = &definition.settings;
     let follower = definition.id;
+    let (version, rechecks) = (definition.version, settings.rechecks);
     let mut pushed = 0;
     match settings.delivery {
         Delivery::Push => {
@@ -412,13 +415,13 @@ fn note_for(
                 .iter_mut()
                 .filter(|(_, record)| {
                     record.is_from_current_target(key)
-                        && (record.pending_dispute()
+                        && (rechecks && record.pending_dispute()
                             || record.status() == Status::New
                                 && record.finding.severity >= settings.min_severity)
                 })
-                .take(settings.notes_per_delivery)
+                .take(settings.lines_per_delivery)
             {
-                let note = record.push_line(Id { follower, index });
+                let note = record.push_line(Id { follower, index }, version);
                 if !append_note(&mut notes, &note, limit) {
                     break;
                 }
@@ -438,11 +441,11 @@ fn note_for(
                 .findings
                 .iter_mut()
                 .filter(|(_, record)| {
-                    record.pending_dispute() && record.is_from_current_target(key)
+                    rechecks && record.pending_dispute() && record.is_from_current_target(key)
                 })
-                .take(settings.notes_per_delivery)
+                .take(settings.lines_per_delivery)
             {
-                let note = record.push_line(Id { follower, index });
+                let note = record.push_line(Id { follower, index }, version);
                 if !append_note(&mut notes, &note, limit) {
                     break;
                 }
@@ -468,7 +471,7 @@ fn note_for(
             if !candidates.is_empty() {
                 let count = candidates.len();
                 let note = format!(
-                    "[seguimi] {count} new finding(s). Call updates with follower ID {follower} to read them."
+                    "[seguimi] {count} new item(s). Call updates with follower ID {follower} to read them."
                 );
                 if append_note(&mut notes, &note, limit) {
                     for record in candidates {

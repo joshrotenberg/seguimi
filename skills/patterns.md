@@ -12,10 +12,10 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | General review | `{}` |
 | One concern | `{"focus":"Tests: missing cases and tests that cannot fail"}` |
 | The plan is followed | `{"focus":"Check the work against the plan in PLAN.md"}` |
-| Only important findings | `{"min_severity":"high"}` |
+| Only important items | `{"min_severity":"high"}` |
 | No interruptions | `{"delivery":"quiet"}`, then read `updates` when you want them |
 | Review only on request | `{"turn_end":false,"interval_seconds":0,"tool_calls":0}`, then call `review_now`, with `wait_seconds` to wait for the result |
-| The user sees every finding and review | `{"tell_user":"verbose"}` |
+| The user sees every item and review | `{"tell_user":"verbose"}` |
 | The user hears nothing about reviews | `{"tell_user":"never"}` |
 | Lower cost | `{"effort":"low","reviews_per_hour":3}` |
 | Review by the other provider | `{"reviewer":"other"}` |
@@ -37,4 +37,4 @@ Neither reads credentials, `.env` files or session transcripts. Refused calls ap
 
 Call `follow` once for each, with a different `focus`. Two or three is usually enough, because each one uses its own review budget.
 
-After a reload, all reviewers of a session come back on their own.
+After a reload, all reviewers of a session come back on their own. A new session can take over a reviewer of an earlier one with `follow {"adopt":"FOLLOWER_ID","session":"SESSION_ID"}`, where the session is the new one.

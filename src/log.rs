@@ -90,9 +90,16 @@ pub struct Review {
     pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_bytes: Option<usize>,
-    /// The numbers of the findings it added or changed.
+    /// Closed points that it raised again and that were dropped.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repeats: usize,
+    /// The numbers of the items it added or changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<usize>,
+}
+
+fn is_zero(number: &usize) -> bool {
+    *number == 0
 }
 
 pub struct Log {
