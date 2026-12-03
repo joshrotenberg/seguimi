@@ -16,7 +16,8 @@ use. The [specification](../SPEC.md) has the design and its current status.
 ## Sessions
 
 On macOS and Linux, SessionStart registers each session under the nearest
-non-shell host's PID and process start time. SessionEnd removes that session's
+non-shell host's PID and process start time. Claude Code sessions started
+with `--agent` are not registered. SessionEnd removes that session's
 registration. SessionStart also prunes registrations for hosts that are gone.
 
 Codex 0.173 can run several TUI sessions through one app-server daemon.
@@ -39,12 +40,12 @@ an absolute directory.
 | --- | --- |
 | `follow` | `{}` selects the current session. The result can suggest inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
 | `followers` | Lists local live followers and inactive followers in the current session's working directory. Pass `all:true` for all stored followers. Default rows include id, state, target, focus (120 characters), finding counts, budget and last review summary. `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
-| `updates` | Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`. The result includes the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
+| `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`. The result includes the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
 | `finding` | Pass `id` and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `note`. Pass `text` for a note. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `notes_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. |
 | `review_now` | Pass `id` to request a review outside the automatic schedule. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. A resolution qualifies as a change until its first recheck. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
 | `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
-| `unfollow` | Pass `id` to stop the follower, cancel any running review and remove its stored definition and findings. |
+| `unfollow` | For active followers. Pass `id` to stop the follower, cancel any running review and remove its stored definition and findings. |
 
 State-changing calls return the id, resulting status or state, and
 `updated_at`. An implicit `follow` can also suggest adoption candidates.
@@ -194,7 +195,8 @@ rotate_after_input_tokens = 200000
   The default timeout is 120 seconds. The follower reports the resolved
   model and effort with `model_source` and `effort_source`. Old
   `profile`, `[profiles]` and `native_args` entries are ignored, with one
-  warning per key in `followers`. Other unknown settings are errors.
+  warning per key in `followers`. Other unknown keys in the file are errors.
+  `follow` and `configure` ignore unknown arguments.
 - `max_concurrent_reviews` limits processes across all followers in one
   server. Waiting reviews start their timeout and spend a budget slot when
   admitted. Each follower runs one review at a time.
@@ -226,7 +228,7 @@ rotate_after_input_tokens = 200000
   `SEGUIMI_MAX_DEPTH`, `SEGUIMI_MAX_CONCURRENT_REVIEWS`, `SEGUIMI_HOOKS_ENABLED`,
   `SEGUIMI_REVIEWER_PROVIDER` for `reviewer`, or the other uppercase settings
   names with `SEGUIMI_` prepended. Use raw strings
-  for string settings and JSON for booleans, numbers and arrays. Settings
+  for string settings and JSON for booleans and numbers. Settings
   passed to `follow` or `configure` take precedence.
 
 ## Reviewer policy
@@ -309,16 +311,20 @@ catch-up uses a separate 512 KiB limit.
 Seguimi strips `[seguimi]` hook lines and Stop reasons from the activity and
 redacts common secret patterns before sending it. The snapshot includes
 the tracked diff against HEAD, untracked paths, and the contents of small
-untracked UTF-8 text files. Credential file patterns, including `.env`,
-`.envrc`, private key extensions and password databases, are listed by
-path only. The [specification](../SPEC.md#prompt) lists every pattern. Changes
+untracked UTF-8 text files. Untracked files with credential names, including
+`.env`, `.envrc`, private key extensions and password databases, are listed by
+path only. Uncommitted changes to tracked or staged files with these names are
+included, after redaction. The [specification](../SPEC.md#prompt) lists every
+pattern. Changes
 since the last successful review that were committed in the session's worktree
-are included from the HEAD reflog. The snapshot omits matching files and
-IDs of commits that touch only those files. If HEAD exists without a
+are included from the HEAD reflog. Committed changes to files with these names are
+left out, and so are the IDs of commits that touch only those files. If HEAD exists without a
 reflog, the review notes that committed changes are unavailable.
 An unavailable diff leaves transcript review
 available. Seguimi redacts the tracked diff before clipping it to the
-prompt budget and omits tracked diffs that exceed the 4 MiB capture limit. Structured replies include `findings` and `rechecks` arrays. If the provider
+prompt budget and omits tracked diffs that exceed the 4 MiB capture limit.
+
+Structured replies include `findings` and `rechecks` arrays. If the provider
 returns plain text, seguimi reads bare JSON and fenced
 blocks with an empty info string or `json` as its first word. The last
 fenced answer with a readable finding or recheck verdict wins, including
@@ -383,7 +389,7 @@ stops it if the leader still matches its recorded start time. Activation
 waits up to one second for that leader to stop.
 
 Followers owned by another session remain inactive in this server. If the
-lease is free, use `followers` to find the owner and `follow` with `adopt` to
+lease is free, use `followers` with `detail:true` to find the owner and `follow` with `adopt` to
 take over a follower. Pass the new `session` when continuing in another
 transcript. The `auto` reviewer is resolved against the new target provider.
 A change of reviewer provider or working directory starts a fresh reviewer.

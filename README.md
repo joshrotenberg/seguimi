@@ -7,16 +7,18 @@ seguimi attaches independent reviewers to a running Claude Code or Codex
 session. A reviewer is a separate Claude Code or Codex process that reads the
 session's activity and the repository as the work happens. It reports findings
 to the session's agent, which checks each one and fixes or dismisses it.
-Reviewers are read-only.
+Reviewers are read-only. seguimi works with only Claude Code, only Codex, or
+both.
 
 ## Requirements
 
 - macOS or Linux. seguimi has been tested with real sessions on macOS only.
 - Rust 1.90 or newer, to build it.
-- Claude Code, Codex, or both, installed, on `PATH` and signed in. The tested
-  versions are Claude Code 2.1.335 and codex-cli 0.173.0.
+- Claude Code or Codex, installed, on `PATH` and signed in. One is enough. The
+  tested versions are Claude Code 2.1.335 and codex-cli 0.173.0.
 
-Reviews run on your own Claude or ChatGPT account and count toward its usage.
+Reviews use your own sign-in or API key for the reviewer's provider and count
+toward its usage.
 
 ## Install
 
@@ -56,7 +58,8 @@ cargo uninstall seguimi
 ```
 
 Findings and settings are kept in `~/.local/state/seguimi` and
-`~/.config/seguimi`.
+`~/.config/seguimi`. Reviewer conversations stay in the session history of
+Claude Code or Codex.
 
 ## First use
 
@@ -66,16 +69,14 @@ Findings and settings are kept in `~/.local/state/seguimi` and
 
    The result has the ID of the new follower. A follower is one reviewer
    attached to one session.
-2. Give the session a task that edits a file. The first review starts when the
-   turn ends.
+2. Give the session a task that edits a file. It is reviewed when the turn ends,
+   or sooner after 15 tool calls. The turn that called `follow` can be reviewed
+   too.
 3. Continue working. New findings reach the agent with your next prompt or after
    its next tool call.
 4. To see what happened, ask the session to call `followers`, and `updates` with
-   the follower ID. A review can finish with no findings.
-
-If both CLIs are installed, the reviewer is the other provider: Codex reviews
-Claude Code, and Claude reviews Codex. Pass `{"reviewer":"claude"}` or
-`{"reviewer":"codex"}` to choose.
+   the follower ID. A review can finish with no findings. If the state is `error`,
+   `followers` with `detail:true` gives the reason.
 
 The bundled guides cover choosing reviewers for a project, common settings and
 handling findings. The agent can read them, and so can you:
@@ -84,25 +85,51 @@ handling findings. The agent can read them, and so can you:
 seguimi skills list
 ```
 
+## Choosing the reviewer's provider
+
+A reviewer can use the same provider as the session or the other one. It is a
+separate conversation in both cases. The default depends on which CLIs are on
+`PATH`:
+
+| On `PATH` | Reviewer with `follow {}` |
+| --- | --- |
+| Only Claude Code | Claude |
+| Only Codex | Codex |
+| Both | The provider the session does not use |
+
+With both installed, name the provider to keep the reviewer on the session's own:
+
+- In Claude Code: `follow {"reviewer":"claude"}`
+- In Codex: `follow {"reviewer":"codex"}`
+
+To use one provider for every new reviewer, in both hosts, set it in
+`~/.config/seguimi/config.toml`:
+
+```toml
+[defaults]
+reviewer = "claude"
+```
+
 ## How it works
 
 1. A hook registers each session when it starts. The session's host also starts
    `seguimi mcp`, which runs the followers.
 2. A follower reads the session's transcript. A review starts when a turn ends,
    after 15 tool calls, or every 5 minutes while the session is active. Each
-   follower runs at most 6 reviews an hour.
+   follower runs at most 6 reviews an hour. A reload resets that count.
 3. Each review starts a separate `claude` or `codex` process with your latest
    request, the recent activity, and the uncommitted and newly committed
    changes. The next review resumes the same reviewer conversation.
 4. Hooks give the agent one line for each new finding, with its severity, title
    and link. The agent reads the detail when it needs it.
-5. The agent closes a finding with `resolve`, `dismiss` or `ack`. The next review
+5. The agent answers a finding with `resolve`, `dismiss` or `ack`. The next review
    checks a resolved finding and can reopen it.
 
-An open finding of `high` or `critical` severity stops the agent from ending its
-turn once, until it has dealt with the finding. A follower belongs to one
-session. When you resume that session, its most recently active follower comes
-back with its findings and its conversation.
+A finding of `high` or `critical` severity blocks the end of a turn once. It does
+so again on later turns until the agent answers it.
+
+A follower belongs to one session. When you resume that session, its most
+recently active follower comes back with its findings and its conversation.
 
 ## Tools and commands
 
@@ -130,19 +157,23 @@ resources and the saved state.
 
 ## Settings
 
-Defaults for new reviewers go in `~/.config/seguimi/config.toml`. Every setting
-in the first table can also be passed to `follow` or `configure`, for example
-`{"focus":"Tests and error handling"}`.
+Defaults for new reviewers go in `~/.config/seguimi/config.toml`. Restart open
+sessions after changing it. Existing reviewers keep their settings until you
+change them with `configure`.
+
+Every setting in the first table can also be passed to `follow`, for example
+`{"focus":"Tests and error handling"}`, or to `configure` with the follower's
+`id`. Check the spelling: these tools ignore names they do not know.
 
 Under `[defaults]`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `reviewer` | `"auto"` | `auto`, `claude` or `codex`. `auto` prefers the other provider. |
+| `reviewer` | `"auto"` | `auto`, `claude` or `codex`. See [Choosing the reviewer's provider](#choosing-the-reviewers-provider). |
 | `focus` | none | What the reviewer should look for. |
-| `model`, `effort` | provider's default | Model name, and `low`, `medium` or `high` effort. |
+| `model`, `effort` | provider's default | Model name, and `low`, `medium` or `high` effort. To set them per provider, use `[reviewers.claude]` and `[reviewers.codex]`. |
 | `delivery` | `"push"` | `push` sends findings to the agent, `offer` announces them, `quiet` waits for `updates`. |
-| `min_severity` | `"low"` | Lowest severity sent to the agent. |
+| `min_severity` | `"low"` | Lowest severity sent with prompts and tool calls. |
 | `block_severity` | `"high"` | Lowest severity that can stop a turn from ending. |
 | `turn_end` | `true` | Review when a turn ends. |
 | `tool_calls` | `15` | Review after this many tool calls. `0` turns it off. |
@@ -154,7 +185,7 @@ At the top level of the file:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `auto_follow` | `false` | Attach a reviewer to every new session. |
+| `auto_follow` | `false` | Attach a reviewer to every session that has none. |
 | `restore` | `true` | Bring a session's reviewer back when the session resumes. |
 | `max_concurrent_reviews` | `2` | Reviews running at the same time in one session. |
 
@@ -171,22 +202,31 @@ The policy is fixed. No setting weakens it.
 | Run commands in a read-only sandbox. | Write files or use the network from a command. |
 | Report findings. | Use MCP servers, start other agents or run hooks. |
 
-Reads are not limited to the repository.
+Reads are not limited to the repository. A Claude reviewer also follows the deny
+rules in your Claude Code settings. A Codex reviewer does not.
 
 ### Who sees the session's content
 
 Each review sends your latest request, recent messages and tool results, and
-changed code to the reviewer's provider: Anthropic for Claude, OpenAI for Codex.
-**With both CLIs installed, the default reviewer is the other provider**, so a
-Claude Code session's content goes to OpenAI and a Codex session's content goes
-to Anthropic. Set `reviewer` to keep it with one provider.
+changed code to the reviewer's provider. That can be a different company from
+the one the session uses. [Choosing the reviewer's
+provider](#choosing-the-reviewers-provider) says which one it is and how to
+change it.
+
+Claude reviews go to Anthropic and Codex reviews to OpenAI, unless endpoint
+variables in the environment say otherwise. Provider settings in Codex's
+`config.toml` are not used.
 
 seguimi removes common secret patterns from what it sends. It does not recognize
-every secret, and the reviewer can read other files itself.
+every secret, and the reviewer can read other files itself. **If a `.env` or key
+file is tracked or staged in Git, its uncommitted changes are sent too.**
 
 ## Known limits
 
 - Windows is not supported.
+- A Claude reviewer needs Claude Code's sandbox. Reviews fail where it is not
+  available.
+- The session is not told when a review fails. `followers` shows it.
 - After a reload, only the most recently active reviewer of a session returns on
   its own. `follow` with `adopt` brings back another.
 - Work done inside subagents is not in the reviewed activity. Their file changes
@@ -194,10 +234,14 @@ every secret, and the reviewer can read other files itself.
 - Claude Code sessions started with `--agent` are not registered and get no
   findings from hooks.
 - A new reviewer starts near the latest turn. It does not read the whole session.
+- Each review gets at most 24 KiB of activity and 32 KiB of changes. Older
+  activity is dropped without a mark.
+- If several Codex sessions share a process, a session's reviewer returns after
+  its first seguimi call.
 - A Claude reviewer can be refused when it searches outside the session's working
   directory. The review does not report this.
 - On macOS, a Claude reviewer's sandbox can reach the keychain service. In a
-  test it read an item's metadata, not its secret.
+  test it read an item's metadata. Whether it can read a secret is not known.
 - Reviews by Claude fail in a directory whose path contains any of
   `[ ] { } * ? \` or unbalanced parentheses.
 
@@ -228,6 +272,7 @@ Possible:
 - Asking a reviewer questions.
 - A running summary of a session.
 - Write access for followers.
+- Support for other CLIs.
 
 ## Contributing
 
