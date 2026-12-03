@@ -318,8 +318,9 @@ hooks.
   `.envrc`, native transcript directories, and seguimi state and
   configuration. The launcher denies both literal and canonical forms of
   protected paths and covers both forms of the working directory in its
-  write rules. Bash permissions also deny `security`, `gh auth`, and
-  `git credential`.
+  write rules. Bash permissions also deny commands starting with
+  `security`, `gh auth`, and `git credential` (a prefix match, so not a
+  complete barrier).
   Claude returns compact JSON and reports the model when `modelUsage` has
   one entry. The launcher caches the CLI version probe for each provider.
 - The child environment uses an allowlist for operating system settings and
@@ -357,9 +358,10 @@ explicitly. These followers deliver through tools and resources only.
 
 Each review sends the latest user ask, bounded assistant text, tool calls
 and available results, the focus, and a bounded working-tree snapshot
-when it changes. Known harness records leave the user ask intact.
-Claude slash commands retain their arguments, and pasted HTML and XML
-remain user text. Calls without a result in the activity are marked still
+when it changes. Known harness records and Claude Code's built-in session
+commands (such as `/compact` and `/model`) leave the user ask intact.
+Other slash commands count as the ask with their arguments, and pasted
+HTML and XML remain user text. Calls without a result in the activity are marked still
 running. A new follower starts at the latest turn boundary available in
 its `initial_context_bytes` tail, which defaults to 65,536 bytes. Restart
 catch-up uses a separate 512 KiB limit.

@@ -1871,7 +1871,7 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
         &config_dir.join("settings.json"),
         json!({
             "permissions": {"deny":[
-                "Read(/user-denied)", "Tool_2", "mcp__tools-server__lookup", 123, "Bash("
+                "Read(/user-denied)", "Tool_2", "mcp__tools-server__lookup", "mcp__tools-server__*", 123, "Bash("
             ], "allow":["Write"]},
             "env": {"SHOULD_NOT_LOAD": "1"},
         }),
@@ -2002,6 +2002,7 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
             .map(|(name, tree)| (home.join(name), tree))
             .chain([
                 (config_dir.join(".credentials.json"), false),
+                (config_dir.join(".claude.json"), false),
                 (config_dir.join("projects"), true),
                 (config_dir.join("history.jsonl"), false),
                 (config_dir.join("file-history"), true),
@@ -2033,6 +2034,7 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
                 "Read(/user-denied)",
                 "Tool_2",
                 "mcp__tools-server__lookup",
+                "mcp__tools-server__*",
                 "Bash(example:*)",
                 "Bash(echo (test):*)",
                 "Read(/local-denied)",

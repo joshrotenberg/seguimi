@@ -610,6 +610,7 @@ fn claude_settings(
     let codex_home = cwd.join(codex_home);
     for (path, directory) in [
         (claude_home.join(".credentials.json"), false),
+        (claude_home.join(".claude.json"), false),
         (claude_home.join("projects"), true),
         (claude_home.join("history.jsonl"), false),
         (claude_home.join("file-history"), true),
@@ -748,7 +749,7 @@ fn valid_deny_rule(rule: &str) -> bool {
         !name.is_empty()
             && name
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-*".contains(&byte))
     } else {
         name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
             && name

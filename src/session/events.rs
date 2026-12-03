@@ -226,15 +226,20 @@ fn claude_prompt_source(said: &str, details: bool) -> (Option<String>, String) {
     if plain.is_empty() {
         return (Some("system-reminder".to_owned()), String::new());
     }
-    if let Some((command, rest)) = plain
-        .strip_prefix("<command-name>")
-        .and_then(|text| text.split_once("</command-name>"))
+    // A slash command record starts with its command tags in either order.
+    // Built-in session commands such as `/compact` or `/model` are not the
+    // user's task, so they are tagged and leave the latest ask alone.
+    if (plain.starts_with("<command-name>") || plain.starts_with("<command-message>"))
+        && let Some((_, rest)) = plain.split_once("<command-name>")
+        && let Some((command, _)) = rest.split_once("</command-name>")
     {
-        let args = rest
+        let args = plain
             .split_once("<command-args>")
             .and_then(|(_, text)| text.split_once("</command-args>"))
             .map_or("", |(args, _)| trim(args));
         let command = trim(command);
+        let builtin = CLAUDE_SESSION_COMMANDS.contains(&command.trim_start_matches('/'));
+        let tag = builtin.then(|| "session-command".to_owned());
         let text = if !details {
             String::new()
         } else if args.is_empty() {
@@ -242,7 +247,7 @@ fn claude_prompt_source(said: &str, details: bool) -> (Option<String>, String) {
         } else {
             format!("{command} {args}")
         };
-        return (None, text);
+        return (tag, text);
     }
     let tag = plain
         .strip_prefix('<')
@@ -847,8 +852,51 @@ fn tool_value(value: Option<&Value>) -> Option<String> {
     }
 }
 
+/// Claude Code's built-in commands that manage the session rather than ask
+/// for work.
+const CLAUDE_SESSION_COMMANDS: &[&str] = &[
+    "add-dir",
+    "agents",
+    "bashes",
+    "clear",
+    "compact",
+    "config",
+    "context",
+    "cost",
+    "doctor",
+    "effort",
+    "exit",
+    "export",
+    "fast",
+    "help",
+    "hooks",
+    "ide",
+    "login",
+    "logout",
+    "mcp",
+    "memory",
+    "model",
+    "output-style",
+    "permissions",
+    "plugin",
+    "privacy-settings",
+    "release-notes",
+    "resume",
+    "rewind",
+    "sandbox",
+    "status",
+    "statusline",
+    "terminal-setup",
+    "theme",
+    "todos",
+    "upgrade",
+    "usage",
+    "vim",
+];
+
 const CLAUDE_HARNESS: &[&str] = &[
     "task-notification",
+    "bash-input",
     "local-command-stdout",
     "local-command-stderr",
     "local-command-caveat",
@@ -1145,14 +1193,23 @@ mod tests {
         );
         assert_eq!(
             by("<command-name>/model</command-name>\n  <command-args>opus</command-args>"),
-            (None, "/model opus".to_owned())
+            (Some("session-command".to_owned()), "/model opus".to_owned())
+        );
+        assert_eq!(
+            by(
+                "<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>"
+            ),
+            (Some("session-command".to_owned()), "/compact".to_owned())
+        );
+        assert_eq!(
+            by("<command-message>review</command-message>\n<command-name>/review</command-name>"),
+            (None, "/review".to_owned())
         );
         for tag in CLAUDE_HARNESS {
             let record = format!("<{tag}>temporary output</{tag}>");
             assert_eq!(by(&record).0.as_deref(), Some(*tag));
         }
         for markup in [
-            "<bash-input>a < b</bash-input>",
             "<section class=\"example\">Please review this HTML.</section>",
             "<local-command-stdout-preview>pasted XML</local-command-stdout-preview>",
             "<?xml version=\"1.0\"?><item />",

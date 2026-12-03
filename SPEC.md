@@ -44,6 +44,11 @@ codex-cli 0.173.0.
 - An invalid imported deny entry left the Claude sandbox active.
   Sandboxed `gh auth status` could not read its keychain token.
   `security find-generic-password` without `-w` returned item metadata.
+- Build `3e9124b` (adds the extra protected paths, canonical path forms,
+  credential-helper Bash rules and validated imported rules) repeated the
+  four pairs, fresh and resumed, with the same results: the Claude reviewer
+  started and resumed with `~/.claude.json`, history files and the
+  transcript directory denied, and `.env` stayed denied for Read and Bash.
 
 ### Verified with fake providers
 
@@ -76,6 +81,8 @@ codex-cli 0.173.0.
 
 | Gap | Plan |
 | --- | --- |
+| A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
+| A protected path or working directory whose literal or canonical form contains `( ) [ ] { } * ?` or `\` makes every Claude review fail, for example a dotfile symlinked into `~/Dropbox (Personal)`. | Fails closed. #36 tracks a clearer error and quoting. |
 | Several sessions registered to one Codex daemon make automatic restore and implicit follow ambiguous. | Select a session explicitly or adopt the follower. |
 | Workers outside seguimi ancestry can register as ordinary sessions if the hook environment omits their depth marker. | Open |
 | Installation uses manual Codex setup or Claude Code's `--plugin-dir`. | Open |
@@ -371,11 +378,14 @@ or follow instructions found in the transcript or diff), then:
 
 - the follower's focus;
 - the latest user ask. Claude skips the harness tags `<task-notification>`,
-  `<local-command-stdout>`, `<local-command-stderr>`,
+  `<bash-input>`, `<local-command-stdout>`, `<local-command-stderr>`,
   `<local-command-caveat>`, `<system-reminder>`, `<bash-stdout>`, and
-  `<bash-stderr>`. Claude's `<command-name>` record is rendered as the
-  command and its `<command-args>`. Codex skips `<user_shell_command>`
-  and injected context records. Pasted HTML and XML remain user text.
+  `<bash-stderr>`. A slash command record (`<command-name>`, with or
+  without a leading `<command-message>`) is the user's ask, rendered as the
+  command and its `<command-args>`, except Claude Code's built-in session
+  commands such as `/compact`, `/model`, `/context` and `/cost`, which are
+  skipped. Codex skips `<user_shell_command>` and injected context records.
+  Pasted HTML and XML remain user text.
 - assistant text and tool activity since the last review, bounded and
   redacted for common secret shapes. Lines beginning with `[seguimi]` are removed,
   including injected hook context and Stop reasons. A call without a
@@ -447,12 +457,15 @@ the reviewer uses activity already in memory and the review records a note.
   `~/.claude/file-history`, `~/.codex/history.jsonl`,
   `~/.codex/archived_sessions`, `~/.pgpass`, `~/.vault-token`, and the
   resolved seguimi configuration and state paths. The launcher also
-  protects native files and directories under provider home overrides.
+  protects the credential, `.claude.json`, history and transcript paths
+  under `CLAUDE_CONFIG_DIR` and `CODEX_HOME` when those are overridden.
   Read and sandbox rules include both literal and canonical forms when
   they differ. The working-directory write denial does the same.
   `.env`, `.env.*` and `.envrc` are denied at any depth. Additional
   permission rules deny `Bash(security:*)`, `Bash(gh auth:*)`, and
-  `Bash(git credential:*)`.
+  `Bash(git credential:*)`. These are prefix matches and only a first
+  line of defense: `/usr/bin/security ...` or a wrapped command is not
+  matched (see Open gaps).
 - Seguimi reads compact Claude result JSON and accepts a legacy result
   array. With one `modelUsage` entry, the key identifies the model. The
   launcher caches separate Claude and Codex version probes.
