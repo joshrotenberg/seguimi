@@ -90,8 +90,10 @@ pub struct ItemDocument<'a> {
     pub follower: Uuid,
     /// Session where the item originated.
     pub session: &'a SessionKey,
-    /// Reviewer-assigned severity.
-    pub severity: Severity,
+    /// `finding` or `note`.
+    pub kind: &'a str,
+    /// Reviewer-assigned severity, or null when it gave none.
+    pub severity: Option<Severity>,
     /// Short description of the problem.
     pub title: &'a str,
     /// Explanation supplied by the reviewer.
@@ -129,8 +131,10 @@ pub struct ItemDocument<'a> {
 pub struct Summary<'a> {
     /// Stable item identifier.
     pub id: String,
-    /// Reviewer-assigned severity.
-    pub severity: Severity,
+    /// `finding` or `note`.
+    pub kind: &'a str,
+    /// Reviewer-assigned severity, or null when it gave none.
+    pub severity: Option<Severity>,
     /// Current lifecycle status.
     pub status: Status,
     /// Short description of the problem.
@@ -143,7 +147,8 @@ impl<'a> Summary<'a> {
     pub fn new(id: Id, record: &'a Record) -> Self {
         Self {
             id: id.to_string(),
-            severity: record.finding.severity,
+            kind: &record.finding.kind,
+            severity: record.finding.rating(),
             status: record.status(),
             title: &record.finding.title,
             uri: id.uri(),
@@ -215,8 +220,8 @@ pub struct Counts {
     pub resolved: usize,
     /// Items whose fix has repeatedly failed recheck.
     pub disputed: usize,
-    /// Items that are not dismissed or resolved. With rechecks off, disputed
-    /// ones are left out too.
+    /// New items, and delivered findings that the session has not closed. With
+    /// rechecks on, disputed ones too.
     pub open: usize,
     /// Distinct items with events after the shared cursor.
     pub unread: usize,

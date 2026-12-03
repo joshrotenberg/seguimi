@@ -18,7 +18,8 @@ use crate::{
     Result,
     config::{ReviewerPlan, ReviewerSelection, Settings, TellUser},
     findings::{
-        Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict, bounded_redaction,
+        Attribution, Coverage, Finding, Id, Range, Record, ReviewReply, Status, Verdict,
+        bounded_redaction,
     },
     health::{Health, Outcome},
     log::{self, Log},
@@ -203,6 +204,9 @@ pub struct Review {
     /// Size of the prompt in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_bytes: Option<usize>,
+    /// Whether the reviewer saw what the review is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
     /// Closed points that it raised again and that were dropped.
     #[serde(default)]
     pub repeats: usize,
@@ -1721,6 +1725,8 @@ mod tests {
 
     fn finding(title: &str) -> Finding {
         Finding {
+            kind: "finding".into(),
+            unrated: false,
             severity: crate::findings::Severity::High,
             title: title.into(),
             detail: String::new(),
@@ -1853,6 +1859,7 @@ mod tests {
         let id = definition.finding_id(0).to_string();
         let reply = |verdict| ReviewReply {
             findings: Vec::new(),
+            coverage: None,
             skipped: 0,
             warnings: Vec::new(),
             rechecks: vec![RecheckResult {

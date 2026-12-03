@@ -2667,14 +2667,17 @@ fn assert_schema(launch: &Launch) {
     assert!(launch.prompt.starts_with(REVIEWER_PREFIX));
     let schema: Value = serde_json::from_str(&launch.read("schema")).unwrap();
     assert_eq!(schema["type"], "object");
-    assert_eq!(schema["required"], json!(["findings", "rechecks"]));
+    assert_eq!(schema["required"], json!(["items", "coverage"]));
     assert_eq!(
-        schema["properties"]["findings"]["items"]["required"],
-        json!(["severity", "title", "detail", "evidence", "fingerprint"])
-    );
-    assert_eq!(
-        schema["properties"]["rechecks"]["items"]["properties"]["verdict"]["enum"],
-        json!(["confirmed", "still_open"])
+        schema["properties"]["items"]["items"]["required"],
+        json!([
+            "kind",
+            "severity",
+            "title",
+            "detail",
+            "evidence",
+            "fingerprint"
+        ])
     );
 }
 
@@ -4681,7 +4684,7 @@ fn resource_list_without_params_includes_inactive_followers_and_bounded_live_fin
             .collect::<Vec<_>>()
     );
 
-    let expected = json!({"total":65,"new":0,"delivered":1,"acked":61,"dismissed":1,"resolved":1,"disputed":1,"open":62,"unread":65});
+    let expected = json!({"total":65,"new":0,"delivered":1,"acked":61,"dismissed":1,"resolved":1,"disputed":1,"open":1,"unread":65});
     let follower = peer.follower(ID);
     let resource = peer.resource(&format!("seguimi://followers/{ID}"));
     assert_eq!(follower["items"], expected);
@@ -5334,7 +5337,7 @@ fn repeated_rechecks_dispute_a_finding_and_send_only_one_push_or_offer() {
         wait_until(|| fixture.launches("codex").len() == 5);
         let turn = fixture.last_launch("codex");
         let prompt = turn.prompt.as_str();
-        assert!(!prompt.contains("Resolved findings to recheck"));
+        assert!(!prompt.contains("Resolved items to recheck"));
         let reopened = peer.tool("item", json!({"id":finding,"action":"reopen"}));
         assert_eq!(reopened["status"], "new");
         assert_eq!(
@@ -5413,7 +5416,7 @@ fn stdio_resources_status_actions_and_review_recheck() {
     assert_eq!(
         peer.resource(&index_uri)["items"],
         json!([{
-            "id":finding, "severity":"high", "status":"new", "title":"Sample finding", "uri":uri, "last_recheck_at":null
+            "id":finding, "kind":"finding", "severity":"high", "status":"new", "title":"Sample finding", "uri":uri, "last_recheck_at":null
         }])
     );
     assert_eq!(peer.resource(&follower_uri)["items"]["total"], 1);
@@ -5494,7 +5497,7 @@ fn stdio_resources_status_actions_and_review_recheck() {
     let log = fixture.launches("codex");
     let prompt = log.last().unwrap().prompt.as_str();
     assert!(
-        prompt.contains("Resolved findings to recheck")
+        prompt.contains("Resolved items to recheck")
             && prompt.contains(&finding)
             && prompt.contains("Sample finding")
     );
@@ -6035,8 +6038,8 @@ fn review_keeps_valid_items_and_includes_small_untracked_text() {
     assert_eq!(
         first["last_review"]["warnings"],
         json!([
-            "Skipped 1 unreadable finding item(s).",
-            "Finding item 2: unreadable item field."
+            "Skipped 1 unreadable item(s).",
+            "Item 2: unreadable item field."
         ])
     );
     let page = peer.tool("updates", json!({"id":id,"detail":true}));
@@ -6044,7 +6047,7 @@ fn review_keeps_valid_items_and_includes_small_untracked_text() {
         peer.resource(page["updates"][0]["uri"].as_str().unwrap())["review"]["warnings"],
         first["last_review"]["warnings"],
     );
-    assert_eq!(page["updates"][1]["severity"], "low");
+    assert_eq!(page["updates"][1]["severity"], json!(null));
     assert_eq!(page["updates"][1]["evidence"], "");
     let log = fixture.launches("codex");
     let turn = log.first().unwrap();
@@ -7416,7 +7419,7 @@ fn recheck_events_compact_documents_and_list_refresh_go_over_stdio() {
     let page = peer.tool("updates", json!({"id":id,"limit":1}));
     let update = &page["updates"][0];
     assert_eq!(update["event"], "new");
-    assert_eq!(update.as_object().unwrap().len(), 6);
+    assert_eq!(update.as_object().unwrap().len(), 7);
     assert_eq!(page["more"], 1);
     let detail_page = peer.tool("updates", json!({"id":id,"after":0,"detail":true}));
     assert_eq!(detail_page["updates"][0]["detail"], "é1234");
@@ -8651,7 +8654,7 @@ fn the_names_before_the_rename_still_work_and_are_not_listed() {
     assert!(added_context(&pushed).contains(&format!("seguimi://items/{ID}-2")));
 
     let tools = peer.call("tools/list", json!({})).to_string();
-    assert!(!tools.contains("finding") && !tools.contains("notes_"));
+    assert!(!tools.contains(r#""name":"finding""#) && !tools.contains("notes_"));
     let id = format!("{ID}-1");
     peer.tool(
         "finding",
@@ -8746,7 +8749,7 @@ fn a_fix_is_not_rechecked_and_a_repeat_reopens_the_item() {
             .contains("Still there")
     );
     let prompt = fixture.launches("codex").last().unwrap().prompt.clone();
-    assert!(!prompt.contains("Resolved findings to recheck"));
+    assert!(!prompt.contains("Resolved items to recheck"));
 
     peer.tool("item", json!({"id":item,"action":"dismiss"}));
     append_claude_turn(&fixture, &path, "Last ask", "Done.");

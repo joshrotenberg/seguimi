@@ -222,8 +222,7 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
             continue;
         }
         for (&index, record) in &definition.findings {
-            if matches!(record.status(), Status::New | Status::Delivered)
-                && !record.stop_blocked
+            if record.can_block()
                 && record.is_from_current_target(key)
                 && record.finding.severity >= definition.settings.block_severity
             {
@@ -243,8 +242,7 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
             }
             let version = definition.server_version();
             let Some(record) = definition.findings.get_mut(&id.index).filter(|record| {
-                matches!(record.status(), Status::New | Status::Delivered)
-                    && !record.stop_blocked
+                record.can_block()
                     && record.is_from_current_target(key)
                     && record.finding.severity >= definition.settings.block_severity
             }) else {

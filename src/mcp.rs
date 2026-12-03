@@ -1851,10 +1851,14 @@ fn item_counts(definition: &Definition) -> Counts {
     }
     // Only a recheck can settle a disputed item.
     let disputed = if definition.settings.rechecks {
-        0
-    } else {
         counts[5]
+    } else {
+        0
     };
+    let open = definition
+        .findings
+        .values()
+        .filter(|record| record.is_open());
     Counts {
         total: definition.findings.len(),
         new: counts[0],
@@ -1863,7 +1867,7 @@ fn item_counts(definition: &Definition) -> Counts {
         dismissed: counts[3],
         resolved: counts[4],
         disputed: counts[5],
-        open: definition.findings.len() - counts[3] - counts[4] - disputed,
+        open: open.count() + disputed,
         unread: definition.unread_count(),
     }
 }

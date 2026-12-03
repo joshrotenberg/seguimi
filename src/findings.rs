@@ -27,9 +27,27 @@ impl Severity {
     }
 }
 
+const FINDING: &str = "finding";
+
+fn finding_kind() -> String {
+    FINDING.into()
+}
+
+fn is_finding(kind: &str) -> bool {
+    kind == FINDING
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Finding {
+    /// What it is, as the reviewer named it. The first release has `finding`
+    /// and `note`.
+    #[serde(default = "finding_kind", skip_serializing_if = "is_finding")]
+    pub kind: String,
+    /// What the delivery settings compare. An item without one has `medium`,
+    /// because an older build needs a severity to read the file.
     pub severity: Severity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unrated: bool,
     pub title: String,
     pub detail: String,
     pub evidence: Evidence,
@@ -293,11 +311,19 @@ impl Record {
         self.updated_at = Some(at);
     }
 
+    /// Whether it waits for the session. Only a finding still does after it was
+    /// delivered.
     pub fn is_open(&self) -> bool {
-        matches!(
-            self.status(),
-            Status::New | Status::Delivered | Status::Acked
-        )
+        match self.status() {
+            Status::New => true,
+            Status::Delivered => is_finding(&self.finding.kind),
+            _ => false,
+        }
+    }
+
+    /// Whether the parked Stop block applies to it.
+    pub fn can_block(&self) -> bool {
+        self.is_open() && is_finding(&self.finding.kind) && !self.stop_blocked
     }
 
     /// Whether a new report of a resolved point opens it again.
@@ -422,7 +448,8 @@ impl Record {
                 id: id.to_string(),
                 follower: id.follower,
                 session,
-                severity: finding.severity,
+                kind: &finding.kind,
+                severity: finding.rating(),
                 title: &finding.title,
                 detail: &finding.detail,
                 evidence: &finding.evidence,
@@ -446,8 +473,12 @@ impl Record {
     /// The finding for the user, cut to `limit` bytes. One that a review changed
     /// after `since` names the change.
     pub fn user_text(&self, since: u64, limit: usize) -> String {
-        const CUT: &str = " (cut)";
         let finding = &self.finding;
+        let label = match (finding.rating(), finding.kind.as_str()) {
+            (Some(severity), FINDING) => severity.label().to_owned(),
+            (Some(severity), kind) => format!("{} {kind}", severity.label()),
+            (None, kind) => kind.to_owned(),
+        };
         let change = match self.status() {
             _ if self.created_at.is_some_and(|at| at >= since) => "",
             Status::New | Status::Delivered => ", reopened",
@@ -455,23 +486,15 @@ impl Record {
             Status::Acked | Status::Dismissed | Status::Resolved => ", closed",
         };
         let text = format!(
-            "{}{change}: {}\n{}\n{}",
-            finding.severity.label(),
-            finding.title,
-            finding.detail,
-            finding.evidence
+            "{label}{change}: {}\n{}\n{}",
+            finding.title, finding.detail, finding.evidence
         );
         // It goes to the user's terminal, so escape sequences are left out.
         let text: String = text
             .chars()
             .filter(|char| *char == '\n' || !char.is_control())
             .collect();
-        let mut text = bounded_redaction(&text, usize::MAX);
-        if text.len() > limit {
-            text.truncate(head(&text, limit.saturating_sub(CUT.len())).len());
-            text.push_str(CUT);
-        }
-        text
+        shortened(&text, limit)
     }
 
     /// The line for the agent. `version` is the one in the follower file.
@@ -484,9 +507,14 @@ impl Record {
             .chars()
             .take(200)
             .collect();
+        let severity = self
+            .finding
+            .rating()
+            .map(|severity| format!("{}: ", severity.label()))
+            .unwrap_or_default();
         let mut line = format!(
-            "[seguimi] reviewer finding, verify before acting. {}: {title} ({})",
-            self.finding.severity.label(),
+            "[seguimi] reviewer {}, verify before acting. {severity}{title} ({})",
+            self.finding.kind,
             if version == 0 {
                 format!("{OLD_ITEMS}{id}")
             } else {
@@ -531,32 +559,76 @@ pub struct RecheckResult {
     pub detail: Option<String>,
 }
 
+/// How much the reviewer saw of what the review is about.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Full,
+    Partial,
+    None,
+    /// The reviewer did not say, or said something else.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+pub struct Coverage {
+    pub level: Level,
+    /// What was not seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Coverage {
+    pub const UNKNOWN: Self = Self {
+        level: Level::Unknown,
+        reason: None,
+    };
+
+    fn parse(value: &serde_json::Value) -> Option<Self> {
+        let level = value["level"].as_str().or(value.as_str())?;
+        let level = serde_json::from_value(level.trim().to_ascii_lowercase().into()).ok()?;
+        let reason = value["reason"]
+            .as_str()
+            .map(|reason| reason.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|reason| !reason.is_empty())
+            .map(|reason| shortened(&reason, 300));
+        Some(Self { level, reason })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ReviewReply {
     pub findings: Vec<Finding>,
     pub rechecks: Vec<RecheckResult>,
+    pub coverage: Option<Coverage>,
     pub skipped: usize,
     /// Diagnostics from parsing the reviewer output.
     pub warnings: Vec<String>,
 }
 
-/// Use the subset of JSON Schema both providers accept for structured output.
-pub fn reply_schema() -> serde_json::Value {
+/// The reply format. Both providers accept this subset of JSON Schema. It is
+/// strict: every property is required, and an optional one can be null.
+pub fn reply_schema(rechecks: bool) -> serde_json::Value {
     use serde_json::json;
 
-    json!({
+    let mut schema = json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["findings", "rechecks"],
+        "required": ["items", "coverage"],
         "properties": {
-            "findings": {
+            "items": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["severity", "title", "detail", "evidence", "fingerprint"],
+                    "required": ["kind", "severity", "title", "detail", "evidence", "fingerprint"],
                     "properties": {
-                        "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
+                        "kind": {"type": "string", "enum": ["finding", "note"]},
+                        "severity": {"anyOf": [
+                            {"type": "string", "enum": ["critical", "high", "medium"]},
+                            {"type": "null"}
+                        ]},
                         "title": {"type": "string"},
                         "detail": {"type": "string"},
                         "evidence": {"anyOf": [
@@ -569,38 +641,59 @@ pub fn reply_schema() -> serde_json::Value {
                                     "path": {"type": "string"},
                                     "line": {"type": ["integer", "null"]}
                                 }
-                            }}
+                            }},
+                            {"type": "null"}
                         ]},
-                        "fingerprint": {"type": "string"}
+                        "fingerprint": {"type": ["string", "null"]}
                     }
                 }
             },
-            "rechecks": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id", "verdict", "detail"],
-                    "properties": {
-                        "id": {"type": "string"},
-                        "verdict": {"type": "string", "enum": ["confirmed", "still_open"]},
-                        "detail": {"type": ["string", "null"]}
-                    }
+            "coverage": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["level", "reason"],
+                "properties": {
+                    "level": {"type": "string", "enum": ["full", "partial", "none"]},
+                    "reason": {"type": ["string", "null"]}
                 }
             }
         }
-    })
+    });
+    if rechecks {
+        schema["required"] = json!(["items", "coverage", "rechecks"]);
+        schema["properties"]["rechecks"] = json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "verdict", "detail"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "verdict": {"type": "string", "enum": ["confirmed", "still_open"]},
+                    "detail": {"type": ["string", "null"]}
+                }
+            }
+        });
+    }
+    schema
+}
+
+/// Whether the value has the shape of a whole reply.
+pub fn is_reply(value: &serde_json::Value) -> bool {
+    ITEM_KEYS.iter().any(|key| value[key].is_array())
 }
 
 pub fn parse_structured(value: &serde_json::Value) -> Result<ReviewReply, String> {
-    if value["findings"].is_array()
-        && value["rechecks"].is_array()
+    if is_reply(value)
         && let Some((reply, _)) = candidate(value)
     {
         return Ok(reply);
     }
-    Err("Structured review did not contain readable findings and rechecks arrays.".into())
+    Err("Structured review did not contain a readable items array.".into())
 }
+
+/// The second one is the name before round A5.
+const ITEM_KEYS: [&str; 2] = ["items", "findings"];
 
 const CORE_FIELDS: [&str; 4] = ["severity", "detail", "evidence", "fingerprint"];
 
@@ -615,7 +708,7 @@ fn weak_finding(value: &serde_json::Value) -> bool {
 
 fn wrapped(value: &serde_json::Value) -> Option<(&[serde_json::Value], &serde_json::Value)> {
     fn direct(object: &serde_json::Value) -> Option<&[serde_json::Value]> {
-        ["findings", "items"]
+        ITEM_KEYS
             .into_iter()
             .find_map(|name| object.get(name)?.as_array().map(Vec::as_slice))
     }
@@ -810,7 +903,9 @@ impl Candidates {
         };
         if reply.findings.is_empty() && reply.rechecks.is_empty() {
             self.fenced_empty |= fenced;
-            self.empty = Some(reply);
+            if reply.coverage.is_some() || self.empty.is_none() {
+                self.empty = Some(reply);
+            }
             return;
         }
         self.order += 1;
@@ -841,7 +936,7 @@ impl Candidates {
         Err(match self.malformed {
             Some((_, reason)) => format!("Malformed JSON in reviewer reply: {reason}"),
             None if self.saw_json => {
-                "JSON in reviewer reply contained no readable findings or recheck verdicts".into()
+                "JSON in reviewer reply contained no readable items or recheck verdicts".into()
             }
             None => "No JSON in reviewer reply".into(),
         })
@@ -956,7 +1051,7 @@ fn repair(text: &str) -> Result<ReviewReply, String> {
         // Strict scanning already found this JSON, but it did not qualify.
         Ok(_) => {
             return Err(
-                "JSON in reviewer reply contained no readable findings or recheck verdicts".into(),
+                "JSON in reviewer reply contained no readable items or recheck verdicts".into(),
             );
         }
         Err(error) => error,
@@ -1025,16 +1120,18 @@ fn repair(text: &str) -> Result<ReviewReply, String> {
 fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
     use serde_json::Value;
     let mut reply = ReviewReply::default();
-    let (items, rechecks, has_findings_array) = if let Some((items, container)) = wrapped(value) {
+    let coverage = value.get("coverage");
+    let (items, rechecks, coverage, has_items) = if let Some((items, container)) = wrapped(value) {
         (
             items,
             container.get("rechecks").or_else(|| value.get("rechecks")),
+            container.get("coverage").or(coverage),
             true,
         )
     } else if let Some(items) = value.as_array() {
-        (items.as_slice(), None, true)
+        (items.as_slice(), None, None, true)
     } else if let Some(rechecks) = value.get("rechecks") {
-        (&[][..], Some(rechecks), false)
+        (&[][..], Some(rechecks), coverage, false)
     } else {
         if weak_finding(value) {
             return None;
@@ -1042,6 +1139,7 @@ fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
         reply.findings.push(parse_finding(value).ok()?);
         return Some((reply, false));
     };
+    reply.coverage = coverage.and_then(Coverage::parse);
     if let Some(rechecks) = rechecks.and_then(Value::as_array) {
         reply.rechecks = rechecks
             .iter()
@@ -1068,15 +1166,15 @@ fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
                         .map(str::trim)
                         .filter(|title| !title.is_empty());
                     let label = title.map_or_else(
-                        || format!("Finding item {}", index + 1),
-                        |title| format!("Finding {:?}", bounded_redaction(title, 200)),
+                        || format!("Item {}", index + 1),
+                        |title| format!("Item {:?}", bounded_redaction(title, 200)),
                     );
                     reply.warnings.push(format!("{label}: {reason}."));
                 }
             }
         }
     }
-    let empty = has_findings_array
+    let empty = has_items
         && items.is_empty()
         && rechecks.is_none_or(|value| value.as_array().is_some_and(Vec::is_empty));
     (empty || !reply.findings.is_empty() || !reply.rechecks.is_empty()).then_some((reply, !strong))
@@ -1089,13 +1187,15 @@ fn parse_finding(value: &serde_json::Value) -> Result<Finding, &'static str> {
     let severity = object
         .get("severity")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let severity = match severity.to_ascii_lowercase().as_str() {
-        "medium" => Severity::Medium,
-        "high" => Severity::High,
-        "critical" => Severity::Critical,
-        _ => Severity::Low,
-    };
+        .and_then(|severity| {
+            serde_json::from_value::<Severity>(severity.to_ascii_lowercase().into()).ok()
+        });
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|kind| kind.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|kind| !kind.is_empty())
+        .map_or_else(finding_kind, |kind| bounded_redaction(&kind, 40));
     // Preserve irregular fields by normalizing them rather than losing the finding.
     let title = object
         .get("title")
@@ -1125,11 +1225,11 @@ fn parse_finding(value: &serde_json::Value) -> Result<Finding, &'static str> {
                 })
         }) {
         None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => bounded_redaction(text, 1600),
-        Some(other) => bounded_redaction(&other.to_string(), 1600),
+        Some(Value::String(text)) => shortened(text, 1600),
+        Some(other) => shortened(&other.to_string(), 1600),
     };
     match &mut evidence {
-        Evidence::Text(text) => *text = bounded_redaction(text, 1000),
+        Evidence::Text(text) => *text = shortened(text, 1000),
         Evidence::Locations(locations) => {
             locations.truncate(16);
             for location in locations {
@@ -1138,8 +1238,10 @@ fn parse_finding(value: &serde_json::Value) -> Result<Finding, &'static str> {
         }
     }
     Ok(Finding {
-        severity,
-        title: bounded_redaction(title, 1024).chars().take(200).collect(),
+        kind,
+        severity: severity.unwrap_or(Severity::Medium),
+        unrated: severity.is_none(),
+        title: shortened_title(title),
         detail,
         evidence,
         fingerprint: normalize_fingerprint(object.get("fingerprint"), title),
@@ -1241,6 +1343,11 @@ fn normalize_fingerprint(fingerprint: Option<&serde_json::Value>, title: &str) -
 }
 
 impl Finding {
+    /// The severity, when the reviewer gave one.
+    pub fn rating(&self) -> Option<Severity> {
+        (!self.unrated).then_some(self.severity)
+    }
+
     pub fn same_fingerprint(&self, other: &Self) -> bool {
         match (&self.original_fingerprint, &other.original_fingerprint) {
             (Some(left), Some(right)) => left == right,
@@ -1257,6 +1364,29 @@ impl Finding {
 
 pub fn bounded_redaction(text: &str, limit: usize) -> String {
     head(&redact::redact_str(text), limit).replace('\u{2014}', "-")
+}
+
+const CUT: &str = " (cut)";
+
+/// Redacted text in at most `limit` bytes, with a mark when some is missing.
+fn shortened(text: &str, limit: usize) -> String {
+    let mut text = bounded_redaction(text, usize::MAX);
+    if text.len() > limit {
+        text.truncate(head(&text, limit.saturating_sub(CUT.len())).len());
+        text.push_str(CUT);
+    }
+    text
+}
+
+fn shortened_title(title: &str) -> String {
+    const LIMIT: usize = 200;
+    let title = bounded_redaction(title, usize::MAX);
+    if title.chars().count() <= LIMIT {
+        return title;
+    }
+    let mut kept: String = title.chars().take(LIMIT - CUT.len()).collect();
+    kept.push_str(CUT);
+    kept
 }
 
 pub fn head(text: &str, limit: usize) -> &str {
@@ -1483,8 +1613,117 @@ mod tests {
         assert_eq!(reply.skipped, 1);
         assert_eq!(
             reply.warnings,
-            [r#"Finding "X": no severity, detail, evidence or fingerprint."#]
+            [r#"Item "X": no severity, detail, evidence or fingerprint."#]
         );
+    }
+
+    #[test]
+    fn reads_kinds_and_coverage_and_accepts_older_replies() {
+        let reply = parse_structured(&serde_json::json!({
+            "items": [
+                {"kind":"note","severity":null,"title":"N","detail":"D","evidence":null,"fingerprint":null},
+                {"kind":"finding","severity":"high","title":"F","detail":"D","evidence":"E","fingerprint":"f"},
+                {"kind":"later kind","severity":"low","title":"L","detail":"D","evidence":"E","fingerprint":"l"}
+            ],
+            "coverage": {"level":"partial","reason":"One file\nwas too long."}
+        }))
+        .unwrap();
+        let kinds = |reply: &ReviewReply| {
+            reply
+                .findings
+                .iter()
+                .map(|item| (item.kind.clone(), item.rating()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(&reply),
+            [
+                ("note".into(), None),
+                ("finding".into(), Some(Severity::High)),
+                ("later kind".into(), Some(Severity::Low)),
+            ]
+        );
+        assert_eq!(
+            reply.coverage,
+            Some(Coverage {
+                level: Level::Partial,
+                reason: Some("One file was too long.".into())
+            })
+        );
+
+        let old = parse(&format!(r#"{{"findings":[{FINDING}],"rechecks":[]}}"#)).unwrap();
+        assert_eq!(kinds(&old), [("finding".into(), Some(Severity::High))]);
+        assert_eq!(old.coverage, None);
+
+        let nothing =
+            parse(r#"{"items":[],"coverage":{"level":"none","reason":null}} No items: []"#)
+                .unwrap();
+        assert_eq!(nothing.coverage.unwrap().level, Level::None);
+        let other = parse(r#"{"items":[],"coverage":{"level":"most"}}"#).unwrap();
+        assert_eq!(other.coverage.unwrap().level, Level::Unknown);
+    }
+
+    #[test]
+    fn the_reply_schema_is_strict() {
+        fn strict(schema: &serde_json::Value) {
+            if let Some(properties) = schema["properties"].as_object() {
+                let names: std::collections::BTreeSet<_> =
+                    properties.keys().map(String::as_str).collect();
+                let required = schema["required"].as_array().unwrap();
+                assert_eq!(
+                    names,
+                    required.iter().filter_map(|name| name.as_str()).collect()
+                );
+                assert_eq!(schema["additionalProperties"], false);
+                properties.values().for_each(strict);
+            }
+            if schema["items"].is_object() {
+                strict(&schema["items"]);
+            }
+            for option in schema["anyOf"].as_array().into_iter().flatten() {
+                strict(option);
+            }
+        }
+        for rechecks in [false, true] {
+            let schema = reply_schema(rechecks);
+            strict(&schema);
+            assert_eq!(schema["properties"]["rechecks"].is_object(), rechecks);
+        }
+    }
+
+    #[test]
+    fn marks_what_storage_cuts() {
+        let reply = serde_json::json!([{
+            "title": "t".repeat(300), "detail": "d".repeat(2000), "evidence": "e".repeat(2000)
+        }]);
+        let item = parse(&reply.to_string()).unwrap().findings.remove(0);
+        let Evidence::Text(evidence) = &item.evidence else {
+            panic!("text evidence stays text");
+        };
+        for (text, length) in [(&item.title, 200), (&item.detail, 1600), (evidence, 1000)] {
+            assert_eq!(text.len(), length);
+            assert!(text.ends_with(" (cut)"));
+        }
+    }
+
+    #[test]
+    fn an_older_build_can_read_an_item_without_severity() {
+        let reply = r#"{"items":[{"kind":"note","title":"N","detail":"D","fingerprint":"n"}]}"#;
+        let item = parse(reply).unwrap().findings.remove(0);
+        let stored = serde_json::to_value(&item).unwrap();
+        assert_eq!(stored["severity"], "medium");
+        assert_eq!(stored["kind"], "note");
+        let read: Finding = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.rating(), None);
+        let old = serde_json::json!({
+            "severity":"low","title":"T","detail":"D","evidence":"E","fingerprint":"f"
+        });
+        let read: Finding = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(
+            (read.kind.as_str(), read.rating()),
+            ("finding", Some(Severity::Low))
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), old);
     }
 
     #[test]
@@ -1494,19 +1733,19 @@ mod tests {
             r#"{"title":"Bare","severity":42}"#,
         ] {
             let finding = parse(text).unwrap().findings.remove(0);
-            assert_eq!(finding.severity, Severity::Low);
+            assert_eq!(finding.rating(), None);
             assert!(finding.fingerprint.starts_with("title-"));
         }
         let reply =
             parse(r#"{"findings":[null,{"title":false,"severity":"high"},{"title":"Kept","severity":{}}]}"#)
                 .unwrap();
         assert_eq!(reply.findings.len(), 1);
-        assert_eq!(reply.findings[0].severity, Severity::Low);
+        assert_eq!(reply.findings[0].rating(), None);
         assert_eq!(
             reply.warnings,
             [
-                "Finding item 1: unreadable item field.",
-                "Finding item 2: unreadable title field.",
+                "Item 1: unreadable item field.",
+                "Item 2: unreadable title field.",
             ]
         );
     }

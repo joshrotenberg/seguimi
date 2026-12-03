@@ -213,7 +213,7 @@ impl Launcher {
             .tempdir()?;
         let schema_path = temporary.path().join("schema.json");
         let output_path = temporary.path().join("reply.json");
-        std::fs::write(&schema_path, findings::reply_schema().to_string())?;
+        std::fs::write(&schema_path, turn.schema)?;
         let schema = schema_path
             .to_str()
             .ok_or("Codex requires a UTF-8 schema path.")?;
@@ -451,6 +451,8 @@ pub struct Turn<'a> {
     /// Its Claude deny rules apply as well as those of the working directory.
     pub started_in: &'a Path,
     pub resume: Option<&'a str>,
+    /// The JSON Schema of the reply.
+    pub schema: &'a str,
     pub deadline: Instant,
 }
 
@@ -507,7 +509,7 @@ async fn claude(
     let mut command = QueryCommand::new(turn.prompt)
         .prompt_via_stdin(true)
         .output_format(OutputFormat::Json)
-        .json_schema(findings::reply_schema().to_string())
+        .json_schema(turn.schema)
         .extra_args([
             "--strict-mcp-config",
             "--mcp-config",

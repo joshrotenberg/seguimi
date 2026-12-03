@@ -20,7 +20,7 @@ use crate::{
     Result,
     changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, review_directory},
     config::{ReviewerPlan, Settings, TellUser},
-    findings::{self, Attribution, Range, ReviewReply, bounded_redaction},
+    findings::{self, Attribution, Coverage, Range, ReviewReply, bounded_redaction},
     health::{ErrorClass, Failures, Outcome},
     log,
     reviewer::{self, Launcher, Turn},
@@ -1304,11 +1304,15 @@ impl Task {
             prompt.push_str(" Some text above was shortened and is marked where it was cut. Do not report something as missing from a message, result or diff that is marked as shortened.");
         }
         prompt.push_str(reviewer::shell_note(control.reviewer.provider));
-        prompt.push_str("\n\nReturn only a JSON object with findings and rechecks arrays. Use empty arrays when there are no findings or rechecks. Use null for an unspecified evidence line.");
+        prompt.push_str(concat!(
+            "\n\nReturn only a JSON object with an items array and a coverage object. Use an empty array when there is nothing to report. ",
+            "The kind of an item is finding when it needs a fix or a decision, and note when the agent should know it and nothing needs fixing. A note can have a null severity. ",
+            "Set the level of coverage to none when you could not see the changed files or what the focus names, to partial when something you needed stayed unseen, and otherwise to full. Give the reason in one line."
+        ));
         if !rechecks.is_empty() {
             prompt.push_str(concat!(
-                "\n\nResolved findings to recheck\n",
-                "Confirm each fix or report it still open. Return an object with findings and rechecks arrays. ",
+                "\n\nResolved items to recheck\n",
+                "Confirm each fix or report it still open. Add a rechecks array to the object. ",
                 "For each recheck, include its exact id, a verdict of confirmed or still_open, and detail (null when omitted).\n"
             ));
             prompt.push_str(&serde_json::to_string(rechecks)?);
@@ -1372,6 +1376,7 @@ impl Task {
             input_tokens: None,
             output_tokens: None,
             prompt_bytes: None,
+            coverage: None,
             repeats: 0,
             findings: Default::default(),
             timed_out: false,
@@ -1510,8 +1515,7 @@ impl Task {
             let parsed = if let Some(structured) = &native.structured {
                 findings::parse_structured(structured)
             } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&native.text)
-                && value["findings"].is_array()
-                && value["rechecks"].is_array()
+                && findings::is_reply(&value)
             {
                 findings::parse_structured(&value)
             } else {
@@ -1520,12 +1524,12 @@ impl Task {
             match parsed {
                 Ok(reply) => {
                     if reply.skipped > 0 {
-                        review.warnings.push(format!(
-                            "Skipped {} unreadable finding item(s).",
-                            reply.skipped
-                        ));
+                        review
+                            .warnings
+                            .push(format!("Skipped {} unreadable item(s).", reply.skipped));
                     }
                     review.warnings.extend(reply.warnings.iter().cloned());
+                    review.coverage = Some(reply.coverage.clone().unwrap_or(Coverage::UNKNOWN));
                     let saved = native.session_id.map(|native_id| SavedReviewer {
                         native_id,
                         provider: control.reviewer.provider,
@@ -1585,6 +1589,7 @@ impl Task {
             }
         };
         let prompt = format!("{REVIEWER_PROMPT_PREFIX}{prompt}");
+        let schema = findings::reply_schema(control.settings.rechecks).to_string();
         let depth = self.depth.saturating_add(1);
         let result = self
             .launcher
@@ -1597,6 +1602,7 @@ impl Task {
                     prompt: &prompt,
                     started_in: &self.started_in,
                     resume,
+                    schema: &schema,
                     deadline,
                 },
                 stop,
