@@ -277,7 +277,7 @@ impl Serialize for PublicReview<'_> {
         document
             .as_object_mut()
             .expect("review object")
-            .remove("at");
+            .retain(|key, _| key != "at" && !self.0.unknown.contains_key(key));
         document.serialize(serializer)
     }
 }

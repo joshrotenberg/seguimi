@@ -630,6 +630,28 @@ fn hook_push_offer_quiet_and_blocks_unaddressed_findings() {
 }
 
 #[test]
+fn rewriting_a_follower_keeps_the_fields_of_another_build() {
+    let fixture = Fixture::new();
+    fixture.seed("push", 1);
+    fixture.edit_state(ID, |state| {
+        state["last_review"] = json!({"started_at":1,"reason":"manual"});
+        for pointer in ["", "/settings", "/last_review", "/findings/0"] {
+            state.pointer_mut(pointer).unwrap()["future"] = json!({"kept":[1]});
+        }
+    });
+    assert!(fixture.hook("claude", "UserPromptSubmit").is_some());
+    let state = fixture.state(ID);
+    assert_eq!(state["findings"]["0"]["status"], "delivered");
+    for pointer in ["", "/settings", "/last_review", "/findings/0"] {
+        assert_eq!(
+            state.pointer(pointer).unwrap()["future"],
+            json!({"kept":[1]}),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
 fn hook_delivers_while_the_reviewer_process_record_is_locked() {
     let fixture = Fixture::new();
     fixture.hook("claude", "SessionStart");

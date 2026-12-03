@@ -580,6 +580,7 @@ impl App {
             update_base: 0,
             update_log: None,
             update_events: Default::default(),
+            unknown: Default::default(),
         };
         definition.track_commits();
         let lease = self.store.create(&definition)?;
@@ -1647,7 +1648,10 @@ fn follower_document(
             reviewer_reviews: definition.reviewer_reviews,
             error: definition.error.clone(),
             reviewer: json!(definition.reviewer),
-            settings: json!(definition.settings),
+            settings: json!(Settings {
+                unknown: Default::default(),
+                ..definition.settings.clone()
+            }),
             build: build_info(),
         }),
     })

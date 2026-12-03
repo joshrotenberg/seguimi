@@ -1089,6 +1089,7 @@ impl Task {
             rotation_reason: rotate,
             error: None,
             warnings: Vec::new(),
+            unknown: Default::default(),
         };
         let (reply, saved) = match self.perform(control, &mut review, prompt, definition).await {
             Ok(Some(result)) => result,

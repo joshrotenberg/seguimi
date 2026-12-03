@@ -83,6 +83,9 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+/// Fields another build wrote. They stay in the file when this one rewrites it.
+pub type Unknown = serde_json::Map<String, Value>;
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Definition {
     pub id: Uuid,
@@ -124,6 +127,8 @@ pub struct Definition {
     pub update_log: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub update_events: BTreeMap<usize, UpdateEvent>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -180,6 +185,9 @@ pub struct Review {
     #[serde(default)]
     /// Diagnostics from parsing the reviewer output.
     pub warnings: Vec<String>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: Unknown,
 }
 
 #[derive(Debug, schemars::JsonSchema)]
@@ -1509,6 +1517,7 @@ mod tests {
             update_base: 0,
             update_log: None,
             update_events: Default::default(),
+            unknown: Default::default(),
         }
     }
 
