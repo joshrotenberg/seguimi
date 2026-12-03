@@ -103,6 +103,9 @@ pub struct Definition {
     pub reviewer_reviews: u64,
     pub activated_at: Option<u64>,
     pub transcript: Option<Checkpoint>,
+    /// Where the next review starts looking for commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_mark: Option<CommitMark>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub attempted_rechecks: HashSet<Uuid>,
     pub paused: bool,
@@ -294,6 +297,15 @@ impl SavedReviewer {
     }
 }
 
+/// A point in a worktree's `HEAD` history. The commit separates entries made
+/// within the same second. Without one, that whole second counts as before.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CommitMark {
+    /// Unix seconds, the resolution of the reflog.
+    pub at: u64,
+    pub commit: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Checkpoint {
     pub position: u64,
@@ -452,6 +464,21 @@ impl Definition {
         Id {
             follower: self.id,
             index,
+        }
+    }
+
+    /// Starts looking for commits now if the snapshot is on and nothing is
+    /// saved. With the snapshot off, commits made meanwhile are never sent.
+    /// Call it inside the write that changes the settings: hooks skip a
+    /// follower whose state is locked, so a write of its own can cost a delivery.
+    pub fn track_commits(&mut self) {
+        if !self.settings.capture_diff {
+            self.commit_mark = None;
+        } else if self.commit_mark.is_none() {
+            self.commit_mark = Some(CommitMark {
+                at: now_ms() / 1000,
+                commit: None,
+            });
         }
     }
 
@@ -1355,6 +1382,7 @@ mod tests {
             reviewer_reviews: 0,
             activated_at: None,
             transcript: None,
+            commit_mark: None,
             attempted_rechecks: Default::default(),
             paused: false,
             last_review: None,

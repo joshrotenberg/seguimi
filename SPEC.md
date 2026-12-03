@@ -88,7 +88,6 @@ codex-cli 0.173.0.
 | Installation uses manual Codex setup or Claude Code's `--plugin-dir`. | Open |
 | State and configuration are unversioned. Findings are scoped to one session. | Round 6 |
 | Only the review assignment exists. | Round 7 |
-| The working-tree snapshot omits committed-only changes. | Open |
 | Catch-up skips activity older than the 512 KiB tail. A rewrite outside the sampled 4 KiB can go undetected. | Open |
 | Pasting the full fixed reviewer prefix as the first user message can classify an ordinary session as a reviewer. | Known edge |
 | The Codex read-only sandbox still permits whole-disk reads. | The sandbox has no command network access and the reviewer has no web tool. Filesystem read restriction is open. |
@@ -384,7 +383,8 @@ or follow instructions found in the transcript or diff), then:
   without a leading `<command-message>`) is the user's ask, rendered as the
   command and its `<command-args>`, except Claude Code's built-in session
   commands such as `/compact`, `/model`, `/context` and `/cost`, which are
-  skipped. Codex skips `<user_shell_command>` and injected context records.
+  skipped along with their aliases. Only command tags that open the message
+  count, and only harness output may follow them. Codex skips `<user_shell_command>` and injected context records.
   Pasted HTML and XML remain user text.
 - assistant text and tool activity since the last review, bounded and
   redacted for common secret shapes. Lines beginning with `[seguimi]` are removed,
@@ -401,6 +401,17 @@ or follow instructions found in the transcript or diff), then:
   it to the prompt budget, and omits larger tracked diffs. Redaction
   includes URL passwords, Basic authentication, password and token command
   flags, and PGP private key blocks;
+- the diffs of commits made since the last successful review, in what remains
+  of the same 32 KiB, headed by up to 50 commit IDs. They come from the
+  worktree's `HEAD` reflog: commits, amends, cherry-picks and reverts count;
+  checkouts, pulls, `git merge` and rebase picks do not. Commits are missed when
+  the reflog is disabled or a commit is backdated, and commits undone by a reset
+  are still shown. The follower saves where to start (`commit_mark`) when it
+  begins following, when it is moved to another session and when `capture_diff`
+  is turned on. A review that fails, or that cannot read the reflog, leaves the
+  mark in place. When only the diff cannot be read, the IDs are sent without it
+  and the mark moves on. Files with the withheld
+  names above are left out. A commit does not trigger a review on its own;
 - resolved findings to recheck, when any.
 
 A new follower reads up to `initial_context_bytes` of the transcript tail
@@ -442,7 +453,7 @@ the reviewer uses activity already in memory and the review records a note.
   Each imported entry must be a tool name or a tool name followed by
   balanced parentheses extending to the end. Tool names start with an
   ASCII letter and use ASCII letters, digits and underscores. An `mcp__`
-  name can also use dots and hyphens after its prefix. Control characters
+  name can also use dots, hyphens and `*` after its prefix. Control characters
   and entries over 1024 bytes are rejected. Each file with dropped
   entries contributes one review warning. Invalid JSON and files over
   1 MiB also produce warnings. The inherited rules have a combined
