@@ -708,8 +708,11 @@ reviewer uses activity already in memory and the review records a note.
 
 ### Reviewer
 
-- `reviewer = auto` prefers the other provider on PATH and falls back to the
-  target's provider. A resolved provider uses tool arguments first for model,
+- `reviewer = auto` selects the target's own provider and `other` the one the
+  target does not use. If that provider's CLI is not on PATH, `follow` fails
+  and names the setting. There is no fallback. A follower keeps its provider
+  until `configure` or `adopt` sets `reviewer`, or until a follower with `auto`
+  or `other` is adopted for a session on the other provider. A resolved provider uses tool arguments first for model,
   effort and timeout, then its `[reviewers.claude]` or `[reviewers.codex]`
   table, then `[defaults]`. Follower details include the selection and the
   sources of the resolved model and effort.
@@ -1772,6 +1775,8 @@ Decided by the owner on 2026-12-03:
 - A list of supported CLI versions is release work.
 - `adopt` stays, because it is the only way to take over an inactive
   follower.
+- A reviewer uses the session's own provider by default. Reviewing with the
+  other provider is a setting (issue 89).
 - The code is organised in layers (Layers). The advisor is the only role until
   it is solid. A worker or peer role is parked.
 

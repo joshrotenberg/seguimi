@@ -16,7 +16,7 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | No interruptions | `{"delivery":"quiet"}`, then read `updates` when you want them |
 | Review only on request | `{"turn_end":false,"interval_seconds":0,"tool_calls":0}`, then call `review_now` |
 | Lower cost | `{"effort":"low","reviews_per_hour":3}` |
-| One provider only | `{"reviewer":"claude"}` or `{"reviewer":"codex"}` |
+| Review by the other provider | `{"reviewer":"other"}` |
 
 ## Writing a focus
 
