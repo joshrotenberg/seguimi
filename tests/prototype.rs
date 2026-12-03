@@ -1061,6 +1061,7 @@ fn reviewer_activity_omits_hook_context_and_stop_reasons() {
         assert!(prompt.contains(kept), "{prompt}");
     }
     assert!(!prompt.contains("[seguimi]"), "{prompt}");
+    assert!(prompt.contains("Those messages are removed from the activity above."));
     assert!(!prompt.contains("hidden"), "{prompt}");
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
@@ -3785,6 +3786,12 @@ fn stdio_follow_suggests_inactive_followers_in_the_same_workspace() {
     assert_ne!(follow["id"], ID);
     let hint = &follow["hint"];
     assert!(hint["message"].as_str().unwrap().contains("adopt"));
+    assert!(
+        hint["message"]
+            .as_str()
+            .unwrap()
+            .contains("also pass session")
+    );
     assert_eq!(
         hint["followers"],
         json!([{

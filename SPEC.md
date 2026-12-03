@@ -107,6 +107,37 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
   and `Read(./!.env)`. The Claude reviewer tried `.env` with Read and Bash and
   was refused both times, and a write was refused.
 
+### Live host results for build `c182d55`
+
+These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
+0.173.0. The Codex session was a real host with a scripted model.
+
+- In both hosts, an open finding blocked Stop once, naming the finding and the
+  `finding` actions. `dismiss` (Claude Code) and `ack` (Codex) cleared it.
+  There was no second block while `stop_hook_active` was set. A paused
+  follower did not block (Claude Code). A follower owned by another session
+  delivered its finding without blocking (Codex).
+- Hooks fired inside a Claude Code subagent carried `agent_id` and
+  `agent_type` and printed nothing. The queued finding reached the main
+  session.
+- Both hosts restored followers without `adopt`. A new Codex session adopted
+  an inactive follower, and a follower restored after a reload during a review.
+- Both hosts listed the schema resources and made trimmed reads with `fields`
+  and `max_chars`. Claude Code also listed a restored follower's resources
+  when it connected.
+- With only one CLI installed, a same-provider review ran with selection
+  `target_provider_fallback`. `follow` reported an error with neither
+  installed.
+- Median time per hook, by followers and findings per follower:
+
+| Followers | Findings each | Time |
+| --- | --- | --- |
+| 1 | 10 | 4 ms |
+| 6 | 50 | 5 ms |
+| 16 | 100 | 13 to 15 ms |
+| 16 | 500 (10 MB of state) | 52 ms |
+| 16 | 500 with 2,000-byte details (23 MB of state) | 79 ms |
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -182,10 +213,10 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 
 | Area | Coverage pending |
 | --- | --- |
-| Native launcher | Single-CLI availability, seeded fallback for a failed resume, and cancellation with real providers. |
+| Native launcher | Seeded fallback for a failed resume, and cancellation with real providers. |
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
-| Host behavior | Real hook delivery and Stop behavior, resource notifications and subscriptions, and ChatGPT desktop behavior. |
-| Platforms and scale | Live Linux, long-session state growth, hook latency and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
+| Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
+| Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
 
 ## 1. Purpose
 
@@ -404,7 +435,8 @@ seeded with findings. Retargeting to the saved reviewer's own native
 session also starts a fresh reviewer.
 An active lease prevents adoption or a review in another server.
 The `follow` hint includes each candidate's id, owner and finding counts,
-and points to `adopt`.
+and points to `adopt`. It says that an adopted follower keeps its earlier
+target unless `session` is also passed.
 
 ## 6. MCP resources
 
@@ -509,7 +541,8 @@ or follow instructions found in the transcript or diff), then:
   Lines beginning with `[seguimi]` are removed,
   including injected hook context and Stop reasons. A call without a
   matching result in the window is marked still running. The reviewer is
-  told to judge outcomes only when the result is present;
+  told to judge outcomes only when the result is present, and that seguimi's
+  own messages are removed, so a reference to one is not a finding;
 - a working-tree snapshot when it changed or the previous review failed:
   the tracked diff against `HEAD`,
   untracked paths and small untracked UTF-8 files, within 32 KiB. The
