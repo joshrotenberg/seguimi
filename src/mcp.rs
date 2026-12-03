@@ -184,6 +184,7 @@ enum Activation {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct FollowInput {
     /// Target session ID or unique prefix. Omit to follow the host session.
     session: Option<String>,
@@ -254,6 +255,7 @@ enum FindingAction {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Configure {
     id: String,
     #[serde(flatten)]

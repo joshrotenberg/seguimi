@@ -1847,11 +1847,56 @@ fn auto_reviewer_reports_missing_executables_and_rejects_removed_options() {
             .to_string()
             .contains("No reviewer executable found for either claude or codex")
     );
-    for args in [
-        json!({"native_args":["--allow"]}),
-        json!({"profile":"local"}),
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn follow_and_configure_reject_unknown_keys_by_name() {
+    let fixture = Fixture::new();
+    fixture.transcript("claude");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID}));
+    for (tool, args, key) in [
+        (
+            "follow",
+            json!({"session":ID,"native_args":["--allow"]}),
+            "native_args",
+        ),
+        ("follow", json!({"session":ID,"profile":"local"}), "profile"),
+        ("follow", json!({"id":id}), "id"),
+        (
+            "configure",
+            json!({"id":id,"min_severty":"high"}),
+            "min_severty",
+        ),
+        (
+            "configure",
+            json!({"id":id,"tool_reviewer":{}}),
+            "tool_reviewer",
+        ),
     ] {
-        assert_eq!(peer.tool_reply("follow", args)["isError"], true);
+        let reply = peer.tool_reply(tool, args);
+        assert!(
+            reply
+                .to_string()
+                .contains(&format!("unknown field `{key}`")),
+            "{reply}"
+        );
+    }
+    assert_eq!(
+        peer.tool("followers", json!({}))["followers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let tools = peer.call("tools/list", json!({}))["tools"].clone();
+    for tool in tools.as_array().unwrap() {
+        assert_eq!(
+            tool["inputSchema"]["additionalProperties"], false,
+            "{}",
+            tool["name"]
+        );
     }
     assert!(peer.close().unwrap().success());
 }
