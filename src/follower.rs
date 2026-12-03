@@ -1063,12 +1063,19 @@ impl Task {
             Checkpoint::read(&self.history.file, range.start_byte)
         };
         let mut failures = None;
+        let read_at = completed.review.read_at.unwrap_or_default();
         let committed = self.store.update(self.id, true, |definition| {
             if definition.review_generation != control.generation {
                 return Ok(None);
             }
             let updates = definition.update_count();
-            definition.apply_review(&rechecks, completed.reply, &completed.attribution, range);
+            entry.repeats = definition.apply_review(
+                &rechecks,
+                completed.reply,
+                &completed.attribution,
+                range,
+                read_at,
+            );
             let at = completed.attribution.completed_at;
             entry.findings = definition
                 .updates_after(updates)
@@ -1126,6 +1133,7 @@ impl Task {
                     .extend(rechecks.iter().map(|recheck| recheck.token));
             }
             let mut review = completed.review;
+            review.repeats = entry.repeats;
             for index in entry.findings.iter().collect::<BTreeSet<_>>() {
                 if let Some(record) = definition.findings.get(index) {
                     let severity = record.finding.severity.label().to_owned();
@@ -1364,6 +1372,7 @@ impl Task {
             input_tokens: None,
             output_tokens: None,
             prompt_bytes: None,
+            repeats: 0,
             findings: Default::default(),
             timed_out: false,
             rotation_reason: rotate,
@@ -1621,6 +1630,7 @@ fn log_entry(control: &Control, reason: &str, trigger: &ConsumedTrigger) -> log:
         input_tokens: None,
         output_tokens: None,
         prompt_bytes: None,
+        repeats: 0,
         findings: Vec::new(),
     }
 }

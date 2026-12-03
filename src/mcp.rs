@@ -24,9 +24,9 @@ use crate::{
     Result,
     config::{self, Config, Patch, Reviewer, Settings},
     documents::{
-        self, Confirmation, Counts, FollowerDetail, FollowerDocument, FollowerTarget,
-        FollowersPage, LastReview, PublicReview, ReviewNowConfirmation, ReviewSummary, Summary,
-        Update, UpdatesPage, View,
+        self, ChangedItem, ChangedItems, Confirmation, Counts, FollowerDetail, FollowerDocument,
+        FollowerTarget, FollowersPage, LastReview, PublicReview, ReviewNowConfirmation,
+        ReviewSummary, Summary, Update, UpdatesPage, View,
     },
     findings::{Id, Status, bounded_redaction},
     follower::{Control, HISTORY_LIMIT, History, Live, ReviewNow},
@@ -174,6 +174,8 @@ enum StartupProgress {
 const INACTIVE_FOLLOWERS: usize = 10;
 /// Inactive followers that the hint of one `follow` result names.
 const HINTED_FOLLOWERS: usize = 3;
+/// Items that one `item` call can change.
+const MAX_CHANGED_ITEMS: usize = 50;
 
 #[derive(Clone, Copy)]
 enum AccessFollower {
@@ -236,31 +238,51 @@ struct Updates {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct FindingInput {
-    /// The ID of a finding, as listed in updates or in the findings index.
-    id: String,
-    action: FindingAction,
-    /// Text to append when action is note.
+struct ItemInput {
+    /// The ID or URI of an item.
+    id: Option<String>,
+    /// Several items, in place of id, for ack, dismiss and resolve.
+    ids: Option<Vec<String>>,
+    action: ItemAction,
+    /// The comment, or the reason for ack, dismiss or resolve.
     text: Option<String>,
     /// Top-level fields to select on get. ID and status are always included.
     fields: Option<Vec<String>>,
     /// Maximum characters per long text field on get.
     max_chars: Option<usize>,
-    /// Notes to include on get, newest first in selection. Defaults to five; zero omits all.
-    notes_limit: Option<usize>,
+    /// Latest comments to include on get. Defaults to five; zero omits all.
+    #[serde(alias = "notes_limit")]
+    comments_limit: Option<usize>,
     /// Rechecks to include on get. Defaults to five; zero omits all.
     rechecks_limit: Option<usize>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-enum FindingAction {
+enum ItemAction {
     Get,
     Ack,
     Dismiss,
     Resolve,
     Reopen,
-    Note,
+    #[serde(alias = "note")]
+    Comment,
+}
+
+impl ItemAction {
+    /// The name of the action when a text gives its reason.
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Ack => Some("ack"),
+            Self::Dismiss => Some("dismiss"),
+            Self::Resolve => Some("resolve"),
+            Self::Get | Self::Reopen | Self::Comment => None,
+        }
+    }
+
+    fn closes(self) -> bool {
+        self.reason().is_some()
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -443,7 +465,7 @@ impl App {
                 json!({
                     "id": item.id,
                     "owner": item.owner,
-                    "findings": finding_counts(item),
+                    "items": item_counts(item),
                 })
             })
             .collect();
@@ -575,7 +597,10 @@ impl App {
         let mut live = self.live.lock().unwrap();
         live.admit()?;
         let id = Uuid::new_v4();
+        let activated_at = Some(crate::state::now_ms());
         let mut definition = Definition {
+            version: crate::state::VERSION,
+            version_at: activated_at,
             id,
             owner,
             depth,
@@ -588,7 +613,7 @@ impl App {
             review_generation: 0,
             reviewer_indexed: true,
             reviewer_reviews: 0,
-            activated_at: Some(crate::state::now_ms()),
+            activated_at,
             transcript: None,
             commit_mark: None,
             attempted_rechecks: Default::default(),
@@ -733,9 +758,11 @@ impl App {
         live.admit()?;
         let id = definition.id;
         let restored_at = crate::state::now_ms();
-        // Only replace activation fields. Hooks may have delivered findings while
+        // Only replace activation fields. Hooks may have delivered items while
         // we read the transcript.
         let updated = self.store.update(id, true, |stored| {
+            stored.version = crate::state::VERSION;
+            stored.version_at = Some(restored_at);
             stored.owner = Some(owner);
             stored.depth = depth;
             if retargeted {
@@ -1028,7 +1055,7 @@ impl App {
             let previous = definition.cursor;
             let after = input.after.unwrap_or(previous);
             if after > definition.update_count() {
-                return Err("cursor is beyond the end of this follower's findings".into());
+                return Err("cursor is beyond the end of this follower's items".into());
             }
             let mut entries = definition.updates_after(after).peekable();
             let page = entries
@@ -1062,43 +1089,93 @@ impl App {
         response.ok_or_else(|| "unknown follower ID".into())
     }
 
-    fn finding(&self, input: FindingInput) -> Result<Value> {
-        let id: Id = input.id.parse()?;
-        if input.text.is_some() && !matches!(input.action, FindingAction::Note) {
-            return Err("text is only accepted for the note action".into());
-        }
-        if matches!(input.action, FindingAction::Get) {
-            let definition = self.store.get(id.follower)?.ok_or("unknown finding ID")?;
-            let record = definition
-                .findings
-                .get(&id.index)
-                .ok_or("unknown finding ID")?;
-            let view = View {
-                fields: input.fields,
-                max_chars: input.max_chars,
-                notes_limit: input.notes_limit,
-                rechecks_limit: input.rechecks_limit,
-            };
-            return Ok(record.document(id, &definition.target.key, &view));
-        }
-        if input.fields.is_some()
+    fn item(&self, input: ItemInput) -> Result<Value> {
+        let action = input.action;
+        let reads = input.fields.is_some()
             || input.max_chars.is_some()
-            || input.notes_limit.is_some()
-            || input.rechecks_limit.is_some()
-        {
-            return Err("fields, max_chars, notes_limit and rechecks_limit are only accepted for the get action".into());
+            || input.comments_limit.is_some()
+            || input.rechecks_limit.is_some();
+        if reads && action != ItemAction::Get {
+            return Err("fields, max_chars, comments_limit and rechecks_limit are only accepted for the get action".into());
         }
+        let text = input.text.as_deref().map(str::trim);
+        if text.is_some() && matches!(action, ItemAction::Get | ItemAction::Reopen) {
+            return Err(
+                "text is only accepted for the comment, ack, dismiss and resolve actions".into(),
+            );
+        }
+        if text.map_or(action == ItemAction::Comment, |text| {
+            text.is_empty() || text.len() > 4096
+        }) {
+            return Err("text must be nonempty and at most 4096 bytes".into());
+        }
+        let ids = match (input.id, input.ids) {
+            (Some(id), None) => {
+                let id = Id::from_reference(&id)?;
+                if action != ItemAction::Get {
+                    return Ok(serde_json::to_value(self.change_item(id, action, text)?)?);
+                }
+                let definition = self.store.get(id.follower)?.ok_or("unknown item ID")?;
+                let record = definition
+                    .findings
+                    .get(&id.index)
+                    .ok_or("unknown item ID")?;
+                let view = View {
+                    fields: input.fields,
+                    max_chars: input.max_chars,
+                    comments_limit: input.comments_limit,
+                    rechecks_limit: input.rechecks_limit,
+                };
+                return Ok(record.document(id, &definition.target.key, &view));
+            }
+            (None, Some(ids)) => ids,
+            _ => return Err("pass either id or ids".into()),
+        };
+        if !action.closes() || !(1..=MAX_CHANGED_ITEMS).contains(&ids.len()) {
+            return Err(format!(
+                "ids takes 1 to {MAX_CHANGED_ITEMS} items and is only accepted for the ack, dismiss and resolve actions"
+            )
+            .into());
+        }
+        // Nothing changes when one of them is not an ID.
+        let mut unique = Vec::new();
+        for id in &ids {
+            let id = Id::from_reference(id)?;
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        let items = unique
+            .into_iter()
+            .map(|id| match self.change_item(id, action, text) {
+                Ok(changed) => ChangedItem {
+                    id: changed.id,
+                    status: changed.status,
+                    error: None,
+                },
+                Err(error) => ChangedItem {
+                    id: id.to_string(),
+                    status: None,
+                    error: Some(bounded_redaction(&error.to_string(), 1024)),
+                },
+            })
+            .collect();
+        Ok(serde_json::to_value(ChangedItems { items })?)
+    }
+
+    fn change_item(&self, id: Id, action: ItemAction, text: Option<&str>) -> Result<Confirmation> {
         let live = self.live.lock().unwrap();
         let active = live.followers.get(&id.follower).is_some_and(Live::active);
-        // Take the registrations before the follower transaction. Neither a
-        // finding edit nor its ownership check may acquire a follower lease.
+        // Take the registrations before the follower transaction. Neither an
+        // item edit nor its ownership check may acquire a follower lease.
         let registrations = if active {
             Vec::new()
         } else {
             self.registrations()?
         };
         let current = Self::current(&registrations).ok().flatten();
-        self.update(id.follower, |definition| {
+        let mut confirmation = None;
+        self.store.update(id.follower, true, |definition| {
             if !active {
                 if self.store.is_leased(id.follower)? {
                     return Err(format!(
@@ -1116,41 +1193,44 @@ impl App {
                     ).into()),
                 }
             }
+            let rechecks = definition.settings.rechecks;
             let record = definition
                 .findings
                 .get_mut(&id.index)
-                .ok_or("unknown finding ID")?;
+                .ok_or("unknown item ID")?;
             let before = record.status();
             let at = crate::state::now_ms();
-            match input.action {
-                FindingAction::Ack => record.set_status(Status::Acked, at),
-                FindingAction::Dismiss => record.set_status(Status::Dismissed, at),
-                FindingAction::Resolve => record.set_status(Status::Resolved, at),
-                FindingAction::Reopen => record.reopen(at),
-                FindingAction::Note => {
-                    let text = input
-                        .text
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|text| !text.is_empty() && text.len() <= 4096)
-                        .ok_or("note text must be nonempty and at most 4096 bytes")?;
-                    record.add_note(bounded_redaction(text, 4096), at);
+            match action {
+                ItemAction::Ack => record.set_status(Status::Acked, at),
+                ItemAction::Dismiss => record.set_status(Status::Dismissed, at),
+                ItemAction::Resolve => {
+                    record.set_status(Status::Resolved, at);
+                    if !rechecks {
+                        record.skip_recheck();
+                    }
                 }
-                FindingAction::Get => unreachable!("get is read before opening a transaction"),
+                ItemAction::Reopen => record.reopen(at),
+                ItemAction::Comment => {}
+                ItemAction::Get => unreachable!("get is read before opening a transaction"),
+            }
+            if let Some(text) = text {
+                record.add_note(bounded_redaction(text, 4096), action.reason(), at);
             }
             let status = record.status();
             if before != Status::New && status == Status::New {
                 definition.record_reopen(id.index);
             }
-            Ok(serde_json::to_value(Confirmation {
+            confirmation = Some(Confirmation {
                 id: id.to_string(),
                 state: None,
                 status: Some(status),
                 updated_at: at,
                 reviewer: None,
                 hint: None,
-            })?)
-        })
+            });
+            Ok(Some(()))
+        })?;
+        confirmation.ok_or_else(|| "unknown item ID".into())
     }
 
     async fn review_now(&self, input: ReviewNowInput) -> Result<Value> {
@@ -1213,7 +1293,7 @@ impl App {
                         reason: review.reason,
                         completed_at: review.completed_at,
                         failed: review.error.is_some(),
-                        findings: review.findings,
+                        items: review.findings,
                     }),
                 );
             }
@@ -1728,7 +1808,7 @@ fn follower_document(
         last_outcome: definition.health.last_outcome,
         failures,
         last_review_skip_at: worker.and_then(Live::last_review_skip_at),
-        findings: finding_counts(definition),
+        items: item_counts(definition),
         budget: worker.filter(|worker| worker.active()).map_or_else(
             || crate::follower::Budget::empty(definition.settings.reviews_per_hour),
             Live::budget,
@@ -1743,10 +1823,7 @@ fn follower_document(
             reviewer_reviews: definition.reviewer_reviews,
             error: definition.error.clone(),
             reviewer: json!(definition.reviewer),
-            settings: json!(Settings {
-                unknown: Default::default(),
-                ..definition.settings.clone()
-            }),
+            settings: definition.settings.public(),
             build: build_info(),
         }),
     })
@@ -1760,7 +1837,7 @@ fn log_startup_error(error: &crate::Error) {
     );
 }
 
-fn finding_counts(definition: &Definition) -> Counts {
+fn item_counts(definition: &Definition) -> Counts {
     let mut counts = [0; 6];
     for record in definition.findings.values() {
         counts[match record.status() {
@@ -1772,6 +1849,12 @@ fn finding_counts(definition: &Definition) -> Counts {
             Status::Disputed => 5,
         }] += 1;
     }
+    // Only a recheck can settle a disputed item.
+    let disputed = if definition.settings.rechecks {
+        0
+    } else {
+        counts[5]
+    };
     Counts {
         total: definition.findings.len(),
         new: counts[0],
@@ -1780,7 +1863,7 @@ fn finding_counts(definition: &Definition) -> Counts {
         dismissed: counts[3],
         resolved: counts[4],
         disputed: counts[5],
-        open: definition.findings.len() - counts[3] - counts[4],
+        open: definition.findings.len() - counts[3] - counts[4] - disputed,
         unread: definition.unread_count(),
     }
 }
@@ -1850,7 +1933,7 @@ fn server_router() -> McpRouter {
 }
 
 fn missing_registration() -> crate::Error {
-    "No session is registered for this process. Seguimi's hooks register it. Likely causes: hooks are turned off in seguimi's configuration, the plugin is not installed (check with `seguimi plugin status`), Codex does not trust its hooks (see /hooks), or the session was opened before the install and needs a restart. You can pass the session ID in 'session', but without hooks no finding reaches the session on its own.".into()
+    "No session is registered for this process. Seguimi's hooks register it. Likely causes: hooks are turned off in seguimi's configuration, the plugin is not installed (check with `seguimi plugin status`), Codex does not trust its hooks (see /hooks), or the session was opened before the install and needs a restart. You can pass the session ID in 'session', but without hooks no item reaches the session on its own.".into()
 }
 
 fn target_cwd(
@@ -1920,7 +2003,7 @@ fn explicit_target(id: &str, provider: Option<crate::session::Provider>) -> Resu
 /// The settings whose value differs.
 fn changed_keys(before: &Settings, after: &Settings) -> Vec<String> {
     let values = |settings: &Settings| {
-        let mut values = match json!(settings) {
+        let mut values = match settings.public() {
             Value::Object(values) => values,
             _ => Map::new(),
         };
@@ -1961,7 +2044,7 @@ fn router(app: Arc<App>) -> McpRouter {
         .resources_list_changed(true)
         .tools_list_changed(false)
         .mcp_logging(false)
-        .instructions("Attach an independent reviewer with follow. Use followers for reviewer state and updates for findings. Use finding to read or update a finding by ID. For the first use in a project, read seguimi://skills/setup. seguimi://skills/patterns and seguimi://skills/findings cover settings and handling findings.")
+        .instructions("Attach an independent reviewer with follow. Use followers for reviewer state and updates for its items. Use item to read or change an item. For the first use in a project, read seguimi://skills/setup. seguimi://skills/patterns and seguimi://skills/items cover settings and handling items.")
         .tool(ToolBuilder::new("follow").description("Follow a provider session with an independent reviewer, or adopt an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowInput>| async move {
@@ -1975,20 +2058,21 @@ fn router(app: Arc<App>) -> McpRouter {
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowersInput>| async move {
                 app.respond("followers", None, app.followers(input))
             }).build())
-        .tool(ToolBuilder::new("updates").description("Read finding changes and advance the shared cursor. Read seguimi://schemas/update for fields.")
+        .tool(ToolBuilder::new("updates").description("Read item changes and advance the shared cursor. Read seguimi://schemas/update for fields.")
             .output_schema(documents::schema::<UpdatesPage>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<Updates>| async move {
                 let follower = input.id.parse().ok();
                 let result = app.updates(input).await;
                 app.respond("updates", follower, result)
             }).build())
-        .tool(ToolBuilder::new("finding").description("Read or change a finding. Read seguimi://schemas/finding for the names accepted by fields.")
-            .output_schema(documents::finding_tool_schema())
-            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FindingInput>| async move {
-                let follower = input.id.parse().ok().map(|id: Id| id.follower);
-                let result = app.finding(input);
+        .tool(ToolBuilder::new("item").description("Read, comment on or close review items. Read seguimi://schemas/item for the names accepted by fields.")
+            .output_schema(documents::item_tool_schema())
+            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<ItemInput>| async move {
+                let first = input.id.as_ref().or_else(|| input.ids.as_ref()?.first());
+                let follower = first.and_then(|id| Id::from_reference(id).ok()).map(|id| id.follower);
+                let result = app.item(input);
                 app.refresh_subscriptions();
-                app.respond("finding", follower, result)
+                app.respond("item", follower, result)
             }).build())
         .tool(ToolBuilder::new("review_now").description("Request a review outside the automatic schedule. Returns nothing_new if the change check quickly finds nothing to review, or queued if a review can still run. With wait_seconds it returns completed and a summary once the review ends. See last_review_skip_at in followers for later skips. The budget still applies.")
             .output_schema(documents::schema::<ReviewNowConfirmation>())
@@ -2018,7 +2102,7 @@ fn router(app: Arc<App>) -> McpRouter {
                 let result = app.configure(input).await;
                 app.respond("configure", follower, result)
             }).build())
-        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and remove its saved findings. Also removes an inactive follower.")
+        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and remove its saved items. Also removes an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app, |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
                 let follower = input.id.parse().ok();

@@ -60,7 +60,7 @@ struct Counts {
     prompt_bytes: Mean,
     severities: Tally,
     statuses: Tally,
-    /// Findings that hooks put into sessions, by hook event.
+    /// Items that hooks put into sessions, by hook event.
     pushed: Tally,
     hooks: Added,
     tools: Added,
@@ -176,9 +176,9 @@ impl Counts {
             ("reviews", &self.outcomes),
             ("triggers", &self.triggers),
             ("errors", &self.errors),
-            ("finding severities", &self.severities),
-            ("finding statuses", &self.statuses),
-            ("findings pushed", &self.pushed),
+            ("item severities", &self.severities),
+            ("item statuses", &self.statuses),
+            ("items pushed", &self.pushed),
         ] {
             if !tally.is_empty() {
                 let parts: Vec<_> = tally

@@ -107,7 +107,7 @@ impl std::str::FromStr for Id {
     type Err = &'static str;
 
     fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
-        let invalid = "invalid finding ID";
+        let invalid = "invalid item ID";
         let (follower, number) = text.rsplit_once('-').ok_or(invalid)?;
         let id = Self {
             follower: follower.parse().map_err(|_| invalid)?,
@@ -124,9 +124,22 @@ impl std::str::FromStr for Id {
     }
 }
 
+/// Where the URI of an item starts, and the form before round A4.
+pub const ITEMS: &str = "seguimi://items/";
+pub const OLD_ITEMS: &str = "seguimi://findings/";
+
 impl Id {
     pub fn uri(self) -> String {
-        format!("seguimi://findings/{self}")
+        format!("{ITEMS}{self}")
+    }
+
+    /// Reads an ID or the URI of an item.
+    pub fn from_reference(text: &str) -> std::result::Result<Self, &'static str> {
+        [ITEMS, OLD_ITEMS]
+            .iter()
+            .find_map(|prefix| text.strip_prefix(prefix))
+            .unwrap_or(text)
+            .parse()
     }
 }
 
@@ -165,9 +178,12 @@ pub struct Attribution {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct Note {
-    /// Redacted note text.
+    /// Redacted text.
     text: String,
-    /// Note creation time in Unix milliseconds.
+    /// The action that the text explains, when it came with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action: Option<String>,
+    /// Creation time in Unix milliseconds.
     created_at: u64,
 }
 
@@ -187,8 +203,13 @@ pub struct Record {
     pub reopens: u32,
     #[serde(default)]
     disputed_notified: bool,
+    /// It has blocked a Stop since it was last opened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_blocked: bool,
     #[serde(default)]
     recheck_suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_at: Option<u64>,
     /// Note creation time in Unix milliseconds.
     created_at: Option<u64>,
     updated_at: Option<u64>,
@@ -217,7 +238,9 @@ impl Record {
             offered: false,
             reopens: 0,
             disputed_notified: false,
+            stop_blocked: false,
             recheck_suspended: false,
+            resolved_at: None,
             created_at: Some(review.completed_at),
             updated_at: Some(review.completed_at),
             range: Some(range),
@@ -249,6 +272,7 @@ impl Record {
         self.disposition = None;
         self.delivered = None;
         self.updated_at = Some(at);
+        self.resolved_at = (status == Status::Resolved).then_some(at);
         self.recheck_suspended |= previous == Status::Disputed || status == Status::Disputed;
         self.pending_recheck =
             (status == Status::Resolved && !self.recheck_suspended).then(Uuid::new_v4);
@@ -258,6 +282,7 @@ impl Record {
         }
         if status == Status::New {
             self.offered = false;
+            self.stop_blocked = false;
         }
     }
 
@@ -268,13 +293,40 @@ impl Record {
         self.updated_at = Some(at);
     }
 
+    pub fn is_open(&self) -> bool {
+        matches!(
+            self.status(),
+            Status::New | Status::Delivered | Status::Acked
+        )
+    }
+
+    /// Whether a new report of a resolved point opens it again.
+    pub fn can_reopen(&self, limit: u32, read_at: u64) -> bool {
+        self.status() == Status::Resolved
+            && (limit == 0 || self.reopens < limit)
+            && self
+                .resolved_at
+                .or(self.updated_at)
+                .is_none_or(|at| at <= read_at)
+    }
+
+    pub fn reopen_by_itself(&mut self, at: u64) {
+        self.reopens = self.reopens.saturating_add(1);
+        self.set_status(Status::New, at);
+    }
+
     pub fn recheck_still_open(&mut self, limit: u32, at: u64) {
         if limit > 0 && self.reopens >= limit {
             self.set_status(Status::Disputed, at);
         } else {
-            self.reopens = self.reopens.saturating_add(1);
-            self.set_status(Status::New, at);
+            self.reopen_by_itself(at);
         }
+    }
+
+    /// Leaves out the recheck that resolving asks for.
+    pub fn skip_recheck(&mut self) {
+        self.pending_recheck = None;
+        self.pending_recheck_at = None;
     }
 
     pub fn finish_recheck(&mut self, result: &RecheckResult, review: &Attribution) {
@@ -305,9 +357,10 @@ impl Record {
         self.updated_at = Some(at);
     }
 
-    pub fn add_note(&mut self, text: String, at: u64) {
+    pub fn add_note(&mut self, text: String, action: Option<&str>, at: u64) {
         self.notes.push(Note {
             text,
+            action: action.map(str::to_owned),
             created_at: at,
         });
         self.updated_at = Some(at);
@@ -315,6 +368,14 @@ impl Record {
 
     pub fn created_at(&self) -> Option<u64> {
         self.created_at
+    }
+
+    /// Makes a reported item one of the current session.
+    pub fn take_over(&mut self, review: &Attribution, range: Range) {
+        if self.origin_session.take().is_some() {
+            self.review = Some(review.clone());
+            self.range = Some(range);
+        }
     }
 
     pub fn preserve_origin(&mut self, session: &SessionKey) {
@@ -353,11 +414,11 @@ impl Record {
         let notes = &self.notes[self
             .notes
             .len()
-            .saturating_sub(view.notes_limit.unwrap_or(5))..];
+            .saturating_sub(view.comments_limit.unwrap_or(5))..];
         let rechecks_remaining =
             self.rechecks.len() + usize::from(pending.is_some()) - rechecks.len();
         view.apply(
-            serde_json::to_value(crate::documents::FindingDocument {
+            serde_json::to_value(crate::documents::ItemDocument {
                 id: id.to_string(),
                 follower: id.follower,
                 session,
@@ -371,9 +432,9 @@ impl Record {
                 updated_at: self.updated_at,
                 review: self.review.as_ref(),
                 range: self.range,
-                notes,
+                comments: notes,
                 reopens: self.reopens,
-                notes_remaining: self.notes.len() - notes.len(),
+                comments_remaining: self.notes.len() - notes.len(),
                 rechecks,
                 rechecks_remaining,
                 truncated: None,
@@ -413,7 +474,8 @@ impl Record {
         text
     }
 
-    pub fn push_line(&self, id: Id) -> String {
+    /// The line for the agent. `version` is the one in the follower file.
+    pub fn push_line(&self, id: Id, version: u64) -> String {
         let title = bounded_redaction(&self.finding.title, 4096);
         let title: String = title
             .split_whitespace()
@@ -425,7 +487,11 @@ impl Record {
         let mut line = format!(
             "[seguimi] reviewer finding, verify before acting. {}: {title} ({})",
             self.finding.severity.label(),
-            id.uri()
+            if version == 0 {
+                format!("{OLD_ITEMS}{id}")
+            } else {
+                id.uri()
+            }
         );
         if self.status() == Status::Disputed {
             line.push_str(&format!(

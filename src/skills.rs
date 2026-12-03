@@ -10,7 +10,7 @@ pub const OVERVIEW: &str = include_str!("../skills/seguimi.md");
 pub const GUIDES: [(&str, &str); 3] = [
     ("setup", include_str!("../skills/setup.md")),
     ("patterns", include_str!("../skills/patterns.md")),
-    ("findings", include_str!("../skills/findings.md")),
+    ("items", include_str!("../skills/items.md")),
 ];
 
 #[derive(Subcommand)]
@@ -37,7 +37,7 @@ pub fn run(command: SkillsCommand) -> Result<()> {
         SkillsCommand::Show { name } => {
             let (_, text) = GUIDES
                 .iter()
-                .find(|(guide, _)| *guide == name)
+                .find(|(guide, _)| *guide == name || (*guide == "items" && name == "findings"))
                 .ok_or_else(|| format!("unknown guide {name}. Run seguimi skills list."))?;
             print!("{text}");
         }

@@ -18,12 +18,12 @@ The user decides whether this project gets reviewers. None is a fine answer.
    - reviews use their Claude Code or Codex account
    - a reviewer uses the session's own provider. `{"reviewer":"other"}` uses the other one, which then sees the code.
    - a Claude reviewer can be refused when it searches outside the session's working directory. A Codex reviewer reads files there too. Neither reads credentials or `.env` files.
-4. **Create what they chose** with one `follow` call per reviewer. Tell them they can change it with `configure`, pause it with `pause` or remove it with `unfollow`, which also deletes its findings.
+4. **Create what they chose** with one `follow` call per reviewer. Tell them they can change it with `configure`, pause it with `pause` or remove it with `unfollow`, which also deletes its items.
 5. **Offer to record the choice** in the project's instructions file, so later sessions do not ask. Write it only if they agree. For example:
    - `At the start of a session, call seguimi's followers tool. If no active reviewer covers tests and error handling, call follow with {"focus":"Tests and error handling"}.`
    - `Do not offer seguimi reviewers in this project.`
 
-A follower belongs to one session. Reloading that session brings its reviewers back, but a new session needs its own `follow` call unless `auto_follow` is on. `follow` always adds a reviewer, so first check `followers` for one that is active. Inactive ones can belong to earlier sessions. Remove one with `unfollow` only if the user agrees, because its findings go too.
+A follower belongs to one session. Reloading that session brings its reviewers back, but a new session needs its own `follow` call unless `auto_follow` is on. `follow` always adds a reviewer, so first check `followers` for one that is active. Inactive ones can belong to earlier sessions. Remove one with `unfollow` only if the user agrees, because its items go too.
 
 Outside a Git repository a reviewer sees the session's activity and no diff.
 

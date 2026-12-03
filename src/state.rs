@@ -88,8 +88,19 @@ fn is_zero(value: &u64) -> bool {
 /// Fields another build wrote. They stay in the file when this one rewrites it.
 pub type Unknown = serde_json::Map<String, Value>;
 
+/// The version of the follower files that this build writes.
+pub const VERSION: u64 = 1;
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Definition {
+    /// `VERSION` of the server that last started the follower. A server before
+    /// version 1 does not know the item URIs.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub version: u64,
+    /// `activated_at` when the version was written. An older server keeps both
+    /// and only changes `activated_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_at: Option<u64>,
     pub id: Uuid,
     pub owner: Option<Owner>,
     #[serde(default)]
@@ -192,8 +203,12 @@ pub struct Review {
     /// Size of the prompt in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_bytes: Option<usize>,
-    /// Findings the review added or changed, by severity.
+    /// Closed points that it raised again and that were dropped.
+    #[serde(default)]
+    pub repeats: usize,
+    /// Items the review added or changed, by severity.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(rename = "items")]
     pub findings: BTreeMap<String, usize>,
     /// Whether the review ended because its timeout expired.
     #[serde(default)]
@@ -586,8 +601,8 @@ impl Definition {
                 note.push_str("failed, ");
                 note.push_str(class.label());
             }
-            _ if review.findings.is_empty() => note.push_str("no findings"),
-            _ => note.push_str("findings"),
+            _ if review.findings.is_empty() => note.push_str("no items"),
+            _ => note.push_str("items"),
         }
         let findings: BTreeSet<_> = review.findings.iter().collect();
         let each = limit.saturating_sub(note.len()) / findings.len().max(1);
@@ -685,9 +700,19 @@ impl Definition {
         }
     }
 
+    /// The version of the server that runs the follower, or 0 for an older one.
+    pub fn server_version(&self) -> u64 {
+        if self.version_at == self.activated_at {
+            self.version
+        } else {
+            0
+        }
+    }
+
     pub fn pending_rechecks(&self) -> Vec<PendingRecheck> {
         self.findings
             .iter()
+            .filter(|_| self.settings.rechecks)
             .filter(|(_, record)| record.status() == Status::Resolved)
             .filter_map(|(&index, record)| {
                 Some(PendingRecheck {
@@ -699,13 +724,16 @@ impl Definition {
             .collect()
     }
 
+    /// Returns how many closed points were raised again and dropped. `read_at`
+    /// is when the review read the session.
     pub fn apply_review(
         &mut self,
         requested: &[PendingRecheck],
         reply: ReviewReply,
         review: &Attribution,
         range: Range,
-    ) {
+        read_at: u64,
+    ) -> usize {
         for result in reply.rechecks {
             let Some(request) = requested.iter().find(|request| request.id == result.id) else {
                 continue;
@@ -730,12 +758,13 @@ impl Definition {
                     .detail
                     .as_deref()
                     .map(|detail| bounded_redaction(detail, 1600));
-                let mut note = format!("Recheck {} reported this finding still open.", review.id);
+                let mut note = format!("Recheck {} reported this item still open.", review.id);
                 if let Some(detail) = detail.filter(|detail| !detail.trim().is_empty()) {
                     note.push(' ');
                     note.push_str(&detail);
                 }
-                record.add_note(note, review.completed_at);
+                record.take_over(review, range);
+                record.add_note(note, None, review.completed_at);
                 let event = if record.status() == Status::Disputed {
                     UpdateEvent::Disputed
                 } else {
@@ -746,29 +775,60 @@ impl Definition {
                 self.record_event(id.index, UpdateEvent::RecheckConfirmed);
             }
         }
-        self.add(reply.findings, review, range);
+        self.add(reply.findings, review, range, read_at)
     }
 
-    fn add(&mut self, findings: Vec<Finding>, review: &Attribution, range: Range) {
+    fn add(
+        &mut self,
+        findings: Vec<Finding>,
+        review: &Attribution,
+        range: Range,
+        read_at: u64,
+    ) -> usize {
+        let mut repeats = 0;
         for finding in findings {
-            if !self
+            let known = self
                 .findings
-                .values()
-                .any(|record| finding.same_fingerprint(&record.finding))
-            {
-                let index = self.next_finding.max(
-                    self.findings
-                        .last_key_value()
-                        .map_or(0, |(last, _)| last + 1),
-                );
-                self.next_finding = index + 1;
-                if let Some(log) = &mut self.update_log {
-                    log.push(index);
+                .iter()
+                .filter(|(_, record)| finding.same_fingerprint(&record.finding))
+                .max_by_key(|(_, record)| record.is_open())
+                .map(|(index, _)| *index);
+            if let Some(index) = known {
+                let limit = self.settings.max_reopens;
+                let rechecks = self.settings.rechecks;
+                let record = self.findings.get_mut(&index).expect("known item");
+                if record.is_open() {
+                    continue;
                 }
-                self.findings
-                    .insert(index, Record::new(finding, review, range));
+                // The review may not have seen a fix that came after it started.
+                if !rechecks && record.can_reopen(limit, read_at) {
+                    let detail = bounded_redaction(&finding.detail, 1600);
+                    record.reopen_by_itself(review.completed_at);
+                    record.take_over(review, range);
+                    record.add_note(
+                        format!("Review {} reported this again. {detail}", review.id),
+                        None,
+                        review.completed_at,
+                    );
+                    self.record_reopen(index);
+                } else {
+                    repeats += 1;
+                }
+                continue;
             }
+            let index = self.next_finding.max(
+                self.findings
+                    .last_key_value()
+                    .map_or(0, |(last, _)| last + 1),
+            );
+            self.next_finding = index + 1;
+            if let Some(log) = &mut self.update_log {
+                log.push(index);
+            }
+            self.findings
+                .insert(index, Record::new(finding, review, range));
         }
+        repeats
     }
 }
 
@@ -1586,6 +1646,8 @@ mod tests {
 
     fn definition() -> Definition {
         Definition {
+            version: VERSION,
+            version_at: None,
             id: Uuid::new_v4(),
             owner: None,
             depth: 0,
@@ -1716,17 +1778,61 @@ mod tests {
             vec![finding("original"), finding("duplicate")],
             &review,
             RANGE,
+            1000,
         );
-        definition.add(vec![finding("duplicate again")], &review, RANGE);
+        definition.add(vec![finding("duplicate again")], &review, RANGE, 1000);
         assert_eq!(definition.findings.len(), 1);
         assert_eq!(definition.findings[&0].finding.title, "original");
     }
+
+    #[test]
+    fn a_resolved_point_reopens_up_to_the_limit_and_later_repeats_are_dropped() {
+        let mut definition = definition();
+        let review = attribution();
+        let close = |definition: &mut Definition, status, at| {
+            definition
+                .findings
+                .get_mut(&0)
+                .unwrap()
+                .set_status(status, at)
+        };
+        let report = |definition: &mut Definition, read_at| {
+            let repeats = definition.add(vec![finding("again")], &review, RANGE, read_at);
+            (repeats, definition.findings[&0].status())
+        };
+        assert_eq!(report(&mut definition, 0), (0, Status::New));
+        // The review started before the fix.
+        close(&mut definition, Status::Resolved, 5);
+        assert_eq!(report(&mut definition, 4), (1, Status::Resolved));
+        assert_eq!(report(&mut definition, 5), (0, Status::New));
+        close(&mut definition, Status::Resolved, 6);
+        assert_eq!(report(&mut definition, 9), (0, Status::New));
+        close(&mut definition, Status::Resolved, 7);
+        assert_eq!(report(&mut definition, 9), (1, Status::Resolved));
+        definition.settings.max_reopens = 0;
+        // Resolved in another session before the follower moved to this one. A
+        // later comment does not count as a fix.
+        let record = definition.findings.get_mut(&0).unwrap();
+        record.preserve_origin(&SessionKey {
+            provider: Provider::Claude,
+            id: "earlier".into(),
+        });
+        record.add_note("later".into(), None, 12);
+        assert_eq!(report(&mut definition, 9), (0, Status::New));
+        assert!(definition.findings[&0].is_from_current_target(&definition.target.key));
+        close(&mut definition, Status::Dismissed, 8);
+        assert_eq!(report(&mut definition, 9), (1, Status::Dismissed));
+        assert_eq!(definition.findings.len(), 1);
+        assert_eq!(definition.update_count(), 4);
+    }
+
     #[test]
     fn stale_recheck_does_not_overwrite_a_new_resolution() {
         use crate::findings::RecheckResult;
         let mut definition = definition();
+        definition.settings.rechecks = true;
         let review = attribution();
-        definition.add(vec![finding("original")], &review, RANGE);
+        definition.add(vec![finding("original")], &review, RANGE, 1000);
         definition
             .findings
             .get_mut(&0)
@@ -1756,7 +1862,13 @@ mod tests {
             }],
         };
 
-        definition.apply_review(&first_resolution, reply(Verdict::StillOpen), &review, RANGE);
+        definition.apply_review(
+            &first_resolution,
+            reply(Verdict::StillOpen),
+            &review,
+            RANGE,
+            1000,
+        );
         assert_eq!(definition.findings[&0].status(), Status::Resolved);
         assert_eq!(definition.pending_rechecks().len(), 1);
         assert_eq!(definition.update_count(), 1);
@@ -1765,6 +1877,7 @@ mod tests {
             reply(Verdict::Confirmed),
             &review,
             RANGE,
+            1000,
         );
         assert_eq!(definition.findings[&0].status(), Status::Resolved);
         assert!(definition.pending_rechecks().is_empty());
@@ -1780,7 +1893,7 @@ mod tests {
                 item
             })
             .collect();
-        definition.add(items, &review, RANGE);
+        definition.add(items, &review, RANGE, 1000);
         definition
             .findings
             .get_mut(&1)
@@ -1798,7 +1911,7 @@ mod tests {
         assert!(definition.findings.contains_key(&2));
         assert_eq!(definition.updates_after(1).next(), Some((3, 2)));
         let retained = definition.finding_id(MAX_FINDINGS);
-        definition.add(vec![finding("new")], &review, RANGE);
+        definition.add(vec![finding("new")], &review, RANGE, 1000);
         definition.cap_history();
         assert!(definition.findings.contains_key(&retained.index));
         assert_eq!(
