@@ -1852,11 +1852,16 @@ fn describe_untracked(
     let mut output = String::from("\n\nUntracked paths\n");
     let mut contents = String::new();
     let mut truncated = truncated;
+    let mut large = false;
     for path in paths {
-        let label = format!(
+        let mut label = format!(
             "{:?}",
             bounded_redaction(&String::from_utf8_lossy(path), 1024)
         );
+        if root.as_deref().is_some_and(|root| too_large(root, path)) {
+            label.push_str(" [contents left out]");
+            large = true;
+        }
         if output.len() + label.len() + 1 > paths_limit {
             truncated = true;
             break;
@@ -1883,7 +1888,17 @@ fn describe_untracked(
     } else {
         output.push_str(&contents);
     }
-    (output, truncated || contents_cut)
+    (output, truncated || contents_cut || large)
+}
+
+const MAX_UNTRACKED_FILE: u64 = 4096;
+
+fn too_large(root: &Path, path: &[u8]) -> bool {
+    std::str::from_utf8(path).is_ok_and(|path| {
+        root.join(path)
+            .symlink_metadata()
+            .is_ok_and(|file| file.is_file() && file.len() > MAX_UNTRACKED_FILE)
+    })
 }
 
 /// File names whose contents are withheld, as globs matched without regard to
@@ -1922,7 +1937,6 @@ fn private_untracked_name(name: &str) -> bool {
 }
 
 fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
-    const MAX_FILE: u64 = 4096;
     if private_untracked_name(relative.file_name()?.to_str()?) {
         return None;
     }
@@ -1935,7 +1949,7 @@ fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
     let path = root.join(relative);
     let metadata = path.symlink_metadata().ok()?;
     if !metadata.is_file()
-        || metadata.len() > MAX_FILE
+        || metadata.len() > MAX_UNTRACKED_FILE
         || !path.canonicalize().ok()?.starts_with(root)
     {
         return None;
@@ -1952,13 +1966,15 @@ fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_FILE || bytes.contains(&0) {
+    file.take(MAX_UNTRACKED_FILE + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_UNTRACKED_FILE || bytes.contains(&0) {
         return None;
     }
     Some(bounded_redaction(
         std::str::from_utf8(&bytes).ok()?,
-        MAX_FILE as usize,
+        MAX_UNTRACKED_FILE as usize,
     ))
 }
 

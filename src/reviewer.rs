@@ -549,8 +549,11 @@ async fn claude(
                     ..
                 } => {
                     let mut text = command_failure("claude", *exit_code, "", message);
-                    // It also leaves out stdout, which can hold this reason.
-                    if *kind == claude_wrapper::auth::AuthErrorKind::NotAuthenticated {
+                    // With text on stderr it leaves out stdout, which can hold
+                    // this reason.
+                    if *kind == claude_wrapper::auth::AuthErrorKind::NotAuthenticated
+                        && serde_json::from_str::<Value>(message).is_err()
+                    {
                         text = format!("Claude is not logged in. {text}");
                     }
                     (text, message.as_str())

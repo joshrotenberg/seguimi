@@ -5015,7 +5015,7 @@ fn permanent_review_errors_stop_the_follower_and_tell_the_session_once() {
 }
 
 #[test]
-fn a_follower_task_that_ends_is_reported_to_the_session_it_follows() {
+fn a_follower_task_that_ends_is_reported_to_the_session_that_owns_it() {
     let fixture = Fixture::new();
     let (mut peer, id, path) = start_reviewed_follower(&fixture);
     peer.tool("configure", json!({"id":id,"delivery":"quiet"}));
@@ -5023,6 +5023,8 @@ fn a_follower_task_that_ends_is_reported_to_the_session_it_follows() {
     fs::create_dir(&path).unwrap();
     wait_until(|| peer.follower(&id)["state"] == "error");
     fixture.set_owner(&id, OTHER);
+    assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
+    fixture.set_owner(&id, ID);
     assert_eq!(
         status_lines(fixture.hook("claude", "UserPromptSubmit")),
         [format!(
@@ -5039,6 +5041,7 @@ fn status_lines_are_limited_to_one_a_prompt_and_four_an_hour() {
     for index in 0..6 {
         let id = format!("20000000-0000-4000-8000-00000000000{index}");
         fixture.seed_follower(&id, "push", 1);
+        fixture.set_owner(&id, ID);
         fixture.edit_state(&id, |state| {
             state["health"] = json!({"ended":{"active":true}});
         });
@@ -5107,6 +5110,29 @@ fn a_status_cut_before_its_untracked_paths_is_marked() {
     );
     let prompt = fixture.last_launch("codex").prompt;
     assert!(prompt.contains("[untracked paths truncated]"), "{prompt}");
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn an_untracked_file_too_large_to_show_is_marked() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fs::write(fixture.cwd.join("status-porcelain"), "?? large.rs\0").unwrap();
+    fs::write(fixture.cwd.join("large.rs"), "x".repeat(5000)).unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID}));
+    append_claude_turn(&fixture, &path, "First ask", "First answer");
+    let review = peer.wait_reviews(&id, 1)["last_review"].clone();
+    assert_eq!(
+        review["warnings"],
+        json!(["Shortened in the prompt: working-tree diff."])
+    );
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(
+        prompt.contains("\"large.rs\" [contents left out]"),
+        "{prompt}"
+    );
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }

@@ -931,7 +931,8 @@ Hook events and their behavior, identical for both hosts:
 | `offer` | One line announcing new findings and pointing to `updates`. |
 | `quiet` | Status lines only. |
 
-A status line tells the followed session that a follower stopped working:
+A status line tells a session that a follower it owns, and that follows it,
+stopped working:
 
 `[seguimi] status, not a review item. Follower {id} {condition}. Tell the user.`
 
@@ -1589,8 +1590,8 @@ A3 holds the numbers per review, per hook output and per tool result, and
   with its outcome, so the agent can confirm that following works.
 - A failed review does not mark its inputs as seen and does not use a
   budget slot, and its error has a class. After two failures in a row of
-  either class the session gets the failing line. A permanent class
-  (sign-in, CLI flags, a missing sandbox, an unsafe path) also puts the
+  either class the session gets the failing line. Two errors in a row of a
+  permanent class (sign-in, CLI flags, a missing sandbox, an unsafe path) put the
   follower in `error` until `configure`, `resume` or `review_now`. A
   transient class (a timeout, the network, a rate or usage limit) keeps the
   follower running: it retries on the next trigger no sooner than 5, 15 and
