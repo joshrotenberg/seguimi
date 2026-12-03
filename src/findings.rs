@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::session::redact;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -295,8 +297,8 @@ impl Record {
         self.updated_at = Some(at);
         self.resolved_at = (status == Status::Resolved).then_some(at);
         self.recheck_suspended |= previous == Status::Disputed || status == Status::Disputed;
-        self.pending_recheck =
-            (status == Status::Resolved && !self.recheck_suspended).then(Uuid::new_v4);
+        let recheck = status == Status::Resolved && is_finding(&self.finding.kind);
+        self.pending_recheck = (recheck && !self.recheck_suspended).then(Uuid::new_v4);
         self.pending_recheck_at = self.pending_recheck.map(|_| at);
         if status == Status::Disputed {
             self.disputed_notified = false;
@@ -399,10 +401,11 @@ impl Record {
         self.updated_at.or(self.created_at).unwrap_or_default()
     }
 
-    /// The text that came with the last closing action.
-    pub fn closing_reason(&self) -> Option<&str> {
+    /// The text that came with a dismissal, unless another closing action gave
+    /// one later.
+    pub fn dismissal_reason(&self) -> Option<&str> {
         let note = self.notes.iter().rfind(|note| note.action.is_some())?;
-        Some(&note.text)
+        (note.action.as_deref() == Some("dismiss")).then_some(&note.text)
     }
 
     pub fn created_at(&self) -> Option<u64> {
@@ -1336,9 +1339,22 @@ impl Finding {
         (!self.unrated).then_some(self.severity)
     }
 
+    /// The fingerprint as a reviewer sees it: its own spelling, where that is
+    /// safe to show.
+    pub fn shown_fingerprint(&self) -> Cow<'_, str> {
+        match &self.original_fingerprint {
+            Some(original) if original.len() <= 200 => bounded_redaction(original, 200).into(),
+            _ => self.fingerprint.as_str().into(),
+        }
+    }
+
     pub fn same_fingerprint(&self, other: &Self) -> bool {
         match (&self.original_fingerprint, &other.original_fingerprint) {
-            (Some(left), Some(right)) => left == right,
+            (Some(left), Some(right)) => {
+                left == right
+                    || *left == other.shown_fingerprint()
+                    || *right == self.shown_fingerprint()
+            }
             (Some(original), None) => {
                 self.fingerprint == other.fingerprint
                     || clean_fingerprint(original, true) == other.fingerprint

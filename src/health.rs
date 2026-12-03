@@ -320,6 +320,12 @@ impl Health {
         }
     }
 
+    /// For another session, what earlier reviews saw does not matter.
+    pub fn forget_coverage(&mut self) {
+        self.partial = 0;
+        self.blind = Condition::default();
+    }
+
     pub fn task_ended(&mut self) {
         self.ended.active = true;
     }

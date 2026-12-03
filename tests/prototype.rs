@@ -5240,7 +5240,10 @@ fn a_large_untracked_credential_file_is_not_marked_as_shortened() {
         "{review}"
     );
     let prompt = fixture.last_launch("codex").prompt;
-    assert!(prompt.contains("\".env\"\n"), "{prompt}");
+    assert!(
+        prompt.contains("\".env\" [contents withheld]\n"),
+        "{prompt}"
+    );
     assert!(!prompt.contains("[contents left out]"), "{prompt}");
     assert!(!prompt.contains("PRIVATE"), "{prompt}");
     assert!(peer.close().unwrap().success());
@@ -6149,7 +6152,7 @@ fn untracked_credential_files_are_listed_without_their_contents() {
     let prompt = fixture.last_launch("codex").prompt;
     for (index, name) in names[..names.len() - 1].iter().enumerate() {
         assert!(
-            prompt.contains(&format!("\n\"{name}\"\n")),
+            prompt.contains(&format!("\n\"{name}\" [contents withheld]\n")),
             "{name} missing from paths"
         );
         assert!(!prompt.contains(&format!("UNTRACKED CONTENT {index:02}")));
@@ -6507,7 +6510,7 @@ fn uncommitted_changes_to_tracked_credential_files_are_withheld() {
     }
     // Only the ordinary file's old lines are shown.
     assert_eq!(prompt.matches("PRIVATE OLD LINE").count(), 8);
-    assert_eq!(prompt.matches("[contents withheld]").count(), 6);
+    assert_eq!(prompt.matches("\n[contents withheld]\n").count(), 6);
     assert!(prompt.contains("server.key"));
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
@@ -8830,6 +8833,39 @@ fn a_review_keeps_max_items_and_a_delivered_note_is_closed() {
     let updates = peer.tool("updates", json!({"id":id}));
     assert_eq!(updates["updates"][0]["kind"], "note");
     assert_eq!(updates["updates"][0]["severity"], json!(null));
+
+    // The reviewer's conversation holds two items that nobody else has.
+    append_claude_turn(&fixture, &path, "Go on", "Done");
+    wait_until(|| fixture.launches("codex").len() == 2);
+    let prompt = fixture.last_launch("codex").prompt;
+    let (_, block) = prompt.split_once("\n\nAlready raised\n").unwrap();
+    assert!(block.starts_with("A point from your earlier replies that is not listed"));
+    assert!(block.contains(r#""status":"delivered","title":"Fact""#));
+    assert!(!block.contains(r#""title":"Third""#));
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn a_diff_that_is_gone_is_something_to_see() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fs::write(fixture.cwd.join("status-porcelain"), "").unwrap();
+    let diff = fixture.cwd.join("tracked-diff");
+    fs::write(&diff, "+Change\n").unwrap();
+    let full = json!({"level":"full"});
+    fixture.fixture_reply(&reply_with(&json!([]), &full));
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID, "turn_end":false, "interval_seconds":0}));
+    append_claude_turn(&fixture, &path, "Change it", "Changed");
+    let review = |peer: &mut Peer| {
+        let result = peer.tool("review_now", json!({"id":id, "wait_seconds":20}));
+        result["review"]["coverage"].clone()
+    };
+    assert_eq!(review(&mut peer), full);
+    fs::write(&diff, "").unwrap();
+    assert_eq!(review(&mut peer), full);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("working tree diff is now empty"));
     assert!(peer.close().unwrap().success());
 }
 

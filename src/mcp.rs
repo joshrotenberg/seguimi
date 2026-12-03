@@ -795,6 +795,7 @@ impl App {
             stored.health.task_started(restored_at);
             if adopt {
                 stored.health.clear_failures(restored_at);
+                stored.health.forget_coverage();
             }
             Ok(Some(()))
         })?;

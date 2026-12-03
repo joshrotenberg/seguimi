@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::findings::shortened;
+use crate::{changes::WITHHELD, findings::shortened};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,7 +83,11 @@ pub fn needed<'a>(
     focus: &str,
     diffs: &[&str],
 ) -> Option<&'a Path> {
-    let changed: Vec<_> = diffs.iter().flat_map(|diff| changed_files(diff)).collect();
+    let changed: Vec<_> = diffs
+        .iter()
+        .flat_map(|diff| changed_files(diff))
+        .filter(|file| !file.is_empty())
+        .collect();
     denied.iter().map(PathBuf::as_path).find(|path| {
         let path = cwd.join(path);
         let relative = path.strip_prefix(cwd).unwrap_or(&path);
@@ -102,9 +106,14 @@ pub fn needed<'a>(
     })
 }
 
-/// The files that a captured diff names, tracked and untracked.
+/// The files that a captured diff names, tracked and untracked, without those
+/// that no reviewer gets to see.
 fn changed_files(diff: &str) -> impl Iterator<Item = &str> {
-    diff.lines().filter_map(|line| {
+    let next = diff.lines().skip(1).chain([""]);
+    diff.lines().zip(next).filter_map(|(line, next)| {
+        if next == WITHHELD || line.ends_with(WITHHELD) {
+            return None;
+        }
         if let Some(names) = line.strip_prefix("diff --git ") {
             names.rsplit_once(" b/").map(|(_, name)| name)
         } else {
@@ -143,6 +152,24 @@ mod tests {
             "Compare with docs/gone.md."
         ));
         assert!(!needed(&absolute(""), "Everything"));
+    }
+
+    #[test]
+    fn a_withheld_file_counts_only_when_the_focus_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let diff = format!(
+            "diff --git a/id.pem b/id.pem\n{WITHHELD}\n\nUntracked paths\n\".env\" {WITHHELD}\n"
+        );
+        std::fs::write(dir.path().join(".env"), "").unwrap();
+        for (path, focus, expected) in [
+            ("id.pem", "", false),
+            (".env", "", false),
+            (".env", "Check .env", true),
+        ] {
+            let path = [path.into()];
+            let needed = needed(&path, dir.path(), focus, &[&diff]);
+            assert_eq!(needed.is_some(), expected);
+        }
     }
 
     #[test]

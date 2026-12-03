@@ -143,7 +143,8 @@ changed files and what the focus names.
 | `none` | It could not see what the review is about. seguimi also records this when a review had no activity and no diff. |
 | `unknown` | The reply did not say. |
 
-`reason` says what was missing. The session gets one status line after a review
+`reason` says what was missing. A file whose contents are withheld, such as `.env`,
+counts only when the focus names it. The session gets one status line after a review
 with `none` or two in a row with `partial`, except with `quiet` delivery.
 
 ### Status and recheck

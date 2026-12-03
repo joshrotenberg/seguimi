@@ -24,7 +24,7 @@ use crate::{
     findings::{self, Attribution, Range, ReviewReply, bounded_redaction},
     health::{ErrorClass, Failures, Outcome},
     log,
-    prompt::{self, Context},
+    prompt::{self, Context, Known},
     reviewer::{self, Launcher, Turn},
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
@@ -1044,7 +1044,11 @@ impl Task {
         let input = Input {
             body,
             cuts,
-            empty: self.history.activity.is_empty() && diffs.is_empty() && rechecks.is_empty(),
+            // A diff that is now empty is something to look at.
+            empty: self.history.activity.is_empty()
+                && diffs.is_empty()
+                && !diff_changed
+                && rechecks.is_empty(),
             diffs,
         };
         let result = self
@@ -1065,6 +1069,8 @@ impl Task {
         entry.coverage = completed.review.coverage.as_ref().map(|seen| seen.level);
         entry.dropped = completed.review.dropped;
         let succeeded = completed.failure.is_none();
+        // The conversation holds these items, and nothing else does.
+        let lost = completed.reply.skipped > 0 || completed.review.dropped > 0;
         // With nothing saved yet, a restart repeats the activity of a failed
         // review. An archive can only be resumed at its end.
         let checkpoint = if succeeded || self.history.file.compressed {
@@ -1126,11 +1132,16 @@ impl Task {
                     };
                 }
             }
+            definition.raised =
+                completed
+                    .saved
+                    .as_ref()
+                    .filter(|_| succeeded && !lost)
+                    .map(|saved| Raised {
+                        conversation: saved.native_id.clone(),
+                        at: known_at,
+                    });
             if succeeded {
-                definition.raised = completed.saved.as_ref().map(|saved| Raised {
-                    conversation: saved.native_id.clone(),
-                    at: known_at,
-                });
                 definition.saved_session = completed.saved;
                 if next_mark.is_some() {
                     definition.commit_mark = next_mark;
@@ -1458,15 +1469,15 @@ impl Task {
             .filter(|id| *id != self.id)
             .filter_map(|id| self.store.get_readable(id))
             .collect();
-        let prompt = |since| {
-            let raised = prompt::already_raised(definition, &others, since);
+        let prompt = |known| {
+            let raised = prompt::already_raised(definition, &others, known);
             prompt::review(control.settings.max_items, raised.as_deref(), &input.body)
         };
         let mut result = None;
         if let Some(saved) = saved {
             let raised = definition.raised.as_ref();
-            let since = raised.filter(|raised| raised.conversation == saved.native_id);
-            let prompt = prompt(since.map(|raised| raised.at));
+            let told = raised.filter(|raised| raised.conversation == saved.native_id);
+            let prompt = prompt(told.map_or(Known::Unsure, |raised| Known::Until(raised.at)));
             review.reviewer_start = Some(ReviewerStart::Resumed);
             review.prompt_bytes = Some(prompt.len());
             match self
@@ -1496,7 +1507,7 @@ impl Task {
             } else {
                 ReviewerStart::Fresh
             });
-            let prompt = prompt(None);
+            let prompt = prompt(Known::Nothing);
             review.prompt_bytes = Some(prompt.len());
             // A resume that failed late must leave time for a useful attempt.
             deadline = deadline.max(Instant::now() + control.timeout / 2);

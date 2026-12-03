@@ -1791,6 +1791,33 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewer_can_repeat_the_fingerprint_it_was_shown() {
+        let mut definition = definition();
+        let review = attribution();
+        for (number, original) in ["a \u{2014} b", &"long ".repeat(50)].iter().enumerate() {
+            let mut first = finding("first");
+            first.original_fingerprint = Some((*original).to_owned());
+            first.fingerprint = format!("clean-{number}");
+            let mut again = finding("again");
+            again.original_fingerprint = Some(first.shown_fingerprint().into_owned());
+            assert_ne!(again.original_fingerprint, first.original_fingerprint);
+            definition.add(vec![first, again], &review, RANGE, 1000);
+            assert_eq!(definition.findings.len(), number + 1);
+        }
+    }
+
+    #[test]
+    fn only_the_reason_of_a_dismissal_is_given() {
+        let mut definition = definition();
+        definition.add(vec![finding("original")], &attribution(), RANGE, 1000);
+        let record = definition.findings.get_mut(&0).unwrap();
+        record.add_note("It was wrong".into(), Some("dismiss"), 1);
+        assert_eq!(record.dismissal_reason(), Some("It was wrong"));
+        record.add_note("Added a lock".into(), Some("resolve"), 2);
+        assert_eq!(record.dismissal_reason(), None);
+    }
+
+    #[test]
     fn dedupes_current_and_previous_findings_by_fingerprint() {
         let mut definition = definition();
         let review = attribution();

@@ -251,7 +251,7 @@ On macOS with Claude Code 2.1.335 and codex-cli 0.173.0.
 
 ### Live results for the reply schema of round A5
 
-On 2026-12-03 on macOS, with a Claude reviewer of a Claude Code session and a
+On 2026-12-03 on macOS, with scratch state and `review_now`: a Claude reviewer of a Claude Code session and a
 Codex reviewer (gpt-6.2-sol, medium) of a Codex session. Build `06bc03d` had the
 new schema and not yet the new instructions. Neither CLI rejected the schema, and
 no review failed or was retried.
@@ -267,8 +267,13 @@ no review failed or was retried.
 | Conversation started by `f16ecb2` | Restored and resumed, new format, `full` | Restored and resumed, new format, `full` |
 
 The Codex reviewer said `none` when the prompt did not show a file that it could
-have opened. The instructions now tell the reviewer to open the files first, and
-say that a file it could open counts as seen. That text has not run live yet.
+have opened. With the instructions of `cca7ac5`, which tell it to open the files
+first, the second and the recheck review gave `full` and the missing file still
+gave `none`, in two runs. Claude gave the expected results as well. All reviews
+were accepted without a retry. The conversation from `f16ecb2` was not repeated.
+
+In the same runs, Codex said `partial` because of an untracked `.env`, which is
+withheld. The instructions now say that such a file does not lower coverage.
 
 ### Verified with fake providers
 
@@ -749,10 +754,12 @@ default follower), also in a resumed conversation. Then come:
 
 - what was already raised, within 8 KiB, with the follower's own items in this
   order: open ones, those already delivered first; 20 dismissed ones with their
-  reason; acked ones; 10 resolved ones. The titles of open items from the
-  session's other followers follow. A fresh conversation gets all of it. A
-  resumed one gets the items that were closed, and the other followers' new
-  items, since it was last told;
+  reason; acked ones; delivered notes; 10 resolved ones. The titles of open items
+  from the session's other followers follow. A fresh conversation gets all of it.
+  A resumed one gets the items that were closed, and the other followers' new
+  items, since it was last told. After a failed review, or one with items that
+  were dropped or unreadable, it gets all of it again, with a line that says what is
+  not listed was not recorded;
 - the trigger, and whether the turn is still running;
 - the follower's focus;
 - the latest user ask. Claude skips the harness tags `<task-notification>`,
@@ -780,7 +787,7 @@ default follower), also in a resumed conversation. Then come:
 - a working-tree snapshot when it changed or the previous review failed:
   the tracked diff against `HEAD`,
   untracked paths and small untracked UTF-8 files, within 32 KiB. The
-  snapshot lists but withholds contents for tracked, staged and untracked
+  snapshot lists, with `[contents withheld]`, but does not show the contents of tracked, staged and untracked
   files with these basenames, and for staged renames and copies of them that
   Git detects, matched without regard to ASCII case: `.env`, `.env.*`, `.envrc`,
   `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`,
@@ -1697,7 +1704,8 @@ A3 holds the numbers per review, per hook output and per tool result, and
   about: the changed files and the paths named in the focus. A path is
   named in the focus when the focus text contains it and it exists under the
   working directory. A file counts as seen when the reviewer could open it,
-  whether or not the prompt shows it. seguimi marks every cut, so the reviewer can read a
+  whether or not the prompt shows it. A changed file whose contents are withheld
+  (section 7, Prompt) counts only when the focus names it. seguimi marks every cut, so the reviewer can read a
   shortened file back and knows what it did not see. A cut the reviewer
   could read back and a denied call on any other path are warnings and
   leave coverage alone. seguimi lowers coverage itself in two cases: to

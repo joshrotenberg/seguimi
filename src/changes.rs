@@ -404,6 +404,9 @@ fn format_committed_diff(
     Some((heading, cut || omitted > 0))
 }
 
+/// Marks a file that reviewers do not get to see.
+pub const WITHHELD: &str = "[contents withheld]";
+
 /// Keeps only the first line of each file section whose old or new name is
 /// withheld, and says whether that was every section. A Git pathspec would show
 /// a renamed private file as a new one.
@@ -421,7 +424,7 @@ fn withhold_files(diff: &str, files: &Withheld) -> (String, bool) {
         if private {
             withheld = true;
             output.push_str(section.lines().next().unwrap_or_default());
-            output.push_str("\n[contents withheld]\n");
+            output.push_str(&format!("\n{WITHHELD}\n"));
         } else {
             shown |= section.starts_with("diff --");
             output.push_str(section);
@@ -531,9 +534,11 @@ fn describe_untracked(
             "{:?}",
             bounded_redaction(&String::from_utf8_lossy(path), 1024)
         );
-        let path = std::str::from_utf8(path)
-            .ok()
-            .filter(|path| !withheld.contains(path));
+        let mut path = std::str::from_utf8(path).ok();
+        if path.is_some_and(|path| withheld.contains(path)) {
+            label.push_str(&format!(" {WITHHELD}"));
+            path = None;
+        }
         let file = root.as_deref().zip(path);
         if file.is_some_and(|(root, path)| too_large(&root.join(path))) {
             label.push_str(" [contents left out]");
