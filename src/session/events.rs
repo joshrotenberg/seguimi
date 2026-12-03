@@ -12,7 +12,10 @@
 //! Codex writes `task_started` when a turn begins and `task_complete`, with
 //! the last message, when it ends. `turn_aborted` ends an interrupted turn.
 
-use std::time::SystemTime;
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use serde_json::Value;
 
@@ -343,6 +346,8 @@ pub(crate) struct Steps {
     ending: Option<Ending>,
     /// Codex: the final answer, for a `task_complete` that carries none.
     last: Option<String>,
+    /// The directory in the latest record that names one.
+    cwd: Option<PathBuf>,
 }
 
 impl Steps {
@@ -361,6 +366,7 @@ impl Steps {
             pending: None,
             ending: None,
             last: None,
+            cwd: None,
         }
     }
 
@@ -504,7 +510,9 @@ impl Steps {
             .iter()
             .any(|kind| line.contains(kind)),
             Provider::Codex => {
-                line.contains(r#""event_msg""#) || line.contains(r#""response_item""#)
+                line.contains(r#""event_msg""#)
+                    || line.contains(r#""response_item""#)
+                    || line.contains(r#""turn_context""#)
             }
         };
         if !relevant {
@@ -516,6 +524,19 @@ impl Steps {
         match self.provider {
             Provider::Claude => self.claude(&record, events),
             Provider::Codex => self.codex(&record, events),
+        }
+    }
+
+    pub(crate) fn cwd(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
+
+    fn note_cwd(&mut self, cwd: Option<&Value>) {
+        if let Some(cwd) = text(cwd).map(Path::new)
+            && cwd.is_absolute()
+            && self.cwd.as_deref() != Some(cwd)
+        {
+            self.cwd = Some(cwd.to_owned());
         }
     }
 
@@ -538,6 +559,7 @@ impl Steps {
         if truthy(record.get("isSidechain")) {
             return;
         }
+        self.note_cwd(record.get("cwd"));
         let message = record.get("message");
         let content = message.and_then(|message| message.get("content"));
         let at = self.record_time(record);
@@ -726,6 +748,7 @@ impl Steps {
                 .join("\n")
         };
         match (text(record.get("type")), kind) {
+            (Some("turn_context"), _) => self.note_cwd(field("cwd")),
             (Some("event_msg"), Some("task_started")) => {
                 if self.open.take().is_some() {
                     self.stray += 1;
@@ -826,8 +849,13 @@ impl Steps {
                         Value::String(said) => said.clone(),
                         other => other.to_string(),
                     });
+                let name = text(field("name")).unwrap_or(call);
                 events.push(Event::Tool {
-                    name: text(field("name")).unwrap_or(call).to_owned(),
+                    // An MCP tool's server is in the namespace.
+                    name: text(field("namespace")).map_or_else(
+                        || name.to_owned(),
+                        |space| format!("{}__{name}", space.trim_end_matches('_')),
+                    ),
                     at,
                     id: text(field("call_id"))
                         .or_else(|| text(field("id")))

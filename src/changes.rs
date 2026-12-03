@@ -23,6 +23,37 @@ const REFLOG_LIMIT: usize = 256 * 1024;
 /// Text for the prompt, and whether part of it was left out.
 pub type Captured = (String, bool);
 
+async fn working_tree(cwd: &Path, deadline: Instant) -> Option<PathBuf> {
+    git_output(cwd, &["rev-parse", "--show-toplevel"], 4096, deadline)
+        .await
+        .filter(|(_, truncated)| !truncated)
+        .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+        .map(|root| PathBuf::from(root.trim_end_matches('\n')))
+        .filter(|root| root.is_absolute())
+}
+
+/// The directory to review for a session that is in `named`. Subdirectories of
+/// a working tree are reviewed with it. `None` leaves things as they are.
+pub async fn review_directory(started_in: &Path, current: &Path, named: &Path) -> Option<PathBuf> {
+    let to = named.canonicalize().ok().filter(|to| to.is_dir())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let tree = working_tree(&to, deadline).await;
+    let mut directory = named;
+    for (candidate, plain) in [(current, false), (started_in, true)] {
+        // Without Git, only the first directory keeps its subdirectories.
+        if (plain || tree.is_some())
+            && let Ok(from) = candidate.canonicalize()
+            && to.starts_with(&from)
+            && (to == from || working_tree(&from, deadline).await == tree)
+        {
+            directory = candidate;
+            break;
+        }
+    }
+    // A lookup that ran out of time looks like a directory without Git.
+    (Instant::now() < deadline).then(|| directory.to_owned())
+}
+
 pub async fn capture_diff(cwd: &Path) -> Option<Captured> {
     const UNTRACKED_LIMIT: usize = 8 * 1024;
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -74,12 +105,7 @@ pub async fn capture_diff(cwd: &Path) -> Option<Captured> {
         };
     }
     if untracked {
-        let root = git_output(cwd, &["rev-parse", "--show-toplevel"], 4096, deadline)
-            .await
-            .filter(|(_, truncated)| !truncated)
-            .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
-            .map(|root| PathBuf::from(root.trim_end_matches('\n')))
-            .filter(|root| root.is_absolute());
+        let root = working_tree(cwd, deadline).await;
         let untracked = tokio::task::spawn_blocking(move || {
             describe_untracked(root.as_deref(), &paths, UNTRACKED_LIMIT, status_truncated)
         })

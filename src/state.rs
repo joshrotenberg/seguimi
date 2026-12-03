@@ -94,6 +94,9 @@ pub struct Definition {
     #[serde(default)]
     pub depth: u64,
     pub target: Target,
+    /// Where reviews began, after the session has moved to another directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_in: Option<PathBuf>,
     pub settings: Settings,
     pub reviewer: ReviewerPlan,
     pub reviewer_timeout: Option<Duration>,
@@ -1529,6 +1532,7 @@ mod tests {
             activated_at: None,
             transcript: None,
             commit_mark: None,
+            started_in: None,
             attempted_rechecks: Default::default(),
             paused: false,
             last_review: None,

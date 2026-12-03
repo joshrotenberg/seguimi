@@ -280,7 +280,8 @@ impl App {
     }
 
     fn listed_resources(&self, all: bool, resources: &mut Vec<ResourceDefinition>) -> Result<()> {
-        let cwd = self.visible_cwd(all)?;
+        let registrations = self.registrations()?;
+        let current = Self::current(&registrations).ok().flatten();
         let live = self.live.lock().unwrap();
         let mut findings = Vec::new();
         for id in self.store.ids()? {
@@ -288,7 +289,7 @@ impl App {
                 continue;
             };
             let worker = live.followers.get(&id);
-            if !Self::visible(all, cwd.as_deref(), &definition, worker) {
+            if !self.visible(all, current, &definition, worker) {
                 continue;
             }
             resources.push(resource(Uri::Follower(id), format!("Follower {id}")));

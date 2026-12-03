@@ -24,9 +24,10 @@ skill that points to the guides. Its version
 includes a hash of that content, so a changed package replaces the host's cached
 copy. `plugin uninstall` removes the plugin, the marketplace and the package.
 
-`plugin status --json` prints `binary` and, for each host, `host`, `installed`,
-`enabled` and `version`. A host that cannot list its plugins has `error`
-instead. `manual_setup` is the settings file of a setup made by hand.
+`plugin status --json` prints `binary`, `build` and, for each host, `host`,
+`installed`, `enabled`, `version` and `current`, which says whether this binary
+would install the same package. A host that cannot list its plugins has `error`
+and `version_on_disk`, the package that the last install wrote. `manual_setup` is the settings file of a setup made by hand.
 
 Verified on 2026-12-03 on macOS with Claude Code 2.1.335 and codex-cli 0.173.0
 in isolated homes: install, repeated install, status and uninstall. In both
@@ -190,6 +191,18 @@ host process, and a third turn.
 - The build used the release profile with debug assertions, because a plain
   release build ignores `SEGUIMI_RUNTIME_DIR`.
 
+### Live results for build `8144936`
+
+On macOS with real hosts. The Claude Code version was 2.1.335.
+
+- In a Claude Code main session started with `--agent lead`, every hook sent
+  `agent_type` "lead" and no `agent_id`. The hooks of its subagent
+  (PostToolUse, SubagentStop) sent both. In-process teammates were not tried.
+- In Claude Code and in Codex, one follower with a reviewer of the session's
+  own provider reviewed three turns. It came back after the host process was
+  replaced and continued its reviewer conversation. Two followers that return
+  together are covered only by tests with fake providers.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -238,6 +251,8 @@ host process, and a third turn.
 - Prompt tests cover the marks on shortened text and the warning for them.
   Launch tests cover warnings for denied calls in both result formats.
 - A state test rewrites a follower file that has fields of another build.
+- A test with a real repository moves a session into another worktree,
+  reloads it there and moves it back. Reviews follow each time.
 - Commit snapshot tests cover reflog dates, squash merges, stash and rebase,
   missing reflogs, suppressed Git signature output, and ID filtering for mixed, unreadable and oversized
   diffs.
@@ -263,6 +278,7 @@ host process, and a third turn.
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
 | Before a tool call identifies its session on a shared Codex daemon, a server can restore or auto-follow for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
 | A Claude reviewer's successful commands can report exit 1 on macOS. After each command that succeeds, Claude Code writes the working directory to a file under `/tmp/claude-UID`, and the reviewer's sandbox denies the write. | The prompt tells the reviewer to ignore the error. The sandbox stays as it is, because allowing the write would weaken the reviewer policy. |
+| When a session moves to another directory, changes it left in the earlier one are no longer shown, including commits made there since the last review. | Known limit |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
 | State and configuration are unversioned. | A `version` field in the follower files in round A4, then the journal (section 12, Design for the first release). |
 | Findings are scoped to one session. | After the first release (section 12). |
@@ -277,6 +293,7 @@ host process, and a third turn.
 | --- | --- |
 | Native launcher | Seeded fallback for a failed resume, and cancellation with real providers. |
 | Review failures | The error text of each CLI for a missing sign-in, a rejected option, a missing sandbox and a usage limit. Text seguimi does not recognize is treated as transient. The fields that report denied calls, and what Claude's `Read` and sandboxed commands can read outside the working directory. |
+| Session directory | Whether `claude --resume` and `codex exec resume` can continue a conversation from another directory (issue 80). |
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
 | Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
 | Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
@@ -390,8 +407,23 @@ diff capture), `reviewer.rs` (one-shot launcher),
    first 4 MiB for the first record with an absolute working directory and
    then checks the configured transcript tail. Codex reads the first
    transcript record up to 4 MiB. An explicit follow fails if it cannot
-   resolve a directory. Restore can retain a saved directory when
-   transcript metadata and a matching registration are unavailable.
+   resolve a directory. Restore keeps the saved directory while it exists.
+5. Reviews follow the session to the directory named in its latest transcript
+   record. Before each review, seguimi compares that directory with the one
+   under review. A subdirectory of it in the same working tree does not count
+   as a move, and neither does a directory that does not exist. Otherwise,
+   anywhere below the directory where reviews began leads back to that
+   directory, also without Git, unless it is another working tree. If Git does
+   not answer within 2 seconds, the directory stays the same until the next
+   review. A move changes the snapshot, the reviewer's working directory and sandbox root, and
+   `target.cwd` of the follower. The reviewer conversation starts again and is
+   told the existing findings. Claude deny rules are read from the new directory
+   and from the one where reviews began (`started_in`). Relative Read, Glob and
+   Grep rules that applied there also protect it after the move: seguimi adds
+   copies of them with absolute patterns. A copy also applies to a new directory
+   inside the first one, so a rule for `./.claude/worktrees/**` keeps the reviewer
+   out of the files of a worktree there. Records of subagents are
+   ignored.
 
 ### Recursion and reviewer sessions
 
@@ -469,7 +501,7 @@ at depth 0 until the record or the full prefix in the first user message is read
 | Tool | Input | Result |
 | --- | --- | --- |
 | `follow` | Optional `session`, `provider`, `adopt` follower id and settings (section 10). | Short confirmation. Implicit follow can include a `hint` with inactive followers in the same working directory: the latest three, and how many `more` there are. |
-| `followers` | Optional `all` and `detail`, both false by default. | Live followers, and inactive followers in the current session's working directory. `all` includes other directories. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest. |
+| `followers` | Optional `all` and `detail`, both false by default. | Live followers, the session's own inactive ones, and inactive followers in its working directory. `all` includes other directories. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest. |
 | `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | A page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `detail` includes evidence and explanation. |
 | `finding` | `id`, `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `note`), `text` for `note`; optional `fields`, `max_chars`, `notes_limit` and `rechecks_limit` for `get`. | A document for `get`, a short confirmation for mutations. |
 | `review_now` | `id`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. An exhausted budget reports the next available time, or says the budget is disabled. |
@@ -500,8 +532,8 @@ last review includes the largest reported input and output token counts for its 
 
 Changes return `id`, `state` or `status`, and `updated_at` in Unix
 milliseconds. Updates report `new`, `reopened`, `recheck_confirmed` or
-`disputed`. Each page includes a finding at most once. A page starting at
-or before the shared read cursor advances it when there is progress.
+`disputed`. Each event has its own row, so a page can name a finding more than
+once. A page starting at or before the shared read cursor advances it when there is progress.
 
 At most 16 live followers per server. With restore enabled, `resume`,
 `review_now`, `configure` and `pause` can activate an owned inactive follower
@@ -587,9 +619,16 @@ attempted, and wait after a failed review (see Failed reviews):
 
 1. `review_now`: a manual request.
 2. `turn_end`: the target's turn completed or was interrupted.
-3. `tool_calls`: this many tool calls since the last review.
+3. `tool_calls`: this many tool calls since the last review, not counting
+   seguimi's own.
 4. `interval`: every `interval_seconds`, only within `idle_seconds` of
    activity.
+
+A turn whose only tool calls are seguimi's own, including reads of its
+resources, does not start a review. Its activity goes with the next one.
+Claude Code's `ToolSearch` does not count either way. The interval trigger
+waits until the turn has called another tool or has ended, because a prompt
+alone does not show what the turn will do.
 
 A follower runs one review at a time. The server admits up to
 `max_concurrent_reviews` reviews at once, two by default. Queued reviews
@@ -769,7 +808,8 @@ reviewer uses activity already in memory and the review records a note.
   and source entries over 1024 bytes are rejected.
   Imported file rules with a single leading slash are rewritten to absolute
   `//` patterns rooted at the Claude configuration directory for user
-  settings and the working directory for project and local settings.
+  settings and the project's directory for project and local settings (the
+  working directory, and the one where reviews began).
   Command patterns such as `Bash(/usr/bin/x)` pass through as written.
   Imported path negations (`!path` and `./!path`) are dropped, which can make
   the reviewer's permissions stricter. The fixed permission rules follow the imported
@@ -778,8 +818,10 @@ reviewer uses activity already in memory and the review records a note.
   imported rules for their own paths. Each file with dropped entries
   contributes one review warning. Invalid JSON and files over 1 MiB also
   produce warnings. The imported rules have a combined 500-entry and
-  64 KiB serialized limit. If rewriting would push an accepted rule past
-  1024 bytes or the combined rules past 64 KiB, the review fails. Fixed Read
+  64 KiB serialized limit. After a move, the new directory's rules have a limit
+  of their own. If rewriting would push an accepted rule past
+  1024 bytes or the combined rules past 64 KiB, the review fails. Copies of
+  relative rules count only toward the 128 KiB limit for all settings. Fixed Read
   and sandbox deny patterns protect `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`,
   `~/.git-credentials`, `~/.config/gh`, `~/.config/gcloud`, `~/.azure`,
   `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`,
@@ -1300,7 +1342,7 @@ ones from measured cost and outcomes.
 | `interval_seconds`, `idle_seconds` | 300 | 300, subject to the floor. | None. |
 | `min_gap_seconds` (new) | None | 300, counted from the end of the last review. `review_now` ignores it. | A replay at 180 seconds cuts the busiest recorded hour from 12 reviews with findings to 6. 300 is not measured. |
 | `reviews_per_hour` | 6 | 12, which is what the gap admits. It is a backstop, not the pacing. | None. The cost of a review is measured in round A3 before this default changes. |
-| seguimi's own tool calls | Count as activity | Do not count toward any trigger. Their activity stays for the next review. | Issue 56. |
+| seguimi's own tool calls | Do not count toward any trigger. Their activity stays for the next review. | Same. | Issue 56. |
 
 - A trigger is one turn end, one batch of `tool_calls` or one interval. A
   trigger inside the gap or without budget stays pending and starts one
@@ -1636,15 +1678,15 @@ A3 holds the numbers per review, per hook output and per tool result, and
   what the host sends. Both are parked.
 - **Outside a Git repository.** A review uses the transcript activity alone.
   This works today and gets a test and a line in the setup guide.
-- **Directories.** One directory does three jobs today: the working-tree
+- **Directories.** One directory does three jobs: the working-tree
   snapshot, the reviewer's working directory and sandbox root, and the key
   of the saved reviewer conversation. All three follow the directory of the
   session's most recent transcript record that names one. A change of
   directory starts a fresh reviewer conversation with the whole "Already
-  raised" block, and `followers` shows the change. Each review log line
-  records its directory. If the trial shows sessions that alternate between directories,
-  one saved conversation is kept per directory. Resume after a change of
-  directory is probed on both CLIs first.
+  raised" block, and `followers` shows the change. This is built (section 4).
+  Each review log line records its directory. If the trial shows sessions that
+  alternate between directories, one saved conversation is kept per directory.
+  Resume after a change of directory is probed on both CLIs before that.
 - **Subagents.** Work done by a session's subagents is not in the activity.
   Its file changes appear in the snapshot. This stays a known limit.
 
@@ -1719,7 +1761,7 @@ progress.
 | Round | Content |
 | --- | --- |
 | A1. Silent failures | Error classes, retry and the status lines for failing and ended followers (issue 72). Marks on every cut (issue 74). Unknown keys rejected (issue 73). Denied reviewer calls as warnings, and the read boundary in the guides (issue 65). The follower definition keeps unknown fields through a rewrite. |
-| A2. Sessions | Every follower returns after a reload, and one that cannot says so (issue 71). Registration by any hook, the `follow` error text and `--agent` sessions (issues 75 and 76). `unfollow` of an inactive follower, the bounded `followers` list and the bounded `follow` hint. The test and guide line for a session outside Git. Directories, after its probe. Small fixes: issues 56, 69 and 67. |
+| A2. Sessions | Every follower returns after a reload, and one that cannot says so (issue 71). Registration by any hook, the `follow` error text and `--agent` sessions (issues 75 and 76). `unfollow` of an inactive follower, the bounded `followers` list and the bounded `follow` hint. The test and guide line for a session outside Git. Directories (issue 80). Small fixes: issues 56, 69 and 67. |
 | A3. Measurement | The review log and `seguimi report` (Measurement). `review_now` with `wait_seconds` and the provider in `follow` results (issue 66). A baseline with today's defaults is recorded under Status. |
 | A4. Names and parking | The rename. The `version` field. `text` and `ids` on closing actions (issue 68). The Stop block and rechecks off by default, with the reopen by fingerprint and its limit. |
 | A5. What a follower says | The fixed head and the guard. The instructions and the `Trigger:` line. The reply schema, changed once after a live probe with both CLIs (issue 64). `max_items`. Coverage. The "Already raised" block and the record of dropped repeats. The `items` guide. |

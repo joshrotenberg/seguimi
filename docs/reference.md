@@ -34,13 +34,18 @@ to 4 MiB. Claude looks for the first recorded directory within 4 MiB,
 then checks the transcript tail. The follow fails if it cannot resolve
 an absolute directory.
 
+When the session moves to another directory or worktree, its next review uses
+that one, and a fresh reviewer conversation starts. Moving into a subdirectory
+of the same working tree changes nothing. Claude deny rules of the directory where
+reviews began stay in force.
+
 ## MCP tools
 
 | Tool | Arguments and behavior |
 | --- | --- |
 | `follow` | `{}` selects the current session. The result can suggest up to three inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
-| `followers` | Lists local live followers and inactive followers in the current session's working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, state, target, focus (120 characters), finding counts, budget, last review summary and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
-| `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`. The result includes the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
+| `followers` | Lists local live followers, the session's own inactive ones, and inactive followers in its working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, state, target, focus (120 characters), finding counts, budget, last review summary and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
+| `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`, and a finding with several events has several rows. The result includes the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
 | `finding` | Pass `id` and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `note`. Pass `text` for a note. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `notes_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. |
 | `review_now` | Pass `id` to request a review outside the automatic schedule. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. A resolution qualifies as a change until its first recheck. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
@@ -211,7 +216,8 @@ rotate_after_input_tokens = 200000
   `input_tokens` for the last call's context including cached tokens, and
   `output_tokens` for the review. Token counts appear when available.
 - `turn_end` reacts to transcript completion or interruption. `tool_calls`
-  counts calls including edits. The interval runs only within `idle_seconds`
+  counts calls including edits, without seguimi's own tools. A turn that only
+  calls those does not start a review. The interval runs only within `idle_seconds`
   of activity. Zero disables the interval or tool-count trigger. A zero
   `reviews_per_hour` budget disables all reviews.
 - `push` adds one `[seguimi]` line per undelivered finding at or above
@@ -252,7 +258,7 @@ hooks.
   setting sources and `dontAsk` permissions. It requires the sandbox and
   exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The
   launcher imports up to 500 valid deny rules from user and project
-  settings. Single-slash file patterns keep their source directory. The
+  settings, and up to 500 more from a directory the session moved to. Single-slash file patterns keep their source directory. The
   launcher drops path negations and appends the fixed rules after imports.
   A file with skipped rules, invalid JSON, or more than 1 MiB produces a
   review warning. Fixed Read and sandbox rules

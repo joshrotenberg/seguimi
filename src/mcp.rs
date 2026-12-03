@@ -496,8 +496,10 @@ impl App {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
             let file = recovery_file(&target);
-            // Older saved followers can retain their known directory if the
-            // transcript temporarily has no directory metadata.
+            // The first review moves on if the session has.
+            if target.cwd.as_ref().is_some_and(|cwd| cwd.is_dir()) {
+                return Ok(target);
+            }
             let cwd = target_cwd(&store, &target.key, &file, initial_limit)?;
             target.cwd = cwd.or(target.cwd);
             Ok(target)
@@ -567,6 +569,7 @@ impl App {
             owner,
             depth,
             target,
+            started_in: None,
             settings: control.settings.clone(),
             reviewer: control.reviewer.clone(),
             reviewer_timeout: Some(control.timeout),
@@ -634,13 +637,19 @@ impl App {
         let lease = self.lease(id).await?;
         let definition = self.store.get(id)?.ok_or("unknown follower ID")?;
         let target = if session.is_some() {
-            self.target(
-                registrations,
-                session,
-                provider,
-                definition.settings.initial_context_bytes,
-            )
-            .await?
+            let mut target = self
+                .target(
+                    registrations,
+                    session,
+                    provider,
+                    definition.settings.initial_context_bytes,
+                )
+                .await?;
+            let saved = &definition.target;
+            if saved.key == target.key && saved.cwd.as_ref().is_some_and(|cwd| cwd.is_dir()) {
+                target.cwd.clone_from(&saved.cwd);
+            }
+            target
         } else {
             Self::current(registrations)?.ok_or_else(missing_registration)?;
             if provider.is_some_and(|provider| provider != definition.target.key.provider) {
@@ -715,6 +724,7 @@ impl App {
                 }
                 stored.transcript = None;
                 stored.commit_mark = None;
+                stored.started_in = None;
             }
             stored.target = target;
             stored.settings = control.settings.clone();
@@ -831,29 +841,23 @@ impl App {
         })
     }
 
-    fn visible_cwd(&self, all: bool) -> Result<Option<PathBuf>> {
-        if all {
-            return Ok(None);
-        }
-        let registrations = self.registrations()?;
-        Ok(Self::current(&registrations)
-            .ok()
-            .flatten()
-            .and_then(|session| session.cwd.clone()))
-    }
-
+    /// Without `all`, a session sees live followers, its own, and those of its
+    /// directory.
     fn visible(
+        &self,
         all: bool,
-        cwd: Option<&std::path::Path>,
+        current: Option<&Target>,
         definition: &Definition,
         worker: Option<&Live>,
     ) -> bool {
         all || worker.is_some_and(Live::active)
-            || cwd.is_some_and(|cwd| definition.target.cwd.as_deref() == Some(cwd))
+            || current.is_some_and(|current| {
+                current.cwd.is_some() && current.cwd == definition.target.cwd
+                    || self.owns(Some(&current.key), definition)
+            })
     }
 
     fn followers(&self, input: FollowersInput) -> Result<Value> {
-        let cwd = self.visible_cwd(input.all)?;
         let registrations = self.registrations()?;
         let current = Self::current(&registrations).ok().flatten();
         let live = self.live.lock().unwrap();
@@ -864,7 +868,7 @@ impl App {
                 continue;
             };
             let worker = live.followers.get(&id);
-            if !Self::visible(input.all, cwd.as_deref(), &definition, worker) {
+            if !self.visible(input.all, current, &definition, worker) {
                 continue;
             }
             if worker.is_some() || self.store.is_leased(id)? {
@@ -1005,36 +1009,30 @@ impl App {
             if after > definition.update_count() {
                 return Err("cursor is beyond the end of this follower's findings".into());
             }
-            let mut cursor = definition.update_count();
-            let mut entries = definition.updates_after(after);
-            let mut page = Vec::new();
-            let mut selected = HashSet::new();
-            for (position, index) in entries.by_ref() {
-                // Keep each finding unique within a page without discarding verdicts.
-                if page.len() == limit || !selected.insert(index) {
-                    cursor = position - 1;
-                    break;
-                }
-                let record = &definition.findings[&index];
-                page.push(Update {
-                    summary: Summary::new(definition.finding_id(index), record),
-                    event: definition.event_at(position, index),
-                    detail: input.detail.then_some(record.finding.detail.as_str()),
-                    evidence: input.detail.then_some(&record.finding.evidence),
-                });
-            }
-            let more = if cursor < definition.update_count() {
-                1 + entries.by_ref().count()
-            } else {
-                0
-            };
+            let mut entries = definition.updates_after(after).peekable();
+            let page = entries
+                .by_ref()
+                .take(limit)
+                .map(|(position, index)| {
+                    let record = &definition.findings[&index];
+                    Update {
+                        summary: Summary::new(definition.finding_id(index), record),
+                        event: definition.event_at(position, index),
+                        detail: input.detail.then_some(record.finding.detail.as_str()),
+                        evidence: input.detail.then_some(&record.finding.evidence),
+                    }
+                })
+                .collect();
+            let cursor = entries
+                .peek()
+                .map_or(definition.update_count(), |(position, _)| position - 1);
+            let more = entries.count();
             response = Some(serde_json::to_value(UpdatesPage {
                 id,
                 cursor,
                 more,
                 updates: page,
             })?);
-            drop(entries);
             if after <= previous {
                 definition.cursor = previous.max(cursor);
             }
@@ -1524,22 +1522,17 @@ impl App {
         if self.reviewer_target(&definition.target)? {
             return Ok(RestoreOutcome::Skipped);
         }
-        let target = if definition.target.key == current.key
-            && current.cwd.as_ref().is_some_and(|cwd| cwd.is_absolute())
-        {
-            current.clone()
+        let target = if definition.target.key == current.key {
+            Target {
+                cwd: definition.target.cwd.clone(),
+                ..current.clone()
+            }
         } else {
-            let target = if definition.target.key == current.key {
-                Target {
-                    cwd: definition.target.cwd.clone(),
-                    ..current.clone()
-                }
-            } else {
-                definition.target.clone()
-            };
-            self.recover_target_cwd(target, definition.settings.initial_context_bytes)
-                .await?
+            definition.target.clone()
         };
+        let target = self
+            .recover_target_cwd(target, definition.settings.initial_context_bytes)
+            .await?;
         let control = self.saved_control(&definition, &target, definition.settings.clone())?;
         let restored = self
             .activate_saved(&definition, lease, owner.clone(), target, control, false)
@@ -1723,7 +1716,7 @@ fn build_info() -> Value {
 }
 
 /// The same text `seguimi --version` prints after the name.
-fn build_label() -> &'static str {
+pub fn build_label() -> &'static str {
     concat!(
         env!("CARGO_PKG_VERSION"),
         " (",
