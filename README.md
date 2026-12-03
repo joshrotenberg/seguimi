@@ -41,7 +41,7 @@ files and commands without changing anything.
 - **Claude Code:** restart open sessions.
 - **Codex:** trust seguimi's hooks in `/hooks`, then restart open sessions.
 
-`seguimi plugin status` shows where it is installed.
+`seguimi plugin status` shows where it is installed and whether it is current.
 
 ### Update
 
@@ -116,7 +116,8 @@ Restart open sessions after editing the file. To change an existing reviewer, us
    `seguimi mcp`, which runs the followers.
 2. A follower reads the session's transcript. A review starts when a turn ends,
    after 15 tool calls, or every 5 minutes while the session is active. Each
-   follower runs at most 6 reviews an hour. A reload resets that count.
+   follower runs at most 6 reviews an hour. A reload resets that count. A turn
+   in which the agent only handles findings does not start a review.
 3. Each review starts a separate `claude` or `codex` process with your latest
    request, the recent activity, and the uncommitted and newly committed
    changes. The next review resumes the same reviewer conversation.
@@ -130,7 +131,8 @@ blocks the end of a turn once. It does so again on later turns until the agent
 answers it.
 
 A follower belongs to one session. When you resume that session, its
-followers come back with their findings and their conversations.
+followers come back with their findings and their conversations. When the
+session moves to another directory or worktree, reviews move with it.
 
 ## Tools and commands
 
