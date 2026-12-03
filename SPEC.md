@@ -1591,7 +1591,7 @@ four layers, so that a new feature has an obvious place.
 | Layer | Responsibility | Today |
 | --- | --- | --- |
 | Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs` |
-| Role | Standing instructions, what context a turn needs, the reply format, and what a reply means | Parts of `follower.rs`, `findings.rs` |
+| Role | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, parts of `follower.rs` and `state.rs` |
 | Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | Parts of `follower.rs`, `hook.rs` and `state.rs` |
 | Runner | One agent turn with one provider under a fixed policy | `reviewer.rs` |
 
@@ -1605,9 +1605,9 @@ four layers, so that a new feature has an obvious place.
   a policy of its own, with its own decision and live probes. It would not be
   a setting of the advisor.
 
-The current code does not follow this everywhere. `follower.rs`, `state.rs`
-and `findings.rs` use each other, `Task::check` mixes pacing with diffs,
-rechecks and findings, and the runner reads the reply schema from
+The current code does not follow this everywhere. `follower.rs`, `findings.rs`
+and `state.rs` depend on each other in a cycle, `Task::check` mixes pacing
+with diffs, rechecks and findings, and the runner reads the reply schema from
 `findings.rs`.
 
 1. From now on, new code follows the layers. Existing code moves when a
