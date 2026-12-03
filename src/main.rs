@@ -43,15 +43,19 @@ fn guarded() -> bool {
 }
 
 fn main() -> ExitCode {
-    let result = match Cli::parse().command {
+    let run = || match Cli::parse().command {
         Command::Hook { provider } => {
             if !guarded() {
                 hook::run(provider);
             }
-            return ExitCode::SUCCESS;
+            Ok(())
         }
         Command::Mcp => serve(),
     };
+    #[cfg(unix)]
+    let result = reviewer::exec_registered_review().unwrap_or_else(run);
+    #[cfg(not(unix))]
+    let result = run();
     if let Err(error) = result {
         eprintln!("seguimi: {error}");
         ExitCode::FAILURE

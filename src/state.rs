@@ -422,6 +422,13 @@ impl FileIdentity {
 
 pub type Lease = File;
 
+#[derive(Deserialize, Serialize)]
+struct ReviewProcess {
+    ticket: Uuid,
+    #[serde(default)]
+    leader: Option<Identity>,
+}
+
 #[derive(Serialize)]
 pub struct PendingRecheck {
     id: String,
@@ -988,12 +995,70 @@ impl Store {
         self.followers().join("leases").join(format!("{id}.lock"))
     }
 
-    pub fn try_lease(&self, id: Uuid) -> Result<Option<Lease>> {
-        let _lock = lock(&self.lock_path(id), true)?;
-        if !self.path(id).try_exists()? {
-            return Ok(None);
+    pub async fn try_lease(&self, id: Uuid) -> Result<Option<Lease>> {
+        let lease = {
+            let _lock = lock(&self.lock_path(id), true)?;
+            if !self.path(id).try_exists()? {
+                return Ok(None);
+            }
+            self.open_lease(id)?
+        };
+        if lease.is_some() {
+            self.finish_review_process(id).await?;
         }
-        self.open_lease(id)
+        Ok(lease)
+    }
+
+    fn review_path(&self, id: Uuid) -> PathBuf {
+        self.lease_path(id).with_extension("review.json")
+    }
+
+    // Invalidate a pending launch under the same lock its child uses to register.
+    fn review_for_recovery(&self, id: Uuid) -> Result<Option<Identity>> {
+        let _lock = lock(&self.review_lock_path(id), true)?;
+        let path = self.review_path(id);
+        let leader = read_logged::<ReviewProcess>(&path).and_then(|review| review.leader);
+        if leader.is_none() {
+            remove_file(&path)?;
+        }
+        Ok(leader)
+    }
+
+    pub fn prepare_review_process(&self, id: Uuid) -> Result<Uuid> {
+        let _lock = lock(&self.review_lock_path(id), true)?;
+        let path = self.review_path(id);
+        if path.try_exists()? {
+            return Err("Previous reviewer process record was not cleared.".into());
+        }
+        let ticket = Uuid::new_v4();
+        write(
+            &path,
+            &ReviewProcess {
+                ticket,
+                leader: None,
+            },
+        )?;
+        Ok(ticket)
+    }
+
+    pub fn register_review_process(&self, id: Uuid, ticket: Uuid, parent: u32) -> Result<()> {
+        let _lock = lock(&self.review_lock_path(id), true)?;
+        let path = self.review_path(id);
+        let mut review = read::<ReviewProcess>(&path)?
+            .filter(|review| review.ticket == ticket && review.leader.is_none())
+            .ok_or("Reviewer launch is no longer pending.")?;
+        review.leader =
+            Some(process::review_leader(parent).ok_or("Cannot identify reviewer process.")?);
+        write(&path, &review)
+    }
+
+    pub async fn finish_review_process(&self, id: Uuid) -> Result<()> {
+        if let Some(leader) = self.review_for_recovery(id)? {
+            process::stop_review_group(leader).await?;
+            let _lock = lock(&self.review_lock_path(id), true)?;
+            remove_file(&self.review_path(id))?;
+        }
+        Ok(())
     }
 
     pub fn is_leased(&self, id: Uuid) -> io::Result<bool> {
@@ -1144,6 +1209,13 @@ impl Store {
         // Fixed stripes avoid unlinking an inode while another process is locking it.
         self.followers()
             .join(format!("stripe-{}.lock", id.as_bytes()[0] % 64))
+    }
+
+    fn review_lock_path(&self, id: Uuid) -> PathBuf {
+        // Keep the review stripes independent of hook delivery and never unlink them.
+        self.followers()
+            .join("leases")
+            .join(format!("review-stripe-{}.lock", id.as_bytes()[0] % 64))
     }
 
     pub fn update<T>(
@@ -1395,6 +1467,29 @@ mod tests {
             update_log: None,
             update_events: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn recovering_a_lease_invalidates_a_pending_reviewer_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_owned());
+        let definition = definition();
+        let id = definition.id;
+        let lease = store.create(&definition).unwrap();
+        let old_ticket = store.prepare_review_process(id).unwrap();
+        drop(lease);
+
+        let _lease = store.try_lease(id).await.unwrap().unwrap();
+        let ticket = store.prepare_review_process(id).unwrap();
+        let error = store
+            .register_review_process(id, old_ticket, std::process::id())
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Reviewer launch is no longer pending.");
+        let record = read::<ReviewProcess>(&store.review_path(id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.ticket, ticket);
+        assert!(record.leader.is_none());
     }
 
     fn finding(title: &str) -> Finding {

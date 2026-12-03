@@ -50,6 +50,19 @@ codex-cli 0.173.0.
   started and resumed with `~/.claude.json`, history files and the
   transcript directory denied, and `.env` stayed denied for Read and Bash.
 
+### Live results for the reviewer launch step
+
+These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
+0.173.0.
+
+- A Codex reviewer of a Claude session and a Claude reviewer of a Codex
+  session each ran a fresh and a resumed review without a retry.
+- The server was killed with SIGKILL during a review, once per provider. The
+  reviewer kept running, a new server stopped it before restoring the
+  follower, and the next review resumed the same native conversation.
+- The Claude sandbox denied a write and both ways of reading `.env`. The Codex
+  reviewer declined to try either, so this run does not show its sandbox.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -66,6 +79,11 @@ codex-cli 0.173.0.
 - This follow-up round covers literal and canonical Claude deny paths,
   malformed deny entries, workspace priority after directory changes, and
   filtering untracked credential file contents.
+- Restart tests kill the MCP server during a held review, check that lease
+  recovery clears the previous reviewer before resuming, and check that a
+  recorded start time mismatch leaves the other process running.
+- A held reviewer process record lock leaves hook delivery available. A
+  completed review is saved even if clearing its process record fails.
 
 ### Closed findings
 
@@ -437,6 +455,18 @@ the reviewer uses activity already in memory and the review records a note.
   the group before forced termination if needed. Unfollow, reconfigure and
   server shutdown cancel an active review and wait for the wrapper. On Linux,
   the child also requests a parent-death signal.
+- On macOS and Linux, the child records its process group and start time
+  before it execs the provider. The server clears the record when the
+  review process ends and logs cleanup errors while preserving the review
+  result. A new lease holder invalidates any pending launch
+  and sends SIGKILL only if the recorded group leader still matches its
+  start time. It waits up to one second for that leader to stop and fails
+  activation if the verified leader is still running at the deadline. On Linux, a
+  server whose binary was replaced while it runs starts reviews without a
+  record. On macOS it launches through the new binary, so after a rollback to
+  a build without this launch step its reviews fail until it restarts. Replace
+  the binary by rename: macOS kills programs started from a file that was
+  overwritten in place.
 - Codex uses `exec` or `exec resume` with the read-only sandbox, user
   configuration and rules ignored, and approvals set to `never`. Global
   options disable plugins, apps, hooks, `multi_agent`, image generation,
@@ -641,7 +671,9 @@ State lives in `SEGUIMI_STATE_DIR`, else `$XDG_STATE_HOME/seguimi`, else
   modification time and, on Unix, device and inode).
 - `followers/by-session/<provider>/<session>/`: hook index entries;
 - `followers/leases/`: exclusive OS locks held for each follower until its
-  watcher and any running review have stopped;
+  watcher and any running review have stopped, and sibling records for
+  pending and running reviewer processes. Fixed stripes for those records
+  are separate from the state-update locks used by hooks;
 - a fixed set of reusable state-update lock files.
 
 Writes are atomic renames of files with mode 0600. Unreadable files are

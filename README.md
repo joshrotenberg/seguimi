@@ -433,7 +433,10 @@ the same owner and target, the error names it and points to `follow` with
 `adopt` or to `unfollow`. Each live follower holds an exclusive lease.
 If another server holds it, `adopt` fails immediately and reports that the
 lease is held. The server releases the lease after any running review
-process has stopped.
+process has stopped. On macOS and Linux, if the old server is killed during
+a review, the next lease holder checks the recorded process group and
+stops it if the leader still matches its recorded start time. Activation
+waits up to one second for that leader to stop.
 
 Followers owned by another session remain inactive in this server. If the
 lease is free, use `followers` to find the owner and `follow` with `adopt` to
