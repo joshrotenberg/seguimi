@@ -24,6 +24,10 @@ skill that points to the guides. Its version
 includes a hash of that content, so a changed package replaces the host's cached
 copy. `plugin uninstall` removes the plugin, the marketplace and the package.
 
+`plugin status --json` prints `binary` and, for each host, `host`, `installed`,
+`enabled` and `version`. A host that cannot list its plugins has `error`
+instead. `manual_setup` is the settings file of a setup made by hand.
+
 Verified on 2026-12-03 on macOS with Claude Code 2.1.335 and codex-cli 0.173.0
 in isolated homes: install, repeated install, status and uninstall. In both
 hosts the MCP server started and the hooks ran from the installed plugin. Codex

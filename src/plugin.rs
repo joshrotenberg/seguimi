@@ -37,7 +37,10 @@ pub enum PluginCommand {
         dry_run: bool,
     },
     /// Show where seguimi is installed.
-    Status,
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub fn run(command: PluginCommand) -> Result<()> {
@@ -62,7 +65,14 @@ pub fn run(command: PluginCommand) -> Result<()> {
                 host.uninstall(dry_run)?;
             }
         }
-        PluginCommand::Status => {
+        PluginCommand::Status { json: true } => {
+            let hosts: Vec<_> = Host::select(None)?.iter().map(Host::report).collect();
+            println!(
+                "{:#}",
+                json!({"binary": binary()?.to_string_lossy(), "hosts": hosts})
+            );
+        }
+        PluginCommand::Status { json: false } => {
             println!("{}", binary()?.display());
             for host in Host::select(None)? {
                 let status = host.status().unwrap_or_else(|error| error.to_string());
@@ -288,6 +298,22 @@ impl Host {
             status.push_str(", set up by another build. Run seguimi plugin install to update it.");
         }
         Ok(status)
+    }
+
+    fn report(&self) -> Value {
+        let mut report = match self.installed() {
+            Ok(plugin) => json!({
+                "host": self.name,
+                "installed": plugin.is_some(),
+                "enabled": plugin.as_ref().is_some_and(|plugin| plugin["enabled"] != false),
+                "version": plugin.map(|plugin| plugin["version"].clone()),
+            }),
+            Err(error) => json!({"host": self.name, "error": error.to_string()}),
+        };
+        if let Some(path) = self.manual_setup() {
+            report["manual_setup"] = json!(path.to_string_lossy());
+        }
+        report
     }
 
     /// The host's record of the installed plugin.

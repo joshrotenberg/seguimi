@@ -43,8 +43,8 @@ refuses if seguimi's hooks or MCP server are already set up by hand.
 - **Claude Code:** restart open sessions.
 - **Codex:** trust seguimi's hooks in `/hooks`, then restart open sessions.
 
-`seguimi plugin status` shows where seguimi is installed, and
-`seguimi plugin uninstall` removes it. Findings and settings are kept.
+`seguimi plugin status` shows where seguimi is installed (`--json` for scripts),
+and `seguimi plugin uninstall` removes it. Findings and settings are kept.
 
 The plugin includes a short skill. The first time you use seguimi in a project,
 the agent can offer to set up reviewers for it. The longer guides cover setup,

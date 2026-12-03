@@ -7201,6 +7201,15 @@ fn plugin_install_status_and_uninstall_cover_both_hosts() {
     assert_eq!(status.matches(": installed ").count(), 2, "{status}");
     assert!(!status.contains("another build"), "{status}");
 
+    let (ok, report) = plugin(&fixture, &["status", "--json"]);
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert!(ok);
+    assert_eq!(report["binary"], env!("CARGO_BIN_EXE_seguimi"));
+    assert_eq!(report["hosts"][0]["host"], "claude");
+    assert_eq!(report["hosts"][0]["installed"], true);
+    assert_eq!(report["hosts"][0]["enabled"], true);
+    assert!(report["hosts"][1]["version"].is_string());
+
     // A failed removal can be tried again.
     fs::write(data.join("locked"), "").unwrap();
     assert!(!plugin(&fixture, &["uninstall", "--host", "codex"]).0);
@@ -7217,6 +7226,13 @@ fn plugin_install_status_and_uninstall_cover_both_hosts() {
     let (ok, status) = plugin(&fixture, &["status"]);
     assert!(ok && status.contains("folder is missing"), "{status}");
     assert!(status.contains("codex: not installed"), "{status}");
+    let (_, report) = plugin(&fixture, &["status", "--json"]);
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert!(report["hosts"][0]["error"].is_string());
+    assert_eq!(
+        report["hosts"][1],
+        json!({"host":"codex", "installed":false, "enabled":false, "version":null})
+    );
     let (ok, removed) = plugin(&fixture, &["uninstall", "--host", "claude"]);
     assert!(ok && removed.contains("claude: removed"), "{removed}");
     assert!(!data.join("claude.installed").exists());
