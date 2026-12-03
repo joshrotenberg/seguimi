@@ -920,11 +920,13 @@ impl Task {
         let last_review_failed = last_review.is_some_and(|review| review.error.is_some());
         let rotate = rotation_reason(last_review, control.settings.rotate_after_input_tokens);
         self.last_check = Instant::now();
+        let denied =
+            reviewer::denied_files(control.reviewer.provider, &control.cwd, &self.started_in);
         let diff = if control.settings.capture_diff {
             tokio::select! {
                 biased;
                 _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
-                captured = capture_diff(&control.cwd) => captured,
+                captured = capture_diff(&control.cwd, &denied) => captured,
             }
         } else {
             None
@@ -968,7 +970,7 @@ impl Task {
             tokio::select! {
                 biased;
                 _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
-                captured = capture_commits(&control.cwd, mark, limit) => captured,
+                captured = capture_commits(&control.cwd, mark, limit, &denied) => captured,
             }
         } else {
             (None, None)
