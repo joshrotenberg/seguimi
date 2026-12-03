@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -311,15 +311,40 @@ pub struct Checkpoint {
     pub position: u64,
     pub file: FileIdentity,
     prefix_hash: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_record_hash: Option<u64>,
 }
 
 impl Checkpoint {
     pub fn read(file: &crate::session::SessionFile, position: u64) -> io::Result<Self> {
+        Self::read_samples(file, position, true)
+    }
+
+    fn read_samples(
+        file: &crate::session::SessionFile,
+        position: u64,
+        sample_first_record: bool,
+    ) -> io::Result<Self> {
         const HASH_LIMIT: usize = 4096;
         let start = position.saturating_sub(HASH_LIMIT as u64);
-        let (identity, bytes) = if file.compressed {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut source = options.open(&file.path)?;
+        let identity = FileIdentity::from_metadata(source.metadata()?)?;
+        let first_record_hash = if !sample_first_record || position == 0 {
+            None
+        } else if file.compressed {
+            Self::hash_first_record(zstd::Decoder::new(&mut source)?, position)?
+        } else {
+            Self::hash_first_record(&mut source, position)?
+        };
+        let bytes = if file.compressed {
             // Archived checkpoints are at the end of the decompressed stream.
-            let identity = FileIdentity::read(&file.path)?;
             let (tail, tail_start) = crate::session::transcript_tail(file, HASH_LIMIT)?;
             let end = position
                 .checked_sub(tail_start)
@@ -330,42 +355,48 @@ impl Checkpoint {
                         "archive checkpoint is outside its tail",
                     )
                 })?;
-            (
-                identity,
-                tail[start.saturating_sub(tail_start) as usize..end as usize].to_vec(),
-            )
+            tail[start.saturating_sub(tail_start) as usize..end as usize].to_vec()
         } else {
-            let mut options = OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NONBLOCK);
-            }
-            let mut source = options.open(&file.path)?;
-            let identity = FileIdentity::from_metadata(source.metadata()?)?;
             source.seek(SeekFrom::Start(start))?;
             let mut bytes = vec![0; (position - start) as usize];
             source.read_exact(&mut bytes)?;
-            (identity, bytes)
+            bytes
         };
-        // FNV-1a is stable across Rust and seguimi releases. This detects edits,
-        // and is not intended to authenticate transcript contents.
-        let prefix_hash = bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-        });
         Ok(Self {
             position,
             file: identity,
-            prefix_hash: Some(prefix_hash),
+            prefix_hash: Some(Self::hash(&bytes)),
+            first_record_hash,
         })
     }
 
-    pub fn same_prefix(&self, file: &crate::session::SessionFile) -> io::Result<bool> {
-        match self.prefix_hash {
-            Some(saved) => Ok(Self::read(file, self.position)?.prefix_hash == Some(saved)),
-            None => Ok(true),
+    fn hash_first_record(source: impl Read, position: u64) -> io::Result<Option<u64>> {
+        const FIRST_RECORD_LIMIT: u64 = 64 * 1024;
+        let mut bytes = Vec::new();
+        BufReader::new(source.take(position.min(FIRST_RECORD_LIMIT)))
+            .read_until(b'\n', &mut bytes)?;
+        Ok((!bytes.is_empty()).then(|| Self::hash(&bytes)))
+    }
+
+    fn hash(bytes: &[u8]) -> u64 {
+        // FNV-1a is stable across Rust and seguimi releases. This detects edits,
+        // and is not intended to authenticate transcript contents.
+        bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        })
+    }
+
+    pub fn same_samples(&self, file: &crate::session::SessionFile) -> io::Result<bool> {
+        if self.prefix_hash.is_none() && self.first_record_hash.is_none() {
+            return Ok(true);
         }
+        let current = Self::read_samples(file, self.position, self.first_record_hash.is_some())?;
+        Ok(self
+            .prefix_hash
+            .is_none_or(|saved| current.prefix_hash == Some(saved))
+            && self
+                .first_record_hash
+                .is_none_or(|saved| current.first_record_hash == Some(saved)))
     }
 }
 
@@ -406,6 +437,15 @@ impl FileIdentity {
 
     pub fn same_file(&self, saved: &Self) -> bool {
         self.device == saved.device && self.inode == saved.inode
+    }
+
+    pub fn modified_at_ms(&self) -> Option<u128> {
+        Some(
+            self.modified_at?
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_millis(),
+        )
     }
 
     pub fn continues(&self, saved: &Checkpoint, compressed: bool) -> bool {

@@ -3334,6 +3334,63 @@ fn stdio_rewritten_transcript_is_detected_by_its_saved_bytes() {
 }
 
 #[test]
+fn stdio_rewritten_first_record_is_detected_outside_the_saved_prefix() {
+    for legacy in [false, true] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        let mut first_record = json!({"type":"metadata","cwd":fixture.cwd,"marker":"original"});
+        fs::write(&path, format!("{first_record}\n")).unwrap();
+        append(
+            &path,
+            &[json!({"type":"metadata","padding":"x".repeat(5000)})],
+        );
+        let (mut first, id, path) = start_reviewed_follower(&fixture);
+        assert!(first.close().unwrap().success());
+        fixture.assert_stopped("codex");
+        let position = fixture.state(&id)["transcript"]["position"]
+            .as_u64()
+            .unwrap();
+        assert!(position > first_record.to_string().len() as u64 + 4096);
+        if legacy {
+            fixture.edit_state(&id, |state| {
+                state["transcript"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("first_record_hash");
+            });
+        }
+
+        first_record["marker"] = json!("modified");
+        writeln!(
+            fs::OpenOptions::new().write(true).open(&path).unwrap(),
+            "{first_record}"
+        )
+        .unwrap();
+        append_claude_turn(&fixture, &path, "After the rewrite", "New activity marker");
+        new_finding_reply(&fixture);
+        let mut restarted = Peer::start(&fixture, |_| {});
+        let follower = restarted.wait_reviews(&id, 2);
+        let turn = fixture.last_launch("codex");
+        assert!(turn.prompt.contains("New activity marker"));
+        assert_eq!(
+            turn.prompt.contains("Pre-restart assistant marker"),
+            !legacy
+        );
+        let note = &follower["last_review"]["transcript_note"];
+        if legacy {
+            assert!(note.is_null());
+        } else {
+            assert_eq!(
+                note,
+                "Transcript bytes before the saved position changed. Recovered from the bounded tail."
+            );
+        }
+        assert!(restarted.close().unwrap().success());
+        fixture.assert_stopped("codex");
+    }
+}
+
+#[test]
 fn stdio_reviews_activity_in_memory_when_the_transcript_disappears_before_checkpointing() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
@@ -4137,6 +4194,58 @@ fn first_manual_review_uses_a_bounded_tail_starting_at_the_latest_turn() {
     let prompt = turn.prompt.as_str();
     assert!(prompt.contains("Early catch-up marker"));
     assert!(prompt.contains("Latest catch-up ask"));
+    assert!(restarted.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
+    let fixture = Fixture::new();
+    let (mut first, id, path) = start_reviewed_follower(&fixture);
+    let saved = fixture.state(&id)["transcript"].clone();
+    let position = saved["position"].as_u64().unwrap();
+    let modified = &saved["file"]["modified_at"];
+    let modified_ms = modified["secs_since_epoch"].as_u64().unwrap() * 1000
+        + modified["nanos_since_epoch"].as_u64().unwrap() / 1_000_000;
+    assert!(first.close().unwrap().success());
+    fixture.assert_stopped("codex");
+
+    append_claude_turn(&fixture, &path, "Skipped ask", "Skipped activity marker");
+    append(
+        &path,
+        &[json!({"type":"metadata","padding":"x".repeat(512 * 1024)})],
+    );
+    let start = path.metadata().unwrap().len();
+    append_claude_turn(&fixture, &path, "Kept ask", "Kept activity marker");
+    // A failed review does not use up the notice.
+    fixture.fixture_reply("No structured output.");
+    let mut restarted = Peer::start(&fixture, |_| {});
+    wait_until(|| restarted.follower(&id)["state"] == "error");
+    new_finding_reply(&fixture);
+    append_claude_turn(&fixture, &path, "Kept ask", "Kept activity marker");
+    wait_until(|| restarted.follower(&id)["findings"]["total"] == 2);
+    let review = restarted.follower(&id)["last_review"].clone();
+    let note = format!(
+        "Catch-up skipped {} transcript bytes outside the bounded tail, from saved byte {position} to the first retained byte {start}. At the checkpoint, the transcript's last modification time was {modified_ms} Unix milliseconds.",
+        start - position,
+    );
+    assert_eq!(review["transcript_note"], note);
+    assert_eq!(fixture.state(&id)["last_review"]["transcript_note"], note);
+    let turn = fixture.last_launch("codex");
+    assert!(turn.prompt.contains(&note));
+    assert!(turn.prompt.contains("Kept activity marker"));
+    assert!(!turn.prompt.contains("Skipped activity marker"));
+
+    fixture.fixture_reply(r#"[{"severity":"low","title":"Another finding","detail":"Later activity","fingerprint":"later"}]"#);
+    append_claude_turn(
+        &fixture,
+        &path,
+        "Following ask",
+        "Following activity marker",
+    );
+    let review = restarted.wait_reviews(&id, 3)["last_review"].clone();
+    assert!(review["transcript_note"].is_null());
+    assert!(!fixture.last_launch("codex").prompt.contains(&note));
     assert!(restarted.close().unwrap().success());
     fixture.assert_stopped("codex");
 }

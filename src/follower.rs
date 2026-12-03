@@ -270,9 +270,23 @@ pub struct History {
     last_activity: Option<Instant>,
     archive_position: Option<u64>,
     start: u64,
-    transcript_note: Option<String>,
+    transcript_note: Option<TranscriptNote>,
     baseline: bool,
     initial_limit: Option<usize>,
+}
+
+enum TranscriptNote {
+    Recovery(&'static str),
+    CatchUp(String),
+}
+
+impl TranscriptNote {
+    fn message(&self) -> &str {
+        match self {
+            Self::Recovery(note) => note,
+            Self::CatchUp(note) => note,
+        }
+    }
 }
 
 struct Activity {
@@ -308,7 +322,7 @@ impl History {
         let (checkpoint, note) = match saved {
             Some(saved) => match FileIdentity::read(&file.path) {
                 Ok(identity) if identity.continues(&saved, file.compressed) => {
-                    match saved.same_prefix(&file) {
+                    match saved.same_samples(&file) {
                         Ok(true) => (Some(saved), None),
                         Ok(false) => (
                             None,
@@ -352,13 +366,13 @@ impl History {
                 Some("No saved transcript position. Started at the current end."),
             ),
         };
-        Self::open_initial(file, checkpoint, note.map(str::to_owned), baseline, None)
+        Self::open_initial(file, checkpoint, note, baseline, None)
     }
 
     fn open_initial(
         file: SessionFile,
         saved: Option<Checkpoint>,
-        transcript_note: Option<String>,
+        transcript_note: Option<&'static str>,
         baseline: bool,
         initial_limit: Option<usize>,
     ) -> Result<Self> {
@@ -376,7 +390,7 @@ impl History {
             last_activity: None,
             archive_position: None,
             start: 0,
-            transcript_note,
+            transcript_note: transcript_note.map(TranscriptNote::Recovery),
             baseline,
             initial_limit,
         };
@@ -411,15 +425,24 @@ impl History {
         } else {
             let (follow, events, start) = if let Some(saved) = saved {
                 match Follow::open_tail_after(&self.file, HISTORY_LIMIT, saved.position) {
-                    Ok(opened) => {
-                        if opened.2 > saved.position {
-                            self.transcript_note =
-                                Some("Catch-up exceeded the transcript tail limit.".into());
+                    Ok((follow, events, start)) => {
+                        if start > saved.position {
+                            let mut note = format!(
+                                "Catch-up skipped {} transcript bytes outside the bounded tail, from saved byte {} to the first retained byte {start}.",
+                                start - saved.position,
+                                saved.position,
+                            );
+                            if let Some(at) = saved.file.modified_at_ms() {
+                                note.push_str(&format!(" At the checkpoint, the transcript's last modification time was {at} Unix milliseconds."));
+                            }
+                            self.transcript_note = Some(TranscriptNote::CatchUp(note));
                         }
-                        opened
+                        (follow, events, start)
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                        self.transcript_note = Some("Saved position no longer matches a transcript record. Recovered from the bounded tail.".into());
+                        self.transcript_note = Some(TranscriptNote::Recovery(
+                            "Saved position no longer matches a transcript record. Recovered from the bounded tail.",
+                        ));
                         Follow::open_tail(&self.file, HISTORY_LIMIT)?
                     }
                     Err(error) => return Err(error),
@@ -780,7 +803,11 @@ impl Task {
         } else {
             Checkpoint::read(&file, position)
         };
-        let mut transcript_note = self.history.transcript_note.clone();
+        let mut transcript_note = self
+            .history
+            .transcript_note
+            .as_ref()
+            .map(|note| note.message().to_owned());
         if let Err(error) = &checkpoint {
             let note = format!(
                 "Transcript checkpoint unavailable ({error}). Reviewed activity already in memory."
@@ -887,8 +914,8 @@ impl Task {
         self.reviewed = true;
         if succeeded {
             self.restarting = false;
+            self.history.transcript_note = None;
         }
-        self.history.transcript_note = None;
         Ok(())
     }
 
@@ -928,6 +955,10 @@ impl Task {
         let mut prompt = format!(
             "Focus\n{focus}\n\nLatest user ask\n{ask}\n\nAssistant and tool activity\n{activity}\n\nTracked diff\n{diff}"
         );
+        if let Some(TranscriptNote::CatchUp(note)) = &self.history.transcript_note {
+            prompt.push_str("\n\nTranscript catch-up\n");
+            prompt.push_str(note);
+        }
         if let Some(committed) = committed {
             prompt.push_str("\n\nCommitted since the last review\n");
             prompt.push_str(committed);

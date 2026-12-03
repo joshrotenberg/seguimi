@@ -454,10 +454,13 @@ existing inactive followers to explicit `resume` or `follow` with `adopt`.
 With `auto_follow = true`, seguimi can still create a follower when no
 matching definition exists.
 
-Seguimi saves the last reviewed byte, transcript identity, and a hash of
-up to 4 KiB before the checkpoint. It catches up within the 512 KiB tail
-limit. A replaced, rewritten, truncated, rotated, or retargeted transcript
-starts from the bounded tail. An older definition without a checkpoint
+Seguimi saves the last reviewed byte, transcript identity, a hash of up to
+4 KiB before the checkpoint, and a hash of up to 64 KiB of the first record.
+It catches up within the 512 KiB tail limit. When that skips activity, each
+review's prompt and `transcript_note` until one succeeds include the skipped byte range
+and count, with the saved transcript modification time when available.
+Restore starts from the bounded tail after replacement, a detected rewrite,
+truncation, rotation, or retargeting. An older definition without a checkpoint
 starts at the current end. The next review records transcript recovery in
 `transcript_note`. If the transcript disappears before checkpointing, the
 review uses activity already in memory.
