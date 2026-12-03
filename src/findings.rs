@@ -208,6 +208,8 @@ pub struct Record {
     pub stop_blocked: bool,
     #[serde(default)]
     recheck_suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_at: Option<u64>,
     /// Note creation time in Unix milliseconds.
     created_at: Option<u64>,
     updated_at: Option<u64>,
@@ -238,6 +240,7 @@ impl Record {
             disputed_notified: false,
             stop_blocked: false,
             recheck_suspended: false,
+            resolved_at: None,
             created_at: Some(review.completed_at),
             updated_at: Some(review.completed_at),
             range: Some(range),
@@ -269,6 +272,7 @@ impl Record {
         self.disposition = None;
         self.delivered = None;
         self.updated_at = Some(at);
+        self.resolved_at = (status == Status::Resolved).then_some(at);
         self.recheck_suspended |= previous == Status::Disputed || status == Status::Disputed;
         self.pending_recheck =
             (status == Status::Resolved && !self.recheck_suspended).then(Uuid::new_v4);
@@ -300,7 +304,10 @@ impl Record {
     pub fn can_reopen(&self, limit: u32, read_at: u64) -> bool {
         self.status() == Status::Resolved
             && (limit == 0 || self.reopens < limit)
-            && self.updated_at.is_none_or(|at| at <= read_at)
+            && self
+                .resolved_at
+                .or(self.updated_at)
+                .is_none_or(|at| at <= read_at)
     }
 
     pub fn reopen_by_itself(&mut self, at: u64) {
@@ -361,6 +368,11 @@ impl Record {
 
     pub fn created_at(&self) -> Option<u64> {
         self.created_at
+    }
+
+    /// The current session is the one to tell about the item.
+    pub fn clear_origin(&mut self) {
+        self.origin_session = None;
     }
 
     pub fn preserve_origin(&mut self, session: &SessionKey) {

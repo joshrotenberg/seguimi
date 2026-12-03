@@ -155,6 +155,11 @@ def items(old, new):
         # The old build also pushes the disputed item, one line for each hook.
         check("the old build pushes", "Item 7" in pushed(old) + pushed(old), True)
         check("the old build reads a comment of the new one", change("finding", 4, "get")["notes"][0]["text"], "from the new build")
+        # Another install while a session still runs the old server.
+        state = json.loads(file.read_text())
+        state["findings"]["6"]["status"] = "new"
+        file.write_text(json.dumps(state))
+        check("a new hook knows that the old server is back", f"seguimi://findings/{fid}-7" in pushed(new), True)
         change("finding", 7, "note", text="after the rollback")
         server.close()
         expected[6] = ("delivered", "Item 7", ["after the rollback"])

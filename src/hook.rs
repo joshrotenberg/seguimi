@@ -241,6 +241,7 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
             if !can_block(definition, key) || !store.is_leased(id.follower)? {
                 return Ok(None);
             }
+            let version = definition.server_version();
             let Some(record) = definition.findings.get_mut(&id.index).filter(|record| {
                 matches!(record.status(), Status::New | Status::Delivered)
                     && !record.stop_blocked
@@ -249,7 +250,7 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
             }) else {
                 return Ok(None);
             };
-            let (version, tell_user) = (definition.version, definition.settings.tell_user);
+            let tell_user = definition.settings.tell_user;
             record.stop_blocked = true;
             let mut note = record.push_line(id, version);
             if level != Some(tell_user) {
@@ -404,7 +405,7 @@ fn note_for(
 ) -> Option<(String, usize)> {
     let settings = &definition.settings;
     let follower = definition.id;
-    let (version, rechecks) = (definition.version, settings.rechecks);
+    let (version, rechecks) = (definition.server_version(), settings.rechecks);
     let mut pushed = 0;
     match settings.delivery {
         Delivery::Push => {

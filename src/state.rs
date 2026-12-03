@@ -97,6 +97,10 @@ pub struct Definition {
     /// version 1 does not know the item URIs.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub version: u64,
+    /// `activated_at` when the version was written. An older server keeps both
+    /// and only changes `activated_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_at: Option<u64>,
     pub id: Uuid,
     pub owner: Option<Owner>,
     #[serde(default)]
@@ -696,6 +700,15 @@ impl Definition {
         }
     }
 
+    /// The version of the server that runs the follower, or 0 for an older one.
+    pub fn server_version(&self) -> u64 {
+        if self.version_at == self.activated_at {
+            self.version
+        } else {
+            0
+        }
+    }
+
     pub fn pending_rechecks(&self) -> Vec<PendingRecheck> {
         self.findings
             .iter()
@@ -790,6 +803,7 @@ impl Definition {
                 if !rechecks && record.can_reopen(limit, read_at) {
                     let detail = bounded_redaction(&finding.detail, 1600);
                     record.reopen_by_itself(review.completed_at);
+                    record.clear_origin();
                     record.add_note(
                         format!("Review {} reported this again. {detail}", review.id),
                         None,
@@ -1632,6 +1646,7 @@ mod tests {
     fn definition() -> Definition {
         Definition {
             version: VERSION,
+            version_at: None,
             id: Uuid::new_v4(),
             owner: None,
             depth: 0,
@@ -1794,7 +1809,16 @@ mod tests {
         close(&mut definition, Status::Resolved, 7);
         assert_eq!(report(&mut definition, 9), (1, Status::Resolved));
         definition.settings.max_reopens = 0;
+        // Resolved in another session before the follower moved to this one. A
+        // later comment does not count as a fix.
+        let record = definition.findings.get_mut(&0).unwrap();
+        record.preserve_origin(&SessionKey {
+            provider: Provider::Claude,
+            id: "earlier".into(),
+        });
+        record.add_note("later".into(), None, 12);
         assert_eq!(report(&mut definition, 9), (0, Status::New));
+        assert!(definition.findings[&0].is_from_current_target(&definition.target.key));
         close(&mut definition, Status::Dismissed, 8);
         assert_eq!(report(&mut definition, 9), (1, Status::Dismissed));
         assert_eq!(definition.findings.len(), 1);

@@ -41,6 +41,7 @@ impl View {
                 .iter()
                 .map(|field| match field.as_str() {
                     "notes" => "comments",
+                    "notes_remaining" => "comments_remaining",
                     "findings" => "items",
                     field => field,
                 })
@@ -214,7 +215,8 @@ pub struct Counts {
     pub resolved: usize,
     /// Items whose fix has repeatedly failed recheck.
     pub disputed: usize,
-    /// Items in any status other than dismissed or resolved.
+    /// Items that are not dismissed or resolved. With rechecks off, disputed
+    /// ones are left out too.
     pub open: usize,
     /// Distinct items with events after the shared cursor.
     pub unread: usize,

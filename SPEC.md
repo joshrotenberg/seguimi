@@ -1124,7 +1124,8 @@ its items, except in a comment. This includes the retired native arguments and p
 reported in status lines. A file without it starts with no failures.
 `version` is 1 since round A4. A server writes it when it starts a follower, and
 hooks keep it. Without it, hook lines use the old item URIs, because the
-session's server may not know the new ones. The names inside the file did not
+session's server may not know the new ones. The same goes after an older build has
+started the follower again (`version_at` differs from the activation time). The names inside the file did not
 change. The server increments
 a stored generation when it applies `configure`. Review completion checks
 that generation while holding the state lock, before it writes the saved
@@ -1189,7 +1190,8 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 
 The retired `profile`, `[profiles]` and `native_args` TOML entries are
 ignored. `followers` shows one warning per retired key. Other unknown
-keys remain errors.
+keys remain errors, so a setting that an older build does not know must be
+removed from the file before going back to that build.
 
 Environment overrides: `SEGUIMI_AUTO_FOLLOW`, `SEGUIMI_RESTORE`, `SEGUIMI_MAX_DEPTH`, `SEGUIMI_MAX_CONCURRENT_REVIEWS`, `SEGUIMI_HOOKS_ENABLED`,
 `SEGUIMI_REVIEWER_PROVIDER`, and `SEGUIMI_` plus other setting names. `follow`

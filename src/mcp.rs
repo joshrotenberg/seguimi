@@ -597,8 +597,10 @@ impl App {
         let mut live = self.live.lock().unwrap();
         live.admit()?;
         let id = Uuid::new_v4();
+        let activated_at = Some(crate::state::now_ms());
         let mut definition = Definition {
             version: crate::state::VERSION,
+            version_at: activated_at,
             id,
             owner,
             depth,
@@ -611,7 +613,7 @@ impl App {
             review_generation: 0,
             reviewer_indexed: true,
             reviewer_reviews: 0,
-            activated_at: Some(crate::state::now_ms()),
+            activated_at,
             transcript: None,
             commit_mark: None,
             attempted_rechecks: Default::default(),
@@ -760,6 +762,7 @@ impl App {
         // we read the transcript.
         let updated = self.store.update(id, true, |stored| {
             stored.version = crate::state::VERSION;
+            stored.version_at = Some(restored_at);
             stored.owner = Some(owner);
             stored.depth = depth;
             if retargeted {
