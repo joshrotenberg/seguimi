@@ -1122,7 +1122,7 @@ impl Task {
         mut prompt: String,
         definition: &Definition,
     ) -> Result<Option<(ReviewReply, Option<SavedReviewer>)>> {
-        let deadline = Instant::now() + control.timeout;
+        let mut deadline = Instant::now() + control.timeout;
         let rotated = review.rotation_reason.is_some();
         if rotated {
             // Discard the old conversation even if this launch fails.
@@ -1175,7 +1175,7 @@ impl Task {
                 prompt = format!("{}\n\n{prompt}", known_findings(definition));
             }
             // A resume that failed late must leave time for a useful attempt.
-            let deadline = deadline.max(Instant::now() + control.timeout / 2);
+            deadline = deadline.max(Instant::now() + control.timeout / 2);
             let Some(native) = self.assignment(control, None, &prompt, deadline).await? else {
                 return Ok(None);
             };
