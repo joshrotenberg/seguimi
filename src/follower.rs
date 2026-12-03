@@ -1330,7 +1330,7 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
         text = if truncated {
             "[tracked diff exceeded the capture limit]".into()
         } else {
-            tracked_diff(&String::from_utf8_lossy(&bytes), tracked_limit)
+            redact_working_tree_diff(bytes, tracked_limit).await?
         };
     }
     if !paths.is_empty() {
@@ -1349,6 +1349,12 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
         text.push_str(&untracked);
     }
     Some(text)
+}
+
+async fn redact_working_tree_diff(bytes: Vec<u8>, limit: usize) -> Option<String> {
+    tokio::task::spawn_blocking(move || tracked_diff(&String::from_utf8_lossy(&bytes), limit))
+        .await
+        .ok()
 }
 
 fn reflog_fields(line: &str) -> Option<(&str, u64, &str)> {
@@ -1784,6 +1790,34 @@ mod tests {
         assert!(captured.ends_with("visible end"));
         assert!(!captured.contains("SYNTHETIC"));
         assert!(captured.len() <= DIFF_LIMIT);
+    }
+
+    #[test]
+    fn working_tree_diff_redaction_waits_for_a_blocking_worker() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (started, running) = tokio::sync::oneshot::channel();
+                let (release, blocked) = tokio::sync::oneshot::channel();
+                let worker = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    blocked.blocking_recv().unwrap();
+                });
+                running.await.unwrap();
+
+                let mut diff = std::pin::pin!(redact_working_tree_diff(
+                    b"+https://user:synthetic-secret@example.com".to_vec(),
+                    DIFF_LIMIT
+                ));
+                let first_poll =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(diff.as_mut().poll(cx))).await;
+                release.send(()).unwrap();
+                assert!(first_poll.is_pending());
+                assert!(!diff.await.unwrap().contains("synthetic-secret"));
+                worker.await.unwrap();
+            });
     }
 
     #[test]

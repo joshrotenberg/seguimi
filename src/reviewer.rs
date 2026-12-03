@@ -1,6 +1,7 @@
 //! One-shot native reviewer launches, with policy owned by seguimi.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     future::Future,
     io::Read,
@@ -28,6 +29,7 @@ use crate::{
 };
 
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+const CLAUDE_DENY_RULE_LIMIT: usize = 1024;
 const STOP_GRACE: Duration = Duration::from_secs(1);
 const REVIEW_EXEC: &str = "--seguimi-review-exec";
 
@@ -700,12 +702,12 @@ fn claude_settings(
         .filter(|path| !path.is_empty())
         .map_or_else(|| home.join(".codex"), PathBuf::from);
     let mut read = Vec::new();
-    let mut deny = Vec::new();
+    let mut fixed_deny = Vec::new();
     let mut add = |path: &Path, directory: bool| -> Result<()> {
         for path in literal_and_canonical(path) {
             let path = claude_path_pattern(&path)?;
             if !read.contains(&path) {
-                deny.push(if directory {
+                fixed_deny.push(if directory {
                     let separator = if path == "//" { "" } else { "/" };
                     format!("Read({path}{separator}**)")
                 } else {
@@ -741,9 +743,9 @@ fn claude_settings(
     }
     for pattern in ["**/.env", "**/.env.*", "**/.envrc"] {
         read.push(pattern.to_owned());
-        deny.push(format!("Read({pattern})"));
+        fixed_deny.push(format!("Read({pattern})"));
     }
-    deny.extend(
+    fixed_deny.extend(
         [
             "Bash(security:*)",
             "Bash(gh auth:*)",
@@ -751,15 +753,27 @@ fn claude_settings(
         ]
         .map(str::to_owned),
     );
+    let mut deny = Vec::new();
     let mut warnings = Vec::new();
     let mut budget = 64 * 1024;
+    // Preserve source limits and fail if rewriting makes accepted rules too large.
+    let mut source_budget = budget;
     let mut remaining = 500;
-    for (label, path) in [
-        ("user settings.json", claude_home.join("settings.json")),
-        ("project settings.json", cwd.join(".claude/settings.json")),
+    for (label, path, root) in [
+        (
+            "user settings.json",
+            claude_home.join("settings.json"),
+            claude_home.as_path(),
+        ),
+        (
+            "project settings.json",
+            cwd.join(".claude/settings.json"),
+            cwd,
+        ),
         (
             "project settings.local.json",
             cwd.join(".claude/settings.local.json"),
+            cwd,
         ),
     ] {
         match read_deny_rules(&path) {
@@ -771,18 +785,31 @@ fn claude_settings(
                     let mut invalid = false;
                     let mut limited = false;
                     for entry in rules {
-                        let Some(rule) = entry.as_str().filter(|rule| valid_deny_rule(rule)) else {
+                        let Some(rule) = entry.as_str() else {
                             invalid = true;
                             continue;
                         };
-                        let bytes = entry.to_string().len() + 1;
-                        if limited || remaining == 0 || bytes > budget {
+                        let Some(rule) = import_deny_rule(rule, root)? else {
+                            invalid = true;
+                            continue;
+                        };
+                        let source_bytes = entry.to_string().len() + 1;
+                        if limited || remaining == 0 || source_bytes > source_budget {
                             limited = true;
                             continue;
                         }
-                        deny.push(rule.to_owned());
+                        if rule.len() > CLAUDE_DENY_RULE_LIMIT {
+                            return Err(
+                                format!("Claude reviewer cannot run here. A deny rule from {label} exceeds {CLAUDE_DENY_RULE_LIMIT} bytes after rewriting.").into()
+                            );
+                        }
+                        let bytes = serde_json::to_string(&rule)?.len() + 1;
+                        budget = budget.checked_sub(bytes).ok_or(
+                            "Claude reviewer cannot run here. Imported deny rules exceed 64 KiB after rewriting.",
+                        )?;
+                        deny.push(rule.into_owned());
                         remaining -= 1;
-                        budget -= bytes;
+                        source_budget -= source_bytes;
                     }
                     let warning = match (invalid, limited) {
                         (true, true) => {
@@ -801,6 +828,7 @@ fn claude_settings(
             Ok(None) => {}
         }
     }
+    deny.extend(fixed_deny);
 
     let mut write = vec!["//**".to_owned()];
     for directory in literal_and_canonical(cwd) {
@@ -840,19 +868,73 @@ fn literal_and_canonical(path: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 }
 
 fn claude_path_pattern(path: &Path) -> Result<String> {
+    let error = |reason: &str| {
+        let path = findings::bounded_redaction(&path.to_string_lossy(), 512);
+        format!("Claude reviewer cannot run here. {reason} ({path:?}).")
+    };
     let absolute = path
         .to_str()
-        .and_then(|path| path.strip_prefix('/'))
-        .filter(|path| {
-            !path.contains(['*', '?', '[', ']', '{', '}', '\\', '(', ')'])
-                && !path.chars().any(char::is_control)
-        })
-        .ok_or("Claude sandbox cannot quote a protected path.")?;
+        .ok_or_else(|| error("Path must be valid UTF-8"))?
+        .strip_prefix('/')
+        .ok_or_else(|| error("Path must be absolute"))?;
+    let mut depth = 0;
+    for character in absolute.chars() {
+        match character {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' => return Err(error("Path contains an unbalanced ')'").into()),
+            '*' | '?' | '[' | ']' | '{' | '}' | '\\' => {
+                return Err(error(&format!(
+                    "Path contains unsupported character {character:?}"
+                ))
+                .into());
+            }
+            character if character.is_control() => {
+                return Err(
+                    error(&format!("Path contains control character {character:?}")).into(),
+                );
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(error("Path contains an unbalanced '('").into());
+    }
     Ok(format!("//{}", absolute.trim_end_matches('/')))
 }
 
+fn import_deny_rule<'a>(rule: &'a str, root: &Path) -> Result<Option<Cow<'a, str>>> {
+    if !valid_deny_rule(rule) {
+        return Ok(None);
+    }
+    if let Some((name, pattern)) = rule.split_once('(')
+        && matches!(
+            name,
+            "Read" | "Edit" | "Glob" | "Grep" | "Write" | "NotebookEdit" | "MultiEdit"
+        )
+        && let Some(pattern) = pattern.strip_suffix(')')
+    {
+        let pattern = pattern.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        // Claude also reads `./!path` as a negation.
+        if pattern.trim_start_matches("./").starts_with('!') {
+            return Ok(None);
+        }
+        if let Some(relative) = pattern
+            .strip_prefix('/')
+            .filter(|path| !path.starts_with('/'))
+        {
+            let root = claude_path_pattern(root)?;
+            let separator = if root == "//" { "" } else { "/" };
+            return Ok(Some(Cow::Owned(format!(
+                "{name}({root}{separator}{relative})"
+            ))));
+        }
+    }
+    Ok(Some(Cow::Borrowed(rule)))
+}
+
 fn valid_deny_rule(rule: &str) -> bool {
-    if rule.len() > 1024 || rule.chars().any(char::is_control) {
+    if rule.len() > CLAUDE_DENY_RULE_LIMIT || rule.chars().any(char::is_control) {
         return false;
     }
     let (name, pattern) = match rule.split_once('(') {
@@ -1119,3 +1201,24 @@ const CLOUD_AUTH: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unquotable_deny_rule_root_fails_with_a_bounded_redacted_path() {
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz123456";
+        for character in ['(', ')', '[', ']', '{', '}', '*', '?', '\\', '\n'] {
+            let root = format!("/project/{secret}/{character}/{}", "x".repeat(1024));
+            let error = import_deny_rule("Read(/secrets/**)", Path::new(&root))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Claude reviewer cannot run here"), "{error}");
+            assert!(error.contains(&format!("{character:?}")), "{error}");
+            assert!(error.contains("/project/[redacted:github]"), "{error}");
+            assert!(!error.contains(secret));
+            assert!(error.len() < 640);
+        }
+    }
+}
