@@ -103,6 +103,9 @@ pub struct Definition {
     pub reviewer_reviews: u64,
     pub activated_at: Option<u64>,
     pub transcript: Option<Checkpoint>,
+    /// `HEAD` of the target's repository at the last successful review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_commit: Option<String>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub attempted_rechecks: HashSet<Uuid>,
     pub paused: bool,
@@ -1355,6 +1358,7 @@ mod tests {
             reviewer_reviews: 0,
             activated_at: None,
             transcript: None,
+            reviewed_commit: None,
             attempted_rechecks: Default::default(),
             paused: false,
             last_review: None,

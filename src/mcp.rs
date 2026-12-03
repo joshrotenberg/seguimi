@@ -533,6 +533,7 @@ impl App {
             reviewer_reviews: 0,
             activated_at: Some(crate::state::now_ms()),
             transcript: None,
+            reviewed_commit: None,
             attempted_rechecks: Default::default(),
             paused: false,
             error: None,

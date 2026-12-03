@@ -4420,6 +4420,56 @@ fn untracked_credential_files_are_listed_without_their_contents() {
 }
 
 #[test]
+fn changes_committed_between_reviews_are_reviewed_once() {
+    let fixture = Fixture::new();
+    // This test needs a real repository, so drop the stand-in for Git.
+    fs::remove_file(fixture.root().join("bin/git")).unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .env_clear()
+            .env("PATH", &fixture.path)
+            .env("HOME", fixture.root().join("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&fixture.cwd)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    let commit = |text: &str| {
+        fs::write(fixture.cwd.join("file.txt"), text).unwrap();
+        git(&["add", "file.txt"]);
+        git(&["commit", "-q", "-m", "change"]);
+    };
+    let path = fixture.transcript("claude");
+    git(&["init", "-q"]);
+    commit("BEFORE FOLLOWING\n");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID,"provider":"claude"}));
+    append_claude_turn(&fixture, &path, "First", "Ready");
+    peer.wait_reviews(&id, 1);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(!prompt.contains("Committed since the last review"));
+
+    commit("COMMITTED BETWEEN REVIEWS\n");
+    append_claude_turn(&fixture, &path, "Second", "Committed");
+    wait_until(|| fixture.launches("codex").len() == 2);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("Committed since the last review"));
+    assert!(prompt.contains("+COMMITTED BETWEEN REVIEWS"));
+    wait_until(|| peer.follower(&id)["state"] != "reviewing");
+
+    append_claude_turn(&fixture, &path, "Third", "Done");
+    wait_until(|| fixture.launches("codex").len() == 3);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(!prompt.contains("Committed since the last review"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn unfollow_cancels_an_active_review() {
     for provider in ["claude", "codex"] {
         let fixture = Fixture::new();

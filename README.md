@@ -370,7 +370,8 @@ redacts common secret patterns before sending it. The snapshot includes
 the tracked diff against HEAD, untracked paths, and the contents of small
 untracked UTF-8 text files. Credential file patterns, including `.env`,
 `.envrc`, private key extensions and password databases, are listed by
-path only. The [specification](SPEC.md#prompt) lists every pattern.
+path only. The [specification](SPEC.md#prompt) lists every pattern. Changes
+committed since the last successful review are included too.
 An unavailable diff leaves transcript review
 available. Seguimi redacts the tracked diff before clipping it to the
 prompt budget and omits tracked diffs that exceed the 4 MiB capture limit. Structured replies include `findings` and `rechecks` arrays. If the provider

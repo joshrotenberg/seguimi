@@ -173,6 +173,7 @@ impl Live {
             attempted_rechecks: definition.attempted_rechecks.clone(),
             last_check: Instant::now(),
             last_diff: None,
+            reviewed_commit: definition.reviewed_commit.clone(),
             reviewed: definition.last_review.is_some(),
             restarting: restored_at.is_some(),
             last_position,
@@ -634,6 +635,7 @@ struct Task {
     attempted_rechecks: HashSet<Uuid>,
     last_check: Instant,
     last_diff: Option<String>,
+    reviewed_commit: Option<String>,
     reviewed: bool,
     restarting: bool,
     last_position: u64,
@@ -641,6 +643,11 @@ struct Task {
 
 impl Task {
     async fn run(mut self) -> Result<()> {
+        // Commits made before the first review count as changes since here.
+        let start = self.settings.borrow().clone();
+        if self.reviewed_commit.is_none() && start.settings.capture_diff {
+            self.reviewed_commit = head_commit(&start.cwd).await;
+        }
         let running = self.poll().await;
         self.reviewing.store(false, Ordering::Relaxed);
         if let Err(error) = running {
@@ -718,10 +725,15 @@ impl Task {
             control.settings.rotate_after_input_tokens,
         );
         self.last_check = Instant::now();
-        let diff = if control.settings.capture_diff {
-            capture_diff(&control.cwd).await
+        // Read `HEAD` before the diff, so that a commit made in between shows
+        // up in the next review instead of in neither.
+        let (head, diff) = if control.settings.capture_diff {
+            (
+                head_commit(&control.cwd).await,
+                capture_diff(&control.cwd).await,
+            )
         } else {
-            None
+            (None, None)
         };
         let diff_changed = diff.as_ref().is_some_and(|current| {
             self.last_diff
@@ -743,7 +755,15 @@ impl Task {
         }
         rechecks.sort_by_key(|recheck| self.attempted_rechecks.contains(&recheck.token));
         rechecks.truncate(32);
-        let prompt = self.prompt(control, diff.as_deref().filter(|_| diff_changed), &rechecks)?;
+        let changed = diff.as_deref().filter(|_| diff_changed);
+        let committed = match (&self.reviewed_commit, &head) {
+            (Some(base), Some(head)) if base != head => {
+                let limit = DIFF_LIMIT.saturating_sub(changed.map_or(0, str::len));
+                capture_commits(&control.cwd, base, head, limit).await
+            }
+            _ => None,
+        };
+        let prompt = self.prompt(control, changed, committed.as_deref(), &rechecks)?;
         let range = Range {
             start_byte: self.last_position.max(self.history.start),
             end_byte: position,
@@ -830,6 +850,9 @@ impl Task {
             }
             if succeeded {
                 definition.saved_session = completed.saved;
+                if head.is_some() {
+                    definition.reviewed_commit.clone_from(&head);
+                }
             }
             if let Ok(checkpoint) = checkpoint {
                 definition.transcript = Some(checkpoint);
@@ -858,6 +881,9 @@ impl Task {
         self.reviewed = true;
         if succeeded {
             self.restarting = false;
+            if head.is_some() {
+                self.reviewed_commit = head;
+            }
         }
         self.history.transcript_note = None;
         Ok(())
@@ -873,6 +899,7 @@ impl Task {
         &self,
         control: &Control,
         diff: Option<&str>,
+        committed: Option<&str>,
         rechecks: &[PendingRecheck],
     ) -> Result<String> {
         let focus = bounded_redaction(&control.settings.focus, 4096);
@@ -898,6 +925,10 @@ impl Task {
         let mut prompt = format!(
             "Focus\n{focus}\n\nLatest user ask\n{ask}\n\nAssistant and tool activity\n{activity}\n\nTracked diff\n{diff}"
         );
+        if let Some(committed) = committed {
+            prompt.push_str("\n\nCommitted since the last review\n");
+            prompt.push_str(committed);
+        }
         prompt.push_str("\n\nReturn only a JSON object with findings and rechecks arrays. Use empty arrays when there are no findings or rechecks. Use null for an unspecified evidence line.");
         if !rechecks.is_empty() {
             prompt.push_str(concat!(
@@ -1291,6 +1322,56 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
         text.push_str(&untracked);
     }
     Some(text)
+}
+
+async fn head_commit(cwd: &Path) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    commit_id(cwd, &["rev-parse", "--verify", "HEAD"], deadline).await
+}
+
+async fn commit_id(cwd: &Path, args: &[&str], deadline: Instant) -> Option<String> {
+    let (bytes, _) = git_output(cwd, args, 128, deadline).await?;
+    let id = String::from_utf8(bytes).ok()?.trim_end().to_owned();
+    (id.len() >= 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
+}
+
+/// The changes committed since `base`, headed by the range so the reviewer can
+/// read the rest of a truncated diff. The merge base keeps a branch switch or
+/// a rebase from showing the other side's changes in reverse.
+async fn capture_commits(cwd: &Path, base: &str, head: &str, limit: usize) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let base = commit_id(cwd, &["merge-base", base, head], deadline).await?;
+    let (bytes, truncated) = git_output(
+        cwd,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=all",
+            &base,
+            head,
+            "--",
+        ],
+        4 * 1024 * 1024,
+        deadline,
+    )
+    .await?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let heading = format!("{base}..{head}\n");
+    let limit = limit.saturating_sub(heading.len());
+    let text = if truncated {
+        "[committed diff exceeded the capture limit]".into()
+    } else if limit < 256 {
+        "[committed diff omitted, snapshot limit reached]".into()
+    } else {
+        tokio::task::spawn_blocking(move || tracked_diff(&String::from_utf8_lossy(&bytes), limit))
+            .await
+            .ok()?
+    };
+    Some(heading + &text)
 }
 
 fn tracked_diff(diff: &str, limit: usize) -> String {
