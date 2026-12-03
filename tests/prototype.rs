@@ -4943,6 +4943,33 @@ fn shortened_prompt_text_is_marked_and_recorded_as_a_warning() {
 }
 
 #[test]
+fn denied_reviewer_calls_become_a_warning() {
+    for (provider, denied, warning) in [
+        (
+            "claude",
+            r#""permission_denials":[{"tool_name":"Grep","tool_input":{"path":"/elsewhere","pattern":"x"}},{"tool_name":"Bash","tool_input":{"command":"cat /private"}}]"#,
+            "Denied reviewer tool calls: Grep /elsewhere, Bash.",
+        ),
+        (
+            "codex",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"status\":\"declined\"}}\n",
+            "Denied reviewer tool calls: command_execution.",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        fs::write(fixture.root().join(provider).join("denied-calls"), denied).unwrap();
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID,"reviewer":provider,"capture_diff":false}));
+        append_claude_turn(&fixture, &path, "First ask", "First answer");
+        let review = peer.wait_reviews(&id, 1)["last_review"].clone();
+        assert_eq!(review["warnings"], json!([warning]));
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped(provider);
+    }
+}
+
+#[test]
 fn repeated_rechecks_dispute_a_finding_and_send_only_one_push_or_offer() {
     for delivery in ["push", "offer"] {
         let fixture = Fixture::new();

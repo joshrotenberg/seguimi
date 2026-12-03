@@ -146,7 +146,7 @@ impl Launcher {
                         claude_settings(cwd, &self.state_dir, self.config_path.as_deref(), &env)?;
                     let mut reply =
                         claude(plan, cwd, &command, &env, turn, &settings, stop).await?;
-                    reply.warnings = warnings;
+                    reply.warnings.extend(warnings);
                     Ok(reply)
                 }
                 .await
@@ -289,6 +289,7 @@ impl Launcher {
         };
         let mut completed = false;
         let mut diagnostic = None;
+        let mut declined = Vec::new();
         for line in stdout.lines() {
             let Ok(event) = serde_json::from_str::<Value>(line) else {
                 continue;
@@ -308,6 +309,10 @@ impl Launcher {
                     reply.model = event["model"].as_str().map(str::to_owned);
                 }
                 Some("turn.completed") => completed = true,
+                Some("item.completed") if event["item"]["status"] == "declined" => {
+                    let kind = event["item"]["type"].as_str().unwrap_or("call");
+                    declined.push(kind.to_owned());
+                }
                 Some("turn.failed") => {
                     reply.error = Some(
                         event["error"]["message"]
@@ -320,6 +325,7 @@ impl Launcher {
                 _ => {}
             }
         }
+        reply.warnings.extend(denied_calls(&declined));
         if reply.error.is_some() {
             return Ok(reply);
         }
@@ -525,17 +531,33 @@ async fn claude(
     let output = match command.execute_cancellable(&client, stop).await {
         Ok(output) => output,
         Err(error) => {
+            let (text, stdout) = match &error {
+                claude_wrapper::Error::CommandFailed {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    ..
+                } => (
+                    command_failure("claude", *exit_code, stdout, stderr),
+                    stdout.as_str(),
+                ),
+                // The wrapper's own text starts with the command line.
+                claude_wrapper::Error::Auth {
+                    exit_code, message, ..
+                } => (
+                    command_failure("claude", *exit_code, "", message),
+                    message.as_str(),
+                ),
+                _ => (error.to_string(), ""),
+            };
             return Ok(Reply {
                 timed_out: matches!(error, claude_wrapper::Error::Timeout { .. }),
-                error: Some(match &error {
-                    claude_wrapper::Error::CommandFailed {
-                        exit_code,
-                        stdout,
-                        stderr,
-                        ..
-                    } => command_failure("claude", *exit_code, stdout, stderr),
-                    _ => error.to_string(),
-                }),
+                error: Some(text),
+                warnings: serde_json::from_str(stdout)
+                    .ok()
+                    .and_then(|result| claude_denials(&result))
+                    .into_iter()
+                    .collect(),
                 ..Reply::default()
             });
         }
@@ -548,10 +570,8 @@ async fn claude(
             return Ok(reply);
         }
     };
-    let records = value
-        .as_array()
-        .map_or(std::slice::from_ref(&value), Vec::as_slice);
-    for record in records {
+    reply.warnings.extend(claude_denials(&value));
+    for record in claude_records(&value) {
         match (record["type"].as_str(), record["subtype"].as_str()) {
             (Some("system"), Some("init")) if record["parent_tool_use_id"].is_null() => {
                 reply.model = record["model"].as_str().map(str::to_owned);
@@ -603,6 +623,43 @@ async fn claude(
             Some("Claude did not report a completed review and native session ID.".into());
     }
     Ok(reply)
+}
+
+fn claude_records(output: &Value) -> &[Value] {
+    output
+        .as_array()
+        .map_or(std::slice::from_ref(output), Vec::as_slice)
+}
+
+fn claude_denials(output: &Value) -> Option<String> {
+    let calls: Vec<_> = claude_records(output)
+        .iter()
+        .filter_map(|record| record["permission_denials"].as_array())
+        .flatten()
+        .map(|call| {
+            let tool = call["tool_name"].as_str().unwrap_or("call");
+            let input = &call["tool_input"];
+            match input["file_path"].as_str().or(input["path"].as_str()) {
+                Some(path) => format!("{tool} {path}"),
+                None => tool.to_owned(),
+            }
+        })
+        .collect();
+    denied_calls(&calls)
+}
+
+/// One review warning for the tool calls that the reviewer's CLI denied.
+fn denied_calls(calls: &[String]) -> Option<String> {
+    const SHOWN: usize = 5;
+    let mut shown: Vec<_> = calls
+        .iter()
+        .take(SHOWN)
+        .map(|call| findings::bounded_redaction(call, 200))
+        .collect();
+    if calls.len() > SHOWN {
+        shown.push(format!("{} more", calls.len() - SHOWN));
+    }
+    (!calls.is_empty()).then(|| format!("Denied reviewer tool calls: {}.", shown.join(", ")))
 }
 
 fn claude_client(cwd: &Path, binary: &Path, env: &Environment) -> claude_wrapper::ClaudeBuilder {
