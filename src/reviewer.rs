@@ -17,17 +17,49 @@ use codex_wrapper::{
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::{
     Result,
     config::{Effort, ReviewerPlan, validate_model},
     findings,
     session::{self, Provider},
-    state::SessionKey,
+    state::{SessionKey, Store},
 };
 
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(1);
+const REVIEW_EXEC: &str = "--seguimi-review-exec";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ReviewLaunch {
+    state_dir: Vec<u8>,
+    binary: Vec<u8>,
+    follower: Uuid,
+    ticket: Uuid,
+    parent: u32,
+}
+
+struct ReviewCommand {
+    binary: PathBuf,
+    registration: Option<String>,
+}
+
+#[cfg(unix)]
+pub fn exec_registered_review() -> Option<Result<()>> {
+    use std::os::unix::{ffi::OsStringExt, process::CommandExt};
+
+    let mut args = std::env::args_os().skip(1);
+    (args.next()? == REVIEW_EXEC).then(|| {
+        let registration = args.next().ok_or("Missing reviewer launch registration.")?;
+        let launch: ReviewLaunch = serde_json::from_slice(registration.as_encoded_bytes())?;
+        let store = Store::new(std::ffi::OsString::from_vec(launch.state_dir).into());
+        store.register_review_process(launch.follower, launch.ticket, launch.parent)?;
+        let binary = std::ffi::OsString::from_vec(launch.binary);
+        // Exec preserves the registered PID, start time and process group.
+        Err(std::process::Command::new(binary).args(args).exec().into())
+    })
+}
 
 pub struct Launcher {
     pub slots: Semaphore,
@@ -81,16 +113,59 @@ impl Launcher {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Review cancelled.".into());
         }
-        let mut result = match plan.provider {
-            Provider::Claude => {
-                let (settings, warnings) =
-                    claude_settings(cwd, &self.state_dir, self.config_path.as_deref(), &env)?;
-                let mut reply = claude(plan, cwd, &binary, &env, turn, &settings, stop).await?;
-                reply.warnings = warnings;
-                reply
+        let store = Store::new(self.state_dir.clone());
+        // On Linux, the path no longer exists after the running binary is
+        // replaced. The review then runs without a process record.
+        let shim = std::env::current_exe()
+            .ok()
+            .filter(|path| cfg!(any(target_os = "linux", target_os = "macos")) && path.exists());
+        let command = if let Some(shim) = shim {
+            // Clear what a failed cleanup left, or it would block every review.
+            store.finish_review_process(turn.follower).await?;
+            ReviewCommand {
+                binary: shim,
+                registration: Some(serde_json::to_string(&ReviewLaunch {
+                    state_dir: self.state_dir.as_os_str().as_encoded_bytes().into(),
+                    binary: binary.as_os_str().as_encoded_bytes().into(),
+                    follower: turn.follower,
+                    ticket: store.prepare_review_process(turn.follower)?,
+                    parent: std::process::id(),
+                })?),
             }
-            Provider::Codex => Self::codex(plan, cwd, &binary, &env, turn, stop).await?,
+        } else {
+            ReviewCommand {
+                binary,
+                registration: None,
+            }
         };
+        let result = match plan.provider {
+            Provider::Claude => {
+                async {
+                    let (settings, warnings) =
+                        claude_settings(cwd, &self.state_dir, self.config_path.as_deref(), &env)?;
+                    let mut reply =
+                        claude(plan, cwd, &command, &env, turn, &settings, stop).await?;
+                    reply.warnings = warnings;
+                    Ok(reply)
+                }
+                .await
+            }
+            Provider::Codex => Self::codex(plan, cwd, &command, &env, turn, stop).await,
+        };
+        if command.registration.is_some()
+            && let Err(error) = store.finish_review_process(turn.follower).await
+        {
+            eprintln!(
+                "seguimi: could not clear reviewer process record for {}: {}",
+                turn.follower,
+                findings::bounded_redaction(&error.to_string(), 256),
+            );
+        }
+        let mut result = result?;
+        // Other wrapper errors can quote the command line.
+        if let (Some(registration), Some(error)) = (&command.registration, &mut result.error) {
+            *error = error.replace(&format!("{REVIEW_EXEC} {registration} "), "");
+        }
         if version.is_some() {
             result.version = version;
             result.version_from_probe = true;
@@ -106,7 +181,7 @@ impl Launcher {
     async fn codex(
         plan: &ReviewerPlan,
         cwd: &Path,
-        binary: &Path,
+        program: &ReviewCommand,
         env: &Environment,
         turn: Turn<'_>,
         stop: impl Future<Output = ()> + Send,
@@ -123,7 +198,12 @@ impl Launcher {
         let output = output_path
             .to_str()
             .ok_or("Codex requires a UTF-8 reply path.")?;
-        let config = codex_client(cwd, binary, env)
+        let config = codex_client(cwd, &program.binary, env);
+        let config = match &program.registration {
+            Some(registration) => config.arg(REVIEW_EXEC).arg(registration),
+            None => config,
+        };
+        let config = config
             .disable("plugins")
             .disable("apps")
             .disable("hooks")
@@ -190,10 +270,17 @@ impl Launcher {
             Ok(output) => output.stdout,
             Err(error) => {
                 reply.timed_out = codex_timed_out(&error);
-                reply.error = Some(error.to_string());
-                if let codex_wrapper::Error::CommandFailed { stdout, .. } = error {
+                if let codex_wrapper::Error::CommandFailed {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    ..
+                } = error
+                {
+                    reply.error = Some(command_failure("codex", exit_code, &stdout, &stderr));
                     stdout
                 } else {
+                    reply.error = Some(error.to_string());
                     return Ok(reply);
                 }
             }
@@ -335,6 +422,7 @@ impl Launcher {
 
 #[derive(Clone, Copy)]
 pub struct Turn<'a> {
+    pub follower: Uuid,
     pub prompt: &'a str,
     pub resume: Option<&'a str>,
     pub deadline: Instant,
@@ -389,7 +477,7 @@ impl Reply {
 async fn claude(
     plan: &ReviewerPlan,
     cwd: &Path,
-    binary: &Path,
+    program: &ReviewCommand,
     env: &Environment,
     turn: Turn<'_>,
     settings: &str,
@@ -430,7 +518,12 @@ async fn claude(
     if let Some(id) = turn.resume {
         command = command.resume(id);
     }
-    let client = claude_client(cwd, binary, env)
+    let client = claude_client(cwd, &program.binary, env);
+    let client = match &program.registration {
+        Some(registration) => client.arg(REVIEW_EXEC).arg(registration),
+        None => client,
+    };
+    let client = client
         .output_limit(OUTPUT_LIMIT)
         .timeout(turn.deadline.saturating_duration_since(Instant::now()))
         .build()?;
@@ -439,7 +532,15 @@ async fn claude(
         Err(error) => {
             return Ok(Reply {
                 timed_out: matches!(error, claude_wrapper::Error::Timeout { .. }),
-                error: Some(error.to_string()),
+                error: Some(match &error {
+                    claude_wrapper::Error::CommandFailed {
+                        exit_code,
+                        stdout,
+                        stderr,
+                        ..
+                    } => command_failure("claude", *exit_code, stdout, stderr),
+                    _ => error.to_string(),
+                }),
                 ..Reply::default()
             });
         }
@@ -521,6 +622,19 @@ fn codex_client(cwd: &Path, binary: &Path, env: &Environment) -> CodexBuilder {
         .die_with_parent(true)
         .termination_signal(codex_wrapper::TerminationSignal::Interrupt)
         .termination_grace(STOP_GRACE)
+}
+
+/// Only the first part of an error is kept, so leave out the command line: its
+/// reply schema alone can fill the limit.
+fn command_failure(provider: &str, exit_code: i32, stdout: &str, stderr: &str) -> String {
+    let mut text = format!("{provider} exited with code {exit_code}");
+    for output in [stderr.trim(), stdout.trim()] {
+        if !output.is_empty() {
+            text.push('\n');
+            text.push_str(output);
+        }
+    }
+    text
 }
 
 fn codex_timed_out(error: &codex_wrapper::Error) -> bool {

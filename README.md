@@ -346,13 +346,16 @@ legacy `DUE_WORKER_DEPTH` marker. Servers over the limit initialize
 with empty tools and resources and write no registration or breadcrumb.
 Hooks skip work under reviewer ancestry or positive worker depth.
 
-Recorded reviewer sessions and transcripts whose first user message starts
-with `[seguimi reviewer session]` and the fixed review instructions are
-excluded from automatic selection, restore and adoption hints. The marker
-alone is safe to paste. An interactive SessionStart can clear an old reviewer
-record when the transcript lacks the full prompt prefix. To follow a reviewer
-deliberately, set `max_depth >= 1` as needed and pass the session ID
-explicitly. These followers deliver through tools and resources only.
+Recorded reviewer sessions skip hook delivery, automatic selection, restore and
+adoption hints. A first user message starting with `[seguimi reviewer session]`
+and the fixed review instructions raises follower depth to at least 1. Hooks
+continue to run when only the prefix is present. With both the full prefix and a
+reviewer record, `SessionStart` skips registration. If the prefix is absent, an
+interactive `SessionStart` registers the session and clears any reviewer record.
+A live host registration prevents writing a reviewer record unless its
+transcript starts with the full prefix. To follow a recorded reviewer
+deliberately, set `max_depth >= 1` as needed and pass the session ID explicitly.
+These followers deliver through tools and resources only.
 
 ## Review input and local state
 
@@ -433,7 +436,10 @@ the same owner and target, the error names it and points to `follow` with
 `adopt` or to `unfollow`. Each live follower holds an exclusive lease.
 If another server holds it, `adopt` fails immediately and reports that the
 lease is held. The server releases the lease after any running review
-process has stopped.
+process has stopped. On macOS and Linux, if the old server is killed during
+a review, the next lease holder checks the recorded process group and
+stops it if the leader still matches its recorded start time. Activation
+waits up to one second for that leader to stop.
 
 Followers owned by another session remain inactive in this server. If the
 lease is free, use `followers` to find the owner and `follow` with `adopt` to

@@ -1204,6 +1204,7 @@ impl Task {
                 &control.cwd,
                 depth,
                 Turn {
+                    follower: self.id,
                     prompt: &prompt,
                     resume,
                     deadline,

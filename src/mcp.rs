@@ -297,7 +297,7 @@ impl App {
     }
 
     fn reviewer_target(&self, target: &Target) -> Result<bool> {
-        Ok(self.store.reviewer_depth(&target.key)?.is_some() || target.is_reviewer())
+        Ok(self.store.reviewer_depth(&target.key)?.is_some())
     }
 
     fn target_depth(&self, target: &Target, previous: u64) -> Result<u64> {
@@ -305,7 +305,7 @@ impl App {
             .depth
             .max(previous)
             .max(self.store.reviewer_depth(&target.key)?.unwrap_or(0))
-            .max(u64::from(target.is_reviewer()));
+            .max(u64::from(target.has_reviewer_prompt()));
         if depth > self.config.max_depth {
             return Err(format!(
                 "Follower depth {depth} exceeds max_depth {}. Raise max_depth or SEGUIMI_MAX_DEPTH to allow it.",
@@ -567,9 +567,10 @@ impl App {
         Ok(Some(id))
     }
 
-    fn lease(&self, id: Uuid) -> Result<Lease> {
+    async fn lease(&self, id: Uuid) -> Result<Lease> {
         self.store
-            .try_lease(id)?
+            .try_lease(id)
+            .await?
             .ok_or_else(|| "Follower lease is held by a live server.".into())
     }
 
@@ -585,7 +586,7 @@ impl App {
         if self.store.get(id)?.is_none() {
             return Err("unknown follower ID".into());
         }
-        let lease = self.lease(id)?;
+        let lease = self.lease(id).await?;
         let definition = self.store.get(id)?.ok_or("unknown follower ID")?;
         let target = if session.is_some() {
             self.target(
@@ -1446,7 +1447,7 @@ impl App {
         key: &SessionKey,
         activation: Activation,
     ) -> Result<RestoreOutcome> {
-        let lease = match self.store.try_lease(id) {
+        let lease = match self.store.try_lease(id).await {
             Ok(Some(lease)) => lease,
             Ok(None) if self.store.get_readable(id).is_some() => return Ok(RestoreOutcome::Busy),
             Ok(None) => return Ok(RestoreOutcome::Skipped),

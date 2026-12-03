@@ -109,8 +109,7 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Val
     if !matches!(
         payload.hook_event_name,
         Event::SessionStart | Event::SessionEnd
-    ) && (target.as_ref().is_some_and(Target::is_reviewer)
-        || store.reviewer_depth(&key)?.is_some())
+    ) && store.reviewer_depth(&key)?.is_some()
     {
         return Ok(None);
     }

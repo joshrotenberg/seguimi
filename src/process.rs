@@ -9,6 +9,8 @@ pub struct Identity {
 struct Process {
     identity: Identity,
     parent: u32,
+    group: u32,
+    zombie: bool,
     name: String,
 }
 
@@ -40,6 +42,8 @@ fn inspect(pid: u32) -> Option<Process> {
             start: data.pbi_start_tvsec * 1_000_000 + data.pbi_start_tvusec,
         },
         parent: data.pbi_ppid,
+        group: data.pbi_pgid,
+        zombie: data.pbi_status == libc::SZOMB,
         name: String::from_utf8_lossy(name.split(|c| *c == 0).next()?).into_owned(),
     })
 }
@@ -50,12 +54,15 @@ fn inspect(pid: u32) -> Option<Process> {
     let (_, rest) = stat.split_once('(')?;
     let (name, rest) = rest.rsplit_once(')')?;
     let mut fields = rest.split_whitespace();
-    fields.next()?; // State, field 3.
+    let zombie = fields.next()? == "Z";
     let parent = fields.next()?.parse().ok()?;
-    let start = fields.nth(17)?.parse().ok()?; // Start time, field 22.
+    let group = fields.next()?.parse().ok()?;
+    let start = fields.nth(16)?.parse().ok()?; // Start time, field 22.
     Some(Process {
         identity: Identity { pid, start },
         parent,
+        group,
+        zombie,
         name: name.to_owned(),
     })
 }
@@ -77,6 +84,44 @@ fn ancestors() -> impl Iterator<Item = Process> {
 
 pub fn identity() -> Option<Identity> {
     inspect(std::process::id()).map(|process| process.identity)
+}
+
+pub fn review_leader(parent: u32) -> Option<Identity> {
+    let pid = std::process::id();
+    let process = inspect(pid)?;
+    (process.parent == parent && process.group == pid).then_some(process.identity)
+}
+
+fn running_leader(identity: Identity) -> bool {
+    identity.pid > 1
+        && inspect(identity.pid).is_some_and(|process| {
+            process.identity == identity && process.group == identity.pid && !process.zombie
+        })
+}
+
+pub async fn stop_review_group(identity: Identity) -> crate::Result<()> {
+    #[cfg(unix)]
+    if let Ok(group) = i32::try_from(identity.pid)
+        && running_leader(identity)
+    {
+        // SAFETY: the positive group ID was just verified against its leader.
+        if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if running_leader(identity) {
+                return Err(error.into());
+            }
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while running_leader(identity) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("Previous reviewer process group did not stop.".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = running_leader(identity);
+    Ok(())
 }
 
 pub fn ancestor_identities() -> impl Iterator<Item = Identity> {
