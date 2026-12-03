@@ -2071,18 +2071,21 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
 
 #[test]
 fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.cwd = fixture.root().join("workspace (one (nested))");
+    fs::create_dir(&fixture.cwd).unwrap();
     let path = fixture.transcript("claude");
     let config_dir = fixture.root().join("custom-claude-config");
     fixture.hook("claude", "SessionStart");
-    let ssh_store = fixture.root().join("managed-ssh");
+    let ssh_store = fixture.root().join("managed-ssh (personal)");
     fs::create_dir(&ssh_store).unwrap();
     std::os::unix::fs::symlink(&ssh_store, fixture.root().join("home/.ssh")).unwrap();
     write_json(
         &config_dir.join("settings.json"),
         json!({
             "permissions": {"deny":[
-                "Read(/user-denied)", "Tool_2", "mcp__tools-server__lookup", "mcp__tools-server__*", 123, "Bash("
+                "Read(/user-denied/**)", "Read(!.env)", "Tool_2", "mcp__tools-server__lookup",
+                "mcp__tools-server__*", 123, "Bash("
             ], "allow":["Write"]},
             "env": {"SHOULD_NOT_LOAD": "1"},
         }),
@@ -2091,7 +2094,12 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
         &fixture.cwd.join(".claude/settings.json"),
         json!({
             "permissions": {"deny":[
-                "Bash(example:*)", "Bash(echo (test):*)", "9Bash", "Bash(a)(b)"
+                "Read(/project-denied/**)", "Read( !**/.env.* )", "Read ( !.envrc )",
+                "Read(//already-absolute/**)", "Read(~/home-relative/**)", "Read(./cwd-relative/**)",
+                "Read(relative/**)", "Edit(!allowed)", "Edit(\u{a0}!allowed)", "Read(\u{feff}!.env)",
+                "Glob( !allowed)", "Grep(!allowed)", "Write(!allowed)", "NotebookEdit(!allowed)",
+                "MultiEdit(!allowed)", "Bash(example:*)", "Bash(echo (test):*)", "Bash(/usr/bin/x)",
+                "Bash(!command)", "9Bash", "Bash(a)(b)"
             ], "allow":["Task"]},
             "disableAllHooks": false
         }),
@@ -2100,7 +2108,7 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
         &fixture.cwd.join(".claude/settings.local.json"),
         json!({
             "permissions": {"deny":[
-                "Read(/local-denied)", "Read(path)trailing", "Read(line\nbreak)",
+                "Edit( /local-denied/**)", "Read(path)trailing", "Read(line\nbreak)",
                 format!("Read({})", "x".repeat(1019))
             ]},
             "hooks": {"PreToolUse":[]}
@@ -2226,13 +2234,25 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
             .iter()
             .map(|(path, _)| format!("/{}", path.display()))
             .collect();
-        let mut deny: Vec<_> = paths
-            .iter()
-            .zip(&read)
-            .map(|((_, tree), pattern)| {
-                format!("Read({pattern}{})", if *tree { "/**" } else { "" })
-            })
-            .collect();
+        let mut deny = vec![
+            format!("Read(/{}/user-denied/**)", config_dir.display()),
+            "Tool_2".into(),
+            "mcp__tools-server__lookup".into(),
+            "mcp__tools-server__*".into(),
+            format!("Read(/{}/project-denied/**)", fixture.cwd.display()),
+            "Read(//already-absolute/**)".into(),
+            "Read(~/home-relative/**)".into(),
+            "Read(./cwd-relative/**)".into(),
+            "Read(relative/**)".into(),
+            "Bash(example:*)".into(),
+            "Bash(echo (test):*)".into(),
+            "Bash(/usr/bin/x)".into(),
+            "Bash(!command)".into(),
+            format!("Edit(/{}/local-denied/**)", fixture.cwd.display()),
+        ];
+        deny.extend(paths.iter().zip(&read).map(|((_, tree), pattern)| {
+            format!("Read({pattern}{})", if *tree { "/**" } else { "" })
+        }));
         read.extend(["**/.env".into(), "**/.env.*".into(), "**/.envrc".into()]);
         deny.extend(
             [
@@ -2242,13 +2262,6 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
                 "Bash(security:*)",
                 "Bash(gh auth:*)",
                 "Bash(git credential:*)",
-                "Read(/user-denied)",
-                "Tool_2",
-                "mcp__tools-server__lookup",
-                "mcp__tools-server__*",
-                "Bash(example:*)",
-                "Bash(echo (test):*)",
-                "Read(/local-denied)",
             ]
             .map(str::to_owned),
         );
@@ -2299,6 +2312,101 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
     );
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("claude");
+}
+
+#[test]
+fn claude_counts_only_imported_rules_for_the_entry_limit() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    let root = fixture.root().join("home/.claude");
+    let mut rules = vec!["Read(!.env)".to_owned()];
+    rules.extend((0..501).map(|index| format!("Read(/denied-{index})")));
+    write_json(
+        &root.join("settings.json"),
+        json!({"permissions":{"deny":rules}}),
+    );
+
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID, "reviewer":"claude", "capture_diff":false}));
+    append_claude_turn(&fixture, &path, "Review imported rule count", "Ready");
+    let follower = peer.wait_reviews(&id, 1);
+    let settings: Value = serde_json::from_str(argument(
+        &fixture.launches("claude")[0].argv(),
+        "--settings",
+    ))
+    .unwrap();
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    for (index, rule) in deny[..500].iter().enumerate() {
+        assert_eq!(*rule, format!("Read(/{}/denied-{index})", root.display()));
+    }
+    assert!(!deny[500].as_str().unwrap().contains("/denied-"));
+    assert!(
+        follower["last_review"]["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("deny rules exceeded the launch limit")
+    );
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn claude_fails_closed_when_deny_rules_grow_past_launch_limits() {
+    let mut source_bytes = 0;
+    let suffix = "\"long".repeat(140);
+    let rules = (0..500)
+        .map(|index| format!("Read(/denied-{index}{suffix})"))
+        .take_while(|rule| {
+            source_bytes += json!(rule).to_string().len() + 1;
+            source_bytes <= 64 * 1024
+        })
+        .collect::<Vec<_>>();
+    for (rules, reason) in [
+        (
+            vec![format!("Edit(/{})", "x".repeat(1017))],
+            "A deny rule from user settings.json exceeds 1024 bytes after rewriting.",
+        ),
+        (rules, "Imported deny rules exceed 64 KiB after rewriting."),
+    ] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        fixture.hook("claude", "SessionStart");
+        write_json(
+            &fixture.root().join("home/.claude/settings.json"),
+            json!({"permissions":{"deny":rules}}),
+        );
+
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID, "reviewer":"claude", "capture_diff":false}));
+        append_claude_turn(&fixture, &path, "Review oversized imported rules", "Ready");
+        wait_until(|| !peer.follower(&id)["last_review"].is_null());
+        assert_eq!(
+            peer.follower(&id)["last_review"]["error"],
+            format!("Claude reviewer cannot run here. {reason}")
+        );
+        assert!(fixture.launches("claude").is_empty());
+        assert!(peer.close().unwrap().success());
+    }
+}
+
+#[test]
+fn claude_reports_the_unquotable_path_and_character_in_the_follower() {
+    let mut fixture = Fixture::new();
+    fixture.cwd = fixture.root().join("workspace [personal]");
+    fs::create_dir(&fixture.cwd).unwrap();
+    let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID, "reviewer":"claude", "capture_diff":false}));
+    append_claude_turn(&fixture, &path, "Review unsafe workspace", "Ready");
+    wait_until(|| peer.follower(&id)["last_review"]["error"].is_string());
+    let follower = peer.follower(&id);
+    let error = follower["last_review"]["error"].as_str().unwrap();
+    assert!(error.contains("Claude reviewer cannot run here"), "{error}");
+    assert!(error.contains(fixture.cwd.to_str().unwrap()), "{error}");
+    assert!(error.contains("unsupported character '['"), "{error}");
+    assert!(fixture.launches("claude").is_empty());
+    assert!(peer.close().unwrap().success());
 }
 
 fn write_json(path: &Path, value: Value) {
