@@ -94,6 +94,7 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | Claude discarded user deny rules and could reach credential files. | The launch imports string deny rules and supplies fixed Read and sandbox deny rules. |
 | A saved native ID could be interpreted as an option. | Resume requires a hyphenated UUID and falls back to a seeded fresh review for an invalid stored ID. |
 | Claude tool output could exhaust the capture limit. | The launch requests compact result JSON and probes the CLI version separately. |
+| Pasting the full reviewer prompt as the first user message silenced ordinary hooks. | The prefix raises follower depth. A reviewer record, ancestry or positive worker depth is required to suppress hooks. |
 
 ### Open gaps
 
@@ -107,7 +108,6 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | State and configuration are unversioned. Findings are scoped to one session. | Round 6 |
 | Only the review assignment exists. | Round 7 |
 | Catch-up skips activity older than the 512 KiB tail. A rewrite outside the sampled 4 KiB can go undetected. | Open |
-| Pasting the full fixed reviewer prefix as the first user message can classify an ordinary session as a reviewer. | Known edge |
 | The Codex read-only sandbox still permits whole-disk reads. | The sandbox has no command network access and the reviewer has no web tool. Filesystem read restriction is open. |
 | Process identity is Unix only. | Windows support is open. |
 
@@ -247,13 +247,17 @@ and performs no registry writes, lock waits, auto-follow or restore.
 Seguimi records reviewer sessions by provider and native ID at the
 follower's depth plus one. It prunes records after 30 days and when their
 followers are removed. Failures to record a reviewer are logged and retried
-on a later review. Independently, a first user message beginning with
-`[seguimi reviewer session]` followed by seguimi's fixed review instructions
-classifies a transcript as a reviewer with at least depth 1. Every review
-prompt starts with that prefix. SessionStart can clear old classification
-when the transcript lacks the full prefix.
-Current-session resolution, auto-follow, restore and adoption hints exclude
-reviewers identified by either method.
+on a later review. A first review that times out, or whose server is
+killed, returns no session ID, so its session gets no record and only the prompt prefix applies to it. A live reviewer record excludes the session from hook
+finding delivery, current-session resolution, auto-follow, restore and adoption
+hints. SessionEnd can remove an older host registration. A first user message
+beginning with `[seguimi reviewer session]` followed by seguimi's fixed review
+instructions sets a minimum follower depth of 1. Every review prompt starts
+with that prefix.
+An interactive SessionStart skips registration when both a live reviewer record
+and the full prefix are present. If the prefix is absent, SessionStart registers
+the session and clears any reviewer record. A live host registration prevents
+writing a reviewer record unless the registered transcript has the full prefix.
 
 An explicit `follow` or `adopt` retarget can select a reviewer if its
 depth and the server's depth fit `max_depth`. The tool explains how to
@@ -262,7 +266,15 @@ provider. Hooks skip positive reviewer depth and reviewer ancestry.
 When `max_depth >= 1`, a follower of a reviewer session receives items
 through tools and resources only. Codex does not pass `SEGUIMI_*` variables
 to nested servers. A nested server shares its launcher's state and
-configuration.
+configuration. The launcher attempts to publish both ancestry records before
+any review starts. A readable ancestry record guards descendants before the
+reviewer session record is written. A hook with neither detectable ancestry
+nor positive worker depth can register the session when it lacks either the
+record or the full prefix. It can deliver findings if its store lacks the
+record and a follower already targets the session. A live registration whose
+transcript still lacks a readable full prefix can prevent the first record write.
+An unrelated MCP server can explicitly follow a discoverable reviewer transcript
+at depth 0 until the record or the full prefix in the first user message is readable.
 
 ## 5. MCP tools
 
@@ -715,7 +727,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | --- | --- | --- |
 | `auto_follow` | `false` | Create a follower for the current session when no matching definition exists. |
 | `restore` | `true` | Reactivate saved followers owned by the current session. |
-| `max_depth` | `0` | Maximum server and follower depth. Zero allows ordinary sessions only. |
+| `max_depth` | `0` | Maximum server and follower depth. Zero allows only depth 0. |
 | `max_concurrent_reviews` | `2` | Maximum simultaneous review processes per server. |
 | `hooks.enabled` | `true` | Hook delivery on or off. |
 | `defaults.reviewer` | `auto` | `auto`, `claude` or `codex`. |

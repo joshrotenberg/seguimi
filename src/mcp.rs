@@ -297,7 +297,7 @@ impl App {
     }
 
     fn reviewer_target(&self, target: &Target) -> Result<bool> {
-        Ok(self.store.reviewer_depth(&target.key)?.is_some() || target.is_reviewer())
+        Ok(self.store.reviewer_depth(&target.key)?.is_some())
     }
 
     fn target_depth(&self, target: &Target, previous: u64) -> Result<u64> {
@@ -305,7 +305,7 @@ impl App {
             .depth
             .max(previous)
             .max(self.store.reviewer_depth(&target.key)?.unwrap_or(0))
-            .max(u64::from(target.is_reviewer()));
+            .max(u64::from(target.has_reviewer_prompt()));
         if depth > self.config.max_depth {
             return Err(format!(
                 "Follower depth {depth} exceeds max_depth {}. Raise max_depth or SEGUIMI_MAX_DEPTH to allow it.",
