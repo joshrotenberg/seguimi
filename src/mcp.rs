@@ -486,7 +486,8 @@ impl App {
         let matches_provider =
             |target: &Target| provider.is_none_or(|provider| provider == target.key.provider);
         let Some(id) = session else {
-            let target = Self::current(registrations)?.ok_or_else(missing_registration)?;
+            let target =
+                Self::current(registrations)?.ok_or_else(|| missing_registration(FOLLOWING))?;
             if !matches_provider(target) {
                 return Err("provider does not match the current session".into());
             }
@@ -689,7 +690,7 @@ impl App {
             }
             target
         } else {
-            Self::current(registrations)?.ok_or_else(missing_registration)?;
+            Self::current(registrations)?.ok_or_else(|| missing_registration(ADOPTING))?;
             if provider.is_some_and(|provider| provider != definition.target.key.provider) {
                 return Err("provider does not match the saved target session".into());
             }
@@ -700,7 +701,7 @@ impl App {
             .await?
         };
         let Some(owner @ Owner::Session(_)) = self.owner_for(registrations, &target) else {
-            Self::current(registrations)?.ok_or_else(missing_registration)?;
+            Self::current(registrations)?.ok_or_else(|| missing_registration(ADOPTING))?;
             return Err("Adopting requires a registered owner session.".into());
         };
         let control = self.patch_control(&definition, &target, patch)?;
@@ -1939,8 +1940,13 @@ fn server_router() -> McpRouter {
         ))
 }
 
-fn missing_registration() -> crate::Error {
-    "No session is registered for this process. Seguimi's hooks register it. Likely causes: hooks are turned off in seguimi's configuration, the plugin is not installed (check with `seguimi plugin status`), Codex does not trust its hooks (see /hooks), or the session was opened before the install and needs a restart. You can pass the session ID in 'session', but without hooks no item reaches the session on its own.".into()
+/// What is still possible without a registered session.
+const FOLLOWING: &str = "You can pass the session ID in 'session', but without hooks no item reaches the session on its own.";
+const ADOPTING: &str =
+    "Only a registered session can adopt a follower, also when 'session' is passed.";
+
+fn missing_registration(hint: &str) -> crate::Error {
+    format!("No session is registered for this process. Seguimi's hooks register it. Likely causes: hooks are turned off in seguimi's configuration, the plugin is not installed (check with `seguimi plugin status`), Codex does not trust its hooks (see /hooks), or the session was opened before the install and needs a restart. {hint}").into()
 }
 
 fn target_cwd(

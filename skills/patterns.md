@@ -13,6 +13,7 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | One concern | `{"focus":"Tests: missing cases and tests that cannot fail"}` |
 | The plan is followed | `{"focus":"Check the work against the plan in PLAN.md"}` |
 | Only important items | `{"min_severity":"high"}` |
+| Fewer items from each review | `{"max_items":1}` |
 | No interruptions | `{"delivery":"quiet"}`, then read `updates` when you want them |
 | Review only on request | `{"turn_end":false,"interval_seconds":0,"tool_calls":0}`, then call `review_now`, with `wait_seconds` to wait for the result |
 | The user sees every item and review | `{"tell_user":"verbose"}` |
@@ -32,6 +33,8 @@ A focus can only use files the reviewer can read. What works outside the session
 | Codex | Files can be read. |
 
 Neither reads credentials, `.env` files or session transcripts. Refused calls appear under `warnings` in `followers` with `detail:true`.
+
+A review without items is only good news if the reviewer saw the work. `followers` shows its `coverage` under `last_review`: `full`, `partial`, `none`, or `unknown` when the reviewer did not say.
 
 ## Several reviewers
 

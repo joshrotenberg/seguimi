@@ -78,12 +78,8 @@ pub enum Owner {
     Process(Identity),
 }
 
-fn is_none(count: &usize) -> bool {
-    *count == 0
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// Fields another build wrote. They stay in the file when this one rewrites it.
@@ -214,7 +210,7 @@ pub struct Review {
     #[serde(default)]
     pub repeats: usize,
     /// Items beyond `max_items` that were dropped.
-    #[serde(default, skip_serializing_if = "is_none")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: usize,
     /// Items the review added or changed, by severity, or by kind without one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

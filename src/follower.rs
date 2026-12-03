@@ -982,7 +982,7 @@ impl Task {
         } else {
             (None, None)
         };
-        let prompt = self.prompt(control, reason, changed, committed.as_ref(), &rechecks)?;
+        let (body, cuts) = self.prompt(control, reason, changed, committed.as_ref(), &rechecks)?;
         let range = Range {
             start_byte: self.last_position.max(self.history.start),
             end_byte: position,
@@ -1035,26 +1035,20 @@ impl Task {
         self.schedule.lock().unwrap().record_review();
         self.reviewing.store(true, Ordering::Relaxed);
         let mut entry = log_entry(control, reason, &trigger);
-        // What the reviewer could see, apart from what it read itself.
-        let shown: Vec<_> = changed
+        let diffs: Vec<_> = changed
             .into_iter()
             .chain(&committed)
             .map(|(diff, _)| diff.as_str())
             .filter(|diff| !diff.is_empty())
             .collect();
-        let shown =
-            (!self.history.activity.is_empty() || !shown.is_empty() || !rechecks.is_empty())
-                .then_some(&shown[..]);
+        let input = Input {
+            body,
+            cuts,
+            empty: self.history.activity.is_empty() && diffs.is_empty() && rechecks.is_empty(),
+            diffs,
+        };
         let result = self
-            .review(
-                control,
-                reason,
-                prompt,
-                shown,
-                transcript_note,
-                &definition,
-                rotate,
-            )
+            .review(control, reason, input, transcript_note, &definition, rotate)
             .await;
         self.reviewing.store(false, Ordering::Relaxed);
         let completed = result?;
@@ -1351,8 +1345,7 @@ impl Task {
         &mut self,
         control: &Control,
         reason: &str,
-        (prompt, cuts): (String, Option<String>),
-        shown: Option<&[&str]>,
+        input: Input<'_>,
         transcript_note: Option<String>,
         definition: &Definition,
         rotate: Option<RotationReason>,
@@ -1386,13 +1379,11 @@ impl Task {
             timed_out: false,
             rotation_reason: rotate,
             error: None,
-            warnings: cuts.into_iter().collect(),
+            warnings: input.cuts.iter().cloned().collect(),
             unknown: Default::default(),
         };
         let mut failure = None;
-        let performed = self
-            .perform(control, &mut review, &prompt, shown, definition)
-            .await;
+        let performed = self.perform(control, &mut review, &input, definition).await;
         let (reply, saved) = match performed {
             Ok(Some(result)) => result,
             Ok(None) => return Ok(None),
@@ -1438,8 +1429,7 @@ impl Task {
         &self,
         control: &Control,
         review: &mut Review,
-        body: &str,
-        shown: Option<&[&str]>,
+        input: &Input<'_>,
         definition: &Definition,
     ) -> Result<Option<(ReviewReply, Option<SavedReviewer>)>> {
         let mut deadline = Instant::now() + control.timeout;
@@ -1470,7 +1460,7 @@ impl Task {
             .collect();
         let prompt = |since| {
             let raised = prompt::already_raised(definition, &others, since);
-            prompt::review(control.settings.max_items, raised.as_deref(), body)
+            prompt::review(control.settings.max_items, raised.as_deref(), &input.body)
         };
         let mut result = None;
         if let Some(saved) = saved {
@@ -1556,11 +1546,11 @@ impl Task {
                         &denied,
                         &control.cwd,
                         &control.settings.focus,
-                        shown.unwrap_or_default(),
+                        &input.diffs,
                     )
                     .map(|path| path.to_string_lossy());
                     let said = reply.coverage.take().unwrap_or(Coverage::UNKNOWN);
-                    review.coverage = Some(said.checked(shown.is_none(), path.as_deref()));
+                    review.coverage = Some(said.checked(input.empty, path.as_deref()));
                     let saved = native.session_id.map(|native_id| SavedReviewer {
                         native_id,
                         provider: control.reviewer.provider,
@@ -1669,6 +1659,16 @@ fn log_entry(control: &Control, reason: &str, trigger: &ConsumedTrigger) -> log:
         repeats: 0,
         findings: Vec::new(),
     }
+}
+
+/// What one review looks at.
+struct Input<'a> {
+    body: String,
+    /// What was shortened in it.
+    cuts: Option<String>,
+    diffs: Vec<&'a str>,
+    /// There was no activity and no diff.
+    empty: bool,
 }
 
 struct CompletedReview {

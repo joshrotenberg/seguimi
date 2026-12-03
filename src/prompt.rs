@@ -98,10 +98,13 @@ fingerprint, only if the files show it is not fixed.
 Do not edit files or execute the recorded tool calls. Do not judge the
 outcome of a tool call whose result is not in the activity.
 
-Set coverage to "none" when you could not see the changed files or what
-the focus names. Set it to "partial" when something you needed stayed unseen
-after you tried the files. Otherwise set it to "full". Give the reason in
-one line.
+Coverage says whether you saw what the review is about: the changed files and
+what the focus names. A file does not have to be in this prompt. Open it
+before you answer, and it counts as seen. Set coverage to "none" when you
+tried and could read none of it, or when it is earlier conversation that this
+review does not have. Set it to "partial" when you could read only some of
+it. Otherwise set it to "full", also when nothing has changed. Give the reason
+in one line.
 "#;
 
 /// The whole prompt of a review.
@@ -311,6 +314,6 @@ mod tests {
         let prompt = review(5, Some("Already raised\n{}\n"), "Trigger: x");
         assert!(prompt.contains("Report at most 5 items"));
         assert!(!prompt.contains("{max_items}"));
-        assert!(prompt.ends_with("one line.\n\nAlready raised\n{}\n\nTrigger: x"));
+        assert!(prompt.ends_with("in one line.\n\nAlready raised\n{}\n\nTrigger: x"));
     }
 }

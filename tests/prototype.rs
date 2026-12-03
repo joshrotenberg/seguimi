@@ -3959,7 +3959,8 @@ fn old_followers_are_bounded_in_results_and_can_be_removed() {
     let held = peer.tool_reply("unfollow", json!({"id":uuid(12)}));
     assert_eq!(held["isError"], true);
     assert!(fixture.state_file(&uuid(12)).exists());
-    drop(lease);
+    // A process that another test starts can hold a copy of the open file.
+    lease.unlock().unwrap();
     for n in [12, 11, 10] {
         let reply = peer.tool("unfollow", json!({"id":uuid(n)}));
         assert_eq!(reply["state"], "removed");
@@ -5274,6 +5275,32 @@ fn denied_reviewer_calls_become_a_warning() {
 }
 
 #[test]
+fn a_denied_read_of_a_named_file_lowers_coverage() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let plan = fixture.cwd.join("plan.md");
+    fs::write(&plan, "").unwrap();
+    let denied =
+        json!([{"tool_name":"Read", "tool_input":{"file_path":plan}}, {"tool_name":"Read"}]);
+    fs::write(
+        fixture.root().join("claude/denied-calls"),
+        format!(r#""permission_denials":{denied}"#),
+    )
+    .unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({
+        "session":ID, "reviewer":"claude", "capture_diff":false, "focus":"Compare with plan.md",
+    }));
+    append_claude_turn(&fixture, &path, "First ask", "First answer");
+    let review = peer.wait_reviews(&id, 1)["last_review"].clone();
+    assert_eq!(
+        review["coverage"],
+        json!({"level":"partial", "reason":format!("A read of {} was denied.", plan.display())})
+    );
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
 fn repeated_rechecks_dispute_a_finding_and_send_only_one_push_or_offer() {
     for delivery in ["push", "offer"] {
         let fixture = Fixture::new();
@@ -5855,6 +5882,15 @@ fn nested_host_fixture() {
     fixture.hook("codex", "SessionStart");
     let id = peer.follow(json!({}));
     assert_eq!(peer.follower(&id)["target"]["provider"], "codex");
+    assert!(peer.close().unwrap().success());
+    fixture.hook("codex", "SessionEnd");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let adopted = peer.tool_reply("follow", json!({"adopt":id}));
+    assert!(
+        adopted
+            .to_string()
+            .contains("Only a registered session can adopt a follower")
+    );
     assert!(peer.close().unwrap().success());
 }
 

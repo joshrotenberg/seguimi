@@ -25,6 +25,8 @@ The user decides whether this project gets reviewers. None is a fine answer.
 
 A follower belongs to one session. Reloading that session brings its reviewers back, but a new session needs its own `follow` call unless `auto_follow` is on. `follow` always adds a reviewer, so first check `followers` for one that is active. Inactive ones can belong to earlier sessions. Remove one with `unfollow` only if the user agrees, because its items go too.
 
+A new reviewer starts near the latest turn. It gets about the last 64 KiB of the session and no earlier text, so do not give it a focus on something said before that. Name a file instead. After its first review, check `coverage` under `last_review` in `followers`. `none` or `partial` means that it did not see all it needed, and `reason` says what was missing.
+
 Outside a Git repository a reviewer sees the session's activity and no diff.
 
 Defaults for every project are in `~/.config/seguimi/config.toml`. Change that file only if the user asks.
