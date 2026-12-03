@@ -2646,28 +2646,32 @@ fn claude_warns_about_invalid_and_oversized_deny_files_and_accepts_array_results
 
 #[test]
 fn reviewer_input_usage_rotates_above_threshold_and_zero_disables_it() {
-    for threshold in [5, 10, 0] {
+    for (provider, threshold) in ["codex", "claude"]
+        .into_iter()
+        .flat_map(|provider| [5, 10, 0].map(|threshold| (provider, threshold)))
+    {
         let fixture = Fixture::new();
         let path = fixture.transcript("claude");
         let mut peer = Peer::start(&fixture, |_| {});
         let id = peer.follow(json!({
             "session": ID,
+            "reviewer": provider,
             "capture_diff": false,
             "rotate_after_input_tokens": threshold
         }));
         append_claude_turn(&fixture, &path, "Review first", "First pass");
         let first = peer.wait_reviews(&id, 1);
-        new_finding_reply(&fixture);
         append_claude_turn(&fixture, &path, "Review again", "Second pass");
         let second = peer.wait_reviews(&id, 2);
-        let follow_up = fixture.last_launch("codex");
-        let starts = fresh_launches(&fixture.launches("codex"));
+        let follow_up = fixture.last_launch(provider);
+        let starts = fresh_launches(&fixture.launches(provider));
         assert!(peer.close().unwrap().success());
-        fixture.assert_stopped("codex");
+        fixture.assert_stopped(provider);
         assert_eq!(first["last_review"]["input_tokens"], 10);
         assert_eq!(first["last_review"]["output_tokens"], 2);
         assert_eq!(first["reviewer_reviews"], 1);
         assert_eq!(second["last_review"]["input_tokens"], 10);
+        assert_eq!(second["last_review"]["output_tokens"], 2);
         if threshold >= 10 || threshold == 0 {
             assert_eq!(second["last_review"]["reviewer_start"], "resumed");
             assert!(second["last_review"]["rotation_reason"].is_null());
@@ -2683,6 +2687,32 @@ fn reviewer_input_usage_rotates_above_threshold_and_zero_disables_it() {
             assert!(prompt.contains("Existing findings recorded by the previous reviewer"));
             assert!(prompt.contains("fixture-1"));
         }
+    }
+}
+
+#[test]
+fn missing_model_call_usage_does_not_report_a_context_size() {
+    for provider in ["codex", "claude"] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID, "reviewer":provider, "capture_diff":false}));
+        append_claude_turn(&fixture, &path, "Review first", "Context size available");
+        assert_eq!(peer.wait_reviews(&id, 1)["last_review"]["input_tokens"], 10);
+
+        fs::write(fixture.root().join(provider).join("missing-usage"), "").unwrap();
+        append_claude_turn(&fixture, &path, "Review again", "Context size unavailable");
+        let follower = peer.wait_reviews(&id, 2);
+        let review = &follower["last_review"];
+        assert_eq!(review["reviewer_start"], "resumed");
+        assert!(review["input_tokens"].is_null());
+        if provider == "codex" {
+            assert!(review["output_tokens"].is_null());
+        } else {
+            assert_eq!(review["output_tokens"], 2);
+        }
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped(provider);
     }
 }
 
@@ -2905,6 +2935,35 @@ fn stdio_resume_failure_starts_fresh_with_existing_findings() {
         assert!(prompt.contains(expected), "{prompt}");
     }
     assert!(restarted.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn a_late_resume_failure_leaves_half_the_timeout_for_a_fresh_attempt() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID, "capture_diff":false, "timeout_seconds":4}));
+    append_claude_turn(&fixture, &path, "Review first", "Save a conversation");
+    peer.wait_reviews(&id, 1);
+
+    let codex = fixture.root().join("codex");
+    for flag in ["fail-resume", "hold-resume", "hold-turn"] {
+        fs::write(codex.join(flag), "").unwrap();
+    }
+    append_claude_turn(&fixture, &path, "Review again", "Reject the resume late");
+    wait_until(|| fixture.launches("codex").len() == 2);
+    thread::sleep(Duration::from_millis(2500));
+    fs::remove_file(codex.join("hold-resume")).unwrap();
+    wait_until(|| fixture.launches("codex").len() == 3);
+    wait_until_for(Duration::from_millis(3250), || {
+        peer.follower(&id)["last_review"]["timed_out"] == true
+    });
+    let follower = peer.follower(&id);
+    let review = &follower["last_review"];
+    assert_eq!(review["reviewer_start"], "fresh_after_restart");
+    assert_eq!(review["resume_error"], "fixture resume rejected");
+    assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }
 
@@ -4578,6 +4637,37 @@ fn first_manual_review_uses_a_bounded_tail_starting_at_the_latest_turn() {
 }
 
 #[test]
+fn first_manual_review_keeps_codex_activity_before_a_steer() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("codex");
+    append_provider_turn(&fixture, &path, "codex", "Older turn");
+    append(
+        &path,
+        &[
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Original ask"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Activity before steer"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Steering ask"}]}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Activity after steer"}}),
+        ],
+    );
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(
+        json!({"session":ID, "provider":"codex", "reviewer":"codex", "capture_diff":false}),
+    );
+    assert_eq!(peer.tool("review_now", json!({"id":id}))["state"], "queued");
+    peer.wait_reviews(&id, 1);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("Latest user ask\nSteering ask"));
+    assert!(prompt.contains("Activity before steer"));
+    assert!(prompt.contains("Activity after steer"));
+    assert!(!prompt.contains("Original ask"));
+    assert!(!prompt.contains("Assistant completed the change."));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
     let fixture = Fixture::new();
     let (mut first, id, path) = start_reviewed_follower(&fixture);
@@ -4956,6 +5046,29 @@ fn stdio_resources_status_actions_and_review_recheck() {
             .any(|frame| frame["params"]["uri"] == uri)
     );
     fixture.assert_stopped("codex");
+}
+
+#[test]
+fn ambiguous_session_prefix_lists_at_most_ten_candidate_ids() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let candidates: Vec<_> = (1..=11)
+        .map(|n| format!("deadbeef-0000-0000-0000-{n:012}"))
+        .collect();
+    for candidate in &candidates {
+        fs::copy(&path, path.with_file_name(format!("{candidate}.jsonl"))).unwrap();
+    }
+    let mut peer = Peer::start(&fixture, |_| {});
+    let reply = peer.tool_reply("follow", json!({"session":"deadbeef", "provider":"claude"}));
+    assert_eq!(reply["isError"], true);
+    let detail = reply["structuredContent"]["error"].as_str().unwrap();
+    assert!(detail.contains("12 sessions start with deadbeef"));
+    assert!(detail.contains(ID));
+    assert!(candidates[..9].iter().all(|id| detail.contains(id)));
+    assert!(candidates[9..].iter().all(|id| !detail.contains(id)));
+    assert!(detail.contains("(2 more)"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_no_provider();
 }
 
 #[test]
@@ -6593,6 +6706,8 @@ fn invalid_json_retries_once_in_the_same_review_and_budget_slot() {
     );
     let view = peer.wait_reviews(&id, 1);
     assert_eq!(view["last_review"]["retried"], true);
+    assert_eq!(view["last_review"]["input_tokens"], 7);
+    assert_eq!(view["last_review"]["output_tokens"], 4);
     assert!(view["last_review"]["error"].is_null());
     assert_eq!(view["budget"]["used"], 1);
     let reply = peer.tool("finding", json!({"id":format!("{id}-1"),"action":"get"}));

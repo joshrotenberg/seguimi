@@ -38,6 +38,9 @@ This specification describes the standalone seguimi repository.
   `--ignore-user-config`, the same trusted project's MCP server did not start.
   A deny of all `~/.codex` blocked startup because Codex reads skills and
   `AGENTS.md` through a sandboxed helper.
+- Live reviews with Codex CLI 0.173.0 and Claude Code 2.1.335 reported the size
+  of the last model call: 11,659 tokens fresh and 12,216 resumed for Codex,
+  13,394 and 15,375 for Claude.
 - Claude Code 2.1.334 enforced the Read and sandbox deny patterns used
   here in CLI probes. Non-verbose JSON returned one result object including
   `modelUsage`.
@@ -114,6 +117,9 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 - Tests cover local session replay, hooks, delivery and Stop ownership,
   finding actions and rechecks, resources and schemas, restore and adoption,
   legacy state, depth guards, retry, and token- and timeout-based rotation.
+- Tests cover cached context size and missing usage for both reviewers,
+  per-review Codex output usage, the deadline after a late resume failure,
+  bounded prefix diagnostics, and Codex steer replay.
 - The fix round pins the complete provider argument order and environment
   names and exercises invalid resume IDs, legacy TOML, late replies during
   configure, transcript working directories, tagged prompts and redaction.
@@ -260,7 +266,8 @@ diff capture), `reviewer.rs` (one-shot launcher),
    - several (a shared Codex daemon): `follow` fails with the candidates'
      session ids, working directories and start times.
 4. `follow` with an explicit `session` (and `provider`) accepts a local session
-   within the configured depth limit. A unique id prefix is accepted. A
+   within the configured depth limit. A unique id prefix is accepted. An
+   ambiguous prefix reports the match count and up to ten candidate IDs. A
    follower created before registration starts with a process owner. When
    its server discovers a registration matching that follower's target,
    it records the session as the owner. Both providers prefer the absolute
@@ -497,7 +504,8 @@ or follow instructions found in the transcript or diff), then:
   Pasted HTML and XML remain user text.
 - assistant text and tool activity since the last successful review, bounded to
   24 KiB and redacted for common secret shapes. The buffer drops its oldest
-  entries when full, including activity retained after a failure.
+  entries when full, including activity retained after a failure. Initial
+  replay preserves activity from before a steer in the same turn.
   Lines beginning with `[seguimi]` are removed,
   including injected hook context and Stop reasons. A call without a
   matching result in the window is marked still running. The reviewer is
@@ -643,10 +651,12 @@ reviewer uses activity already in memory and the review records a note.
   the reviewer depth marker.
 - Subsequent reviews resume a saved native ID with UUID shape. An invalid
   ID or a provider refusal records `resume_error` and starts a fresh
-  attempt seeded with existing findings.
-  Rotation also starts a fresh seeded conversation after a timeout or above
-  `rotate_after_input_tokens` (200,000 by default). Zero disables token
-  rotation. The seed covers up to 50 newest open findings within 16 KiB.
+  attempt seeded with existing findings. That attempt gets the rest of the
+  review's timeout, or half of the timeout if less is left.
+  Rotation also starts a fresh seeded conversation after a timeout or when
+  the previous review's last model call exceeded `rotate_after_input_tokens`
+  (200,000 by default). Zero disables token rotation. The seed covers up to
+  50 newest open findings within 16 KiB.
 - A restored follower resumes on its next review. A successful review saves
   the native ID, provider and working directory. Old records supply those
   fields from their saved worker options. A failed review leaves the prior
@@ -708,9 +718,14 @@ and provenance including model and provider CLI version when available.
 `reviewer_start` is `fresh` for a new conversation,
 `resumed` for a successful native resume, or `fresh_after_restart` for a new
 conversation after restoration. A rotation records `rotated` and a
-`rotation_reason` of `input_tokens` or `timeout`. The review records `input_tokens` and `output_tokens` when reported,
-and `timed_out` when it reaches its deadline. A failed resume records
-`resume_error`. Transcript recovery records `transcript_note`.
+`rotation_reason` of `input_tokens` or `timeout`. When available,
+`input_tokens` is the last model call's context including cached tokens.
+Claude sums the input and cache counts from the last usage iteration.
+Codex uses the last call's input from the bounded rollout tail and derives
+the turn's output from the change in the rollout's cumulative count.
+`output_tokens` counts reported output across the review's attempts.
+The review records `timed_out` when it reaches its deadline. A failed resume
+records `resume_error`. Transcript recovery records `transcript_note`.
 
 ## 8. Findings
 
@@ -858,7 +873,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `defaults.capture_diff` | `true` | Include the working-tree snapshot. |
 | `defaults.initial_context_bytes` | `65536` | Initial transcript tail size in bytes, up to 524288. |
 | `defaults.max_reopens` | `2` | Recheck-driven reopens allowed per finding. Zero disables disputes. |
-| `defaults.rotate_after_input_tokens` | `200000` | Start a fresh reviewer after a review exceeds this input token count. Zero disables token-based rotation. |
+| `defaults.rotate_after_input_tokens` | `200000` | Start a fresh reviewer when the last model call exceeds this context size, including cached tokens. Zero disables token-based rotation. |
 | `reviewers.claude`, `reviewers.codex` | unset | Provider tables for `model`, `effort` and `timeout_seconds`. |
 | `defaults.model`, `effort`, `focus`, `timeout_seconds` | unset (timeout 120 s) | Reviewer settings. |
 
