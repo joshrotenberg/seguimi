@@ -16,7 +16,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     process::Command,
-    sync::{Mutex as AsyncMutex, watch},
+    sync::{Mutex as AsyncMutex, Notify, watch},
     task::JoinHandle,
     time::{Instant, MissedTickBehavior},
 };
@@ -35,6 +35,7 @@ use crate::{
 };
 
 const POLL: Duration = Duration::from_millis(200);
+const MANUAL_REPLY_WAIT: Duration = Duration::from_millis(100);
 const HOUR: Duration = Duration::from_secs(3600);
 const ACTIVITY_LIMIT: usize = 24 * 1024;
 pub const HISTORY_LIMIT: usize = 512 * 1024;
@@ -65,6 +66,7 @@ pub struct Control {
 pub struct Live {
     control: watch::Sender<Control>,
     schedule: Arc<Mutex<Schedule>>,
+    manual_requested: Arc<Notify>,
     reviewing: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
     reviewing_process: Arc<AsyncMutex<()>>,
@@ -74,8 +76,16 @@ pub struct Live {
 
 #[derive(Default)]
 struct Schedule {
-    manual: bool,
+    manual: Option<watch::Sender<bool>>,
+    last_review_skip_at: Option<u64>,
     reviews: VecDeque<ReviewUse>,
+}
+
+#[derive(Clone, Copy, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewNow {
+    Queued,
+    NothingNew,
 }
 
 struct ReviewUse {
@@ -157,6 +167,7 @@ impl Live {
         let (stop, stopped) = watch::channel(false);
         let reviewing_process = Arc::new(AsyncMutex::new(()));
         let schedule = Arc::new(Mutex::new(Schedule::default()));
+        let manual_requested = Arc::new(Notify::new());
         let reviewing = Arc::new(AtomicBool::new(false));
         let last_position = history.start;
         let task = Task {
@@ -170,6 +181,7 @@ impl Live {
             history,
             settings,
             schedule: schedule.clone(),
+            manual_requested: manual_requested.clone(),
             reviewing: reviewing.clone(),
             attempted_rechecks: definition.attempted_rechecks.clone(),
             last_check: Instant::now(),
@@ -182,6 +194,7 @@ impl Live {
         Self {
             control,
             schedule,
+            manual_requested,
             reviewing,
             stop,
             reviewing_process,
@@ -190,7 +203,7 @@ impl Live {
         }
     }
 
-    pub fn review_now(&self) -> Result<()> {
+    pub fn review_now(&self) -> Result<impl Future<Output = ReviewNow> + use<>> {
         let control = self.control.borrow();
         if control.paused {
             return Err("Follower is paused.".into());
@@ -198,14 +211,31 @@ impl Live {
         let mut schedule = self.schedule.lock().unwrap();
         let budget = schedule.budget(control.settings.reviews_per_hour);
         if budget.used >= budget.limit as usize {
-            schedule.manual = false;
+            schedule.manual = None;
             return Err(match budget.next_available_at {
                 Some(at) => format!("Follower review budget is exhausted. The next review becomes available at {at} (Unix milliseconds)."),
                 None => "Follower review budget is disabled. Configure reviews_per_hour above zero to make a review available.".into(),
             }.into());
         }
-        schedule.manual = true;
-        Ok(())
+        let mut outcome = schedule
+            .manual
+            .get_or_insert_with(|| watch::Sender::new(false))
+            .subscribe();
+        self.manual_requested.notify_one();
+        Ok(async move {
+            if matches!(
+                tokio::time::timeout(MANUAL_REPLY_WAIT, outcome.wait_for(|skipped| *skipped)).await,
+                Ok(Ok(_))
+            ) {
+                ReviewNow::NothingNew
+            } else {
+                ReviewNow::Queued
+            }
+        })
+    }
+
+    pub fn last_review_skip_at(&self) -> Option<u64> {
+        self.schedule.lock().unwrap().last_review_skip_at
     }
 
     pub fn budget(&self) -> Budget {
@@ -215,7 +245,7 @@ impl Live {
 
     pub fn set_paused(&self, paused: bool) {
         if paused {
-            self.schedule.lock().unwrap().manual = false;
+            self.schedule.lock().unwrap().manual = None;
         }
         self.control.send_modify(|control| {
             if paused && !control.paused {
@@ -231,7 +261,7 @@ impl Live {
         drop(previous);
         let mut schedule = self.schedule.lock().unwrap();
         if !schedule.available(control.settings.reviews_per_hour) {
-            schedule.manual = false;
+            schedule.manual = None;
         }
         drop(schedule);
         self.control.send_replace(control);
@@ -654,6 +684,7 @@ struct Task {
     history: History,
     settings: watch::Receiver<Control>,
     schedule: Arc<Mutex<Schedule>>,
+    manual_requested: Arc<Notify>,
     reviewing: Arc<AtomicBool>,
     attempted_rechecks: HashSet<Uuid>,
     last_check: Instant,
@@ -661,6 +692,12 @@ struct Task {
     reviewed: bool,
     restarting: bool,
     last_position: u64,
+}
+
+struct ConsumedTrigger {
+    manual: bool,
+    ended: bool,
+    tools: u32,
 }
 
 impl Task {
@@ -684,6 +721,7 @@ impl Task {
                 biased;
                 _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
                 _ = timer.tick() => {}
+                _ = self.manual_requested.notified() => {}
                 changed = self.settings.changed() => { if changed.is_err() { return Ok(()) } }
             }
             let control = self.settings.borrow_and_update().clone();
@@ -706,7 +744,7 @@ impl Task {
         if control.paused || !schedule.available(settings.reviews_per_hour) {
             return None;
         }
-        if schedule.manual {
+        if schedule.manual.is_some() {
             return Some("manual");
         }
         let now = Instant::now();
@@ -737,10 +775,12 @@ impl Task {
         let Some(definition) = self.store.get(self.id)? else {
             return Ok(());
         };
-        let rotate = rotation_reason(
-            definition.last_review.as_ref(),
-            control.settings.rotate_after_input_tokens,
-        );
+        if definition.review_generation != control.generation {
+            return Ok(());
+        }
+        let last_review = definition.last_review.as_ref();
+        let last_review_failed = last_review.is_some_and(|review| review.error.is_some());
+        let rotate = rotation_reason(last_review, control.settings.rotate_after_input_tokens);
         self.last_check = Instant::now();
         let diff = if control.settings.capture_diff {
             tokio::select! {
@@ -758,6 +798,7 @@ impl Task {
         });
         let first_manual =
             reason == "manual" && !self.reviewed && !self.history.latest_ask.is_empty();
+        let retry_failed = reason == "manual" && last_review_failed;
         let mut rechecks = definition.pending_rechecks();
         let pending: HashSet<_> = rechecks.iter().map(|recheck| recheck.token).collect();
         self.attempted_rechecks
@@ -765,13 +806,18 @@ impl Task {
         let fresh_recheck = pending
             .iter()
             .any(|token| !self.attempted_rechecks.contains(token));
-        if !self.history.dirty && !diff_changed && !first_manual && !fresh_recheck {
-            self.consume_trigger();
+        if !self.history.dirty && !diff_changed && !first_manual && !fresh_recheck && !retry_failed
+        {
+            if !self.settings.has_changed().unwrap_or(true) {
+                self.consume_trigger(reason, true);
+            }
             return Ok(());
         }
         rechecks.sort_by_key(|recheck| self.attempted_rechecks.contains(&recheck.token));
         rechecks.truncate(32);
-        let changed = diff.as_deref().filter(|_| diff_changed);
+        let changed = diff
+            .as_deref()
+            .filter(|_| diff_changed || last_review_failed);
         let (next_mark, committed) = if control.settings.capture_diff
             && let Some(mark) = &definition.commit_mark
         {
@@ -833,7 +879,7 @@ impl Task {
         if *self.stopped.borrow() || self.settings.has_changed().unwrap_or(true) {
             return Ok(());
         }
-        self.consume_trigger();
+        let trigger = self.consume_trigger(reason, false);
         self.schedule.lock().unwrap().record_review();
         self.reviewing.store(true, Ordering::Relaxed);
         let result = self
@@ -848,6 +894,7 @@ impl Task {
             .await;
         self.reviewing.store(false, Ordering::Relaxed);
         let Some(completed) = result? else {
+            self.restore_trigger(control, trigger);
             return Ok(());
         };
         let succeeded = completed.review.error.is_none();
@@ -879,7 +926,9 @@ impl Task {
                     definition.commit_mark = next_mark;
                 }
             }
-            if let Ok(checkpoint) = checkpoint {
+            if (succeeded || definition.transcript.is_none())
+                && let Ok(checkpoint) = checkpoint
+            {
                 definition.transcript = Some(checkpoint);
             }
             definition
@@ -892,29 +941,60 @@ impl Task {
             Ok(Some(()))
         })?;
         if committed.is_none() {
+            self.restore_trigger(control, trigger);
             return Ok(());
         }
         self.attempted_rechecks
             .extend(rechecks.iter().map(|recheck| recheck.token));
-        self.last_position = position;
-        self.history.activity.clear();
-        self.history.bytes = 0;
-        self.history.dirty = false;
         if let Some(diff) = diff {
             self.last_diff = Some(diff);
         }
         self.reviewed = true;
         if succeeded {
+            self.last_position = position;
+            self.history.activity.clear();
+            self.history.bytes = 0;
             self.restarting = false;
             self.history.transcript_note = None;
         }
+        self.history.dirty = false;
         Ok(())
     }
 
-    fn consume_trigger(&mut self) {
-        self.schedule.lock().unwrap().manual = false;
-        self.history.ended = false;
-        self.history.tools = 0;
+    fn consume_trigger(&mut self, reason: &str, skipped: bool) -> ConsumedTrigger {
+        let manual = if reason == "manual" {
+            let mut schedule = self.schedule.lock().unwrap();
+            let manual = schedule.manual.take();
+            if skipped && let Some(outcome) = &manual {
+                outcome.send_replace(true);
+                schedule.last_review_skip_at = Some(state::now_ms());
+            }
+            manual.is_some()
+        } else {
+            false
+        };
+        ConsumedTrigger {
+            manual,
+            ended: std::mem::take(&mut self.history.ended),
+            tools: std::mem::take(&mut self.history.tools),
+        }
+    }
+
+    fn restore_trigger(&mut self, control: &Control, trigger: ConsumedTrigger) {
+        let latest = self.settings.borrow();
+        if *self.stopped.borrow() || latest.pause_epoch != control.pause_epoch {
+            return;
+        }
+        let mut schedule = self.schedule.lock().unwrap();
+        // The review runs again, so the cancelled launch does not count.
+        schedule.reviews.pop_back();
+        if trigger.manual && schedule.available(latest.settings.reviews_per_hour) {
+            schedule
+                .manual
+                .get_or_insert_with(|| watch::Sender::new(false));
+        }
+        self.history.ended = trigger.ended;
+        self.history.tools = trigger.tools;
     }
 
     fn prompt(

@@ -62,6 +62,7 @@ impl Fixture {
 case " $* " in
     *" diff "*) exec /bin/cat "$PWD/tracked-diff" ;;
     *" status "*)
+        if [ -f "$PWD/slow-status" ]; then /bin/sleep 1; fi
         if [ -f "$PWD/move-transcript-on-status" ]; then
             IFS= read -r transcript < "$PWD/move-transcript-on-status"
             /bin/mv "$transcript" "$transcript.missing"
@@ -2585,11 +2586,13 @@ fn timed_out_reviewer_rotates_and_seeds_a_fresh_conversation() {
     }));
     append_claude_turn(&fixture, &path, "Review first", "First pass");
     peer.wait_reviews(&id, 1);
+    let checkpoint = fixture.state(&id)["transcript"].clone();
 
     let hold = fixture.root().join("codex/hold-turn");
     fs::write(&hold, "").unwrap();
     append_claude_turn(&fixture, &path, "Time out next", "Hold the worker");
     wait_until(|| peer.follower(&id)["last_review"]["timed_out"] == true);
+    assert_eq!(fixture.state(&id)["transcript"], checkpoint);
     fs::remove_file(hold).unwrap();
 
     new_finding_reply(&fixture);
@@ -2598,13 +2601,63 @@ fn timed_out_reviewer_rotates_and_seeds_a_fresh_conversation() {
     let last = peer.wait_reviews(&id, 2);
     let starts = fresh_launches(&fixture.launches("codex"));
     let follow_up = fixture.last_launch("codex");
+    let finding = peer.tool("finding", json!({"id":format!("{id}-2"),"action":"get"}));
+    assert_eq!(finding["range"]["start_byte"], checkpoint["position"]);
+    assert_eq!(finding["range"]["end_byte"], path.metadata().unwrap().len());
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
     assert_eq!(last["last_review"]["reviewer_start"], "rotated");
     assert_eq!(last["last_review"]["rotation_reason"], "timeout");
     assert_eq!(last["reviewer_reviews"], 1);
     assert_eq!(starts, 2);
-    assert!(follow_up.prompt.as_str().contains("fixture-1"));
+    assert!(follow_up.prompt.contains("fixture-1"));
+    assert!(follow_up.prompt.contains("Hold the worker"));
+    assert!(follow_up.prompt.contains("Next pass"));
+}
+
+#[test]
+fn a_failed_review_keeps_activity_and_diff_for_manual_retry_without_spending_interval_budget() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fs::write(fixture.cwd.join("status-porcelain"), "").unwrap();
+    fs::write(fixture.cwd.join("tracked-diff"), "+Failed review diff\n").unwrap();
+    let failure = fixture.root().join("codex/fail-review");
+    fs::write(&failure, "").unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({
+        "session":ID, "interval_seconds":1, "idle_seconds":20,
+        "turn_end":false, "tool_calls":0
+    }));
+    append_claude_turn(&fixture, &path, "Unavailable model", "Failed activity");
+    wait_until(|| peer.follower(&id)["last_review"]["error"].is_string());
+    assert_eq!(
+        fixture.state(&id)["transcript"]["position"],
+        path.metadata().unwrap().len()
+    );
+    let failed = fixture.last_launch("codex");
+    assert!(failed.prompt.contains("Failed activity"));
+    assert!(failed.prompt.contains("+Failed review diff"));
+
+    thread::sleep(Duration::from_millis(2300));
+    assert_eq!(peer.follower(&id)["budget"]["used"], 1);
+    assert_eq!(fixture.launches("codex").len(), 1);
+    fs::remove_file(failure).unwrap();
+    assert_eq!(peer.tool("review_now", json!({"id":id}))["state"], "queued");
+    wait_until(|| peer.follower(&id)["findings"]["total"] == 1);
+    let review = peer.wait_reviews(&id, 1);
+    assert_eq!(review["last_review"]["reason"], "manual");
+    let retried = fixture.last_launch("codex");
+    assert!(retried.prompt.contains("Failed activity"));
+    assert!(retried.prompt.contains("+Failed review diff"));
+    assert_eq!(
+        fixture.state(&id)["transcript"]["position"],
+        path.metadata().unwrap().len()
+    );
+    assert_eq!(
+        peer.tool("review_now", json!({"id":id}))["state"],
+        "nothing_new"
+    );
+    assert!(peer.close().unwrap().success());
 }
 
 #[test]
@@ -3083,6 +3136,8 @@ fn stdio_failed_first_review_keeps_the_saved_reviewer_for_another_resume_attempt
     let prompt = turn.prompt.as_str();
     assert!(prompt.starts_with(REVIEWER_PREFIX) && prompt.contains("\n\nExisting findings"));
     assert!(prompt.contains("fixture-1"));
+    assert!(prompt.contains("Failed review activity"));
+    assert!(prompt.contains("Retry activity"));
     assert!(restarted.close().unwrap().success());
     fixture.assert_stopped("codex");
 }
@@ -3820,6 +3875,109 @@ fn stdio_reviews_resume_one_conversation_and_leave_findings_for_tools() {
 }
 
 #[test]
+fn manual_review_reports_fast_and_deferred_skips_without_spending_budget() {
+    let fixture = Fixture::new();
+    let (mut peer, id, _) = start_reviewed_follower(&fixture);
+    let before = peer.follower(&id)["last_review"].clone();
+    let skipped = peer.tool("review_now", json!({"id":id}));
+    assert_eq!(skipped["state"], "nothing_new");
+    assert_eq!(skipped.as_object().unwrap().len(), 3);
+    let first_skip = peer.follower(&id)["last_review_skip_at"].as_u64().unwrap();
+
+    let tools = peer.call("tools/list", json!({}));
+    let review_now = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "review_now")
+        .unwrap();
+    let schema = &review_now["outputSchema"];
+    assert!(valid_schema(schema, schema, &skipped));
+    let mut invalid = skipped.clone();
+    invalid["state"] = json!("unknown");
+    assert!(!valid_schema(schema, schema, &invalid));
+    let follower_schema = peer.resource("seguimi://schemas/follower");
+    assert!(follower_schema["properties"]["last_review_skip_at"].is_object());
+    assert!(
+        review_now["description"]
+            .as_str()
+            .unwrap()
+            .contains("nothing_new")
+    );
+
+    fs::write(fixture.cwd.join("status-porcelain"), "").unwrap();
+    fs::write(fixture.cwd.join("tracked-diff"), "").unwrap();
+    let slow = fixture.cwd.join("slow-status");
+    fs::write(&slow, "").unwrap();
+    peer.tool("configure", json!({"id":id,"capture_diff":true}));
+    let start = Instant::now();
+    let queued = peer.tool("review_now", json!({"id":id}));
+    assert_eq!(queued["state"], "queued");
+    assert!(start.elapsed() < Duration::from_millis(700));
+    assert!(valid_schema(schema, schema, &queued));
+    wait_until(|| peer.follower(&id)["last_review_skip_at"].as_u64().unwrap() > first_skip);
+    let document = peer.resource(&format!("seguimi://followers/{id}"));
+    assert!(document["last_review_skip_at"].as_u64().unwrap() > first_skip);
+    assert_eq!(document["last_review"], before);
+    assert_eq!(document["budget"]["used"], 1);
+    assert_eq!(fixture.launches("codex").len(), 1);
+
+    fs::remove_file(slow).unwrap();
+    fs::write(fixture.cwd.join("tracked-diff"), "+New diff only\n").unwrap();
+    new_finding_reply(&fixture);
+    assert_eq!(peer.tool("review_now", json!({"id":id}))["state"], "queued");
+    peer.wait_reviews(&id, 2);
+    assert!(
+        fixture
+            .last_launch("codex")
+            .prompt
+            .contains("+New diff only")
+    );
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn manual_request_during_a_review_gets_its_own_change_check() {
+    for add_activity in [false, true] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("codex");
+        let hold = fixture.root().join("claude/hold-turn");
+        fs::write(&hold, "").unwrap();
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({
+            "session":ID,"provider":"codex","reviewer":"claude","capture_diff":false,
+            "interval_seconds":0,"tool_calls":0
+        }));
+        append_provider_turn(&fixture, &path, "codex", "Start a held review");
+        wait_until(|| fixture.launches("claude").len() == 1);
+        assert_eq!(peer.tool("review_now", json!({"id":id}))["state"], "queued");
+        assert!(peer.follower(&id)["last_review_skip_at"].is_null());
+        if add_activity {
+            append_provider_turn(&fixture, &path, "codex", "Activity during the held review");
+        }
+        fs::remove_file(hold).unwrap();
+
+        if add_activity {
+            let follower = peer.wait_reviews(&id, 2);
+            assert_eq!(follower["last_review"]["reason"], "manual");
+            assert!(follower["last_review_skip_at"].is_null());
+            assert!(
+                fixture
+                    .last_launch("claude")
+                    .prompt
+                    .contains("Activity during the held review")
+            );
+        } else {
+            wait_until(|| peer.follower(&id)["last_review_skip_at"].is_u64());
+            let follower = peer.follower(&id);
+            assert_eq!(follower["last_review"]["reason"], "turn_end");
+            assert_eq!(follower["budget"]["used"], 1);
+        }
+        assert!(peer.close().unwrap().success());
+    }
+}
+
+#[test]
 fn tool_and_interval_triggers_share_the_hourly_budget() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
@@ -4329,8 +4487,13 @@ fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
     fixture.fixture_reply("No structured output.");
     let mut restarted = Peer::start(&fixture, |_| {});
     wait_until(|| restarted.follower(&id)["state"] == "error");
+    assert_eq!(fixture.state(&id)["transcript"], saved);
+    let failed_note = restarted.follower(&id)["last_review"]["transcript_note"].clone();
+    assert!(restarted.close().unwrap().success());
     new_finding_reply(&fixture);
-    append_claude_turn(&fixture, &path, "Kept ask", "Kept activity marker");
+    append_claude_turn(&fixture, &path, "Next ask", "Activity after failure");
+    append(&path, &[json!({"type":"system","subtype":"turn_duration"})]);
+    let mut restarted = Peer::start(&fixture, |_| {});
     wait_until(|| restarted.follower(&id)["findings"]["total"] == 2);
     let review = restarted.follower(&id)["last_review"].clone();
     let note = format!(
@@ -4338,11 +4501,16 @@ fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
         start - position,
     );
     assert_eq!(review["transcript_note"], note);
+    assert_eq!(failed_note, note);
     assert_eq!(fixture.state(&id)["last_review"]["transcript_note"], note);
     let turn = fixture.last_launch("codex");
     assert!(turn.prompt.contains(&note));
     assert!(turn.prompt.contains("Kept activity marker"));
+    assert!(turn.prompt.contains("Activity after failure"));
     assert!(!turn.prompt.contains("Skipped activity marker"));
+    let finding = restarted.tool("finding", json!({"id":format!("{id}-2"),"action":"get"}));
+    assert_eq!(finding["range"]["start_byte"], start);
+    assert_eq!(finding["range"]["end_byte"], path.metadata().unwrap().len());
 
     fixture.fixture_reply(r#"[{"severity":"low","title":"Another finding","detail":"Later activity","fingerprint":"later"}]"#);
     append_claude_turn(
@@ -5357,6 +5525,54 @@ fn configure_cancels_a_resumed_review() {
     );
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("claude");
+}
+
+#[test]
+fn configure_replays_the_cancelled_review_trigger() {
+    for reason in ["turn_end", "manual", "tool_calls", "interval"] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        fs::write(fixture.root().join("codex/hold-turn"), "").unwrap();
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({
+            "session":ID,"reviewer":"codex","capture_diff":false,
+            "turn_end":reason == "turn_end", "interval_seconds":u32::from(reason == "interval"),
+            "tool_calls":u32::from(reason == "tool_calls"), "idle_seconds":20
+        }));
+        if reason == "tool_calls" {
+            let mut end = claude_end("tool");
+            end["message"]["content"][0]["text"] = json!("Cancelled activity");
+            append(
+                &path,
+                &[
+                    claude_prompt(&fixture.cwd, "Review again"),
+                    json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"Read","input":{"path":"fixture.rs"}}]}}),
+                    end,
+                ],
+            );
+        } else {
+            append_claude_turn(&fixture, &path, "Review again", "Cancelled activity");
+        }
+        if reason == "manual" {
+            peer.tool("review_now", json!({"id":id}));
+        }
+        wait_until(|| fixture.launches("codex").len() == 1);
+        peer.tool(
+            "configure",
+            json!({"id":id,"reviewer":"claude","focus":"New review focus"}),
+        );
+        let follower = peer.wait_reviews(&id, 1);
+        assert_eq!(follower["last_review"]["reason"], reason);
+        assert_eq!(follower["budget"]["used"], 1);
+        fixture.assert_stopped("codex");
+        let prompt = fixture.last_launch("claude").prompt;
+        assert!(prompt.contains("New review focus"));
+        assert!(prompt.contains("Review again"));
+        if reason == "turn_end" {
+            assert!(prompt.contains("Cancelled activity"));
+        }
+        assert!(peer.close().unwrap().success());
+    }
 }
 
 #[test]

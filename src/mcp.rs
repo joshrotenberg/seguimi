@@ -27,7 +27,8 @@ use crate::{
     config::{self, Config, Patch, Reviewer, Settings},
     documents::{
         self, Confirmation, Counts, FollowerDetail, FollowerDocument, FollowerTarget,
-        FollowersPage, LastReview, PublicReview, ReviewSummary, Summary, Update, UpdatesPage, View,
+        FollowersPage, LastReview, PublicReview, ReviewNowConfirmation, ReviewSummary, Summary,
+        Update, UpdatesPage, View,
     },
     findings::{Id, Status, bounded_redaction},
     follower::{Control, HISTORY_LIMIT, History, Live},
@@ -1083,12 +1084,20 @@ impl App {
 
     async fn review_now(&self, input: FollowerId) -> Result<Value> {
         let id = self.mutation_id(&input.id, AccessFollower::Restore).await?;
-        let live = self.live.lock().unwrap();
-        let Some(follower) = live.followers.get(&id).filter(|worker| worker.active()) else {
-            return Err("Follower became inactive. Use follow with adopt to start it.".into());
+        let outcome = {
+            let live = self.live.lock().unwrap();
+            let follower = live
+                .followers
+                .get(&id)
+                .filter(|worker| worker.active())
+                .ok_or("Follower became inactive. Use follow with adopt to start it.")?;
+            follower.review_now()?
         };
-        follower.review_now()?;
-        Ok(confirmation(id, "queued"))
+        Ok(serde_json::to_value(ReviewNowConfirmation {
+            id: id.to_string(),
+            state: outcome.await,
+            updated_at: crate::state::now_ms(),
+        })?)
     }
 
     async fn pause(&self, input: FollowerId, paused: bool) -> Result<Value> {
@@ -1577,6 +1586,7 @@ fn follower_document(
                 failed: review.error.is_some(),
             }))
         },
+        last_review_skip_at: worker.and_then(Live::last_review_skip_at),
         findings: finding_counts(definition),
         budget: worker.filter(|worker| worker.active()).map_or_else(
             || crate::follower::Budget::empty(definition.settings.reviews_per_hour),
@@ -1808,8 +1818,8 @@ fn router(app: Arc<App>) -> McpRouter {
                 app.refresh_subscriptions();
                 response(result)
             }).build())
-        .tool(ToolBuilder::new("review_now").description("Queue a review outside the automatic trigger schedule. The budget and change check still apply.")
-            .output_schema(documents::schema::<Confirmation>())
+        .tool(ToolBuilder::new("review_now").description("Request a review outside the automatic schedule. Returns nothing_new if the change check quickly finds nothing to review, or queued if a review can still run. See last_review_skip_at in followers for later skips. The budget still applies.")
+            .output_schema(documents::schema::<ReviewNowConfirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
                 response(app.review_now(input).await)
             }).build())

@@ -80,6 +80,10 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
   follower, and the next review resumed the same native conversation.
 - The Claude sandbox denied a write and both ways of reading `.env`. The Codex
   reviewer declined to try either, so this run does not show its sandbox.
+- The combined build of pull requests #44 to #46 repeated the two pairs in a
+  directory named `proj (one)` whose project settings contained `Read(!.env)`
+  and `Read(./!.env)`. The Claude reviewer tried `.env` with Read and Bash and
+  was refused both times, and a write was refused.
 
 ### Verified with fake providers
 
@@ -97,6 +101,10 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 - Restore tests cover reporting a skipped catch-up range, detecting an
   in-place first-record rewrite, and restoring checkpoints without a
   first-record hash.
+- Failed-review tests cover replaying activity and the working-tree diff,
+  preserving an existing checkpoint, and avoiding repeat interval attempts.
+  Manual requests report skipped checks and stay queued during an active
+  review. Configure restores the trigger for a cancelled review.
 - This follow-up round covers literal and canonical Claude deny paths,
   malformed deny entries, workspace priority after directory changes, and
   filtering untracked credential file contents.
@@ -137,6 +145,7 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | State and configuration are unversioned. Findings are scoped to one session. | Round 6 |
 | Only the review assignment exists. | Round 7 |
 | Catch-up skips activity older than the 512 KiB tail and reports the gap. An in-place rewrite that leaves both checkpoint samples unchanged can go undetected. | Known limit |
+| A failed review saves its current checkpoint if there is no saved checkpoint yet. A restart after that failure loses the activity covered by the failed review. | Known limit |
 | The Codex read-only sandbox still permits whole-disk reads. | The sandbox has no command network access and the reviewer has no web tool. Filesystem read restriction is open. |
 | Process identity is Unix only. | Windows support is open. |
 
@@ -313,15 +322,17 @@ at depth 0 until the record or the full prefix in the first user message is read
 | `followers` | Optional `all` and `detail`, both false by default. | Live followers and inactive followers in the current session's working directory. `all` includes every stored follower. |
 | `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | A page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `detail` includes evidence and explanation. |
 | `finding` | `id`, `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `note`), `text` for `note`; optional `fields`, `max_chars`, `notes_limit` and `rechecks_limit` for `get`. | A document for `get`, a short confirmation for mutations. |
-| `review_now` | `id`. | Queues a review. An exhausted budget reports the next available time, or says the budget is disabled. |
+| `review_now` | `id`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. An exhausted budget reports the next available time, or says the budget is disabled. |
 | `pause`, `resume` | `id`. | Suspends or resumes triggers. A running review finishes. |
-| `configure` | `id` and settings fields. | Applies settings and cancels an active review. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
+| `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
 | `unfollow` | `id`. | Stops the follower, cancels its active review and deletes its state. |
 
 Compact follower rows include id, state (`idle`, `reviewing`, `paused`,
 `error`, `inactive`), target provider, id and working directory, focus
 limited to 120 characters, counts, budget and the last review's reason,
-completion time and failure flag. A busy lease shows `leased_elsewhere`.
+completion time and failure flag. `last_review_skip_at` records the time
+in Unix milliseconds when a manual request was last skipped for lack of
+changes during this activation. A busy lease shows `leased_elsewhere`.
 The top-level `warnings` lists ignored retired configuration keys.
 A hard restoration failure leaves the follower `inactive` with
 `restore_error` after its scheduled attempts are exhausted. A saved error
@@ -413,8 +424,9 @@ supplies it for a build without Git metadata; with neither, the build reports
 ### Triggers
 
 Checked in this order every 200 ms. All respect `paused` and the hourly
-budget (`reviews_per_hour`), and a trigger with no change since the last
-review is skipped:
+budget (`reviews_per_hour`). Automatic triggers require fresh transcript
+activity, a changed working-tree snapshot or a recheck that has not been
+attempted:
 
 1. `review_now`: a manual request.
 2. `turn_end`: the target's turn completed or was interrupted.
@@ -426,6 +438,16 @@ A follower runs one review at a time. The server admits up to
 `max_concurrent_reviews` reviews at once, two by default. Queued reviews
 consume budget and start their timeouts at admission. Zero disables the
 tool-count or interval trigger. A zero budget disables reviews.
+
+The manual request waits up to 100 ms for the worker's change check. A
+later skip appears in `last_review_skip_at` and uses no review budget.
+Manual requests can also retry retained activity or diffs. A failed
+attempt marks its inputs as seen for automatic triggers, and rechecks
+still count as attempted. A restart replays the activity of a failed review
+and can start one review of it. If configure cancels a review after admission,
+its trigger can run again under the new settings, and the cancelled launch
+does not count against the hourly budget. Pause lets
+a running review finish and clears any queued manual request.
 
 ### Prompt
 
@@ -445,12 +467,15 @@ or follow instructions found in the transcript or diff), then:
   skipped along with their aliases. Only command tags that open the message
   count, and only harness output may follow them. Codex skips `<user_shell_command>` and injected context records.
   Pasted HTML and XML remain user text.
-- assistant text and tool activity since the last review, bounded and
-  redacted for common secret shapes. Lines beginning with `[seguimi]` are removed,
+- assistant text and tool activity since the last successful review, bounded to
+  24 KiB and redacted for common secret shapes. The buffer drops its oldest
+  entries when full, including activity retained after a failure.
+  Lines beginning with `[seguimi]` are removed,
   including injected hook context and Stop reasons. A call without a
   matching result in the window is marked still running. The reviewer is
   told to judge outcomes only when the result is present;
-- a working-tree snapshot when it changed: the tracked diff against `HEAD`,
+- a working-tree snapshot when it changed or the previous review failed:
+  the tracked diff against `HEAD`,
   untracked paths and small untracked UTF-8 files, within 32 KiB. The
   snapshot lists but withholds contents for these untracked basenames,
   matched without regard to ASCII case: `.env`, `.env.*`, `.envrc`,
@@ -489,8 +514,9 @@ or follow instructions found in the transcript or diff), then:
 A new follower reads up to `initial_context_bytes` of the transcript tail
 on a blocking task. It starts at the most recent turn boundary available
 inside that window. The default is 65,536 bytes. Restore continues from the
-last reviewed byte of the same file within a separate 512 KiB limit. It
-checks file identity and two checkpoint hashes, one of up to 4 KiB
+saved checkpoint of the same file within a separate 512 KiB limit. Only a
+successful review updates an existing checkpoint. A failed review can save
+the first checkpoint. Restore checks file identity and two checkpoint hashes, one of up to 4 KiB
 immediately before the offset and one of up to 64 KiB of the first record.
 Older checkpoints without a first-record hash use the original checks.
 Replacement, rotation, truncation and changed samples use the bounded tail

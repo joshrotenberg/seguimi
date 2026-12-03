@@ -90,6 +90,10 @@ if [ -f "$root/codex/nested-probe" ] && [ "$provider" = codex ]; then
 fi
 
 while [ -f "$directory/hold-turn" ]; do /bin/sleep 0.02; done
+if [ -f "$directory/fail-review" ]; then
+    printf '%s\n' 'error: fixture model unavailable' >&2
+    exit 1
+fi
 if [ -f "$directory/gate-review-reply" ]; then
     while [ ! -f "$directory/release-review" ]; do /bin/sleep 0.02; done
 fi
