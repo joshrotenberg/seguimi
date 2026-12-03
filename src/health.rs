@@ -111,7 +111,7 @@ impl ErrorClass {
         matches!(self, Self::SignIn | Self::Cli | Self::Sandbox | Self::Path)
     }
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::SignIn => "sign-in",
             Self::Cli => "reviewer CLI or its options",
@@ -201,6 +201,9 @@ pub enum Outcome {
     Nothing,
     Failed,
     Cancelled,
+    /// Nothing had changed, so no reviewer ran. Only in the review log.
+    #[schemars(skip)]
+    Skipped,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]

@@ -14,7 +14,9 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | The plan is followed | `{"focus":"Check the work against the plan in PLAN.md"}` |
 | Only important findings | `{"min_severity":"high"}` |
 | No interruptions | `{"delivery":"quiet"}`, then read `updates` when you want them |
-| Review only on request | `{"turn_end":false,"interval_seconds":0,"tool_calls":0}`, then call `review_now` |
+| Review only on request | `{"turn_end":false,"interval_seconds":0,"tool_calls":0}`, then call `review_now`, with `wait_seconds` to wait for the result |
+| The user sees every finding and review | `{"tell_user":"verbose"}` |
+| The user hears nothing about reviews | `{"tell_user":"never"}` |
 | Lower cost | `{"effort":"low","reviews_per_hour":3}` |
 | Review by the other provider | `{"reviewer":"other"}` |
 

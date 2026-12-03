@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io::{self, Read, Write},
     path::PathBuf,
 };
@@ -11,14 +12,16 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Config, Delivery},
+    config::{self, Config, Delivery, TellUser},
     findings::{Id, Status},
+    log::{self, Size},
     process,
     state::{Definition, Owner, SessionKey, Store, Target},
 };
 
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
 const MAX_CONTEXT_BYTES: usize = 8 * 1024;
+const MAX_USER_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum HostProvider {
@@ -157,12 +160,62 @@ fn can_block(definition: &Definition, session: &SessionKey) -> bool {
         && matches!(definition.settings.delivery, Delivery::Push)
 }
 
+/// The line above findings about what the agent tells the user.
+fn tell_line(level: TellUser) -> &'static str {
+    match level {
+        TellUser::Never => {
+            "[seguimi] Do not mention these findings to the user, unless one needs their decision."
+        }
+        TellUser::Mention => {
+            "[seguimi] You may briefly tell the user \"the reviewer suggested X, so I did Y\". Ask them if a finding needs their decision."
+        }
+        TellUser::Detailed => {
+            "[seguimi] Now and then, list these findings for the user with what you did and why. Ask them if one needs their decision."
+        }
+        TellUser::Verbose => {
+            "[seguimi] seguimi shows these findings to the user. Ask them if one needs their decision."
+        }
+    }
+}
+
+/// Adds what `verbose` shows the user, and returns whether the follower changed.
+fn tell(definition: &mut Definition, text: &mut String) -> bool {
+    let reviews = std::mem::take(&mut definition.untold);
+    if definition.settings.tell_user != TellUser::Verbose {
+        return !reviews.is_empty();
+    }
+    for review in &reviews {
+        let note = definition.user_note(review);
+        // A long finding must not hide that the review ran.
+        if !append_note(text, &note, MAX_USER_BYTES - 1024) {
+            let first = note.lines().next().unwrap_or_default();
+            append_note(text, &format!("{first} (details left out)"), MAX_USER_BYTES);
+        }
+    }
+    !reviews.is_empty()
+}
+
+fn with_user_text(output: Option<Value>, text: String) -> Option<Value> {
+    if text.is_empty() {
+        return output;
+    }
+    let mut output = output.unwrap_or_else(|| json!({}));
+    output["systemMessage"] = text.into();
+    Some(output)
+}
+
 fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
     let mut choices = Vec::new();
+    let mut user = String::new();
     for follower in store.session_followers(key)? {
         let Some(definition) = store.get_readable(follower) else {
             continue;
         };
+        if !definition.untold.is_empty() && definition.target.key == *key {
+            store.update(follower, false, |definition| {
+                Ok(tell(definition, &mut user).then_some(()))
+            })?;
+        }
         if !can_block(&definition, key) || !store.is_leased(follower)? {
             continue;
         }
@@ -178,6 +231,8 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
     choices.sort_by_key(|(severity, _)| std::cmp::Reverse(*severity));
     let mut reason = String::new();
     let mut selected = 0;
+    let mut level = None;
+    let mut added = BTreeMap::<Uuid, (usize, Size)>::new();
     for (_, id) in choices {
         store.update(id.follower, false, |definition| {
             if !can_block(definition, key) || !store.is_leased(id.follower)? {
@@ -190,10 +245,19 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
             }) else {
                 return Ok(None);
             };
-            if !append_note(&mut reason, &record.push_line(id), MAX_CONTEXT_BYTES) {
+            let tell_user = definition.settings.tell_user;
+            let mut note = record.push_line(id);
+            if level != Some(tell_user) {
+                note = format!("{}\n{note}", tell_line(tell_user));
+            }
+            if !append_note(&mut reason, &note, MAX_CONTEXT_BYTES) {
                 return Ok(None);
             }
+            level = Some(tell_user);
             selected += 1;
+            let (findings, size) = added.entry(id.follower).or_default();
+            *findings += 1;
+            *size += Size::of(&note);
             if record.status() == Status::New {
                 record.set_status(Status::Delivered, crate::state::now_ms());
                 Ok(Some(()))
@@ -206,20 +270,47 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
         }
     }
     if selected == 0 {
-        return Ok(None);
+        return Ok(with_user_text(None, user));
     }
-    reason.push_str("\n[seguimi] Use the `finding` tool with each finding ID and an action of `ack`, `dismiss` or `resolve` before stopping.");
-    Ok(Some(json!({"decision":"block", "reason":reason})))
+    const ACTIONS: &str = "[seguimi] Use the `finding` tool with each finding ID and an action of `ack`, `dismiss` or `resolve` before stopping.";
+    reason.push('\n');
+    reason.push_str(ACTIONS);
+    for (follower, (findings, size)) in added {
+        log_delivery(store, key, Some(follower), "Stop", findings, size);
+    }
+    log_delivery(store, key, None, "Stop", 0, Size::of(ACTIONS));
+    Ok(with_user_text(
+        Some(json!({"decision":"block", "reason":reason})),
+        user,
+    ))
+}
+
+fn log_delivery(
+    store: &Store,
+    session: &SessionKey,
+    follower: Option<Uuid>,
+    hook: &str,
+    findings: usize,
+    size: Size,
+) {
+    let event = log::Event::Delivery {
+        hook: hook.to_owned(),
+        findings,
+        size,
+    };
+    store.log().write(Some(session), follower, event);
 }
 
 fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>> {
     let mut notes = String::new();
     let followers = store.session_followers(key)?;
     let mut told = event != "UserPromptSubmit";
+    let mut level = None;
+    let mut user = String::new();
     for &id in &followers {
         let remaining =
             MAX_CONTEXT_BYTES.saturating_sub(notes.len() + usize::from(!notes.is_empty()));
-        let Some(note) = store.update(id, false, |definition| {
+        let Some((note, findings)) = store.update(id, false, |definition| {
             if definition.target.key != *key {
                 return Ok(None);
             }
@@ -229,25 +320,40 @@ fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>
             told |= status.is_some();
             let remaining =
                 remaining.saturating_sub(status.as_ref().map_or(0, |status| status.len() + 1));
-            let lines = [status, note_for(definition, key, remaining)];
-            Ok(lines
+            let tell_user = definition.settings.tell_user;
+            let line = (level != Some(tell_user)).then(|| tell_line(tell_user));
+            let remaining = remaining.saturating_sub(line.map_or(0, |line| line.len() + 1));
+            let (items, findings) = note_for(definition, key, remaining).unzip();
+            let line = line.filter(|_| items.is_some());
+            if items.is_some() {
+                level = Some(tell_user);
+            }
+            let note = [status, line.map(str::to_owned), items]
                 .into_iter()
                 .flatten()
-                .reduce(|status, items| status + "\n" + &items))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let changed = tell(definition, &mut user) || !note.is_empty();
+            Ok(changed.then_some((note, findings.unwrap_or(0))))
         })?
         else {
             continue;
         };
+        if note.is_empty() {
+            continue;
+        }
+        log_delivery(store, key, Some(id), event, findings, Size::of(&note));
         if !notes.is_empty() {
             notes.push('\n');
         }
         notes.push_str(&note);
     }
-    Ok((!notes.is_empty()).then(|| {
+    let output = (!notes.is_empty()).then(|| {
         json!({
             "hookSpecificOutput": { "hookEventName": event, "additionalContext": notes }
         })
-    }))
+    });
+    Ok(with_user_text(output, user))
 }
 
 /// The line about a follower that no longer works, for the session that owns
@@ -287,9 +393,15 @@ fn append_note(notes: &mut String, note: &str, limit: usize) -> bool {
     true
 }
 
-fn note_for(definition: &mut Definition, key: &SessionKey, limit: usize) -> Option<String> {
+/// The text about findings, and how many of them it holds.
+fn note_for(
+    definition: &mut Definition,
+    key: &SessionKey,
+    limit: usize,
+) -> Option<(String, usize)> {
     let settings = &definition.settings;
     let follower = definition.id;
+    let mut pushed = 0;
     match settings.delivery {
         Delivery::Push => {
             let mut notes = String::new();
@@ -309,13 +421,14 @@ fn note_for(definition: &mut Definition, key: &SessionKey, limit: usize) -> Opti
                 if !append_note(&mut notes, &note, limit) {
                     break;
                 }
+                pushed += 1;
                 if record.pending_dispute() {
                     record.notify_dispute(at);
                 } else {
                     record.set_status(Status::Delivered, at);
                 }
             }
-            (!notes.is_empty()).then_some(notes)
+            (!notes.is_empty()).then_some((notes, pushed))
         }
         Delivery::Offer if limit >= 128 => {
             let at = crate::state::now_ms();
@@ -332,6 +445,7 @@ fn note_for(definition: &mut Definition, key: &SessionKey, limit: usize) -> Opti
                 if !append_note(&mut notes, &note, limit) {
                     break;
                 }
+                pushed += 1;
                 record.notify_dispute(at);
             }
             let unread: std::collections::HashSet<_> = definition
@@ -361,7 +475,7 @@ fn note_for(definition: &mut Definition, key: &SessionKey, limit: usize) -> Opti
                     }
                 }
             }
-            (!notes.is_empty()).then_some(notes)
+            (!notes.is_empty()).then_some((notes, pushed))
         }
         _ => None,
     }

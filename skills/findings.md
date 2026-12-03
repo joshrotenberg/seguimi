@@ -12,7 +12,9 @@ New findings arrive as lines that start with `[seguimi]`. A finding is a claim b
 3. Close it with one of these actions:
    - `resolve` after fixing it. The next review checks the fix and can reopen the finding.
    - `dismiss` if it is wrong or does not matter. To say why, first call `finding` with `{"id":"FINDING_ID","action":"note","text":"..."}`.
-   - `ack` if it is right but will not be fixed now. Tell the user.
+   - `ack` if it is right but will not be fixed now.
+
+The line above new findings says how much to tell the user about them. Always ask when a finding needs their decision.
 
 Stay on the user's task. Do not start large changes because of a finding without asking them.
 

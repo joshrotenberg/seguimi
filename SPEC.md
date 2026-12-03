@@ -295,6 +295,7 @@ On macOS with real hosts. The Claude Code version was 2.1.335.
 | Review failures | The error text of each CLI for a missing sign-in, a rejected option, a missing sandbox and a usage limit. Text seguimi does not recognize is treated as transient. The fields that report denied calls, and what Claude's `Read` and sandboxed commands can read outside the working directory. |
 | Session directory | Whether `claude --resume` and `codex exec resume` can continue a conversation from another directory (issue 80). |
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
+| Messages to the user | In Codex, whether a hook's `systemMessage` is shown and stays out of the agent's context (`tell_user = "verbose"`). Confirmed for Claude Code in print mode. |
 | Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
 | Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
 
@@ -370,7 +371,8 @@ current-session resolution, restore, auto-follow), `follower.rs` (triggers, prom
 diff capture), `reviewer.rs` (one-shot launcher),
 `session/` (transcript reading), `findings.rs` (model and reply parsing),
 `resources.rs` (resources and subscriptions), `hook.rs` (hook adapter),
-`plugin.rs` (installation), `skills.rs` (guides),
+`plugin.rs` (installation), `skills.rs` (guides), `log.rs` (review log),
+`report.rs` (`seguimi report`),
 `state.rs` (store), `config.rs` (configuration), `process.rs` (process identity),
 `runtime.rs` (ancestor breadcrumbs), `documents.rs` (public views and schemas).
 
@@ -504,7 +506,7 @@ at depth 0 until the record or the full prefix in the first user message is read
 | `followers` | Optional `all` and `detail`, both false by default. | Live followers, the session's own inactive ones, and inactive followers in its working directory. `all` includes other directories. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest. |
 | `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | A page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `detail` includes evidence and explanation. |
 | `finding` | `id`, `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `note`), `text` for `note`; optional `fields`, `max_chars`, `notes_limit` and `rechecks_limit` for `get`. | A document for `get`, a short confirmation for mutations. |
-| `review_now` | `id`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. An exhausted budget reports the next available time, or says the budget is disabled. |
+| `review_now` | `id`; optional `wait_seconds`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. With `wait_seconds`, `completed` and the review's reason, time, failure flag and finding counts if it ends in time. An exhausted budget reports the next available time, or says the budget is disabled. |
 | `pause`, `resume` | `id`. | Suspends or resumes triggers. A running review finishes. |
 | `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
 | `unfollow` | `id`. | Stops the follower, cancels its active review and deletes its state. An inactive follower is removed if its lease is free, whichever session owns it. |
@@ -986,6 +988,16 @@ Hook events and their behavior, identical for both hosts:
 | `offer` | One line announcing new findings and pointing to `updates`. |
 | `quiet` | Status lines only. |
 
+Finding lines come after one fixed line that says what to tell the user. It
+depends on `tell_user` and appears once per hook output, or again when the next
+finding's follower has another level. On every level the agent asks the user when a
+finding needs their decision.
+
+With `tell_user = "verbose"`, a hook also returns a `systemMessage` for the user.
+It holds one line for each review since the last one, with trigger, duration and
+outcome, and each new finding in full. The limit is 8 KiB per hook and the last
+ten reviews. It does not enter the agent's context and does not depend on the mode.
+
 A status line tells a session that a follower it owns, and that follows it,
 stopped working:
 
@@ -1094,6 +1106,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `hooks.enabled` | `true` | Hook delivery on or off. |
 | `defaults.reviewer` | `auto` | `auto`, `other`, `claude` or `codex`. |
 | `defaults.delivery` | `push` | `push`, `offer` or `quiet`. |
+| `defaults.tell_user` | `mention` | What the agent tells the user: `never`, `mention`, `detailed` or `verbose`. |
 | `defaults.turn_end` | `true` | Turn-end trigger. |
 | `defaults.interval_seconds` | `300` | Interval trigger; 0 disables. |
 | `defaults.idle_seconds` | `300` | Activity window for the interval trigger. |
@@ -1161,7 +1174,7 @@ The rest of the design follows from these:
   target. The session is told when a follower stops working.
 - **The session's agent decides.** Items go to the agent. It checks an item,
   then rejects it, fixes it, or asks the user. There is no separate channel
-  to the user.
+  to the user, except with `tell_user = "verbose"`, which the user turns on.
 - **Tunable after creation.** Every setting that controls how much a
   follower says and how often it runs can be changed on a live follower with
   `configure`. The session's agent may do that when a follower says too much
@@ -1507,8 +1520,9 @@ tell their format.
 
 #### Measurement
 
-Round A3 adds a review log and a report. They are the record for the trial,
-for the first principle and for the release checklist.
+The review log and its report are built. They are the record for the trial,
+for the first principle and for the release checklist. Coverage, held triggers,
+kinds, push times and back-off are not recorded yet.
 
 The review log is an append-only file in the state directory, with one JSON
 line per event:
@@ -1529,7 +1543,8 @@ and status; rejected reviews and back-off; the time from the start of a
 review to the push of its items, per severity and per trigger; items
 pushed, by hook event; and the lines and bytes added to the session per
 hour, by hooks and by tool results.
-Coverage, kinds, push times and back-off appear as their rounds land.
+Coverage, held triggers, kinds, push times and back-off appear as their rounds
+land.
 
 Tool results are bounded per call. `updates` and item reads are paged and
 bounded today. `followers` lists live followers and at most ten inactive
@@ -1699,7 +1714,7 @@ four layers, so that a new feature has an obvious place.
 
 | Layer | Responsibility | Today |
 | --- | --- | --- |
-| Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs` |
+| Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs`, `report.rs` |
 | Advisor | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, `changes.rs`, parts of `follower.rs` and `state.rs` |
 | Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | Parts of `follower.rs`, `hook.rs` and `state.rs` |
 | Runner | One agent turn with one provider under a fixed policy | `reviewer.rs` |

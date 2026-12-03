@@ -29,7 +29,8 @@ use crate::{
         Update, UpdatesPage, View,
     },
     findings::{Id, Status, bounded_redaction},
-    follower::{Control, HISTORY_LIMIT, History, Live},
+    follower::{Control, HISTORY_LIMIT, History, Live, ReviewNow},
+    log::{self, Size},
     process,
     reviewer::Launcher,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target},
@@ -199,6 +200,16 @@ struct FollowInput {
 struct FollowerId {
     /// The follower ID returned by follow.
     id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReviewNowInput {
+    /// The follower ID returned by follow.
+    id: String,
+    /// Wait this long for the review to end, from 1 to 300 seconds. Keep it
+    /// below the host's limit for a tool call.
+    wait_seconds: Option<u64>,
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -402,7 +413,7 @@ impl App {
             .start(owner, target, settings, false)
             .await?
             .expect("explicit follow creates a follower");
-        let mut result = confirmation(id, "idle");
+        let mut result = self.with_reviewer(id, confirmation(id, "idle"));
         if let Some(hint) = hint {
             result["hint"] = hint;
         }
@@ -586,6 +597,7 @@ impl App {
             restore_error: None,
             health: Default::default(),
             last_review: None,
+            untold: Vec::new(),
             cursor: 0,
             findings: Default::default(),
             next_finding: 0,
@@ -668,10 +680,18 @@ impl App {
         let control = self.patch_control(&definition, &target, patch)?;
         self.activate_saved(&definition, lease, owner, target, control, true)
             .await?;
-        Ok(confirmation(
-            id,
-            if definition.paused { "paused" } else { "idle" },
-        ))
+        let state = if definition.paused { "paused" } else { "idle" };
+        Ok(self.with_reviewer(id, confirmation(id, state)))
+    }
+
+    fn with_reviewer(&self, id: Uuid, mut confirmation: Value) -> Value {
+        if let Some(definition) = self.store.get_readable(id) {
+            confirmation["reviewer"] = json!(documents::ResolvedReviewer {
+                provider: definition.reviewer.provider,
+                selection: definition.reviewer.selection,
+            });
+        }
+        confirmation
     }
 
     async fn activate_saved(
@@ -725,6 +745,7 @@ impl App {
                 stored.transcript = None;
                 stored.commit_mark = None;
                 stored.started_in = None;
+                stored.untold.clear();
             }
             stored.target = target;
             stored.settings = control.settings.clone();
@@ -1126,12 +1147,23 @@ impl App {
                 state: None,
                 status: Some(status),
                 updated_at: at,
+                reviewer: None,
                 hint: None,
             })?)
         })
     }
 
-    async fn review_now(&self, input: FollowerId) -> Result<Value> {
+    async fn review_now(&self, input: ReviewNowInput) -> Result<Value> {
+        if input
+            .wait_seconds
+            .is_some_and(|seconds| !(1..=300).contains(&seconds))
+        {
+            return Err("wait_seconds must be 1 to 300".into());
+        }
+        let requested_at = crate::state::now_ms();
+        let deadline = input
+            .wait_seconds
+            .map(|seconds| Instant::now() + Duration::from_secs(seconds));
         let id = self.mutation_id(&input.id, AccessFollower::Restore).await?;
         let outcome = {
             let live = self.live.lock().unwrap();
@@ -1142,11 +1174,60 @@ impl App {
                 .ok_or("Follower became inactive. Use follow with adopt to start it.")?;
             follower.review_now()?
         };
+        let mut state = outcome.await;
+        let mut review = None;
+        if let Some(deadline) = deadline
+            && matches!(state, ReviewNow::Queued)
+        {
+            (state, review) = self.wait_for_review(id, requested_at, deadline).await;
+        }
         Ok(serde_json::to_value(ReviewNowConfirmation {
             id: id.to_string(),
-            state: outcome.await,
+            state,
+            review,
             updated_at: crate::state::now_ms(),
         })?)
+    }
+
+    /// Waits for a review that started after the request, because one that was
+    /// already running did not see the newest work.
+    async fn wait_for_review(
+        &self,
+        id: Uuid,
+        requested_at: u64,
+        deadline: Instant,
+    ) -> (ReviewNow, Option<documents::ReviewOutcome>) {
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let Some(definition) = self.store.get_readable(id) else {
+                break;
+            };
+            if let Some(review) = definition
+                .last_review
+                .filter(|review| review.start.started_at >= requested_at)
+            {
+                return (
+                    ReviewNow::Completed,
+                    Some(documents::ReviewOutcome {
+                        reason: review.reason,
+                        completed_at: review.completed_at,
+                        failed: review.error.is_some(),
+                        findings: review.findings,
+                    }),
+                );
+            }
+            let live = self.live.lock().unwrap();
+            let Some(follower) = live.followers.get(&id).filter(|worker| worker.active()) else {
+                break;
+            };
+            if follower
+                .last_review_skip_at()
+                .is_some_and(|at| at >= requested_at)
+            {
+                return (ReviewNow::NothingNew, None);
+            }
+        }
+        (ReviewNow::Queued, None)
     }
 
     async fn pause(&self, input: FollowerId, paused: bool) -> Result<Value> {
@@ -1175,12 +1256,14 @@ impl App {
 
     async fn configure(&self, input: Configure) -> Result<Value> {
         let id = self.mutation_id(&input.id, AccessFollower::Restore).await?;
+        let mut keys = Vec::new();
         let (response, stopped) = {
             let live = self.live.lock().unwrap();
             let mut control = None;
             let response = self.update(id, |definition| {
                 let mut changed =
                     self.patch_control(definition, &definition.target, input.patch)?;
+                keys = changed_keys(&definition.settings, &changed.settings);
                 definition.review_generation = definition.review_generation.wrapping_add(1);
                 changed.generation = definition.review_generation;
                 definition.settings = changed.settings.clone();
@@ -1211,7 +1294,34 @@ impl App {
         if let Some(stopped) = stopped {
             stopped.await;
         }
-        Ok(response)
+        if !keys.is_empty() {
+            self.log(Some(id), log::Event::Configure { changed: keys });
+        }
+        Ok(self.with_reviewer(id, response))
+    }
+
+    fn log(&self, follower: Option<Uuid>, event: log::Event) {
+        let registrations = self.registrations().unwrap_or_default();
+        let session = Self::current(&registrations).ok().flatten();
+        self.store
+            .log()
+            .write(session.map(|target| &target.key), follower, event);
+    }
+
+    /// Turns a result into a tool reply and records its size.
+    fn respond<T: Serialize>(
+        &self,
+        tool: &str,
+        follower: Option<Uuid>,
+        result: Result<T>,
+    ) -> tower_mcp::Result<CallToolResult> {
+        let (text, reply) = response(result)?;
+        let event = log::Event::Tool {
+            tool: tool.to_owned(),
+            size: Size::of(&text),
+        };
+        self.log(follower, event);
+        Ok(reply)
     }
 
     async fn unfollow(&self, input: FollowerId) -> Result<Value> {
@@ -1677,6 +1787,7 @@ fn confirmation(id: Uuid, state: &str) -> Value {
         state: Some(state.to_owned()),
         status: None,
         updated_at: crate::state::now_ms(),
+        reviewer: None,
         hint: None,
     })
     .expect("confirmation is serializable")
@@ -1802,7 +1913,21 @@ fn explicit_target(id: &str, provider: Option<crate::session::Provider>) -> Resu
     })
 }
 
-fn response<T: Serialize>(result: Result<T>) -> tower_mcp::Result<CallToolResult> {
+/// The settings whose value differs.
+fn changed_keys(before: &Settings, after: &Settings) -> Vec<String> {
+    let (Ok(Value::Object(before)), Ok(Value::Object(after))) =
+        (serde_json::to_value(before), serde_json::to_value(after))
+    else {
+        return Vec::new();
+    };
+    after
+        .into_iter()
+        .filter(|(key, value)| before.get(key) != Some(value))
+        .map(|(key, _)| key)
+        .collect()
+}
+
+fn response<T: Serialize>(result: Result<T>) -> tower_mcp::Result<(String, CallToolResult)> {
     let (value, is_error) = match result {
         Ok(value) => (serde_json::to_value(value)?, false),
         Err(error) => {
@@ -1813,10 +1938,11 @@ fn response<T: Serialize>(result: Result<T>) -> tower_mcp::Result<CallToolResult
             (value, true)
         }
     };
-    let mut result = CallToolResult::text(value.to_string());
+    let text = value.to_string();
+    let mut result = CallToolResult::text(text.clone());
     result.structured_content = Some(value);
     result.is_error = is_error;
-    Ok(result)
+    Ok((text, result))
 }
 
 fn router(app: Arc<App>) -> McpRouter {
@@ -1828,50 +1954,65 @@ fn router(app: Arc<App>) -> McpRouter {
         .tool(ToolBuilder::new("follow").description("Follow a provider session with an independent reviewer, or adopt an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowInput>| async move {
-                response(app.follow(input).await)
+                let result = app.follow(input).await;
+                let follower = result.as_ref().ok().and_then(|value| value["id"].as_str()?.parse().ok());
+                app.respond("follow", follower, result)
             }).build())
         .tool(ToolBuilder::new("followers").description("List followers. Read seguimi://schemas/follower for field names and detail options.")
             .output_schema(documents::schema::<FollowersPage>())
             .read_only()
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowersInput>| async move {
-                response(app.followers(input))
+                app.respond("followers", None, app.followers(input))
             }).build())
         .tool(ToolBuilder::new("updates").description("Read finding changes and advance the shared cursor. Read seguimi://schemas/update for fields.")
             .output_schema(documents::schema::<UpdatesPage>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<Updates>| async move {
-                response(app.updates(input).await)
+                let follower = input.id.parse().ok();
+                let result = app.updates(input).await;
+                app.respond("updates", follower, result)
             }).build())
         .tool(ToolBuilder::new("finding").description("Read or change a finding. Read seguimi://schemas/finding for the names accepted by fields.")
             .output_schema(documents::finding_tool_schema())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FindingInput>| async move {
+                let follower = input.id.parse().ok().map(|id: Id| id.follower);
                 let result = app.finding(input);
                 app.refresh_subscriptions();
-                response(result)
+                app.respond("finding", follower, result)
             }).build())
-        .tool(ToolBuilder::new("review_now").description("Request a review outside the automatic schedule. Returns nothing_new if the change check quickly finds nothing to review, or queued if a review can still run. See last_review_skip_at in followers for later skips. The budget still applies.")
+        .tool(ToolBuilder::new("review_now").description("Request a review outside the automatic schedule. Returns nothing_new if the change check quickly finds nothing to review, or queued if a review can still run. With wait_seconds it returns completed and a summary once the review ends. See last_review_skip_at in followers for later skips. The budget still applies.")
             .output_schema(documents::schema::<ReviewNowConfirmation>())
-            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
-                response(app.review_now(input).await)
+            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<ReviewNowInput>| async move {
+                let follower = input.id.parse().ok();
+                let result = app.review_now(input).await;
+                app.respond("review_now", follower, result)
             }).build())
         .tool(ToolBuilder::new("pause").description("Pause automatic reviews for a follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
-                response(app.pause(input, true).await)
+                let follower = input.id.parse().ok();
+                let result = app.pause(input, true).await;
+                app.respond("pause", follower, result)
             }).build())
         .tool(ToolBuilder::new("resume").description("Resume automatic reviews for a follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
-                response(app.pause(input, false).await)
+                let follower = input.id.parse().ok();
+                let result = app.pause(input, false).await;
+                app.respond("resume", follower, result)
             }).build())
         .tool(ToolBuilder::new("configure").description("Apply settings to one follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<Configure>| async move {
-                response(app.configure(input).await)
+                let follower = input.id.parse().ok();
+                let result = app.configure(input).await;
+                app.respond("configure", follower, result)
             }).build())
         .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and remove its saved findings. Also removes an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app, |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
-                response(app.unfollow(input).await)
+                let follower = input.id.parse().ok();
+                let result = app.unfollow(input).await;
+                app.respond("unfollow", follower, result)
             }).build())
 }
 
@@ -1929,6 +2070,7 @@ pub async fn serve() -> Result<()> {
         None
     });
     store.index_saved_followers()?;
+    store.rotate_log();
     let app = Arc::new(App {
         launcher: Arc::new(Launcher::new(
             config.max_concurrent_reviews,
