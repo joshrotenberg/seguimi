@@ -177,17 +177,21 @@ esac
         fs::create_dir_all(&directory).unwrap();
         let mut journal = rusqlite::Connection::open(directory.join("journal.db")).unwrap();
         journal.busy_timeout(WAIT).unwrap();
-        let setup = journal.transaction_with_behavior(Immediate).unwrap();
-        let version: i64 = setup
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        if version == 0 {
-            setup
-                .execute_batch(include_str!("../src/journal/v1.sql"))
-                .unwrap();
-            setup.pragma_update(None, "user_version", 1).unwrap();
+        let version = |journal: &rusqlite::Connection| -> i64 {
+            journal
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap()
+        };
+        // Only a new journal needs the write lock, which hooks do not wait for.
+        if version(&journal) == 0 {
+            let setup = journal.transaction_with_behavior(Immediate).unwrap();
+            if version(&setup) == 0 {
+                let schema = include_str!("../src/journal/v1.sql");
+                setup.execute_batch(schema).unwrap();
+                setup.pragma_update(None, "user_version", 1).unwrap();
+            }
+            setup.commit().unwrap();
         }
-        setup.commit().unwrap();
         journal
     }
 
@@ -250,7 +254,7 @@ esac
         journal
             .execute(
                 "INSERT INTO followers (id, doc, updated_at, schema_seen) \
-                 VALUES (?1, ?2, unixepoch() * 1000, 1) \
+                 VALUES (?1, ?2, CAST(unixepoch('subsec') * 1000 AS INTEGER), 1) \
                  ON CONFLICT (id) DO UPDATE SET doc = excluded.doc, updated_at = excluded.updated_at",
                 [id, &state.to_string()],
             )
@@ -6114,7 +6118,11 @@ fn hooks_and_followers_skip_unreadable_state_and_accept_unknown_saved_settings()
     fixture.edit_state(ID, |state| {
         state["settings"]["future_setting"] = json!("ignored on read");
     });
-    fixture.save(OTHER, json!({"target":{"provider":"claude","id":ID}}));
+    if JOURNAL {
+        fixture.save(OTHER, json!({"target":{"provider":"claude","id":ID}}));
+    } else {
+        fs::write(fixture.state_file(OTHER), "{").unwrap();
+    }
     fixture.index("claude", ID, OTHER);
     fixture.hook("claude", "SessionStart");
     let mut peer = Peer::start(&fixture, |_| {});
