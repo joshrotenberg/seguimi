@@ -6065,6 +6065,79 @@ fn uncommitted_changes_to_tracked_credential_files_are_withheld() {
 }
 
 #[test]
+fn renamed_credential_files_are_withheld_from_committed_changes() {
+    let fixture = Fixture::new();
+    // This test needs a real repository, so drop the stand-in for Git.
+    fs::remove_file(fixture.root().join("bin/git")).unwrap();
+    let git = |args: &[&str]| snapshot_git(&fixture, args, None);
+    let write = |name: &str, text: &str| fs::write(fixture.cwd.join(name), text).unwrap();
+    let path = fixture.transcript("claude");
+    let old = "PRIVATE LINE\n".repeat(8);
+    git(&["init", "-q"]);
+    git(&["config", "diff.renames", "false"]);
+    for name in [".env", "server.key", "merged.pem"] {
+        write(name, &format!("{name}\n{old}"));
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "start"]);
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID,"provider":"claude"}));
+    append_claude_turn(&fixture, &path, "First", "Ready");
+    peer.wait_reviews(&id, 1);
+
+    git(&["mv", ".env", "notes.txt"]);
+    write("notes.txt", &format!(".env\n{old}PRIVATE ADDED\n"));
+    git(&["commit", "-q", "-am", "rename alone"]);
+    let alone = git(&["rev-parse", "HEAD"]);
+    git(&["mv", "server.key", "more.txt"]);
+    write("credentials.rs", "fn ordinary_source() {}\n");
+    write(".env.example", "ORDINARY_TEMPLATE=\n");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "rename with source"]);
+
+    // The merge result differs from both parents, so Git shows it.
+    git(&["checkout", "-q", "-b", "side"]);
+    git(&["mv", "merged.pem", "merged.txt"]);
+    git(&["commit", "-q", "-m", "rename on a branch"]);
+    git(&["checkout", "-q", "-"]);
+    write("merged.pem", &format!("merged.pem\n{old}PRIVATE OURS\n"));
+    git(&["commit", "-q", "-am", "edit"]);
+    git(&[
+        "-c",
+        "merge.renames=true",
+        "merge",
+        "-q",
+        "-m",
+        "merge",
+        "side",
+    ]);
+    write(
+        "merged.txt",
+        &format!("merged.pem\n{old}PRIVATE OURS\nPRIVATE RESOLUTION\n"),
+    );
+    git(&["commit", "-q", "-a", "--amend", "-m", "merge with changes"]);
+
+    append_claude_turn(&fixture, &path, "Second", "Committed");
+    peer.wait_reviews(&id, 2);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(
+        prompt.contains("Committed since the last review"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("+fn ordinary_source() {}"), "{prompt}");
+    assert!(prompt.contains("+ORDINARY_TEMPLATE="), "{prompt}");
+    assert!(
+        prompt.contains("b/more.txt\n[contents withheld]"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("PRIVATE"), "{prompt}");
+    assert!(!prompt.contains(&alone[..7]), "{prompt}");
+    assert!(!prompt.contains("merge with changes"), "{prompt}");
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn changes_committed_between_reviews_are_reviewed_once() {
     let fixture = Fixture::new();
     // This test needs a real repository, so drop the stand-in for Git.
@@ -6139,7 +6212,7 @@ fn changes_committed_between_reviews_are_reviewed_once() {
         &wrapper,
         concat!(
             "#!/bin/sh\ncase \" $* \" in\n",
-            "    *\" --name-only \"*) ;;\n",
+            "    *\" --name-status \"*) ;;\n",
             "    *\" show \"*) exit 1 ;;\n",
             "esac\nexec /usr/bin/git \"$@\"\n",
         ),

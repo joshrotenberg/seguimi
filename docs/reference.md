@@ -321,7 +321,7 @@ only, whether they are tracked, staged or untracked. The [specification](../SPEC
 pattern. Changes
 since the last successful review that were committed in the session's worktree
 are included from the HEAD reflog. Committed changes to files with these names are
-left out, and so are the IDs of commits that touch only those files. If HEAD exists without a
+listed the same way, and commits that touch only those files are left out. If HEAD exists without a
 reflog, the review notes that committed changes are unavailable.
 An unavailable diff leaves transcript review
 available. Seguimi redacts the tracked diff before clipping it to the

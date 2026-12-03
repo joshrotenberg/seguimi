@@ -659,7 +659,9 @@ or follow instructions found in the transcript or diff), then:
   Git detects, matched without regard to ASCII case: `.env`, `.env.*`, `.envrc`,
   `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`,
   `id_ed25519*`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`,
-  `credentials`, `credentials.*`, and `*.kdbx`. The launcher captures up to
+  `credentials`, `credentials.*`, and `*.kdbx`. Templates such as
+  `.env.example` and source files such as `credentials.rs` are not withheld.
+  The launcher captures up to
   4 MiB of tracked diff, redacts it on a blocking task before clipping it to
   the prompt budget, and omits larger tracked diffs. Redaction
   includes URL passwords, Basic authentication, password and token command
@@ -677,8 +679,9 @@ or follow instructions found in the transcript or diff), then:
   entries are backdated and falls back to the saved date if the saved entry
   disappears. A failed review or unreadable reflog leaves the mark in place.
   If HEAD exists without a reflog, the prompt notes that committed changes
-  are unavailable. Files with the withheld names above and IDs of commits
-  that touch only those files are left out. If the diff is unreadable or
+  are unavailable. Files with the withheld names above, and renames and copies
+  of them that Git detects, are listed without their contents. Commits that
+  touch only those files are left out. If the diff is unreadable or
   too large, the prompt notes it and includes IDs verified by a bounded
   names-only read. If that read fails, the prompt includes only the note.
   Either way a successful review advances the mark. A commit does not

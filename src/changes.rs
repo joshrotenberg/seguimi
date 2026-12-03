@@ -224,13 +224,18 @@ async fn committed_diff(
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
+        "--find-copies",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        // Without these a merge shows only a renamed file's new name.
+        "--cc",
+        "--combined-all-paths",
         "--ignore-submodules=all",
         "--format=%x00%H%x00commit %h %s",
     ];
     args.extend_from_slice(&commits[omitted..]);
+    // With a path, Git leaves out commits that change nothing.
     args.extend(["--", ":(top)"]);
-    let private = PRIVATE_NAMES.map(|name| format!(":(top,exclude,icase,glob)**/{name}"));
-    args.extend(private.iter().map(String::as_str));
     let unreadable = "[committed diff could not be read]";
     let note = match git_output(cwd, &args, 4 * 1024 * 1024, deadline).await {
         Some((bytes, false)) if bytes.is_empty() => return None,
@@ -247,7 +252,7 @@ async fn committed_diff(
         Some((_, true)) => "[committed diff exceeded the capture limit]",
         None => unreadable,
     };
-    args.insert(1, "--name-only");
+    args.insert(1, "--name-status");
     let names = git_output(
         cwd,
         &args,
@@ -267,23 +272,36 @@ fn format_committed_diff(
     note: Option<&str>,
 ) -> Option<Captured> {
     let shown = String::from_utf8_lossy(bytes);
-    let mut ids = Vec::new();
-    let mut diff = String::with_capacity(shown.len());
-    // Git emits these headers only for commits that pass the path filter.
+    let mut commits: Vec<(&str, &str, String)> = Vec::new();
     for line in shown.split_inclusive('\n') {
-        if let Some((id, rest)) = line
+        if let Some((id, subject)) = line
             .strip_prefix('\0')
             .and_then(|line| line.split_once('\0'))
             && let Some(short) = id.get(..12)
         {
-            ids.push(short);
-            diff.push_str(rest);
+            commits.push((short, subject, String::new()));
+        } else if let Some((_, _, changes)) = commits.last_mut() {
+            changes.push_str(line);
+        }
+    }
+    let mut ids = Vec::new();
+    let mut diff = String::with_capacity(shown.len());
+    for (id, subject, changes) in &commits {
+        let (changes, private) = if note.is_some() {
+            (String::new(), only_private_names(changes))
         } else {
-            diff.push_str(line);
+            withhold_private_files(changes)
+        };
+        if !private {
+            ids.push(*id);
+            diff.push_str(subject);
+            diff.push_str(&changes);
         }
     }
     if ids.is_empty() {
-        return note.map(|note| (note.to_owned(), true));
+        return note
+            .filter(|_| commits.is_empty())
+            .map(|note| (note.to_owned(), true));
     }
     let mut heading = format!("{}\n", ids.join(" "));
     if omitted > 0 {
@@ -296,23 +314,29 @@ fn format_committed_diff(
         let omitted = "[committed diff omitted, snapshot limit reached]";
         (omitted.to_owned(), true)
     } else {
-        tracked_diff(&diff, limit)
+        cut_to_size(&diff, limit)
     };
     heading.push_str(&text);
     Some((heading, cut || omitted > 0))
 }
 
 /// Keeps only the first line of each file section whose old or new name is
-/// private. A Git pathspec would show a renamed private file as a new one.
-fn withhold_private_files(diff: &str) -> String {
+/// private, and says whether that was every section. A Git pathspec would show
+/// a renamed private file as a new one.
+fn withhold_private_files(diff: &str) -> (String, bool) {
     let mut output = String::with_capacity(diff.len());
     let mut section = String::new();
+    let mut withheld = false;
+    let mut shown = false;
     let mut finish = |section: &mut String| {
         let private = section
             .lines()
             .take_while(|line| !line.starts_with("@@"))
             .filter_map(|line| {
                 [
+                    // The only names for a binary file or a new mode.
+                    "diff --git ",
+                    "diff --cc ",
                     "--- ",
                     "+++ ",
                     "rename from ",
@@ -323,15 +347,13 @@ fn withhold_private_files(diff: &str) -> String {
                 .iter()
                 .find_map(|prefix| line.strip_prefix(prefix))
             })
-            .any(|path| {
-                // Git ends a name that has spaces with a tab and quotes others.
-                let path = path.trim_end_matches('\t').trim_matches('"');
-                private_name(path.rsplit('/').next().unwrap_or(path))
-            });
+            .any(private_path);
         if private {
+            withheld = true;
             output.push_str(section.lines().next().unwrap_or_default());
             output.push_str("\n[contents withheld]\n");
         } else {
+            shown |= section.starts_with("diff --");
             output.push_str(section);
         }
         section.clear();
@@ -343,12 +365,27 @@ fn withhold_private_files(diff: &str) -> String {
         section.push_str(line);
     }
     finish(&mut section);
-    output
+    (output, withheld && !shown)
+}
+
+/// The same check for the output of `--name-status`.
+fn only_private_names(changes: &str) -> bool {
+    let mut files = changes.lines().filter(|line| !line.is_empty()).peekable();
+    files.peek().is_some() && files.all(|line| line.split('\t').skip(1).any(private_path))
+}
+
+fn private_path(path: &str) -> bool {
+    // Git ends a name that has spaces with a tab and quotes others.
+    let path = path.trim_end_matches('\t').trim_matches('"');
+    private_name(path.rsplit('/').next().unwrap_or(path))
 }
 
 fn tracked_diff(diff: &str, limit: usize) -> Captured {
-    let diff = withhold_private_files(diff);
-    let redacted = redact::redact_str(&diff);
+    cut_to_size(&withhold_private_files(diff).0, limit)
+}
+
+fn cut_to_size(diff: &str, limit: usize) -> Captured {
+    let redacted = redact::redact_str(diff);
     if redacted.len() <= limit {
         return (redacted.into_owned(), false);
     }
@@ -463,8 +500,24 @@ const PRIVATE_NAMES: [&str; 17] = [
     "credentials.*",
 ];
 
+/// Templates and source files are reviewed like other files, so `.env.example`
+/// and `credentials.rs` are not private.
+const TEMPLATES: [&str; 4] = ["dist", "example", "sample", "template"];
+const SOURCES: [&str; 35] = [
+    "c", "cc", "cjs", "clj", "cpp", "cs", "cts", "erl", "ex", "exs", "fs", "go", "h", "hpp", "hs",
+    "java", "js", "jsx", "kt", "lua", "m", "mjs", "ml", "mts", "php", "py", "rb", "rs", "scala",
+    "svelte", "swift", "ts", "tsx", "vue", "zig",
+];
+
 fn private_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
+    let extension = name.rsplit('.').next().unwrap_or_default();
+    let credentials = name.starts_with("credentials.");
+    if (credentials || name.starts_with(".env.")) && TEMPLATES.contains(&extension)
+        || credentials && SOURCES.contains(&extension)
+    {
+        return false;
+    }
     PRIVATE_NAMES.iter().any(|pattern| {
         if let Some(suffix) = pattern.strip_prefix('*') {
             name.ends_with(suffix)
@@ -605,6 +658,32 @@ mod tests {
         assert!(cut);
         assert!(captured.contains("[contents withheld]"));
         assert!(!captured.contains("SYNTHETIC"));
+    }
+
+    #[test]
+    fn templates_and_source_files_are_not_private() {
+        for name in [
+            ".env",
+            ".env.local",
+            ".ENV.production",
+            "credentials",
+            "credentials.json",
+            "credentials.yml.enc",
+            "credentials.unknown",
+            "id_rsa.example",
+        ] {
+            assert!(private_name(name), "{name}");
+        }
+        for name in [
+            ".env.example",
+            ".env.local.sample",
+            "credentials.json.template",
+            "credentials.rs",
+            "credentials.test.ts",
+            "environment.rs",
+        ] {
+            assert!(!private_name(name), "{name}");
+        }
     }
 
     #[test]
