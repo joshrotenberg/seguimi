@@ -1,0 +1,350 @@
+//! `seguimi report`: counts from the review log, without any text from reviews.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
+
+use clap::Args;
+use serde::{Serialize, Serializer};
+
+use crate::{
+    Result, config,
+    health::{HOUR, Outcome},
+    log::{Event, Size},
+    state::{SessionKey, Store, now_ms},
+};
+
+const ROWS: usize = 10;
+
+#[derive(Args)]
+pub struct ReportArgs {
+    /// Days to count, up to now.
+    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u64).range(1..=366))]
+    days: u64,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Serialize)]
+struct Report {
+    days: u64,
+    total: Counts,
+    followers: Vec<Row>,
+    /// The followers that are not listed, together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_followers: Option<Counts>,
+    sessions: Vec<Row>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_sessions: Option<Counts>,
+}
+
+#[derive(Serialize)]
+struct Row {
+    id: String,
+    #[serde(flatten)]
+    counts: Counts,
+}
+
+type Tally = BTreeMap<String, usize>;
+
+#[derive(Clone, Default, Serialize)]
+struct Counts {
+    outcomes: Tally,
+    triggers: Tally,
+    errors: Tally,
+    /// Tool calls that the finished reviews covered.
+    tool_calls: Mean,
+    input_tokens: Mean,
+    output_tokens: Mean,
+    prompt_bytes: Mean,
+    severities: Tally,
+    statuses: Tally,
+    /// Items that hooks put into sessions, by hook event.
+    pushed: Tally,
+    hooks: Added,
+    tools: Added,
+    /// Clock hours in which a session had an entry.
+    #[serde(serialize_with = "length")]
+    hours: BTreeSet<(String, u64)>,
+}
+
+/// The average per finished review.
+#[derive(Clone, Copy, Default)]
+struct Mean {
+    sum: u64,
+    count: u64,
+}
+
+impl Mean {
+    fn add(&mut self, value: Option<u64>) {
+        if let Some(value) = value {
+            self.sum += value;
+            self.count += 1;
+        }
+    }
+
+    fn value(self) -> Option<u64> {
+        (self.count > 0).then(|| (self.sum + self.count / 2) / self.count)
+    }
+}
+
+impl Serialize for Mean {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.value().serialize(serializer)
+    }
+}
+
+/// Text that came into a session.
+#[derive(Clone, Copy, Default, Serialize)]
+struct Added {
+    #[serde(flatten)]
+    size: Size,
+    lines_per_hour: usize,
+    bytes_per_hour: usize,
+}
+
+fn length<S: Serializer>(
+    set: &BTreeSet<(String, u64)>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    set.len().serialize(serializer)
+}
+
+fn add(tally: &mut Tally, name: impl Serialize, count: usize) {
+    let name = match serde_json::to_value(name) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => return,
+    };
+    *tally.entry(name).or_default() += count;
+}
+
+impl Counts {
+    fn event(&mut self, event: &Event) {
+        match event {
+            Event::Review(review) => {
+                add(&mut self.outcomes, review.outcome, 1);
+                add(&mut self.triggers, &review.trigger, 1);
+                if let Some(error) = review.error {
+                    add(&mut self.errors, error, 1);
+                }
+                match review.outcome {
+                    // Its tool calls count with the next review.
+                    Outcome::Cancelled => return,
+                    Outcome::Skipped => {
+                        self.tool_calls.sum += u64::from(review.tool_calls);
+                        return;
+                    }
+                    _ => {}
+                }
+                self.tool_calls.add(Some(review.tool_calls.into()));
+                self.input_tokens.add(review.input_tokens);
+                self.output_tokens.add(review.output_tokens);
+                self.prompt_bytes
+                    .add(review.prompt_bytes.map(|bytes| bytes as u64));
+            }
+            Event::Delivery {
+                hook,
+                findings,
+                size,
+            } => {
+                if *findings > 0 {
+                    add(&mut self.pushed, hook, *findings);
+                }
+                self.hooks.size += *size;
+            }
+            Event::Tool { size, .. } => self.tools.size += *size,
+            Event::Configure { .. } => {}
+        }
+    }
+
+    fn per_hour(&mut self) {
+        let hours = self.hours.len().max(1);
+        for added in [&mut self.hooks, &mut self.tools] {
+            added.lines_per_hour = added.size.lines.div_ceil(hours);
+            added.bytes_per_hour = added.size.bytes.div_ceil(hours);
+        }
+    }
+
+    fn reviews(&self) -> usize {
+        self.outcomes.values().sum()
+    }
+
+    fn text(&self, out: &mut String) {
+        let number = |value: Option<u64>| value.map_or("-".to_owned(), |value| value.to_string());
+        for (name, tally) in [
+            ("reviews", &self.outcomes),
+            ("triggers", &self.triggers),
+            ("errors", &self.errors),
+            ("item severities", &self.severities),
+            ("item statuses", &self.statuses),
+            ("items pushed", &self.pushed),
+        ] {
+            if !tally.is_empty() {
+                let parts: Vec<_> = tally
+                    .iter()
+                    .map(|(name, count)| format!("{name} {count}"))
+                    .collect();
+                let _ = writeln!(out, "  {name}: {}", parts.join(", "));
+            }
+        }
+        if self.tool_calls.count > 0 {
+            let _ = writeln!(
+                out,
+                "  per finished review: {} tool calls, {} input and {} output tokens, {} prompt bytes",
+                number(self.tool_calls.value()),
+                number(self.input_tokens.value()),
+                number(self.output_tokens.value()),
+                number(self.prompt_bytes.value()),
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  added per hour: hooks {} lines and {} bytes, tools {} lines and {} bytes ({} hours)",
+            self.hooks.lines_per_hour,
+            self.hooks.bytes_per_hour,
+            self.tools.lines_per_hour,
+            self.tools.bytes_per_hour,
+            self.hours.len(),
+        );
+    }
+}
+
+fn session_name(session: Option<&SessionKey>) -> String {
+    session.map_or("unknown".to_owned(), |key| {
+        format!("{}:{}", key.provider.name(), key.id)
+    })
+}
+
+type Group = BTreeMap<String, Counts>;
+
+/// The busiest groups, and the rest as one.
+fn rows(group: Group) -> (Vec<Row>, Option<Counts>) {
+    let mut rows: Vec<_> = group
+        .into_iter()
+        .map(|(id, counts)| Row { id, counts })
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse((row.counts.reviews(), row.counts.hooks.size.bytes)));
+    let rest = rows.split_off(rows.len().min(ROWS));
+    let mut rest: Option<Counts> =
+        rest.into_iter()
+            .map(|row| row.counts)
+            .reduce(|mut sum, next| {
+                sum.merge(next);
+                sum
+            });
+    for row in &mut rows {
+        row.counts.per_hour();
+    }
+    if let Some(rest) = &mut rest {
+        rest.per_hour();
+    }
+    (rows, rest)
+}
+
+impl Counts {
+    fn merge(&mut self, other: Self) {
+        for (into, from) in [
+            (&mut self.outcomes, other.outcomes),
+            (&mut self.triggers, other.triggers),
+            (&mut self.errors, other.errors),
+            (&mut self.severities, other.severities),
+            (&mut self.statuses, other.statuses),
+            (&mut self.pushed, other.pushed),
+        ] {
+            for (name, count) in from {
+                *into.entry(name).or_default() += count;
+            }
+        }
+        for (into, from) in [
+            (&mut self.tool_calls, other.tool_calls),
+            (&mut self.input_tokens, other.input_tokens),
+            (&mut self.output_tokens, other.output_tokens),
+            (&mut self.prompt_bytes, other.prompt_bytes),
+        ] {
+            into.sum += from.sum;
+            into.count += from.count;
+        }
+        self.hooks.size += other.hooks.size;
+        self.tools.size += other.tools.size;
+        self.hours.extend(other.hours);
+    }
+}
+
+fn build(store: &Store, days: u64) -> Result<Report> {
+    let after = now_ms().saturating_sub(days * 24 * HOUR);
+    let (mut followers, mut sessions) = (Group::default(), Group::default());
+    let mut total = Counts::default();
+    for entry in store.log().read(after)? {
+        let session = session_name(entry.session.as_ref());
+        let hour = (session.clone(), entry.at / HOUR);
+        let follower = entry.follower.map(|id| id.to_string());
+        let groups = [
+            follower.map(|id| followers.entry(id).or_default()),
+            Some(sessions.entry(session).or_default()),
+            Some(&mut total),
+        ];
+        for counts in groups.into_iter().flatten() {
+            counts.event(&entry.event);
+            counts.hours.insert(hour.clone());
+        }
+    }
+    // Findings are read from the followers that still exist.
+    for id in store.ids()? {
+        let Some(definition) = store.get_readable(id) else {
+            continue;
+        };
+        let mut findings = Counts::default();
+        for record in definition.findings.values() {
+            if record.created_at().is_some_and(|at| at >= after) {
+                add(&mut findings.severities, record.finding.severity, 1);
+                add(&mut findings.statuses, record.status(), 1);
+            }
+        }
+        if !findings.severities.is_empty() {
+            let session = session_name(Some(&definition.target.key));
+            sessions.entry(session).or_default().merge(findings.clone());
+            followers
+                .entry(id.to_string())
+                .or_default()
+                .merge(findings.clone());
+            total.merge(findings);
+        }
+    }
+    total.per_hour();
+    let (followers, other_followers) = rows(followers);
+    let (sessions, other_sessions) = rows(sessions);
+    Ok(Report {
+        days,
+        total,
+        followers,
+        other_followers,
+        sessions,
+        other_sessions,
+    })
+}
+
+pub fn run(args: &ReportArgs) -> Result<()> {
+    let report = build(&Store::new(config::state_dir()?), args.days)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    let mut out = format!("Last {} days, all followers\n", report.days);
+    report.total.text(&mut out);
+    for (name, rows, other) in [
+        ("Follower", &report.followers, &report.other_followers),
+        ("Session", &report.sessions, &report.other_sessions),
+    ] {
+        for row in rows {
+            let _ = writeln!(out, "{name} {}", row.id);
+            row.counts.text(&mut out);
+        }
+        if let Some(other) = other {
+            let _ = writeln!(out, "{name}s not listed");
+            other.text(&mut out);
+        }
+    }
+    print!("{out}");
+    Ok(())
+}

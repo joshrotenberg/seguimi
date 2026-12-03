@@ -111,7 +111,7 @@ impl ErrorClass {
         matches!(self, Self::SignIn | Self::Cli | Self::Sandbox | Self::Path)
     }
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::SignIn => "sign-in",
             Self::Cli => "reviewer CLI or its options",
@@ -201,6 +201,9 @@ pub enum Outcome {
     Nothing,
     Failed,
     Cancelled,
+    /// Nothing had changed, so no reviewer ran. Only in the review log.
+    #[schemars(skip)]
+    Skipped,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
@@ -253,6 +256,8 @@ pub struct Health {
     stopped: Condition,
     #[serde(default)]
     ended: Condition,
+    #[serde(default)]
+    unrestored: Condition,
     #[serde(flatten)]
     unknown: Unknown,
 }
@@ -292,13 +297,22 @@ impl Health {
         self.ended.active = true;
     }
 
+    pub fn not_restored(&mut self) {
+        self.unrestored.active = true;
+    }
+
+    pub fn is_unrestored(&self) -> bool {
+        self.unrestored.active
+    }
+
     pub fn task_started(&mut self, now: u64) {
         self.ended.clear(now);
+        self.unrestored.clear(now);
     }
 
     /// How many status lines about this follower went out in the last hour.
     pub fn told_within_hour(&self, now: u64) -> usize {
-        [&self.failing, &self.stopped, &self.ended]
+        [&self.failing, &self.stopped, &self.ended, &self.unrestored]
             .into_iter()
             .filter(|condition| condition.told_at.is_some_and(|at| within_hour(at, now)))
             .count()
@@ -306,7 +320,12 @@ impl Health {
 
     /// The next status line and the condition it reports. Fixed text only.
     fn due(&mut self, id: Uuid, paused: bool, now: u64) -> Option<(String, &mut Condition)> {
-        let (text, condition) = if self.ended.due(now) {
+        let (text, condition) = if self.unrestored.due(now) {
+            (
+                "was not restored after a reload".to_owned(),
+                &mut self.unrestored,
+            )
+        } else if self.ended.due(now) {
             ("ended unexpectedly".to_owned(), &mut self.ended)
         } else {
             let failures = self.failures.filter(|_| !paused)?;
@@ -390,6 +409,20 @@ mod tests {
             r#"{"type":"result","is_error":false,"result":"unknown option"}"#,
         );
         assert_eq!(ErrorClass::of(error), ErrorClass::Other);
+    }
+
+    #[test]
+    fn a_follower_that_came_back_can_be_reported_again_after_an_hour() {
+        let id = Uuid::new_v4();
+        let mut health = Health::default();
+        health.not_restored();
+        assert!(health.tell(id, false, HOUR, |_| true).is_some());
+        assert!(health.tell(id, false, 9 * HOUR, |_| true).is_none());
+        health.task_started(9 * HOUR);
+        assert!(!health.is_unrestored());
+        health.not_restored();
+        assert!(health.tell(id, false, 10 * HOUR - 1, |_| true).is_none());
+        assert!(health.tell(id, false, 10 * HOUR, |_| true).is_some());
     }
 
     #[test]

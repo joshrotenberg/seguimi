@@ -20,11 +20,24 @@ pub enum Delivery {
     Quiet,
 }
 
+/// How much the session's agent tells the user about a follower's items.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TellUser {
+    Never,
+    #[default]
+    Mention,
+    Detailed,
+    /// seguimi also shows the user each item and one line per review.
+    Verbose,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reviewer {
     #[default]
     Auto,
+    Other,
     Claude,
     Codex,
 }
@@ -37,13 +50,18 @@ pub struct Settings {
     pub effort: Option<Effort>,
     pub focus: String,
     pub delivery: Delivery,
+    pub tell_user: TellUser,
     pub turn_end: bool,
     pub interval_seconds: u32,
     pub tool_calls: u32,
     pub min_severity: Severity,
     pub block_severity: Severity,
     pub reviews_per_hour: u32,
-    pub notes_per_delivery: usize,
+    // Stored under the old name, because build f96a420 shares the files.
+    #[serde(rename = "notes_per_delivery", alias = "lines_per_delivery")]
+    pub lines_per_delivery: usize,
+    pub stop_block: bool,
+    pub rechecks: bool,
     pub timeout_seconds: Option<u32>,
     pub idle_seconds: u32,
     pub capture_diff: bool,
@@ -176,7 +194,9 @@ pub enum ReviewerSelection {
     Legacy,
     Explicit,
     OtherProvider,
-    TargetProviderFallback,
+    // The saved name stays, because older builds cannot read a new one.
+    #[serde(rename = "target_provider_fallback")]
+    TargetProvider,
 }
 
 fn strict_settings<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<Settings, D::Error> {
@@ -198,26 +218,51 @@ where
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Patch {
+    /// `auto` is the session's own provider, `other` the one it does not use.
     pub reviewer: Option<Reviewer>,
+    /// The reviewer's model. Null uses the configured one.
     #[serde(default, deserialize_with = "nullable")]
     pub model: Option<Option<String>>,
+    /// The reviewer's effort. Null uses the configured one.
     #[serde(default, deserialize_with = "nullable")]
     pub effort: Option<Option<Effort>>,
+    /// What the reviewer should look for.
     pub focus: Option<String>,
+    /// `push` sends items to the agent, `quiet` waits for `updates`.
     pub delivery: Option<Delivery>,
+    /// How much the agent tells the user about items.
+    pub tell_user: Option<TellUser>,
+    /// Review when a turn ends.
     pub turn_end: Option<bool>,
+    /// Review at this interval during activity. 0 turns it off.
     pub interval_seconds: Option<u32>,
+    /// Review after this many tool calls. 0 turns it off.
     pub tool_calls: Option<u32>,
+    /// Lowest severity sent to the agent.
     pub min_severity: Option<Severity>,
+    /// Lowest severity that can block the end of a turn, with `stop_block`.
     pub block_severity: Option<Severity>,
+    /// Limit for this follower. 0 turns off reviews.
     pub reviews_per_hour: Option<u32>,
-    pub notes_per_delivery: Option<usize>,
+    /// Item lines sent at once, from 1 to 20.
+    #[serde(alias = "notes_per_delivery")]
+    pub lines_per_delivery: Option<usize>,
+    /// Block the end of a turn once for each open item.
+    pub stop_block: Option<bool>,
+    /// Check each resolved item again.
+    pub rechecks: Option<bool>,
+    /// Time limit for one review. Null uses the configured one.
     #[serde(default, deserialize_with = "nullable")]
     pub timeout_seconds: Option<Option<u32>>,
+    /// How long after activity the interval still applies.
     pub idle_seconds: Option<u32>,
+    /// Include uncommitted and new committed changes.
     pub capture_diff: Option<bool>,
+    /// How much of the session the first review reads.
     pub initial_context_bytes: Option<usize>,
+    /// How often an item can reopen by itself. 0 sets no limit.
     pub max_reopens: Option<u32>,
+    /// Start a new reviewer conversation above this size. 0 turns it off.
     pub rotate_after_input_tokens: Option<u64>,
 }
 
@@ -256,13 +301,16 @@ impl Default for Settings {
             effort: None,
             focus: String::new(),
             delivery: Delivery::Push,
+            tell_user: TellUser::default(),
             turn_end: true,
             interval_seconds: 300,
             tool_calls: 15,
             min_severity: Severity::Low,
             block_severity: Severity::High,
             reviews_per_hour: 6,
-            notes_per_delivery: 3,
+            lines_per_delivery: 3,
+            stop_block: false,
+            rechecks: false,
             timeout_seconds: None,
             idle_seconds: 300,
             capture_diff: true,
@@ -290,13 +338,16 @@ impl Settings {
             effort,
             focus,
             delivery,
+            tell_user,
             turn_end,
             interval_seconds,
             tool_calls,
             min_severity,
             block_severity,
             reviews_per_hour,
-            notes_per_delivery,
+            lines_per_delivery,
+            stop_block,
+            rechecks,
             timeout_seconds,
             idle_seconds,
             capture_diff,
@@ -318,11 +369,26 @@ impl Settings {
         self.patched(patch)
     }
 
+    /// The settings as tools show them.
+    pub fn public(&self) -> Value {
+        let mut settings = serde_json::json!(Self {
+            unknown: Unknown::default(),
+            ..self.clone()
+        });
+        if let Some(lines) = settings
+            .as_object_mut()
+            .and_then(|settings| settings.remove("notes_per_delivery"))
+        {
+            settings["lines_per_delivery"] = lines;
+        }
+        settings
+    }
+
     fn validate(&self) -> Result<()> {
         if self.initial_context_bytes > crate::follower::HISTORY_LIMIT {
             return Err("initial_context_bytes must be at most 524288".into());
         }
-        if !(1..=20).contains(&self.notes_per_delivery)
+        if !(1..=20).contains(&self.lines_per_delivery)
             || [self.timeout_seconds, self.tool_reviewer.timeout_seconds]
                 .into_iter()
                 .flatten()
@@ -331,7 +397,7 @@ impl Settings {
             || self.reviews_per_hour > 3600
             || self.focus.len() > 4096
         {
-            return Err("invalid settings: notes_per_delivery must be 1 to 20, timeout_seconds 1 to 3600, idle_seconds positive, reviews_per_hour at most 3600, and focus at most 4096 bytes".into());
+            return Err("invalid settings: lines_per_delivery must be 1 to 20, timeout_seconds 1 to 3600, idle_seconds positive, reviews_per_hour at most 3600, and focus at most 4096 bytes".into());
         }
         Ok(())
     }
@@ -375,15 +441,18 @@ impl Config {
             } else {
                 format!("SEGUIMI_{}", key.to_ascii_uppercase())
             };
-            let Some(raw) = env::var_os(variable) else {
+            let renamed = (key == "notes_per_delivery")
+                .then(|| env::var_os("SEGUIMI_LINES_PER_DELIVERY"))
+                .flatten();
+            let Some(raw) = renamed.or_else(|| env::var_os(variable)) else {
                 continue;
             };
             let raw = raw
                 .into_string()
                 .map_err(|_| "config override is not UTF-8")?;
             *value = match key.as_str() {
-                "reviewer" | "delivery" | "focus" | "model" | "effort" | "min_severity"
-                | "block_severity" => Value::String(raw),
+                "reviewer" | "delivery" | "tell_user" | "focus" | "model" | "effort"
+                | "min_severity" | "block_severity" => Value::String(raw),
                 _ => serde_json::from_str(&raw)?,
             };
         }
@@ -441,26 +510,38 @@ impl Config {
         settings: &Settings,
         target: Provider,
     ) -> Result<(ReviewerPlan, Duration)> {
-        let explicit = match settings.reviewer {
-            Reviewer::Claude => Some(Provider::Claude),
-            Reviewer::Codex => Some(Provider::Codex),
-            Reviewer::Auto => None,
+        let other = |provider| match provider {
+            Provider::Claude => Provider::Codex,
+            Provider::Codex => Provider::Claude,
         };
-        let (provider, selection) = if let Some(provider) = explicit {
-            (provider, ReviewerSelection::Explicit)
-        } else {
-            let other = match target {
-                Provider::Claude => Provider::Codex,
-                Provider::Codex => Provider::Claude,
-            };
-            if which::which(other.name()).is_ok() {
-                (other, ReviewerSelection::OtherProvider)
-            } else if which::which(target.name()).is_ok() {
-                (target, ReviewerSelection::TargetProviderFallback)
-            } else {
-                return Err("No reviewer executable found for either claude or codex.".into());
+        let (provider, selection) = match settings.reviewer {
+            Reviewer::Claude => {
+                return self.reviewer_on(Provider::Claude, ReviewerSelection::Explicit, settings);
             }
+            Reviewer::Codex => {
+                return self.reviewer_on(Provider::Codex, ReviewerSelection::Explicit, settings);
+            }
+            Reviewer::Auto => (target, ReviewerSelection::TargetProvider),
+            Reviewer::Other => (other(target), ReviewerSelection::OtherProvider),
         };
+        let name = provider.name();
+        if which::which(name).is_err() {
+            return Err(format!(
+                "The reviewer needs the {name} CLI, which is not on PATH. Install it, or set reviewer to \"{}\".",
+                other(provider).name()
+            )
+            .into());
+        }
+        self.reviewer_on(provider, selection, settings)
+    }
+
+    /// The model, effort and timeout for a provider that is already chosen.
+    pub fn reviewer_on(
+        &self,
+        provider: Provider,
+        selection: ReviewerSelection,
+        settings: &Settings,
+    ) -> Result<(ReviewerPlan, Duration)> {
         let arguments = &settings.tool_reviewer;
         let table = match provider {
             Provider::Claude => &self.reviewers.claude,

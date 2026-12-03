@@ -21,19 +21,25 @@ use uuid::Uuid;
 use super::{App, page_limit};
 use crate::{
     Result,
-    documents::{self, FindingsIndex, IndexEntry, Summary, View},
-    findings::Id,
+    documents::{self, IndexEntry, ItemsIndex, Summary, View},
+    findings::{ITEMS, Id},
     skills,
     state::Definition,
 };
 
 const MIME: &str = "application/json";
 const MAX_SUBSCRIPTIONS: usize = 256;
-const MAX_LISTED_FINDINGS: usize = 50;
+const MAX_LISTED_ITEMS: usize = 50;
+
+/// Reads a URI from before findings were renamed to items. Resumed sessions
+/// still hold them.
+fn current_form(base: &str) -> String {
+    base.replacen("/finding", "/item", 1)
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Uri {
-    Finding(Id),
+    Item(Id),
     Follower(Uuid),
     Index(Uuid),
 }
@@ -42,13 +48,14 @@ impl std::str::FromStr for Uri {
     type Err = &'static str;
 
     fn from_str(uri: &str) -> std::result::Result<Self, Self::Err> {
-        if let Some(id) = uri.strip_prefix("seguimi://findings/") {
-            return Ok(Self::Finding(id.parse()?));
+        let uri = &current_form(uri);
+        if let Some(id) = uri.strip_prefix(ITEMS) {
+            return Ok(Self::Item(id.parse()?));
         }
         let invalid = "invalid seguimi resource URI";
         let path = uri.strip_prefix("seguimi://followers/").ok_or(invalid)?;
         let (id, index) = path
-            .strip_suffix("/findings")
+            .strip_suffix("/items")
             .map_or((path, false), |id| (id, true));
         let follower: Uuid = id.parse().map_err(|_| invalid)?;
         if id != follower.to_string() {
@@ -65,16 +72,16 @@ impl std::str::FromStr for Uri {
 impl Uri {
     fn follower(self) -> Uuid {
         match self {
-            Self::Finding(id) => id.follower,
+            Self::Item(id) => id.follower,
             Self::Follower(id) | Self::Index(id) => id,
         }
     }
 
     fn uri(self) -> String {
         match self {
-            Self::Finding(id) => id.uri(),
+            Self::Item(id) => id.uri(),
             Self::Follower(id) => format!("seguimi://followers/{id}"),
-            Self::Index(id) => format!("seguimi://followers/{id}/findings"),
+            Self::Index(id) => format!("seguimi://followers/{id}/items"),
         }
     }
 
@@ -85,7 +92,7 @@ impl Uri {
         options: &Options,
     ) -> Result<Option<Value>> {
         match self {
-            Self::Finding(id) => Ok(definition
+            Self::Item(id) => Ok(definition
                 .findings
                 .get(&id.index)
                 .map(|record| record.document(id, &definition.target.key, &options.view))),
@@ -100,11 +107,11 @@ impl Uri {
             Self::Index(id) => {
                 let after = options.after.as_deref().map(str::parse::<Id>).transpose()?;
                 if after.is_some_and(|after| after.follower != id) {
-                    return Err("after must identify a finding on this follower".into());
+                    return Err("after must identify an item of this follower".into());
                 }
                 let start = after.map_or(0, |after| after.index + 1);
                 let mut entries = definition.findings.range(start..);
-                let findings = entries
+                let items = entries
                     .by_ref()
                     .take(page_limit(options.limit)?)
                     .map(|(&index, record)| IndexEntry {
@@ -113,13 +120,13 @@ impl Uri {
                     })
                     .collect::<Vec<_>>();
                 let next_after = if entries.next().is_some() {
-                    findings.last().map(|entry| entry.summary.id.clone())
+                    items.last().map(|entry| entry.summary.id.clone())
                 } else {
                     None
                 };
-                Ok(Some(serde_json::to_value(FindingsIndex {
+                Ok(Some(serde_json::to_value(ItemsIndex {
                     follower: id,
-                    findings,
+                    items,
                     next_after,
                     update_cursor: definition.update_count(),
                 })?))
@@ -166,14 +173,16 @@ impl Options {
             let value = decode(value)?;
             match (key, uri) {
                 ("fields", _) if value.is_empty() => {}
-                ("fields", Uri::Finding(_) | Uri::Follower(_)) => {
+                ("fields", Uri::Item(_) | Uri::Follower(_)) => {
                     options.view.fields = Some(value.split(',').map(str::to_owned).collect());
                 }
-                ("max_chars", Uri::Finding(_) | Uri::Follower(_)) => {
+                ("max_chars", Uri::Item(_) | Uri::Follower(_)) => {
                     options.view.max_chars = Some(value.parse()?);
                 }
-                ("notes_limit", Uri::Finding(_)) => options.view.notes_limit = Some(value.parse()?),
-                ("rechecks_limit", Uri::Finding(_)) => {
+                ("comments_limit" | "notes_limit", Uri::Item(_)) => {
+                    options.view.comments_limit = Some(value.parse()?)
+                }
+                ("rechecks_limit", Uri::Item(_)) => {
                     options.view.rechecks_limit = Some(value.parse()?)
                 }
                 ("limit", Uri::Index(_)) => {
@@ -219,12 +228,9 @@ pub(super) fn templates(mut router: McpRouter, app: &Arc<App>) -> McpRouter {
         router = router.resource(resource);
     }
     for (name, pattern) in [
-        ("Finding", "seguimi://findings/{id}"),
+        ("Item", "seguimi://items/{id}"),
         ("Follower", "seguimi://followers/{follower_id}"),
-        (
-            "Findings index",
-            "seguimi://followers/{follower_id}/findings",
-        ),
+        ("Items index", "seguimi://followers/{follower_id}/items"),
     ] {
         let app = app.clone();
         let template = ResourceTemplateBuilder::new(pattern)
@@ -280,7 +286,8 @@ impl App {
     }
 
     fn listed_resources(&self, all: bool, resources: &mut Vec<ResourceDefinition>) -> Result<()> {
-        let cwd = self.visible_cwd(all)?;
+        let registrations = self.registrations()?;
+        let current = Self::current(&registrations).ok().flatten();
         let live = self.live.lock().unwrap();
         let mut findings = Vec::new();
         for id in self.store.ids()? {
@@ -288,11 +295,11 @@ impl App {
                 continue;
             };
             let worker = live.followers.get(&id);
-            if !Self::visible(all, cwd.as_deref(), &definition, worker) {
+            if !self.visible(all, current, &definition, worker) {
                 continue;
             }
             resources.push(resource(Uri::Follower(id), format!("Follower {id}")));
-            resources.push(resource(Uri::Index(id), format!("Findings index {id}")));
+            resources.push(resource(Uri::Index(id), format!("Items index {id}")));
             if worker.is_some_and(super::Live::active) {
                 findings.extend(definition.findings.iter().map(|(&index, record)| {
                     (
@@ -307,8 +314,8 @@ impl App {
         resources.extend(
             findings
                 .into_iter()
-                .take(MAX_LISTED_FINDINGS)
-                .map(|(_, id, title)| resource(Uri::Finding(id), title)),
+                .take(MAX_LISTED_ITEMS)
+                .map(|(_, id, title)| resource(Uri::Item(id), title)),
         );
         Ok(())
     }
@@ -448,15 +455,17 @@ fn default_static_view(base: &str, query: &str) -> bool {
                 .is_some_and(|name| skills::GUIDES.iter().any(|guide| guide.0 == name)))
 }
 
-fn static_base(uri: &str) -> Option<&str> {
-    let (base, query) = uri.split_once('?')?;
-    default_static_view(base, query).then_some(base)
+fn static_base(uri: &str) -> Option<String> {
+    let (base, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let base = current_form(base);
+    default_static_view(&base, query).then_some(base)
 }
 
 enum Request {
     Other,
     List(bool),
     ReadQuery(String, Uri, String),
+    /// A read under another form of the URI, which the reply keeps.
     StaticRead(String),
     Subscribe(String),
     Unsubscribe(String),
@@ -484,25 +493,27 @@ impl TowerService<RouterRequest> for Service {
                 Request::List(all)
             }
             McpRequest::ReadResource(params) => {
-                if let Some((base, query)) = params.uri.split_once('?') {
-                    let operation = match base.parse::<Uri>() {
-                        Ok(uri) => Request::ReadQuery(params.uri.clone(), uri, query.to_owned()),
-                        Err(_) if default_static_view(base, query) => {
-                            Request::StaticRead(params.uri.clone())
-                        }
-                        Err(_) => Request::Other,
-                    };
-                    if !matches!(operation, Request::Other) {
-                        params.uri = base.to_owned();
+                let raw = params.uri.clone();
+                let (base, query) = raw.split_once('?').unwrap_or((&raw, ""));
+                let current = current_form(base);
+                let operation = match base.parse::<Uri>() {
+                    Ok(uri) if raw != base => {
+                        Request::ReadQuery(raw.clone(), uri, query.to_owned())
                     }
-                    operation
-                } else {
-                    Request::Other
+                    Ok(_) => Request::StaticRead(raw.clone()),
+                    Err(_) if default_static_view(&current, query) => {
+                        Request::StaticRead(raw.clone())
+                    }
+                    Err(_) => Request::Other,
+                };
+                if !matches!(operation, Request::Other) {
+                    params.uri = current;
                 }
+                operation
             }
             McpRequest::SubscribeResource(params) => {
                 if let Some(base) = static_base(&params.uri) {
-                    params.uri = base.to_owned();
+                    params.uri = base;
                     Request::Other
                 } else {
                     Request::Subscribe(params.uri.clone())
@@ -510,15 +521,20 @@ impl TowerService<RouterRequest> for Service {
             }
             McpRequest::UnsubscribeResource(params) => {
                 if let Some(base) = static_base(&params.uri) {
-                    params.uri = base.to_owned();
+                    params.uri = base;
                     Request::Other
                 } else {
                     Request::Unsubscribe(params.uri.clone())
                 }
             }
-            McpRequest::CallTool(_)
-            | McpRequest::ListTools(_)
-            | McpRequest::ListResourceTemplates(_) => Request::Other,
+            McpRequest::CallTool(params) => {
+                // The name before items were renamed.
+                if params.name == "finding" {
+                    params.name = "item".into();
+                }
+                Request::Other
+            }
+            McpRequest::ListTools(_) | McpRequest::ListResourceTemplates(_) => Request::Other,
             _ => return self.router.call(request),
         };
         let mut router = self.router.clone();

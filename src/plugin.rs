@@ -10,7 +10,7 @@ use std::{
 use clap::Subcommand;
 use serde_json::{Value, json};
 
-use crate::{Result, config, hook::HostProvider, skills};
+use crate::{Result, config, hook::HostProvider, mcp::build_label, skills};
 
 const MARKETPLACE: &str = "seguimi-local";
 const PLUGIN: &str = "seguimi@seguimi-local";
@@ -69,11 +69,11 @@ pub fn run(command: PluginCommand) -> Result<()> {
             let hosts: Vec<_> = Host::select(None)?.iter().map(Host::report).collect();
             println!(
                 "{:#}",
-                json!({"binary": binary()?.to_string_lossy(), "hosts": hosts})
+                json!({"binary": binary()?.to_string_lossy(), "build": build_label(), "hosts": hosts})
             );
         }
         PluginCommand::Status { json: false } => {
-            println!("{}", binary()?.display());
+            println!("{} {}", binary()?.display(), build_label());
             for host in Host::select(None)? {
                 let status = host.status().unwrap_or_else(|error| error.to_string());
                 println!("{}: {status}", host.name);
@@ -286,18 +286,41 @@ impl Host {
         if let Some(path) = self.manual_setup() {
             return Ok(format!("set up by hand in {}", path.display()));
         }
-        let Some(plugin) = self.installed()? else {
-            return Ok("not installed".into());
+        let plugin = match self.installed() {
+            Ok(Some(plugin)) => plugin,
+            Ok(None) => return Ok("not installed".into()),
+            Err(error) => {
+                let version = self.version_on_disk().ok_or_else(|| error.to_string())?;
+                let state = self.freshness(&version)?;
+                return Ok(format!(
+                    "unknown, its CLI failed. The package on disk is {version}, {state}\n{error}"
+                ));
+            }
         };
         let version = plugin["version"].as_str().unwrap_or("unknown version");
-        let mut status = format!("installed {version}");
-        if plugin["enabled"] == false {
-            status.push_str(", disabled");
-        }
-        if version != self.package()?.0 {
-            status.push_str(", set up by another build. Run seguimi plugin install to update it.");
-        }
-        Ok(status)
+        let disabled = if plugin["enabled"] == false {
+            ", disabled"
+        } else {
+            ""
+        };
+        let state = self.freshness(version)?;
+        Ok(format!("installed {version}{disabled}, {state}"))
+    }
+
+    /// Whether this binary would install the same package.
+    fn freshness(&self, version: &str) -> Result<&'static str> {
+        Ok(if version == self.package()?.0 {
+            "current"
+        } else {
+            "outdated. Run seguimi plugin install to update it."
+        })
+    }
+
+    /// The version of the package that the last install wrote.
+    fn version_on_disk(&self) -> Option<String> {
+        let manifest = format!("seguimi/.{}-plugin/plugin.json", self.name);
+        let manifest = read_settings(&self.root.join(manifest))?;
+        Some(manifest["version"].as_str()?.to_owned())
     }
 
     fn report(&self) -> Value {
@@ -308,8 +331,18 @@ impl Host {
                 "enabled": plugin.as_ref().is_some_and(|plugin| plugin["enabled"] != false),
                 "version": plugin.map(|plugin| plugin["version"].clone()),
             }),
-            Err(error) => json!({"host": self.name, "error": error.to_string()}),
+            Err(error) => json!({
+                "host": self.name,
+                "error": error.to_string(),
+                "version_on_disk": self.version_on_disk(),
+            }),
         };
+        let version = ["version", "version_on_disk"]
+            .iter()
+            .find_map(|key| report[key].as_str());
+        if let (Some(version), Ok((current, _))) = (version, self.package()) {
+            report["current"] = json!(version == current);
+        }
         if let Some(path) = self.manual_setup() {
             report["manual_setup"] = json!(path.to_string_lossy());
         }
