@@ -4870,6 +4870,79 @@ fn pending_tool_calls_are_distinguished_from_results_on_each_provider() {
 }
 
 #[test]
+fn shortened_prompt_text_is_marked_and_recorded_as_a_warning() {
+    const SENTENCE: &str = "Do not report something as missing from a message, result or diff";
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({
+        "session":ID,"provider":"claude","reviewer":"codex","capture_diff":false,
+    }));
+    append_claude_turn(&fixture, &path, "Short ask", "Short answer");
+    let review = peer.wait_reviews(&id, 1)["last_review"].clone();
+    assert_eq!(review["warnings"], json!([]));
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(!prompt.contains("[shortened"), "{prompt}");
+    assert!(!prompt.contains(SENTENCE));
+
+    let result = |id: &str, output: String| json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":output}]}});
+    append(
+        &path,
+        &[
+            claude_prompt(&fixture.cwd, &"a".repeat(8192 + 10)),
+            result("call-1", "b".repeat(2048 + 20)),
+        ],
+    );
+    append_claude_turn(
+        &fixture,
+        &path,
+        &"a".repeat(8192 + 10),
+        &"c".repeat(4096 + 30),
+    );
+    let review = peer.wait_reviews(&id, 2)["last_review"].clone();
+    let warnings = review["warnings"].to_string();
+    assert_eq!(review["warnings"].as_array().unwrap().len(), 1);
+    assert!(
+        warnings.contains("latest ask, activity entries ("),
+        "{warnings}"
+    );
+    assert!(!warnings.contains("left out"), "{warnings}");
+    let prompt = fixture.last_launch("codex").prompt;
+    for cut in [
+        "a [shortened: 10 bytes left out]",
+        "b [shortened: 20 bytes left out]",
+        "c [shortened: 30 bytes left out]",
+        SENTENCE,
+    ] {
+        assert!(prompt.contains(cut), "{cut}: {prompt}");
+    }
+
+    let many: Vec<_> = (0..20)
+        .map(|index| result(&format!("call-{index}"), "d".repeat(2000)))
+        .collect();
+    append(&path, &many);
+    append_claude_turn(&fixture, &path, "Last ask", "Last answer");
+    let review = peer.wait_reviews(&id, 3)["last_review"].clone();
+    let prompt = fixture.last_launch("codex").prompt;
+    let dropped: usize = prompt
+        .split_once("Assistant and tool activity\n[shortened: ")
+        .and_then(|(_, rest)| rest.split_once(" earlier entries left out]\n"))
+        .unwrap_or_else(|| panic!("{prompt}"))
+        .0
+        .parse()
+        .unwrap();
+    assert!((5..20).contains(&dropped), "{dropped}");
+    assert_eq!(
+        review["warnings"],
+        json!([format!(
+            "Shortened in the prompt: earlier entries left out ({dropped})."
+        )])
+    );
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn repeated_rechecks_dispute_a_finding_and_send_only_one_push_or_offer() {
     for delivery in ["push", "offer"] {
         let fixture = Fixture::new();

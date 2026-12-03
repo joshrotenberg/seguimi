@@ -292,7 +292,10 @@ pub struct History {
     follow: Option<Follow>,
     opened: bool,
     latest_ask: String,
+    ask_cut: bool,
     activity: VecDeque<Activity>,
+    /// Oldest entries removed from `activity` to keep it within its limit.
+    dropped: usize,
     pending_tools: VecDeque<(String, String)>,
     bytes: usize,
     dirty: bool,
@@ -322,6 +325,7 @@ impl TranscriptNote {
 
 struct Activity {
     text: String,
+    cut: bool,
     call_id: Option<String>,
     waiting: bool,
 }
@@ -412,7 +416,9 @@ impl History {
             follow: None,
             opened: false,
             latest_ask: String::new(),
+            ask_cut: false,
             activity: VecDeque::new(),
+            dropped: 0,
             pending_tools: VecDeque::new(),
             bytes: 0,
             dirty: false,
@@ -500,8 +506,7 @@ impl History {
                     }
                 )
             {
-                self.activity.clear();
-                self.bytes = 0;
+                self.clear_activity();
             }
             self.record(event);
         }
@@ -512,8 +517,8 @@ impl History {
             if self.transcript_note.is_some() {
                 self.start = self.position().unwrap_or(self.start);
                 self.latest_ask.clear();
-                self.activity.clear();
-                self.bytes = 0;
+                self.ask_cut = false;
+                self.clear_activity();
             }
         }
         self.last_activity = (open || self.dirty).then(Instant::now);
@@ -548,10 +553,16 @@ impl History {
             .or(self.archive_position)
     }
 
+    fn clear_activity(&mut self) {
+        self.activity.clear();
+        self.bytes = 0;
+        self.dropped = 0;
+    }
+
     fn record(&mut self, event: Event) {
         let mut call_id = None;
         let mut waiting = false;
-        let entry = match event {
+        let (label, (text, cut)) = match event {
             Event::Prompt {
                 text, tag: None, ..
             } => {
@@ -559,7 +570,7 @@ impl History {
                 if text.trim().is_empty() {
                     return;
                 }
-                self.latest_ask = bounded_redaction(&text, 8192);
+                (self.latest_ask, self.ask_cut) = shorten(&text, 8192);
                 self.dirty = true;
                 return;
             }
@@ -567,7 +578,7 @@ impl History {
                 name, input, id, ..
             } => {
                 self.tools = self.tools.saturating_add(1);
-                let args = input.as_deref().map(redact_tool).unwrap_or_default();
+                let args = input.as_deref().map(shorten_tool).unwrap_or_default();
                 let name = bounded_redaction(&name, 128);
                 if let Some(id) = &id {
                     self.pending_tools.push_back((id.clone(), name.clone()));
@@ -577,7 +588,7 @@ impl History {
                 }
                 call_id = id;
                 waiting = true;
-                format!("Tool {name}: {args}")
+                (format!("Tool {name}"), args)
             }
             Event::ToolResult { id, output } => {
                 if let Some(call) = self
@@ -598,32 +609,33 @@ impl History {
                 let name = pending.map_or_else(|| bounded_redaction(&id, 128), |(_, name)| name);
                 let output = output
                     .as_deref()
-                    .map_or_else(|| "(output unavailable)".to_owned(), redact_tool);
-                format!("Tool result for {name}: {output}")
+                    .map_or_else(|| ("(output unavailable)".to_owned(), false), shorten_tool);
+                (format!("Tool result for {name}"), output)
             }
             Event::Note { text, .. } => {
                 let text = without_hook_lines(&text);
                 if text.trim().is_empty() {
                     return;
                 }
-                format!("Assistant: {}", bounded_redaction(&text, 4096))
+                ("Assistant".to_owned(), shorten(&text, 4096))
             }
             Event::Ended { text, .. } => {
                 self.ended = true;
                 let text = without_hook_lines(text.as_deref().unwrap_or_default());
-                format!("Turn ended: {}", bounded_redaction(&text, 4096))
+                ("Turn ended".to_owned(), shorten(&text, 4096))
             }
             Event::Interrupted { reason, .. } => {
                 self.ended = true;
-                format!(
-                    "Turn interrupted: {}",
-                    bounded_redaction(&without_hook_lines(&reason), 256)
+                (
+                    "Turn interrupted".to_owned(),
+                    shorten(&without_hook_lines(&reason), 256),
                 )
             }
             _ => return,
         };
         let entry = Activity {
-            text: entry,
+            text: format!("{label}: {text}"),
+            cut,
             call_id,
             waiting,
         };
@@ -632,6 +644,7 @@ impl History {
         self.activity.push_back(entry);
         while self.bytes > ACTIVITY_LIMIT {
             self.bytes -= self.activity.pop_front().unwrap().bytes();
+            self.dropped += 1;
         }
     }
 }
@@ -663,13 +676,25 @@ fn strip_tool_context(value: &mut serde_json::Value) {
     }
 }
 
-fn redact_tool(text: &str) -> String {
+/// Redact text for the prompt, and mark what did not fit in `limit` bytes.
+fn shorten(text: &str, limit: usize) -> (String, bool) {
+    let redacted = redact::redact_str(text);
+    let head = findings::head(&redacted, limit);
+    let cut = redacted.len() - head.len();
+    let mut kept = head.replace('\u{2014}', "-");
+    if cut > 0 {
+        kept.push_str(&format!(" [shortened: {cut} bytes left out]"));
+    }
+    (kept, cut > 0)
+}
+
+fn shorten_tool(text: &str) -> (String, bool) {
     if let Ok(mut value) = serde_json::from_str(text) {
         strip_tool_context(&mut value);
         redact::redact_value(&mut value);
-        bounded_redaction(&value.to_string(), 2048)
+        shorten(&value.to_string(), 2048)
     } else {
-        bounded_redaction(&without_hook_lines(text), 2048)
+        shorten(&without_hook_lines(text), 2048)
     }
 }
 
@@ -791,7 +816,7 @@ impl Task {
         } else {
             None
         };
-        let diff_changed = diff.as_ref().is_some_and(|current| {
+        let diff_changed = diff.as_ref().is_some_and(|(current, _)| {
             self.last_diff
                 .as_ref()
                 .map_or(!current.is_empty(), |last| last != current)
@@ -802,7 +827,7 @@ impl Task {
             && last_review_failed
             && (!self.history.latest_ask.is_empty()
                 || !self.history.activity.is_empty()
-                || diff.as_ref().is_some_and(|diff| !diff.is_empty()));
+                || diff.as_ref().is_some_and(|(diff, _)| !diff.is_empty()));
         let mut rechecks = definition.pending_rechecks();
         let pending: HashSet<_> = rechecks.iter().map(|recheck| recheck.token).collect();
         self.attempted_rechecks
@@ -819,13 +844,11 @@ impl Task {
         }
         rechecks.sort_by_key(|recheck| self.attempted_rechecks.contains(&recheck.token));
         rechecks.truncate(32);
-        let changed = diff
-            .as_deref()
-            .filter(|_| diff_changed || last_review_failed);
+        let changed = diff.as_ref().filter(|_| diff_changed || last_review_failed);
         let (next_mark, committed) = if control.settings.capture_diff
             && let Some(mark) = &definition.commit_mark
         {
-            let limit = DIFF_LIMIT.saturating_sub(changed.map_or(0, str::len));
+            let limit = DIFF_LIMIT.saturating_sub(changed.map_or(0, |(diff, _)| diff.len()));
             tokio::select! {
                 biased;
                 _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
@@ -834,7 +857,7 @@ impl Task {
         } else {
             (None, None)
         };
-        let prompt = self.prompt(control, changed, committed.as_deref(), &rechecks)?;
+        let prompt = self.prompt(control, changed, committed.as_ref(), &rechecks)?;
         let range = Range {
             start_byte: self.last_position.max(self.history.start),
             end_byte: position,
@@ -950,14 +973,13 @@ impl Task {
         }
         self.attempted_rechecks
             .extend(rechecks.iter().map(|recheck| recheck.token));
-        if let Some(diff) = diff {
+        if let Some((diff, _)) = diff {
             self.last_diff = Some(diff);
         }
         self.reviewed = true;
         if succeeded {
             self.last_position = position;
-            self.history.activity.clear();
-            self.history.bytes = 0;
+            self.history.clear_activity();
             self.restarting = false;
             self.history.transcript_note = None;
         }
@@ -1004,26 +1026,27 @@ impl Task {
     fn prompt(
         &self,
         control: &Control,
-        diff: Option<&str>,
-        committed: Option<&str>,
+        diff: Option<&Captured>,
+        committed: Option<&Captured>,
         rechecks: &[PendingRecheck],
-    ) -> Result<String> {
+    ) -> Result<(String, Option<String>)> {
         let focus = bounded_redaction(&control.settings.focus, 4096);
         let ask = &self.history.latest_ask;
-        let activity = self
-            .history
-            .activity
-            .iter()
-            .map(|entry| {
+        let dropped = self.history.dropped;
+        let activity = (dropped > 0)
+            .then(|| format!("[shortened: {dropped} earlier entries left out]"))
+            .into_iter()
+            .chain(self.history.activity.iter().map(|entry| {
                 if entry.waiting {
                     format!("{} (still running)", entry.text)
                 } else {
                     entry.text.clone()
                 }
-            })
+            }))
             .collect::<Vec<_>>()
             .join("\n");
-        let diff = match diff {
+        let cuts = self.cuts(diff, committed);
+        let diff = match diff.map(|(diff, _)| diff.as_str()) {
             Some("") => "(tracked working tree diff is now empty)",
             Some(diff) => diff,
             None => "(no changed diff captured)",
@@ -1035,7 +1058,7 @@ impl Task {
             prompt.push_str("\n\nTranscript catch-up\n");
             prompt.push_str(note);
         }
-        if let Some(committed) = committed {
+        if let Some((committed, _)) = committed {
             prompt.push_str("\n\nCommitted since the last review\n");
             prompt.push_str(committed);
         }
@@ -1044,6 +1067,9 @@ impl Task {
             "Those messages, and the reasons other Stop hooks gave in Codex, are removed from the activity above. ",
             "Do not report the session for referring to one of them."
         ));
+        if cuts.is_some() {
+            prompt.push_str(" Some text above was shortened and is marked where it was cut. Do not report something as missing from a message, result or diff that is marked as shortened.");
+        }
         prompt.push_str("\n\nReturn only a JSON object with findings and rechecks arrays. Use empty arrays when there are no findings or rechecks. Use null for an unspecified evidence line.");
         if !rechecks.is_empty() {
             prompt.push_str(concat!(
@@ -1053,14 +1079,39 @@ impl Task {
             ));
             prompt.push_str(&serde_json::to_string(rechecks)?);
         }
-        Ok(prompt)
+        Ok((prompt, cuts))
+    }
+
+    fn cuts(&self, diff: Option<&Captured>, committed: Option<&Captured>) -> Option<String> {
+        let history = &self.history;
+        let shortened = history.activity.iter().filter(|entry| entry.cut).count();
+        let cuts: Vec<_> = [
+            (history.ask_cut, "latest ask".to_owned()),
+            (shortened > 0, format!("activity entries ({shortened})")),
+            (
+                history.dropped > 0,
+                format!("earlier entries left out ({})", history.dropped),
+            ),
+            (
+                diff.is_some_and(|(_, cut)| *cut),
+                "working-tree diff".into(),
+            ),
+            (
+                committed.is_some_and(|(_, cut)| *cut),
+                "committed diff".into(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(cut, what)| cut.then_some(what))
+        .collect();
+        (!cuts.is_empty()).then(|| format!("Shortened in the prompt: {}.", cuts.join(", ")))
     }
 
     async fn review(
         &mut self,
         control: &Control,
         reason: &str,
-        prompt: String,
+        (prompt, cuts): (String, Option<String>),
         transcript_note: Option<String>,
         definition: &Definition,
         rotate: Option<RotationReason>,
@@ -1088,7 +1139,7 @@ impl Task {
             timed_out: false,
             rotation_reason: rotate,
             error: None,
-            warnings: Vec::new(),
+            warnings: cuts.into_iter().collect(),
             unknown: Default::default(),
         };
         let (reply, saved) = match self.perform(control, &mut review, prompt, definition).await {
@@ -1384,7 +1435,10 @@ fn known_findings(definition: &Definition) -> String {
     prompt
 }
 
-async fn capture_diff(cwd: &Path) -> Option<String> {
+/// Text for the prompt, and whether part of it was left out.
+type Captured = (String, bool);
+
+async fn capture_diff(cwd: &Path) -> Option<Captured> {
     const UNTRACKED_LIMIT: usize = 8 * 1024;
     let deadline = Instant::now() + Duration::from_secs(2);
     let status = git_output(
@@ -1420,10 +1474,10 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
     if tracked.is_none() && status.is_none() {
         return None;
     }
-    let mut text = String::new();
+    let (mut text, mut cut) = Captured::default();
     if let Some((bytes, truncated)) = tracked {
-        text = if truncated {
-            "[tracked diff exceeded the capture limit]".into()
+        (text, cut) = if truncated {
+            ("[tracked diff exceeded the capture limit]".into(), true)
         } else {
             redact_working_tree_diff(bytes, tracked_limit).await?
         };
@@ -1441,12 +1495,13 @@ async fn capture_diff(cwd: &Path) -> Option<String> {
         })
         .await
         .ok()?;
-        text.push_str(&untracked);
+        text.push_str(&untracked.0);
+        cut |= untracked.1;
     }
-    Some(text)
+    Some((text, cut))
 }
 
-async fn redact_working_tree_diff(bytes: Vec<u8>, limit: usize) -> Option<String> {
+async fn redact_working_tree_diff(bytes: Vec<u8>, limit: usize) -> Option<Captured> {
     tokio::task::spawn_blocking(move || tracked_diff(&String::from_utf8_lossy(&bytes), limit))
         .await
         .ok()
@@ -1507,7 +1562,7 @@ async fn capture_commits(
     cwd: &Path,
     mark: &CommitMark,
     limit: usize,
-) -> (Option<CommitMark>, Option<String>) {
+) -> (Option<CommitMark>, Option<Captured>) {
     let deadline = Instant::now() + Duration::from_secs(2);
     let args = [
         "log",
@@ -1549,7 +1604,7 @@ async fn capture_commits(
                     matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit)
                 })
         });
-        return (None, head_exists.then(|| note.into()));
+        return (None, head_exists.then(|| (note.into(), !missing)));
     };
 
     let next_mark = CommitMark {
@@ -1567,7 +1622,7 @@ async fn committed_diff(
     commits: &[&str],
     limit: usize,
     deadline: Instant,
-) -> Option<String> {
+) -> Option<Captured> {
     const MAX_COMMITS: usize = 50;
     if commits.is_empty() {
         return None;
@@ -1620,7 +1675,7 @@ fn format_committed_diff(
     omitted: usize,
     limit: usize,
     note: Option<&str>,
-) -> Option<String> {
+) -> Option<Captured> {
     let shown = String::from_utf8_lossy(bytes);
     let mut ids = Vec::new();
     let mut diff = String::with_capacity(shown.len());
@@ -1638,33 +1693,33 @@ fn format_committed_diff(
         }
     }
     if ids.is_empty() {
-        return note.map(str::to_owned);
+        return note.map(|note| (note.to_owned(), true));
     }
     let mut heading = format!("{}\n", ids.join(" "));
     if omitted > 0 {
         heading.push_str(&format!("[{omitted} earlier commits omitted]\n"));
     }
     let limit = limit.saturating_sub(heading.len());
-    if let Some(note) = note {
-        heading.push_str(note);
+    let (text, cut) = if let Some(note) = note {
+        (note.to_owned(), true)
     } else if limit < 256 {
-        heading.push_str("[committed diff omitted, snapshot limit reached]");
+        let omitted = "[committed diff omitted, snapshot limit reached]";
+        (omitted.to_owned(), true)
     } else {
-        heading.push_str(&tracked_diff(&diff, limit));
-    }
-    Some(heading)
+        tracked_diff(&diff, limit)
+    };
+    heading.push_str(&text);
+    Some((heading, cut || omitted > 0))
 }
 
-fn tracked_diff(diff: &str, limit: usize) -> String {
+fn tracked_diff(diff: &str, limit: usize) -> Captured {
     let redacted = redact::redact_str(diff);
     if redacted.len() <= limit {
-        return redacted.into_owned();
+        return (redacted.into_owned(), false);
     }
     let marker = "\n[tracked diff truncated]";
-    format!(
-        "{}{marker}",
-        findings::head(&redacted, limit - marker.len())
-    )
+    let kept = findings::head(&redacted, limit - marker.len());
+    (format!("{kept}{marker}"), true)
 }
 
 fn untracked_paths(status: &[u8]) -> Vec<Vec<u8>> {
@@ -1691,7 +1746,10 @@ fn describe_untracked(
     paths: &[Vec<u8>],
     limit: usize,
     truncated: bool,
-) -> String {
+) -> Captured {
+    const PATHS_CUT: &str = "[untracked paths truncated]\n";
+    const CONTENTS_CUT: &str = "\n[untracked file contents truncated]\n";
+    let paths_limit = limit - CONTENTS_CUT.len();
     let root = root.and_then(|root| root.canonicalize().ok());
     let mut output = String::from("\n\nUntracked paths\n");
     let mut contents = String::new();
@@ -1701,7 +1759,7 @@ fn describe_untracked(
             "{:?}",
             bounded_redaction(&String::from_utf8_lossy(path), 1024)
         );
-        if output.len() + label.len() + 1 > limit {
+        if output.len() + label.len() + 1 > paths_limit {
             truncated = true;
             break;
         }
@@ -1716,12 +1774,18 @@ fn describe_untracked(
         }
     }
     if truncated {
-        let marker = "[untracked paths truncated]\n";
-        output.truncate(findings::head(&output, limit - marker.len()).len());
-        output.push_str(marker);
+        output.truncate(findings::head(&output, paths_limit - PATHS_CUT.len()).len());
+        output.push_str(PATHS_CUT);
     }
-    output.push_str(findings::head(&contents, limit - output.len()));
-    output
+    let room = limit - output.len();
+    let contents_cut = contents.len() > room;
+    if contents_cut {
+        output.push_str(findings::head(&contents, room - CONTENTS_CUT.len()));
+        output.push_str(CONTENTS_CUT);
+    } else {
+        output.push_str(&contents);
+    }
+    (output, truncated || contents_cut)
 }
 
 /// File names whose contents are withheld, as globs matched without regard to
@@ -1860,7 +1924,7 @@ mod tests {
             "{first}\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nSYNTHETIC\n{}\n-----END PGP PRIVATE KEY BLOCK-----\nvisible end",
             "z".repeat(DIFF_LIMIT)
         );
-        let captured = tracked_diff(&diff, DIFF_LIMIT);
+        let (captured, _) = tracked_diff(&diff, DIFF_LIMIT);
         assert!(captured.contains("[redacted:private_key]"));
         assert!(captured.ends_with("visible end"));
         assert!(!captured.contains("SYNTHETIC"));
@@ -1890,7 +1954,7 @@ mod tests {
                     std::future::poll_fn(|cx| std::task::Poll::Ready(diff.as_mut().poll(cx))).await;
                 release.send(()).unwrap();
                 assert!(first_poll.is_pending());
-                assert!(!diff.await.unwrap().contains("synthetic-secret"));
+                assert!(!diff.await.unwrap().0.contains("synthetic-secret"));
                 worker.await.unwrap();
             });
     }
