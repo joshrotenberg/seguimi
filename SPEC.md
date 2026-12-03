@@ -1472,7 +1472,8 @@ JSON documents with generated columns for what is queried.
   retention deletes its rows, so the report keeps its figures.
 - **Report.** `seguimi report` reads the journal instead of the follower
   files. It also reads the review log, which only servers without the journal
-  still write. The log is not imported. Its figures do not change.
+  still write. The log is not imported. A review in both is
+  counted once. Its figures do not change.
 - **What stays in files.** Registrations, breadcrumbs, `servers/`,
   `reviewer-sessions/`, review-process records, the auto-follow lock and
   leases. `followers/leases/` and its lock files

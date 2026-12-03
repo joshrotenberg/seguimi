@@ -1,7 +1,7 @@
 //! Follower state in SQLite.
 //!
 //! Current state is one JSON document per row, with generated columns for what
-//! is queried. History is append-only.
+//! is queried.
 
 use std::{
     collections::BTreeMap,
@@ -35,7 +35,8 @@ const HOOK_WAIT: Duration = Duration::from_millis(50);
 pub struct Journal {
     path: PathBuf,
     /// Each operation takes a connection, so a store call made inside an
-    /// update reads the last commit instead of waiting for itself.
+    /// update reads the last commit instead of waiting for itself. A write
+    /// there always finds the journal busy.
     idle: Mutex<Vec<Connection>>,
 }
 
