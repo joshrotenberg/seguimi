@@ -370,9 +370,12 @@ impl Record {
         self.created_at
     }
 
-    /// The current session is the one to tell about the item.
-    pub fn clear_origin(&mut self) {
-        self.origin_session = None;
+    /// Makes a reported item one of the current session.
+    pub fn take_over(&mut self, review: &Attribution, range: Range) {
+        if self.origin_session.take().is_some() {
+            self.review = Some(review.clone());
+            self.range = Some(range);
+        }
     }
 
     pub fn preserve_origin(&mut self, session: &SessionKey) {

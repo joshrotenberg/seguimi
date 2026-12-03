@@ -587,7 +587,8 @@ Pass `{"adopt":"FOLLOWER_ID"}` to take over an inactive follower as the
 registered calling session. Its id, settings, pause state, items, cursor
 and compatible reviewer history carry over. Add `session` and optionally `provider` to
 retarget it. For a retarget, the transcript starts from the new target's
-bounded tail. Existing item documents retain their original session.
+bounded tail. Existing items keep their original session until a
+later review reports one again.
 The `auto` reviewer choice is resolved against the new target provider.
 A change of reviewer provider or working directory starts a fresh reviewer
 seeded with items. Retargeting to the saved reviewer's own native

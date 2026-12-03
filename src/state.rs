@@ -763,6 +763,7 @@ impl Definition {
                     note.push(' ');
                     note.push_str(&detail);
                 }
+                record.take_over(review, range);
                 record.add_note(note, None, review.completed_at);
                 let event = if record.status() == Status::Disputed {
                     UpdateEvent::Disputed
@@ -803,7 +804,7 @@ impl Definition {
                 if !rechecks && record.can_reopen(limit, read_at) {
                     let detail = bounded_redaction(&finding.detail, 1600);
                     record.reopen_by_itself(review.completed_at);
-                    record.clear_origin();
+                    record.take_over(review, range);
                     record.add_note(
                         format!("Review {} reported this again. {detail}", review.id),
                         None,

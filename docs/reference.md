@@ -446,7 +446,8 @@ take over a follower. Pass the new `session` when continuing in another
 transcript. The `auto` reviewer is resolved against the new target provider.
 A change of reviewer provider or working directory starts a fresh reviewer.
 Earlier items retain their original session and stay out of the new
-session's hook notifications and Stop decisions.
+session's hook notifications and Stop decisions, until a later review reports
+one again.
 
 Set `restore = false` or `SEGUIMI_RESTORE=false` to leave activation of
 existing inactive followers to explicit `resume` or `follow` with `adopt`.
