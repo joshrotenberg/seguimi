@@ -162,8 +162,7 @@ impl Launcher {
             );
         }
         let mut result = result?;
-        // Wrapper errors quote the command line before stderr, and only the
-        // first part of an error is kept.
+        // Other wrapper errors can quote the command line.
         if let (Some(registration), Some(error)) = (&command.registration, &mut result.error) {
             *error = error.replace(&format!("{REVIEW_EXEC} {registration} "), "");
         }
@@ -271,10 +270,17 @@ impl Launcher {
             Ok(output) => output.stdout,
             Err(error) => {
                 reply.timed_out = codex_timed_out(&error);
-                reply.error = Some(error.to_string());
-                if let codex_wrapper::Error::CommandFailed { stdout, .. } = error {
+                if let codex_wrapper::Error::CommandFailed {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    ..
+                } = error
+                {
+                    reply.error = Some(command_failure("codex", exit_code, &stdout, &stderr));
                     stdout
                 } else {
+                    reply.error = Some(error.to_string());
                     return Ok(reply);
                 }
             }
@@ -526,7 +532,15 @@ async fn claude(
         Err(error) => {
             return Ok(Reply {
                 timed_out: matches!(error, claude_wrapper::Error::Timeout { .. }),
-                error: Some(error.to_string()),
+                error: Some(match &error {
+                    claude_wrapper::Error::CommandFailed {
+                        exit_code,
+                        stdout,
+                        stderr,
+                        ..
+                    } => command_failure("claude", *exit_code, stdout, stderr),
+                    _ => error.to_string(),
+                }),
                 ..Reply::default()
             });
         }
@@ -608,6 +622,19 @@ fn codex_client(cwd: &Path, binary: &Path, env: &Environment) -> CodexBuilder {
         .die_with_parent(true)
         .termination_signal(codex_wrapper::TerminationSignal::Interrupt)
         .termination_grace(STOP_GRACE)
+}
+
+/// Only the first part of an error is kept, so leave out the command line: its
+/// reply schema alone can fill the limit.
+fn command_failure(provider: &str, exit_code: i32, stdout: &str, stderr: &str) -> String {
+    let mut text = format!("{provider} exited with code {exit_code}");
+    for output in [stderr.trim(), stdout.trim()] {
+        if !output.is_empty() {
+            text.push('\n');
+            text.push_str(output);
+        }
+    }
+    text
 }
 
 fn codex_timed_out(error: &codex_wrapper::Error) -> bool {
