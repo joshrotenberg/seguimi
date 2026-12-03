@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::{Result, findings::Severity, session::Provider};
+use crate::{Result, findings::Severity, session::Provider, state::Unknown};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +52,8 @@ pub struct Settings {
     pub rotate_after_input_tokens: u64,
     #[serde(skip_serializing_if = "ReviewerDefaults::is_empty")]
     pub tool_reviewer: ReviewerDefaults,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,6 +270,7 @@ impl Default for Settings {
             max_reopens: 2,
             rotate_after_input_tokens: 200_000,
             tool_reviewer: ReviewerDefaults::default(),
+            unknown: Unknown::default(),
         }
     }
 }

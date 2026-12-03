@@ -133,6 +133,7 @@ if [ "$provider" = codex ]; then
     fi
     printf '%s\n' '{"type":"event_msg","payload":{"type":"task_complete"}}' >> "$rollout"
     printf '%s\n' '{"type":"thread.started","thread_id":"'"$native"'"}'
+    if [ -f "$directory/denied-calls" ]; then /bin/cat "$directory/denied-calls"; fi
     printf '{"type":"turn.completed","usage":{"input_tokens":%s,"output_tokens":%s}}\n' "$((25 * number))" "$total"
     printf '%s\n' "$reply" > "$output"
 else
@@ -141,6 +142,7 @@ else
         result="$result,\"iterations\":[{\"type\":\"message\",\"input_tokens\":1,\"cache_read_input_tokens\":24,\"cache_creation_input_tokens\":17},{\"type\":\"message\",\"input_tokens\":1,\"cache_read_input_tokens\":$((last_input - 4)),\"cache_creation_input_tokens\":3}]"
     fi
     result="$result}"
+    if [ -f "$directory/denied-calls" ]; then result="$result,$(<"$directory/denied-calls")"; fi
     if [ "$structured" = 1 ]; then result="$result,\"structured_output\":$reply"; fi
     if [ -f "$directory/array-reply" ]; then
         printf '%s\n' '[{"type":"system","subtype":"init","model":"fixture-claude-model","claude_code_version":"2.1.000"},'"$result"'}]'

@@ -75,8 +75,8 @@ Claude Code or Codex.
 3. Continue working. New findings reach the agent with your next prompt or after
    its next tool call.
 4. To see what happened, ask the session to call `followers`, and `updates` with
-   the follower ID. A review can finish with no findings. If the state is `error`,
-   `followers` with `detail:true` gives the reason.
+   the follower ID. A review can finish with no findings. If the last outcome is
+   `failed`, `followers` with `detail:true` gives the reason.
 
 The bundled guides cover choosing reviewers for a project, common settings and
 handling findings. The agent can read them, and so can you:
@@ -169,7 +169,7 @@ change them with `configure`.
 
 Every setting in the first table can also be passed to `follow`, for example
 `{"focus":"Tests and error handling"}`, or to `configure` with the follower's
-`id`. Check the spelling: these tools ignore names they do not know.
+`id`.
 
 Under `[defaults]`:
 
@@ -233,7 +233,8 @@ file is part of its activity and is sent, with the same secret removal.
 - Windows is not supported.
 - A Claude reviewer needs Claude Code's sandbox. Reviews fail where it is not
   available.
-- The session is not told when a review fails. `followers` shows it.
+- The session is told after two failed reviews in a row. `followers` shows the
+  first one.
 - After a reload, only the most recently active reviewer of a session returns on
   its own. `follow` with `adopt` brings back another.
 - Work done inside subagents is not in the reviewed activity. Their file changes
@@ -241,12 +242,12 @@ file is part of its activity and is sent, with the same secret removal.
 - Claude Code sessions started with `--agent` are not registered and get no
   findings from hooks.
 - A new reviewer starts near the latest turn. It does not read the whole session.
-- Each review gets at most 24 KiB of activity and 32 KiB of changes. Older
-  activity is dropped without a mark.
+- Each review gets at most 24 KiB of activity and 32 KiB of changes.
+  What was left out is marked.
 - If several Codex sessions share a process, a session's reviewer returns after
   its first seguimi call.
 - A Claude reviewer can be refused when it searches outside the session's working
-  directory. The review does not report this.
+  directory. The review's warnings list the refused calls.
 - On macOS, a Claude reviewer's sandbox can reach the keychain service. In a
   test it read an item's metadata. Whether it can read a secret is not known.
 - Reviews by Claude fail in a directory whose path contains any of
@@ -263,8 +264,7 @@ Planned:
 - Stricter default instructions, with at most three items per review.
 - Review pacing with a minimum gap, and back-off when findings are rejected.
 - Hourly limits on the lines added to a session.
-- A status line when a reviewer fails or stops.
-- A recorded outcome and coverage for each review.
+- Recorded coverage for each review.
 - Every reviewer of a session returns after a reload.
 - `seguimi report`, with counts of reviews, findings and tokens.
 - `review_now` that can wait for the result.
