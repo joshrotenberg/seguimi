@@ -1941,11 +1941,14 @@ fn describe_untracked(
 
 const MAX_UNTRACKED_FILE: u64 = 4096;
 
+/// A file withheld for its name does not count: its size changes nothing.
 fn too_large(root: &Path, path: &[u8]) -> bool {
     std::str::from_utf8(path).is_ok_and(|path| {
-        root.join(path)
-            .symlink_metadata()
-            .is_ok_and(|file| file.is_file() && file.len() > MAX_UNTRACKED_FILE)
+        !private_name(path.rsplit('/').next().unwrap_or(path))
+            && root
+                .join(path)
+                .symlink_metadata()
+                .is_ok_and(|file| file.is_file() && file.len() > MAX_UNTRACKED_FILE)
     })
 }
 
@@ -2091,6 +2094,28 @@ mod tests {
         assert!(captured.ends_with("visible end"));
         assert!(!captured.contains("SYNTHETIC"));
         assert!(captured.len() <= DIFF_LIMIT);
+    }
+
+    #[test]
+    fn a_withheld_file_does_not_count_as_shortened() {
+        let private = format!(
+            "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n{}",
+            "+SYNTHETIC\n".repeat(DIFF_LIMIT)
+        );
+        let ordinary = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n+visible\n";
+        let (captured, cut) = tracked_diff(&format!("{private}{ordinary}"), DIFF_LIMIT);
+        assert!(!cut);
+        assert_eq!(
+            captured,
+            format!("diff --git a/.env b/.env\n[contents withheld]\n{ordinary}")
+        );
+
+        // A cut after the withheld section keeps its contents out too.
+        let long = format!("{private}{ordinary}{}", "+more\n".repeat(DIFF_LIMIT));
+        let (captured, cut) = tracked_diff(&long, DIFF_LIMIT);
+        assert!(cut);
+        assert!(captured.contains("[contents withheld]"));
+        assert!(!captured.contains("SYNTHETIC"));
     }
 
     #[test]

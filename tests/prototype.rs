@@ -5138,6 +5138,28 @@ fn an_untracked_file_too_large_to_show_is_marked() {
 }
 
 #[test]
+fn a_large_untracked_credential_file_is_not_marked_as_shortened() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fs::write(fixture.cwd.join("status-porcelain"), "?? .env\0").unwrap();
+    fs::write(fixture.cwd.join(".env"), "PRIVATE ".repeat(1000)).unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID}));
+    append_claude_turn(&fixture, &path, "First ask", "First answer");
+    let review = peer.wait_reviews(&id, 1)["last_review"].clone();
+    assert!(
+        review["warnings"].as_array().is_none_or(Vec::is_empty),
+        "{review}"
+    );
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("\".env\"\n"), "{prompt}");
+    assert!(!prompt.contains("[contents left out]"), "{prompt}");
+    assert!(!prompt.contains("PRIVATE"), "{prompt}");
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn denied_reviewer_calls_become_a_warning() {
     for (provider, denied, warning) in [
         (
