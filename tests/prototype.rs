@@ -3652,6 +3652,30 @@ fn restoring_a_lease_stops_the_review_left_by_sigkill() {
 }
 
 #[test]
+fn a_failed_launch_reports_the_providers_own_error() {
+    for provider in ["claude", "codex"] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        executable(
+            &fixture.root().join("bin").join(provider),
+            "#!/bin/sh\necho 'error: REAL REASON' >&2\nexit 1\n",
+        );
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID,"reviewer":provider,"capture_diff":false}));
+        append_claude_turn(&fixture, &path, "Review this", "Ready");
+        wait_until(|| peer.follower(&id)["state"] == "error");
+        let error = peer.follower(&id)["last_review"]["error"].clone();
+        let error = error.as_str().unwrap();
+        assert!(!error.contains("seguimi-review-exec"), "{error}");
+        assert!(
+            error.contains("REAL REASON") || provider == "claude",
+            "{error}"
+        );
+        assert!(peer.close().unwrap().success());
+    }
+}
+
+#[test]
 fn restoring_a_lease_leaves_a_reviewer_with_a_different_start_time_running() {
     let other = Fixture::new();
     let other_path = other.transcript("claude");

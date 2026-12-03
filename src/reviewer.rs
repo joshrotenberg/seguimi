@@ -162,6 +162,11 @@ impl Launcher {
             );
         }
         let mut result = result?;
+        // Wrapper errors quote the command line before stderr, and only the
+        // first part of an error is kept.
+        if let (Some(registration), Some(error)) = (&command.registration, &mut result.error) {
+            *error = error.replace(&format!("{REVIEW_EXEC} {registration} "), "");
+        }
         if version.is_some() {
             result.version = version;
             result.version_from_probe = true;

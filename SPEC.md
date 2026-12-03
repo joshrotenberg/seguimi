@@ -451,7 +451,9 @@ the reviewer uses activity already in memory and the review records a note.
   activation if the verified leader is still running at the deadline. On Linux, a
   server whose binary was replaced while it runs starts reviews without a
   record. On macOS it launches through the new binary, so after a rollback to
-  a build without this launch step its reviews fail until it restarts.
+  a build without this launch step its reviews fail until it restarts. Replace
+  the binary by rename: macOS kills programs started from a file that was
+  overwritten in place.
 - Codex uses `exec` or `exec resume` with the read-only sandbox, user
   configuration and rules ignored, and approvals set to `never`. Global
   options disable plugins, apps, hooks, `multi_agent`, image generation,
