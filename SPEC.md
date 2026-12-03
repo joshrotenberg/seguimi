@@ -1136,8 +1136,8 @@ inactive followers and gives a count of the rest.
 and the sentence after it. The head never changes. The recursion guard
 (section 4) matches the head, and also the whole prefix of build 0.1.0, so
 reviewer transcripts written before the change still count. A test pins
-both. Section 4 and the README change with it. Everything after the head can
-be tuned and holds the `{max_items}` placeholder.
+both. Section 4 and `docs/reference.md` change with it. Everything after the
+head can be tuned and holds the `{max_items}` placeholder.
 
 The same for every follower: the head, the safety rules, the reply shape,
 the item limit, checking before reporting and the handling of "Already
