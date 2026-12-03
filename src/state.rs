@@ -166,9 +166,9 @@ pub struct Review {
     /// Whether the reviewer was asked once to correct invalid JSON.
     #[serde(default)]
     pub retried: bool,
-    /// Largest reported input token count across the review's native turns.
+    /// Input context of the review's last model call, including cached tokens.
     pub input_tokens: Option<u64>,
-    /// Largest reported output token count across the review's native turns.
+    /// Reported output tokens for the review.
     pub output_tokens: Option<u64>,
     /// Whether the review ended because its timeout expired.
     #[serde(default)]

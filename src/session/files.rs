@@ -322,7 +322,20 @@ impl fmt::Display for NoSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.matches.len() {
             0 => write!(f, "No session starts with {}.", self.id),
-            n => write!(f, "{n} sessions start with {}.", self.id),
+            n => {
+                const MAX_CANDIDATES: usize = 10;
+                let candidates = &self.matches[..n.min(MAX_CANDIDATES)];
+                write!(
+                    f,
+                    "{n} sessions start with {}. Candidates: {}",
+                    self.id,
+                    candidates.join(", ")
+                )?;
+                if n > MAX_CANDIDATES {
+                    write!(f, " ({} more)", n - MAX_CANDIDATES)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -755,7 +768,10 @@ mod tests {
         // Codex ids begin with the time: two sessions of one minute share it.
         let several = find(&roots, "01a2249").expect_err("two sessions");
         assert_eq!(several.matches, [CODEX_ID_1, CODEX_ID_2]);
-        assert_eq!(several.to_string(), "2 sessions start with 01a2249.");
+        assert_eq!(
+            several.to_string(),
+            format!("2 sessions start with 01a2249. Candidates: {CODEX_ID_1}, {CODEX_ID_2}")
+        );
 
         assert!(find(&roots, "").is_err());
     }

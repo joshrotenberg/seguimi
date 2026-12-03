@@ -266,12 +266,13 @@ rotate_after_input_tokens = 200000
 - `max_concurrent_reviews` limits processes across all followers in one
   server. Waiting reviews start their timeout and spend a budget slot when
   admitted. Each follower runs one review at a time.
-- A review that exceeds `rotate_after_input_tokens` or times out causes the
-  next review to start a fresh conversation seeded
-  with open findings. The token threshold defaults to 200,000. Set it to 0
-  to disable token-based rotation. Timeouts still rotate the conversation.
-  Detailed `followers` results show `reviewer_reviews` for the current
-  conversation and the last review's reported `input_tokens` and `output_tokens`.
+- When the last model call exceeds `rotate_after_input_tokens` or a review
+  times out, the next review starts a fresh conversation seeded with open
+  findings. The token threshold defaults to 200,000. Set it to 0 to disable
+  token-based rotation. Timeouts still rotate the conversation. Detailed
+  `followers` results show `reviewer_reviews` for the current conversation,
+  `input_tokens` for the last call's context including cached tokens, and
+  `output_tokens` for the review. Token counts appear when available.
 - `turn_end` reacts to transcript completion or interruption. `tool_calls`
   counts calls including edits. The interval runs only within `idle_seconds`
   of activity. Zero disables the interval or tool-count trigger. A zero
@@ -303,11 +304,12 @@ with a JSON Schema for the final answer. Reviewers can read and run
 sandboxed commands. The fixed policy disables writes, MCP, agents and
 hooks.
 
-- Codex uses `exec` and `exec resume` with the read-only sandbox and approvals
-  set to `never`. It ignores user config and rules, disables plugins, apps,
-  hooks and `multi_agent`, and sets `agents.enabled=false`. Web search,
+- Codex uses `exec` and `exec resume` with a per-launch permissions profile and
+  approvals set to `never`. It ignores user config and rules, disables plugins,
+  apps, hooks and `multi_agent`, and sets `agents.enabled=false`. Web search,
   image generation, browser and computer use, and goal tools are disabled.
-  The sandbox still permits whole-disk reads.
+  The profile denies writes, command network access, and the same fixed
+  private paths and `.env` patterns as Claude Code.
 - Claude Code uses print mode with an empty strict MCP configuration, empty
   setting sources and `dontAsk` permissions. It requires the sandbox and
   exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The
@@ -484,8 +486,8 @@ within 16 KiB, including acknowledged findings, and the number omitted.
 Older saved reviewer records supply the native ID, provider and working
 directory. A stored native ID must be a hyphenated UUID. An invalid ID or
 a provider refusal records `resume_error` and starts a fresh seeded
-conversation. A failed review preserves a saved ID for the next attempt
-unless the conversation was rotated.
+conversation with the rest of the review timeout, or half of it if less is left. A failed review preserves
+a saved ID for the next attempt unless the conversation was rotated.
 Look in `last_review` for `reviewer_start` (`resumed`, `fresh_after_restart`,
 `fresh` when first opened, or `rotated`). A failed native resume records
 `resume_error`. Rotation records `rotation_reason` (`input_tokens` or

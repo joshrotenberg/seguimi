@@ -487,13 +487,11 @@ impl Drop for OwnedChild {
 
 fn start_hook(command: &mut Command, payload: &str) -> OwnedChild {
     let mut child = OwnedChild(command.spawn().unwrap());
-    child
-        .0
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
+    let written = child.0.stdin.take().unwrap().write_all(payload.as_bytes());
+    // A hook with nothing to do can exit without reading its payload.
+    if let Err(error) = written {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
     child
 }
 
@@ -1046,6 +1044,7 @@ fn reviewer_activity_omits_hook_context_and_stop_reasons() {
             json!({"type":"event_msg","payload":{"type":"task_started"}}),
             json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[seguimi] hidden input\nKeep the actual ask"}]}}),
             json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[seguimi] hidden second input"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<hook_prompt hook_run_id=\"stop:4:/hooks.json\">[seguimi] hidden block\n[seguimi] hidden instruction</hook_prompt>"}]}}),
             json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Keep assistant output\n [seguimi] hidden note"}]}}),
             json!({"type":"response_item","payload":{"type":"function_call","name":"Fixture","arguments":{"additionalContext":"[seguimi] hidden tool context\nKeep tool context"}}}),
             json!({"type":"event_msg","payload":{"type":"turn_aborted","reason":"[seguimi] hidden stop reason\nKeep interruption reason"}}),
@@ -1063,7 +1062,9 @@ fn reviewer_activity_omits_hook_context_and_stop_reasons() {
         assert!(prompt.contains(kept), "{prompt}");
     }
     assert!(!prompt.contains("[seguimi]"), "{prompt}");
+    assert!(prompt.contains("Those messages are removed from the activity above."));
     assert!(!prompt.contains("hidden"), "{prompt}");
+    assert!(!prompt.contains("hook_prompt"), "{prompt}");
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }
@@ -1971,8 +1972,29 @@ fn new_finding_reply(fixture: &Fixture) {
 fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    let codex_home = fixture.root().join("custom-codex (\"local\")");
+    let claude_home = fixture.cwd.join("custom-claude");
+    let ssh_store = fixture.root().join("managed-ssh");
+    fs::create_dir(&ssh_store).unwrap();
+    std::os::unix::fs::symlink(&ssh_store, fixture.root().join("home/.ssh")).unwrap();
+    let no_history = fixture.root().join("home/.bash_history");
+    std::os::unix::fs::symlink("/dev/null", &no_history).unwrap();
+    let user_denied = claude_home.join("user-denied");
+    let project_denied = fixture.cwd.join("project-denied");
+    for (path, name) in [
+        (claude_home.join("settings.json"), "user-denied"),
+        (fixture.cwd.join(".claude/settings.json"), "project-denied"),
+    ] {
+        write_json(
+            &path,
+            json!({"permissions":{"deny":[format!("Read(/{name})")]}}),
+        );
+    }
     let mut peer = Peer::start(&fixture, |command| {
         command
+            .env("CODEX_HOME", &codex_home)
+            .env("CLAUDE_CONFIG_DIR", &claude_home)
             .env("OPENAI_API_KEY", "synthetic-openai-key")
             .env("OPENAI_BASE_URL", "https://codex.example")
             .env("ANTHROPIC_API_KEY", "synthetic-anthropic-key")
@@ -1986,6 +2008,7 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
         "fixture-codex-model"
     );
     let launches = fixture.launches("codex");
+    let mut profiles = Vec::new();
     for (index, launch) in launches.iter().enumerate() {
         let args = launch.argv();
         let schema = argument(&args, "--output-schema");
@@ -1995,6 +2018,69 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
             Path::new(schema).with_file_name("reply.json"),
             Path::new(output)
         );
+        let permissions = args
+            .iter()
+            .find(|arg| arg.starts_with("permissions."))
+            .unwrap();
+        let selection = args
+            .iter()
+            .find(|arg| arg.starts_with("default_permissions="))
+            .unwrap();
+        let selected = toml::from_str::<toml::Table>(selection).unwrap();
+        let profile = selected["default_permissions"].as_str().unwrap();
+        let uuid = uuid::Uuid::parse_str(profile.strip_prefix("seguimi_").unwrap()).unwrap();
+        assert_eq!(uuid.get_version_num(), 4);
+        profiles.push(uuid);
+        let policy = toml::from_str::<toml::Table>(permissions).unwrap();
+        let filesystem = policy["permissions"][profile]["filesystem"]
+            .as_table()
+            .unwrap();
+        assert_eq!(filesystem[":root"].as_str(), Some("read"));
+        assert!(
+            filesystem
+                .iter()
+                .all(|(path, mode)| path == ":root" || mode.as_str() == Some("deny"))
+        );
+        for path in [
+            fixture.root().join("home/.ssh"),
+            ssh_store.clone(),
+            fixture.root().join("home/.aws"),
+            fixture.root().join("home/.claude/projects"),
+            fixture.root().join("home/.codex/auth.json"),
+            fixture.root().join("home/.codex/sessions"),
+            codex_home.join("auth.json"),
+            codex_home.join("sessions"),
+            codex_home.join("history.jsonl"),
+            codex_home.join("archived_sessions"),
+            claude_home.join(".credentials.json"),
+            claude_home.join(".claude.json"),
+            claude_home.join("projects"),
+            claude_home.join("history.jsonl"),
+            claude_home.join("file-history"),
+            fixture.root().join("state"),
+            fixture.root().join("seguimi.toml"),
+            "/**/.env".into(),
+            "/**/.env.*".into(),
+            "/**/.envrc".into(),
+        ] {
+            assert_eq!(
+                filesystem
+                    .get(path.to_str().unwrap())
+                    .and_then(toml::Value::as_str),
+                Some("deny"),
+                "{path:?}"
+            );
+        }
+        for path in [
+            fixture.root().join("home/.codex"),
+            codex_home.clone(),
+            user_denied.clone(),
+            project_denied.clone(),
+            no_history.clone(),
+            "/dev/null".into(),
+        ] {
+            assert!(!filesystem.contains_key(path.to_str().unwrap()), "{path:?}");
+        }
         let mut expected = vec![
             "--disable",
             "plugins",
@@ -2023,21 +2109,19 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
             "-c",
             r#"approval_policy="never""#,
             "-c",
+            permissions,
+            "-c",
+            selection,
+            "-c",
             "model_reasoning_effort=medium",
             "exec",
         ];
-        if index == 0 {
-            expected.extend(["--model", "requested-test-model", "--sandbox", "read-only"]);
-        } else {
-            expected.extend([
-                "--sandbox",
-                "read-only",
-                "resume",
-                "--model",
-                "requested-test-model",
-            ]);
+        if index != 0 {
+            expected.push("resume");
         }
         expected.extend([
+            "--model",
+            "requested-test-model",
             "--skip-git-repo-check",
             "--ignore-user-config",
             "--ignore-rules",
@@ -2052,9 +2136,10 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
         }
         expected.push("-");
         assert_eq!(args, expected);
-        assert_env_names(launch, &["OPENAI_API_KEY", "OPENAI_BASE_URL"]);
+        assert_env_names(launch, &["CODEX_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL"]);
         assert_schema(launch);
     }
+    assert_ne!(profiles[0], profiles[1]);
     assert_eq!(
         peer.follower(&id)["last_review"]["provenance"]["cli"]["version"],
         "0.173.0"
@@ -2068,6 +2153,37 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
     );
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
+}
+
+#[test]
+fn codex_refuses_glob_characters_in_protected_paths() {
+    for canonical in [false, true] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        fixture.hook("claude", "SessionStart");
+        let protected = fixture.root().join("private [profile]");
+        let codex_home = if canonical {
+            fs::create_dir_all(protected.join("sessions")).unwrap();
+            let link = fixture.root().join("codex-home-link");
+            std::os::unix::fs::symlink(&protected, &link).unwrap();
+            link
+        } else {
+            protected.clone()
+        };
+        let mut peer = Peer::start(&fixture, |command| {
+            command.env("CODEX_HOME", &codex_home);
+        });
+        let id = peer.follow(json!({"session":ID, "reviewer":"codex", "capture_diff":false}));
+        append_claude_turn(&fixture, &path, "Review unsafe protected path", "Ready");
+        wait_until(|| peer.follower(&id)["last_review"]["error"].is_string());
+        let follower = peer.follower(&id);
+        let error = follower["last_review"]["error"].as_str().unwrap();
+        assert!(error.contains("Codex reviewer cannot run here"), "{error}");
+        assert!(error.contains(protected.to_str().unwrap()), "{error}");
+        assert!(error.contains("unsupported character '['"), "{error}");
+        assert!(fixture.launches("codex").is_empty());
+        assert!(peer.close().unwrap().success());
+    }
 }
 
 #[test]
@@ -2533,28 +2649,32 @@ fn claude_warns_about_invalid_and_oversized_deny_files_and_accepts_array_results
 
 #[test]
 fn reviewer_input_usage_rotates_above_threshold_and_zero_disables_it() {
-    for threshold in [5, 10, 0] {
+    for (provider, threshold) in ["codex", "claude"]
+        .into_iter()
+        .flat_map(|provider| [5, 10, 0].map(|threshold| (provider, threshold)))
+    {
         let fixture = Fixture::new();
         let path = fixture.transcript("claude");
         let mut peer = Peer::start(&fixture, |_| {});
         let id = peer.follow(json!({
             "session": ID,
+            "reviewer": provider,
             "capture_diff": false,
             "rotate_after_input_tokens": threshold
         }));
         append_claude_turn(&fixture, &path, "Review first", "First pass");
         let first = peer.wait_reviews(&id, 1);
-        new_finding_reply(&fixture);
         append_claude_turn(&fixture, &path, "Review again", "Second pass");
         let second = peer.wait_reviews(&id, 2);
-        let follow_up = fixture.last_launch("codex");
-        let starts = fresh_launches(&fixture.launches("codex"));
+        let follow_up = fixture.last_launch(provider);
+        let starts = fresh_launches(&fixture.launches(provider));
         assert!(peer.close().unwrap().success());
-        fixture.assert_stopped("codex");
+        fixture.assert_stopped(provider);
         assert_eq!(first["last_review"]["input_tokens"], 10);
         assert_eq!(first["last_review"]["output_tokens"], 2);
         assert_eq!(first["reviewer_reviews"], 1);
         assert_eq!(second["last_review"]["input_tokens"], 10);
+        assert_eq!(second["last_review"]["output_tokens"], 2);
         if threshold >= 10 || threshold == 0 {
             assert_eq!(second["last_review"]["reviewer_start"], "resumed");
             assert!(second["last_review"]["rotation_reason"].is_null());
@@ -2570,6 +2690,32 @@ fn reviewer_input_usage_rotates_above_threshold_and_zero_disables_it() {
             assert!(prompt.contains("Existing findings recorded by the previous reviewer"));
             assert!(prompt.contains("fixture-1"));
         }
+    }
+}
+
+#[test]
+fn missing_model_call_usage_does_not_report_a_context_size() {
+    for provider in ["codex", "claude"] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID, "reviewer":provider, "capture_diff":false}));
+        append_claude_turn(&fixture, &path, "Review first", "Context size available");
+        assert_eq!(peer.wait_reviews(&id, 1)["last_review"]["input_tokens"], 10);
+
+        fs::write(fixture.root().join(provider).join("missing-usage"), "").unwrap();
+        append_claude_turn(&fixture, &path, "Review again", "Context size unavailable");
+        let follower = peer.wait_reviews(&id, 2);
+        let review = &follower["last_review"];
+        assert_eq!(review["reviewer_start"], "resumed");
+        assert!(review["input_tokens"].is_null());
+        if provider == "codex" {
+            assert!(review["output_tokens"].is_null());
+        } else {
+            assert_eq!(review["output_tokens"], 2);
+        }
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped(provider);
     }
 }
 
@@ -2792,6 +2938,35 @@ fn stdio_resume_failure_starts_fresh_with_existing_findings() {
         assert!(prompt.contains(expected), "{prompt}");
     }
     assert!(restarted.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn a_late_resume_failure_leaves_half_the_timeout_for_a_fresh_attempt() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID, "capture_diff":false, "timeout_seconds":4}));
+    append_claude_turn(&fixture, &path, "Review first", "Save a conversation");
+    peer.wait_reviews(&id, 1);
+
+    let codex = fixture.root().join("codex");
+    for flag in ["fail-resume", "hold-resume", "hold-turn"] {
+        fs::write(codex.join(flag), "").unwrap();
+    }
+    append_claude_turn(&fixture, &path, "Review again", "Reject the resume late");
+    wait_until(|| fixture.launches("codex").len() == 2);
+    thread::sleep(Duration::from_millis(2500));
+    fs::remove_file(codex.join("hold-resume")).unwrap();
+    wait_until(|| fixture.launches("codex").len() == 3);
+    wait_until_for(Duration::from_millis(3250), || {
+        peer.follower(&id)["last_review"]["timed_out"] == true
+    });
+    let follower = peer.follower(&id);
+    let review = &follower["last_review"];
+    assert_eq!(review["reviewer_start"], "fresh_after_restart");
+    assert_eq!(review["resume_error"], "fixture resume rejected");
+    assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }
 
@@ -3613,6 +3788,12 @@ fn stdio_follow_suggests_inactive_followers_in_the_same_workspace() {
     assert_ne!(follow["id"], ID);
     let hint = &follow["hint"];
     assert!(hint["message"].as_str().unwrap().contains("adopt"));
+    assert!(
+        hint["message"]
+            .as_str()
+            .unwrap()
+            .contains("also pass session")
+    );
     assert_eq!(
         hint["followers"],
         json!([{
@@ -4465,6 +4646,37 @@ fn first_manual_review_uses_a_bounded_tail_starting_at_the_latest_turn() {
 }
 
 #[test]
+fn first_manual_review_keeps_codex_activity_before_a_steer() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("codex");
+    append_provider_turn(&fixture, &path, "codex", "Older turn");
+    append(
+        &path,
+        &[
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Original ask"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Activity before steer"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Steering ask"}]}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Activity after steer"}}),
+        ],
+    );
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(
+        json!({"session":ID, "provider":"codex", "reviewer":"codex", "capture_diff":false}),
+    );
+    assert_eq!(peer.tool("review_now", json!({"id":id}))["state"], "queued");
+    peer.wait_reviews(&id, 1);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("Latest user ask\nSteering ask"));
+    assert!(prompt.contains("Activity before steer"));
+    assert!(prompt.contains("Activity after steer"));
+    assert!(!prompt.contains("Original ask"));
+    assert!(!prompt.contains("Assistant completed the change."));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
     let fixture = Fixture::new();
     let (mut first, id, path) = start_reviewed_follower(&fixture);
@@ -4843,6 +5055,29 @@ fn stdio_resources_status_actions_and_review_recheck() {
             .any(|frame| frame["params"]["uri"] == uri)
     );
     fixture.assert_stopped("codex");
+}
+
+#[test]
+fn ambiguous_session_prefix_lists_at_most_ten_candidate_ids() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let candidates: Vec<_> = (1..=11)
+        .map(|n| format!("deadbeef-0000-0000-0000-{n:012}"))
+        .collect();
+    for candidate in &candidates {
+        fs::copy(&path, path.with_file_name(format!("{candidate}.jsonl"))).unwrap();
+    }
+    let mut peer = Peer::start(&fixture, |_| {});
+    let reply = peer.tool_reply("follow", json!({"session":"deadbeef", "provider":"claude"}));
+    assert_eq!(reply["isError"], true);
+    let detail = reply["structuredContent"]["error"].as_str().unwrap();
+    assert!(detail.contains("12 sessions start with deadbeef"));
+    assert!(detail.contains(ID));
+    assert!(candidates[..9].iter().all(|id| detail.contains(id)));
+    assert!(candidates[9..].iter().all(|id| !detail.contains(id)));
+    assert!(detail.contains("(2 more)"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_no_provider();
 }
 
 #[test]
@@ -6480,6 +6715,8 @@ fn invalid_json_retries_once_in_the_same_review_and_budget_slot() {
     );
     let view = peer.wait_reviews(&id, 1);
     assert_eq!(view["last_review"]["retried"], true);
+    assert_eq!(view["last_review"]["input_tokens"], 7);
+    assert_eq!(view["last_review"]["output_tokens"], 4);
     assert!(view["last_review"]["error"].is_null());
     assert_eq!(view["budget"]["used"], 1);
     let reply = peer.tool("finding", json!({"id":format!("{id}-1"),"action":"get"}));

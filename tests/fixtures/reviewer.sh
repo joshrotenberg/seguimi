@@ -72,6 +72,7 @@ printf '%s\n' "$native" > "$run/native"
 /usr/bin/touch "$run/ready"
 
 if [ -f "$directory/fail-resume" ] && [ "$resume" = "$first_native" ]; then
+    while [ -f "$directory/hold-resume" ]; do /bin/sleep 0.02; done
     if [ "$provider" = codex ]; then
         printf '%s\n' '{"type":"turn.failed","error":{"message":"fixture resume rejected"}}'
     else
@@ -100,8 +101,10 @@ fi
 
 reply_file="$directory/review-reply"
 prompt=$(<"$run/stdin")
+last_input=10
 if [[ "$prompt" == *"The previous reply was not valid JSON"* ]] && [ -f "$directory/review-retry-reply" ]; then
     reply_file="$directory/review-retry-reply"
+    last_input=7
 fi
 structured=1
 if [ -f "$reply_file" ]; then
@@ -118,12 +121,26 @@ if [ "$provider" = codex ]; then
     day="$codex_home/sessions/2026/12/02"
     /bin/mkdir -p "$day"
     rollout="$day/rollout-2026-12-02T11-00-00-$native.jsonl"
+    previous=0
+    if [ -n "$resume" ] && [ -f "$rollout.output" ]; then previous=$(<"$rollout.output"); fi
+    total=$((previous + 2))
+    printf '%s\n' '{"type":"event_msg","payload":{"type":"task_started"}}' >> "$rollout"
     printf '%s\n' '{"type":"turn_context","payload":{"model":"fixture-codex-model"}}' >> "$rollout"
+    if [ ! -f "$directory/missing-usage" ]; then
+        printf '%s\n' "$total" > "$rollout.output"
+        printf '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":15,"output_tokens":1},"total_token_usage":{"output_tokens":%s}}}}\n' "$((previous + 1))" >> "$rollout"
+        printf '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":%s,"cached_input_tokens":6,"output_tokens":1},"total_token_usage":{"output_tokens":%s}}}}\n' "$last_input" "$total" >> "$rollout"
+    fi
+    printf '%s\n' '{"type":"event_msg","payload":{"type":"task_complete"}}' >> "$rollout"
     printf '%s\n' '{"type":"thread.started","thread_id":"'"$native"'"}'
-    printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}'
+    printf '{"type":"turn.completed","usage":{"input_tokens":%s,"output_tokens":%s}}\n' "$((25 * number))" "$total"
     printf '%s\n' "$reply" > "$output"
 else
-    result='{"type":"result","subtype":"success","is_error":false,"result":'"$quoted"',"session_id":"'"$native"'","usage":{"input_tokens":10,"output_tokens":2}'
+    result='{"type":"result","subtype":"success","is_error":false,"result":'"$quoted"',"session_id":"'"$native"'","usage":{"input_tokens":2,"cache_read_input_tokens":30,"cache_creation_input_tokens":20,"output_tokens":2'
+    if [ ! -f "$directory/missing-usage" ]; then
+        result="$result,\"iterations\":[{\"type\":\"message\",\"input_tokens\":1,\"cache_read_input_tokens\":24,\"cache_creation_input_tokens\":17},{\"type\":\"message\",\"input_tokens\":1,\"cache_read_input_tokens\":$((last_input - 4)),\"cache_creation_input_tokens\":3}]"
+    fi
+    result="$result}"
     if [ "$structured" = 1 ]; then result="$result,\"structured_output\":$reply"; fi
     if [ -f "$directory/array-reply" ]; then
         printf '%s\n' '[{"type":"system","subtype":"init","model":"fixture-claude-model","claude_code_version":"2.1.000"},'"$result"'}]'

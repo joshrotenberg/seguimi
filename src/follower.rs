@@ -1039,6 +1039,11 @@ impl Task {
             prompt.push_str("\n\nCommitted since the last review\n");
             prompt.push_str(committed);
         }
+        prompt.push_str(concat!(
+            "\n\nseguimi delivers findings to the session and asks it to handle them. ",
+            "Those messages are removed from the activity above. ",
+            "Do not report the session for referring to one of them."
+        ));
         prompt.push_str("\n\nReturn only a JSON object with findings and rechecks arrays. Use empty arrays when there are no findings or rechecks. Use null for an unspecified evidence line.");
         if !rechecks.is_empty() {
             prompt.push_str(concat!(
@@ -1153,6 +1158,7 @@ impl Task {
                     result = Some(native)
                 }
                 Ok(Some(native)) => {
+                    review.output_tokens = native.output_tokens;
                     review.resume_error = native.error.map(|error| bounded_redaction(&error, 1024));
                 }
                 Err(error) => {
@@ -1173,7 +1179,8 @@ impl Task {
             if rotated || self.restarting || self.reviewed || saved.is_some() {
                 prompt = format!("{}\n\n{prompt}", known_findings(definition));
             }
-            deadline = Instant::now() + control.timeout;
+            // A resume that failed late must leave time for a useful attempt.
+            deadline = deadline.max(Instant::now() + control.timeout / 2);
             let Some(native) = self.assignment(control, None, &prompt, deadline).await? else {
                 return Ok(None);
             };
@@ -1187,8 +1194,11 @@ impl Task {
                     review.warnings.push(warning);
                 }
             }
-            review.input_tokens = review.input_tokens.max(native.input_tokens);
-            review.output_tokens = review.output_tokens.max(native.output_tokens);
+            review.input_tokens = native.input_tokens.or(review.input_tokens);
+            if let Some(output) = native.output_tokens {
+                review.output_tokens =
+                    Some(review.output_tokens.unwrap_or(0).saturating_add(output));
+            }
             review.timed_out = native.timed_out;
             if let Some(error) = native.error {
                 review.error = Some(bounded_redaction(&error, 1024));

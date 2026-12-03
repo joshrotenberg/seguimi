@@ -403,7 +403,7 @@ impl App {
             }
         }
         Ok((!candidates.is_empty()).then(|| json!({
-            "message": "Inactive followers share this working directory. Use follow with adopt to take one over.",
+            "message": "Inactive followers share this working directory. Use follow with adopt to take one over. It keeps following its earlier session unless you also pass session. If you do, unfollow the new follower.",
             "followers": candidates,
         })))
     }

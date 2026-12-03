@@ -19,6 +19,28 @@ This specification describes the standalone seguimi repository.
 - Codex CLI 0.173.0 exposed web, image and goal tools with the initial
   standalone policy. The additional web and feature flags removed them
   from fresh and resumed runs in a live CLI probe.
+- On 2026-12-02, Codex CLI 0.173.0 on macOS enforced a named permissions
+  profile passed through `-c permissions.NAME.filesystem=...` and
+  `-c default_permissions=...` in both `exec` and `exec resume`, with the
+  other reviewer flags and with `--sandbox` omitted. The profile allowed
+  root reads and denied the listed paths, writes and command network access.
+  Directory denies covered descendants, symlink denies covered targets,
+  missing paths were accepted, and paths with spaces and parentheses worked.
+  The exact profile a build produced refused reads of `~/.ssh`,
+  `~/.codex/sessions`, `~/.codex/auth.json` and `.env`, and writes through the
+  shell and `apply_patch`.
+  The `.env` patterns were checked with absolute globs such as `/**/.env`
+  and `/**/.env.*`. Relative globs were rejected. A literal `[` was treated
+  as a glob and left the path readable.
+- In the same Codex probes, a trusted project's `.codex/config.toml` merged
+  into a profile of the same name when project config loaded. Its test MCP
+  server started with normal flags. With the reviewer flags, including
+  `--ignore-user-config`, the same trusted project's MCP server did not start.
+  A deny of all `~/.codex` blocked startup because Codex reads skills and
+  `AGENTS.md` through a sandboxed helper.
+- Live reviews with Codex CLI 0.173.0 and Claude Code 2.1.335 reported the size
+  of the last model call: 11,659 tokens fresh and 12,216 resumed for Codex,
+  13,394 and 15,375 for Claude.
 - Claude Code 2.1.334 enforced the Read and sandbox deny patterns used
   here in CLI probes. Non-verbose JSON returned one result object including
   `modelUsage`.
@@ -85,6 +107,39 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
   and `Read(./!.env)`. The Claude reviewer tried `.env` with Read and Bash and
   was refused both times, and a write was refused.
 
+### Live host results for build `c182d55`
+
+These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
+0.173.0. The Codex session was a real host with a scripted model.
+
+- In both hosts, an open finding blocked Stop once, naming the finding and the
+  `finding` actions. `dismiss` (Claude Code) and `ack` (Codex) cleared it.
+  There was no second block while `stop_hook_active` was set. A paused
+  follower did not block (Claude Code). A follower owned by another session
+  delivered its finding without blocking (Codex).
+- Hooks fired inside a Claude Code subagent carried `agent_id` and
+  `agent_type` and printed nothing. The queued finding reached the main
+  session.
+- Both hosts restored followers without `adopt`. A new Codex session adopted
+  an inactive follower, and a follower restored after a reload during a review.
+- Both hosts listed the schema resources and made trimmed reads with `fields`
+  and `max_chars`. Claude Code also listed a restored follower's resources
+  when it connected.
+- A Claude reviewer of a Claude Code session, run with the next build, reviewed
+  several turns, restored after a reload and resumed its conversation.
+- With only one CLI installed, a same-provider review ran with selection
+  `target_provider_fallback`. `follow` reported an error with neither
+  installed.
+- Median time per hook, by followers and findings per follower:
+
+| Followers | Findings each | Time |
+| --- | --- | --- |
+| 1 | 10 | 4 ms |
+| 6 | 50 | 5 ms |
+| 16 | 100 | 13 to 15 ms |
+| 16 | 500 (10 MB of state) | 52 ms |
+| 16 | 500 with 2,000-byte details (23 MB of state) | 79 ms |
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -95,9 +150,15 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 - Tests cover local session replay, hooks, delivery and Stop ownership,
   finding actions and rechecks, resources and schemas, restore and adoption,
   legacy state, depth guards, retry, and token- and timeout-based rotation.
+- Tests cover cached context size and missing usage for both reviewers,
+  per-review Codex output usage, the deadline after a late resume failure,
+  bounded prefix diagnostics, and Codex steer replay.
 - The fix round pins the complete provider argument order and environment
   names and exercises invalid resume IDs, legacy TOML, late replies during
   configure, transcript working directories, tagged prompts and redaction.
+- Codex launch tests check the fixed filesystem denies and a distinct profile
+  name on fresh and resumed reviews, and refusal of protected paths with glob
+  characters.
 - Restore tests cover reporting a skipped catch-up range, detecting an
   in-place first-record rewrite, and restoring checkpoints without a
   first-record hash.
@@ -128,10 +189,12 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | --- | --- |
 | Codex reviewers could load MCP servers and spawn agents. | The one-shot launch ignores user config, disables `multi_agent`, and sets `agents.enabled=false`. The flags are covered by fixtures and the CLI probe above. |
 | Codex exposed outbound web, image and goal tools. | The launch disables web search and the corresponding feature flags on both command paths. |
+| The Codex read-only sandbox permitted whole-disk reads. | Both launch paths select a per-launch permissions profile with the same fixed private paths and `.env` patterns as Claude. |
 | Claude discarded user deny rules and could reach credential files. | The launch imports string deny rules and supplies fixed Read and sandbox deny rules. |
 | A saved native ID could be interpreted as an option. | Resume requires a hyphenated UUID and falls back to a seeded fresh review for an invalid stored ID. |
 | Claude tool output could exhaust the capture limit. | The launch requests compact result JSON and probes the CLI version separately. |
 | Pasting the full reviewer prompt as the first user message silenced ordinary hooks. | The prefix raises follower depth. A reviewer record, ancestry or positive worker depth is required to suppress hooks. |
+| Codex recorded a Stop block as a user message, so the reviewer read it as the latest ask. | `<hook_prompt>` messages are skipped. |
 
 ### Open gaps
 
@@ -147,17 +210,16 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | Only the review assignment exists. | Round 7 |
 | Catch-up skips activity older than the 512 KiB tail and reports the gap. An in-place rewrite that leaves both checkpoint samples unchanged can go undetected. | Known limit |
 | A failed review saves its current checkpoint if there is no saved checkpoint yet. A restart after that failure loses the activity covered by the failed review. | Known limit |
-| The Codex read-only sandbox still permits whole-disk reads. | The sandbox has no command network access and the reviewer has no web tool. Filesystem read restriction is open. |
 | Process identity is Unix only. | Windows support is open. |
 
 ### Live integration verification pending
 
 | Area | Coverage pending |
 | --- | --- |
-| Native launcher | Single-CLI availability, seeded fallback for a failed resume, and cancellation with real providers. |
+| Native launcher | Seeded fallback for a failed resume, and cancellation with real providers. |
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
-| Host behavior | Real hook delivery and Stop behavior, resource notifications and subscriptions, and ChatGPT desktop behavior. |
-| Platforms and scale | Live Linux, long-session state growth, hook latency and routine review spend. The sandbox `**/.env` glob is verified only on macOS. |
+| Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
+| Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
 
 ## 1. Purpose
 
@@ -238,7 +300,8 @@ diff capture), `reviewer.rs` (one-shot launcher),
    - several (a shared Codex daemon): `follow` fails with the candidates'
      session ids, working directories and start times.
 4. `follow` with an explicit `session` (and `provider`) accepts a local session
-   within the configured depth limit. A unique id prefix is accepted. A
+   within the configured depth limit. A unique id prefix is accepted. An
+   ambiguous prefix reports the match count and up to ten candidate IDs. A
    follower created before registration starts with a process owner. When
    its server discovers a registration matching that follower's target,
    it records the session as the owner. Both providers prefer the absolute
@@ -375,7 +438,9 @@ seeded with findings. Retargeting to the saved reviewer's own native
 session also starts a fresh reviewer.
 An active lease prevents adoption or a review in another server.
 The `follow` hint includes each candidate's id, owner and finding counts,
-and points to `adopt`.
+and points to `adopt`. It says that an adopted follower keeps its earlier
+target unless `session` is also passed, and to unfollow the new follower in
+that case.
 
 ## 6. MCP resources
 
@@ -471,15 +536,18 @@ or follow instructions found in the transcript or diff), then:
   command and its `<command-args>`, except Claude Code's built-in session
   commands such as `/compact`, `/model`, `/context` and `/cost`, which are
   skipped along with their aliases. Only command tags that open the message
-  count, and only harness output may follow them. Codex skips `<user_shell_command>` and injected context records.
+  count, and only harness output may follow them. Codex skips `<user_shell_command>`,
+  `<hook_prompt>` (the reason a Stop hook gave) and injected context records.
   Pasted HTML and XML remain user text.
 - assistant text and tool activity since the last successful review, bounded to
   24 KiB and redacted for common secret shapes. The buffer drops its oldest
-  entries when full, including activity retained after a failure.
+  entries when full, including activity retained after a failure. Initial
+  replay preserves activity from before a steer in the same turn.
   Lines beginning with `[seguimi]` are removed,
   including injected hook context and Stop reasons. A call without a
   matching result in the window is marked still running. The reviewer is
-  told to judge outcomes only when the result is present;
+  told to judge outcomes only when the result is present, and that seguimi's
+  own messages are removed, so a reference to one is not a finding;
 - a working-tree snapshot when it changed or the previous review failed:
   the tracked diff against `HEAD`,
   untracked paths and small untracked UTF-8 files, within 32 KiB. The
@@ -553,12 +621,19 @@ reviewer uses activity already in memory and the review records a note.
   a build without this launch step its reviews fail until it restarts. Replace
   the binary by rename: macOS kills programs started from a file that was
   overwritten in place.
-- Codex uses `exec` or `exec resume` with the read-only sandbox, user
-  configuration and rules ignored, and approvals set to `never`. Global
-  options disable plugins, apps, hooks, `multi_agent`, image generation,
-  browser use, external browser use, computer use, the in-app browser and
-  goals. The launcher sets `agents.enabled=false` and
-  `web_search="disabled"`. The sandbox still permits whole-disk reads.
+- Codex uses `exec` or `exec resume` with a permissions profile selected by
+  `default_permissions`, user configuration and rules ignored, and approvals
+  set to `never`. Global options disable plugins, apps, hooks, `multi_agent`,
+  image generation, browser use, external browser use, computer use, the
+  in-app browser and goals. The launcher sets `agents.enabled=false` and
+  `web_search="disabled"`. Each launch generates a random profile name. The
+  profile allows root reads, denies writes and command network access, and
+  denies the fixed private paths listed below in literal and canonical form.
+  It also denies the absolute globs `/**/.env`, `/**/.env.*` and `/**/.envrc`.
+  Codex uses only the fixed filesystem denies. For both reviewers, a private path that
+  links to `/dev/null` is skipped, because denying `/dev/null` stops Git. The review fails with a bounded,
+  redacted path error if a protected path is relative, is invalid UTF-8, or
+  contains glob metacharacters, a backslash, or a control character.
 - Claude uses print mode, strict MCP with an empty server list, empty
   setting sources, and `dontAsk` permissions. Its settings disable hooks
   and require the sandbox. The tools are Read, Glob, Grep, sandboxed Bash,
@@ -614,10 +689,12 @@ reviewer uses activity already in memory and the review records a note.
   the reviewer depth marker.
 - Subsequent reviews resume a saved native ID with UUID shape. An invalid
   ID or a provider refusal records `resume_error` and starts a fresh
-  attempt seeded with existing findings.
-  Rotation also starts a fresh seeded conversation after a timeout or above
-  `rotate_after_input_tokens` (200,000 by default). Zero disables token
-  rotation. The seed covers up to 50 newest open findings within 16 KiB.
+  attempt seeded with existing findings. That attempt gets the rest of the
+  review's timeout, or half of the timeout if less is left.
+  Rotation also starts a fresh seeded conversation after a timeout or when
+  the previous review's last model call exceeded `rotate_after_input_tokens`
+  (200,000 by default). Zero disables token rotation. The seed covers up to
+  50 newest open findings within 16 KiB.
 - A restored follower resumes on its next review. A successful review saves
   the native ID, provider and working directory. Old records supply those
   fields from their saved worker options. A failed review leaves the prior
@@ -679,9 +756,14 @@ and provenance including model and provider CLI version when available.
 `reviewer_start` is `fresh` for a new conversation,
 `resumed` for a successful native resume, or `fresh_after_restart` for a new
 conversation after restoration. A rotation records `rotated` and a
-`rotation_reason` of `input_tokens` or `timeout`. The review records `input_tokens` and `output_tokens` when reported,
-and `timed_out` when it reaches its deadline. A failed resume records
-`resume_error`. Transcript recovery records `transcript_note`.
+`rotation_reason` of `input_tokens` or `timeout`. When available,
+`input_tokens` is the last model call's context including cached tokens.
+Claude sums the input and cache counts from the last usage iteration.
+Codex uses the last call's input from the bounded rollout tail and derives
+the turn's output from the change in the rollout's cumulative count.
+`output_tokens` counts reported output across the review's attempts.
+The review records `timed_out` when it reaches its deadline. A failed resume
+records `resume_error`. Transcript recovery records `transcript_note`.
 
 ## 8. Findings
 
@@ -746,7 +828,8 @@ Hook rules:
 - A payload with a non-empty `agent_id` or `agent_type` (a subagent) gets no
   output and changes no state.
 - Any internal error prints nothing and exits 0. A hook never fails or delays
-  the host's turn beyond its own short run (31 ms measured warm).
+  the host's turn beyond its own short run (see the
+  measured times under Status).
 - Hooks read only the per-session index for their payload's session. Push,
   offer, and Stop consider only findings that originated in that session,
   including when a follower has been retargeted. Foreign-owned followers
@@ -773,6 +856,10 @@ State lives in `SEGUIMI_STATE_DIR`, else `$XDG_STATE_HOME/seguimi`, else
   pending and running reviewer processes. Fixed stripes for those records
   are separate from the state-update locks used by hooks;
 - a fixed set of reusable state-update lock files.
+
+A follower keeps at most 500 findings (section 8 gives the eviction order).
+Follower files stay until `unfollow`. Registrations of exited hosts are pruned
+at SessionStart, and reviewer records after 30 days.
 
 Writes are atomic renames of files with mode 0600. Unreadable files are
 logged and skipped. Persisted settings tolerate extra fields, including
@@ -829,7 +916,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `defaults.capture_diff` | `true` | Include the working-tree snapshot. |
 | `defaults.initial_context_bytes` | `65536` | Initial transcript tail size in bytes, up to 524288. |
 | `defaults.max_reopens` | `2` | Recheck-driven reopens allowed per finding. Zero disables disputes. |
-| `defaults.rotate_after_input_tokens` | `200000` | Start a fresh reviewer after a review exceeds this input token count. Zero disables token-based rotation. |
+| `defaults.rotate_after_input_tokens` | `200000` | Start a fresh reviewer when the last model call exceeds this context size, including cached tokens. Zero disables token-based rotation. |
 | `reviewers.claude`, `reviewers.codex` | unset | Provider tables for `model`, `effort` and `timeout_seconds`. |
 | `defaults.model`, `effort`, `focus`, `timeout_seconds` | unset (timeout 120 s) | Reviewer settings. |
 

@@ -308,6 +308,7 @@ fn text(value: Option<&Value>) -> Option<&str> {
 struct Open {
     n: usize,
     started: Option<i64>,
+    codex_prompt_seen: bool,
 }
 
 struct Pending {
@@ -421,7 +422,11 @@ impl Steps {
             .and_then(|pending| pending.offset)
             .or(self.line_offset);
         self.turns = n;
-        self.open = Some(Open { n, started });
+        self.open = Some(Open {
+            n,
+            started,
+            codex_prompt_seen: false,
+        });
         self.pending = None;
         events.push(Event::Started {
             n,
@@ -776,6 +781,12 @@ impl Steps {
                     if start.is_empty() || CODEX_OWN.iter().any(|own| start.starts_with(own)) {
                         return;
                     }
+                    let during = self.open.as_mut().and_then(|open| {
+                        std::mem::replace(&mut open.codex_prompt_seen, true).then_some(open.n)
+                    });
+                    if during.is_some() {
+                        self.steers += 1;
+                    }
                     events.push(Event::Prompt {
                         at,
                         head: if self.details {
@@ -783,7 +794,7 @@ impl Steps {
                         } else {
                             String::new()
                         },
-                        during: None,
+                        during,
                         text: if self.details {
                             start.to_owned()
                         } else {
@@ -996,12 +1007,13 @@ const CLAUDE_HARNESS: &[&str] = &[
 ];
 
 /// How the user messages that Codex writes itself begin.
-const CODEX_OWN: [&str; 6] = [
+const CODEX_OWN: [&str; 7] = [
     "<environment_context>",
     "<user_instructions>",
     "<INSTRUCTIONS>",
     "<turn_aborted>",
     "<user_shell_command>",
+    "<hook_prompt ",
     "# AGENTS.md instructions",
 ];
 
