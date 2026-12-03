@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -16,11 +16,12 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{ReviewerPlan, ReviewerSelection, Settings},
+    config::{ReviewerPlan, ReviewerSelection, Settings, TellUser},
     findings::{
         Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict, bounded_redaction,
     },
-    health::Health,
+    health::{Health, Outcome},
+    log::{self, Log},
     process::{self, Identity},
 };
 
@@ -117,6 +118,9 @@ pub struct Definition {
     pub attempted_rechecks: HashSet<Uuid>,
     pub paused: bool,
     pub last_review: Option<Review>,
+    /// Reviews that `tell_user = "verbose"` has yet to show.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untold: Vec<log::Review>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_error: Option<String>,
@@ -150,6 +154,10 @@ pub enum UpdateEvent {
 pub struct Review {
     #[serde(flatten)]
     pub start: ReviewStartTime,
+    /// When the session's activity was read, in Unix milliseconds. A review that
+    /// waits for a slot starts later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
     /// Review identifier.
     #[schemars(with = "Option<String>")]
     pub id: Option<Uuid>,
@@ -181,6 +189,12 @@ pub struct Review {
     pub input_tokens: Option<u64>,
     /// Reported output tokens for the review.
     pub output_tokens: Option<u64>,
+    /// Size of the prompt in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_bytes: Option<usize>,
+    /// Findings the review added or changed, by severity.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub findings: BTreeMap<String, usize>,
     /// Whether the review ended because its timeout expired.
     #[serde(default)]
     pub timed_out: bool,
@@ -544,6 +558,49 @@ impl Definition {
         }
     }
 
+    /// Keeps a review for the user until the next hook can show it.
+    pub fn tell_later(&mut self, review: log::Review) {
+        const LIMIT: usize = 10;
+        if self.settings.tell_user == TellUser::Verbose {
+            self.untold.push(review);
+            if self.untold.len() > LIMIT {
+                // Reviews without findings go first.
+                let empty = self.untold.iter().position(|old| old.findings.is_empty());
+                self.untold.remove(empty.unwrap_or(0));
+            }
+        }
+    }
+
+    /// What `tell_user = "verbose"` shows the user about a review, in `limit` bytes.
+    pub fn user_note(&self, review: &log::Review, limit: usize) -> String {
+        let mut note = format!(
+            "[seguimi] {} review ({}, {} s): ",
+            self.reviewer.provider.name(),
+            review.trigger,
+            review.duration_ms.div_ceil(1000)
+        );
+        match (review.outcome, review.error) {
+            (Outcome::Skipped, _) => note.push_str("skipped, nothing had changed"),
+            (Outcome::Cancelled, _) => note.push_str("cancelled"),
+            (_, Some(class)) => {
+                note.push_str("failed, ");
+                note.push_str(class.label());
+            }
+            _ if review.findings.is_empty() => note.push_str("no findings"),
+            _ => note.push_str("findings"),
+        }
+        let findings: BTreeSet<_> = review.findings.iter().collect();
+        let each = limit.saturating_sub(note.len()) / findings.len().max(1);
+        for record in findings
+            .into_iter()
+            .filter_map(|index| self.findings.get(index))
+        {
+            note.push('\n');
+            note.push_str(&record.user_text(review.started_at, each.saturating_sub(1)));
+        }
+        note
+    }
+
     pub fn update_count(&self) -> usize {
         self.update_log
             .as_ref()
@@ -757,6 +814,18 @@ impl Store {
             root,
             changed: Arc::new(Notify::new()),
             list_changed: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn log(&self) -> Log {
+        Log::new(&self.root)
+    }
+
+    pub fn rotate_log(&self) {
+        let rotated = lock_for(&self.root.join("review-log.lock"), Duration::from_secs(3))
+            .and_then(|_lock| Ok(self.log().rotate()?));
+        if let Err(error) = rotated {
+            eprintln!("seguimi: could not start a new review log: {error}");
         }
     }
 
@@ -1500,6 +1569,21 @@ pub fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reviews_with_findings_wait_for_the_user_longest() {
+        let mut definition = definition();
+        definition.settings.tell_user = TellUser::Verbose;
+        for number in 0..30 {
+            let review = serde_json::json!({
+                "trigger":"interval", "tool_calls":number, "directory":"/", "started_at":1,
+                "duration_ms":1, "outcome":"nothing", "findings":if number == 0 { vec![0] } else { vec![] }
+            });
+            definition.tell_later(serde_json::from_value(review).unwrap());
+        }
+        let waiting: Vec<_> = definition.untold.iter().map(|old| old.tool_calls).collect();
+        assert_eq!(waiting, [0, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
+    }
+
     fn definition() -> Definition {
         Definition {
             id: Uuid::new_v4(),
@@ -1536,6 +1620,7 @@ mod tests {
             attempted_rechecks: Default::default(),
             paused: false,
             last_review: None,
+            untold: Vec::new(),
             error: None,
             restore_error: None,
             health: Default::default(),

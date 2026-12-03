@@ -20,6 +20,18 @@ pub enum Delivery {
     Quiet,
 }
 
+/// How much the session's agent tells the user about a follower's findings.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TellUser {
+    Never,
+    #[default]
+    Mention,
+    Detailed,
+    /// seguimi also shows the user each finding and one line per review.
+    Verbose,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reviewer {
@@ -38,6 +50,7 @@ pub struct Settings {
     pub effort: Option<Effort>,
     pub focus: String,
     pub delivery: Delivery,
+    pub tell_user: TellUser,
     pub turn_end: bool,
     pub interval_seconds: u32,
     pub tool_calls: u32,
@@ -209,6 +222,7 @@ pub struct Patch {
     pub effort: Option<Option<Effort>>,
     pub focus: Option<String>,
     pub delivery: Option<Delivery>,
+    pub tell_user: Option<TellUser>,
     pub turn_end: Option<bool>,
     pub interval_seconds: Option<u32>,
     pub tool_calls: Option<u32>,
@@ -260,6 +274,7 @@ impl Default for Settings {
             effort: None,
             focus: String::new(),
             delivery: Delivery::Push,
+            tell_user: TellUser::default(),
             turn_end: true,
             interval_seconds: 300,
             tool_calls: 15,
@@ -294,6 +309,7 @@ impl Settings {
             effort,
             focus,
             delivery,
+            tell_user,
             turn_end,
             interval_seconds,
             tool_calls,
@@ -386,8 +402,8 @@ impl Config {
                 .into_string()
                 .map_err(|_| "config override is not UTF-8")?;
             *value = match key.as_str() {
-                "reviewer" | "delivery" | "focus" | "model" | "effort" | "min_severity"
-                | "block_severity" => Value::String(raw),
+                "reviewer" | "delivery" | "tell_user" | "focus" | "model" | "effort"
+                | "min_severity" | "block_severity" => Value::String(raw),
                 _ => serde_json::from_str(&raw)?,
             };
         }

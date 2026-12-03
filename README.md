@@ -144,7 +144,7 @@ These are MCP tools. Ask the session's agent to use them.
 | `followers` | List reviewers with their state, finding counts and review budget. |
 | `updates` | Read new findings and changes to existing ones. |
 | `finding` | Read a finding, or `ack`, `dismiss`, `resolve`, `reopen` or add a `note` to it. |
-| `review_now` | Request a review now. |
+| `review_now` | Request a review now, and optionally wait for it. |
 | `pause`, `resume` | Stop and restart automatic reviews. |
 | `configure` | Change the settings of one reviewer. |
 | `unfollow` | Remove a reviewer and its findings. |
@@ -152,6 +152,7 @@ These are MCP tools. Ask the session's agent to use them.
 | Command | Purpose |
 | --- | --- |
 | `seguimi plugin install`, `uninstall`, `status` | Manage the plugin in Claude Code and Codex. |
+| `seguimi report` | Count reviews, findings, tokens and the text added to sessions, for the last 7 days. |
 | `seguimi skills list`, `show NAME` | Read the bundled guides. |
 | `seguimi mcp`, `seguimi hook` | Run by the hosts. |
 
@@ -176,6 +177,7 @@ Under `[defaults]`:
 | `focus` | none | What the reviewer should look for. |
 | `model`, `effort` | provider's default | Model name, and `low`, `medium` or `high` effort. To set them per provider, use `[reviewers.claude]` and `[reviewers.codex]`. |
 | `delivery` | `"push"` | `push` sends findings to the agent, `offer` announces them, `quiet` waits for `updates`. |
+| `tell_user` | `"mention"` | What the agent tells you about findings: `never`, `mention`, `detailed` or `verbose`. With `verbose`, seguimi also shows you every finding and review. |
 | `min_severity` | `"low"` | Lowest severity sent with prompts and tool calls. |
 | `block_severity` | `"high"` | Lowest severity that can stop a turn from ending, with `push` delivery. |
 | `turn_end` | `true` | Review when a turn ends. |
@@ -258,8 +260,6 @@ Planned:
 - Hourly limits on the lines added to a session.
 - Recorded coverage for each review.
 - Every reviewer of a session returns after a reload.
-- `seguimi report`, with counts of reviews, findings and tokens.
-- `review_now` that can wait for the result.
 - Closing several findings in one call.
 - Renaming "finding" to "item" in the tools and resources.
 - Blocking the end of a turn and rechecking resolved findings become opt-in.

@@ -6,9 +6,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    config::ReviewerSelection,
     findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Severity, Status},
     follower::{Budget, ReviewNow},
     health::{Failures, LastOutcome},
+    session::Provider,
     state::{Review, SessionKey, UpdateEvent},
 };
 
@@ -344,9 +346,31 @@ pub struct Confirmation {
     pub status: Option<Status>,
     /// Change time in Unix milliseconds.
     pub updated_at: u64,
+    /// Reviewer chosen by follow or configure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<ResolvedReviewer>,
     /// Candidates to adopt, when explicitly applicable to a new follow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<Value>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ResolvedReviewer {
+    #[schemars(with = "String")]
+    pub provider: Provider,
+    /// Why this provider was chosen.
+    pub selection: ReviewerSelection,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ReviewOutcome {
+    /// Trigger for the review.
+    pub reason: String,
+    /// Completion time in Unix milliseconds.
+    pub completed_at: Option<u64>,
+    pub failed: bool,
+    /// Findings it added or changed, by severity.
+    pub findings: BTreeMap<String, usize>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -355,6 +379,9 @@ pub struct ReviewNowConfirmation {
     pub id: String,
     /// Manual review request outcome.
     pub state: ReviewNow,
+    /// The review, when it ended within wait_seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewOutcome>,
     /// Response time in Unix milliseconds.
     pub updated_at: u64,
 }

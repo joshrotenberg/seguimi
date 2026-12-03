@@ -47,13 +47,14 @@ reviews began stay in force.
 | `followers` | Lists local live followers, the session's own inactive ones, and inactive followers in its working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, state, target, focus (120 characters), finding counts, budget, last review summary and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
 | `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`, and a finding with several events has several rows. The result includes the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
 | `finding` | Pass `id` and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `note`. Pass `text` for a note. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `notes_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. |
-| `review_now` | Pass `id` to request a review outside the automatic schedule. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. A resolution qualifies as a change until its first recheck. |
+| `review_now` | Pass `id` to request a review outside the automatic schedule. Add `wait_seconds` (1 to 300, below the host's limit for a tool call) to wait for a review that includes the work up to the request. If it ends in time, the state is `completed` and `review` has its `reason`, `completed_at`, `failed` and finding counts by severity. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. A resolution qualifies as a change until its first recheck. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
 | `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
 | `unfollow` | Pass `id` to stop the follower, cancel any running review and remove its stored definition and findings. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
 
 State-changing calls return the id, resulting status or state, and
-`updated_at`. An implicit `follow` can also suggest adoption candidates.
+`updated_at`. `follow` and `configure` also return the `reviewer` with its
+provider and why it was selected. An implicit `follow` can also suggest adoption candidates.
 Finding actions can edit an owned inactive follower's stored findings
 without starting it, provided no other server holds its lease. Resolving a
 finding this way leaves a pending recheck for the restored follower.
@@ -157,6 +158,7 @@ enabled = true
 [defaults]
 reviewer = "auto"
 delivery = "push"
+tell_user = "mention"
 turn_end = true
 interval_seconds = 300
 idle_seconds = 300
@@ -234,6 +236,16 @@ rotate_after_input_tokens = 200000
   leaves delivery to `updates`. In every mode, a user prompt can bring one
   status line about a follower that keeps failing, has ended or was not restored. Severities are `low`, `medium`, `high`, and
   `critical`.
+- `tell_user` sets how much the agent tells the user. Findings come with one
+  line about it: `never` (only when the user must decide), `mention` (in
+  passing), `detailed` (a short list now and then) or `verbose`. With
+  `verbose`, seguimi itself shows the user each new finding in full and one line per
+  review, also for reviews that found nothing, failed or were skipped. That
+  text goes through the hook's `systemMessage` and is not added to the
+  agent's context. It arrives with the next prompt, tool call or turn end,
+  with every `delivery`. One hook shows up to 8 KiB, and the rest comes with
+  the next one. Findings too long for that are cut. It starts with the first
+  review after `verbose` is set.
 - Environment overrides use `SEGUIMI_AUTO_FOLLOW`, `SEGUIMI_RESTORE`,
   `SEGUIMI_MAX_DEPTH`, `SEGUIMI_MAX_CONCURRENT_REVIEWS`, `SEGUIMI_HOOKS_ENABLED`,
   `SEGUIMI_REVIEWER_PROVIDER` for `reviewer`, or the other uppercase settings
@@ -369,6 +381,20 @@ oldest dismissed or resolved findings first. The working-tree and committed
 diffs share a 32 KiB snapshot budget. Redaction covers common
 secret shapes, including URL passwords, Basic authentication, password and
 token command flags, and PGP private key blocks. Review prompts can still contain private project content.
+
+### Review log and report
+
+`review-log.jsonl` in the state directory gets one JSON line for each review,
+hook output, tool result and settings change. It holds times, counts, sizes,
+IDs and the reviewed directory, and no text from sessions or reviews. When
+it is over 8 MiB, the next server that starts renames it to
+`review-log.old.jsonl` and replaces the previous one.
+
+`seguimi report [--days N] [--json]` counts both files, for 7 days by default.
+It lists the ten busiest followers and sessions, with totals for the rest.
+Averages are per finished review. An hour counts when the session has an entry
+in it. Findings come from the followers that still exist, so `unfollow` removes
+theirs.
 
 ## Restart and adoption
 

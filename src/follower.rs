@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -19,9 +19,10 @@ use uuid::Uuid;
 use crate::{
     Result,
     changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, review_directory},
-    config::{ReviewerPlan, Settings},
+    config::{ReviewerPlan, Settings, TellUser},
     findings::{self, Attribution, Range, ReviewReply, bounded_redaction},
     health::{ErrorClass, Failures, Outcome},
+    log,
     reviewer::{self, Launcher, Turn},
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
@@ -71,6 +72,7 @@ pub struct Live {
 #[derive(Default)]
 struct Schedule {
     manual: Option<watch::Sender<bool>>,
+    manual_at: Option<Instant>,
     last_review_skip_at: Option<u64>,
     reviews: VecDeque<ReviewUse>,
     failures: Option<Failures>,
@@ -81,6 +83,7 @@ struct Schedule {
 pub enum ReviewNow {
     Queued,
     NothingNew,
+    Completed,
 }
 
 struct ReviewUse {
@@ -181,6 +184,7 @@ impl Live {
             manual_requested: manual_requested.clone(),
             reviewing: reviewing.clone(),
             attempted_rechecks: definition.attempted_rechecks.clone(),
+            read_at: (Instant::now(), state::now_ms()),
             last_check: Instant::now(),
             last_diff: None,
             started_in: definition
@@ -223,6 +227,7 @@ impl Live {
             .manual
             .get_or_insert_with(|| watch::Sender::new(false))
             .subscribe();
+        schedule.manual_at = Some(Instant::now());
         self.manual_requested.notify_one();
         Ok(async move {
             if matches!(
@@ -554,7 +559,8 @@ impl History {
         Ok(())
     }
 
-    fn poll(&mut self) -> std::io::Result<()> {
+    /// Returns whether it read everything there is.
+    fn poll(&mut self) -> std::io::Result<bool> {
         if !self.opened {
             self.initialize(None)?;
         }
@@ -567,12 +573,12 @@ impl History {
                 .transpose()?
                 .flatten()
             else {
-                break;
+                return Ok(true);
             };
             self.last_activity = Some(Instant::now());
             self.record(event);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn cwd(&self) -> Option<&Path> {
@@ -772,6 +778,8 @@ struct Task {
     manual_requested: Arc<Notify>,
     reviewing: Arc<AtomicBool>,
     attempted_rechecks: HashSet<Uuid>,
+    /// When the activity in memory was read.
+    read_at: (Instant, u64),
     last_check: Instant,
     last_diff: Option<String>,
     /// The directory under review. It replaces the one in the settings.
@@ -825,10 +833,14 @@ impl Task {
                 changed = self.settings.changed() => { if changed.is_err() { return Ok(()) } }
             }
             let mut control = self.settings.borrow_and_update().clone();
-            if let Err(error) = self.history.poll()
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(error.into());
+            let now = (Instant::now(), state::now_ms());
+            match self.history.poll() {
+                Ok(true) => self.read_at = now,
+                // A requested review includes the latest work.
+                Ok(false) if self.schedule.lock().unwrap().manual.is_some() => continue,
+                Ok(false) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.read_at = now,
+                Err(error) => return Err(error.into()),
             }
             if let Some(position) = self.history.position()
                 && let Some(reason) = self.trigger(&control)
@@ -947,7 +959,8 @@ impl Task {
             && (reason != "interval" || self.history.turn.dirty || self.history.turn.worked);
         if !dirty && !diff_changed && !first_manual && !fresh_recheck && !retry_failed {
             if !self.settings.has_changed().unwrap_or(true) {
-                self.consume_trigger(reason, true);
+                let trigger = self.consume_trigger(reason, true);
+                self.record_skipped(control, reason, &trigger);
             }
             return Ok(());
         }
@@ -1018,6 +1031,7 @@ impl Task {
         let trigger = self.consume_trigger(reason, false);
         self.schedule.lock().unwrap().record_review();
         self.reviewing.store(true, Ordering::Relaxed);
+        let mut entry = log_entry(control, reason, &trigger);
         let result = self
             .review(
                 control,
@@ -1029,11 +1043,17 @@ impl Task {
             )
             .await;
         self.reviewing.store(false, Ordering::Relaxed);
-        let Some(completed) = result? else {
+        let completed = result?;
+        entry.duration_ms = state::now_ms().saturating_sub(entry.started_at);
+        let Some(completed) = completed else {
             self.restore_trigger(control, trigger);
-            self.record_cancelled();
+            self.record_cancelled(entry);
             return Ok(());
         };
+        entry.error = completed.failure;
+        entry.input_tokens = completed.review.input_tokens;
+        entry.output_tokens = completed.review.output_tokens;
+        entry.prompt_bytes = completed.review.prompt_bytes;
         let succeeded = completed.failure.is_none();
         // With nothing saved yet, a restart repeats the activity of a failed
         // review. An archive can only be resumed at its end.
@@ -1050,8 +1070,13 @@ impl Task {
             let updates = definition.update_count();
             definition.apply_review(&rechecks, completed.reply, &completed.attribution, range);
             let at = completed.attribution.completed_at;
+            entry.findings = definition
+                .updates_after(updates)
+                .map(|(_, index)| index)
+                .collect();
             if let Some(class) = completed.failure {
                 definition.health.failed(class, at);
+                entry.outcome = Outcome::Failed;
             } else {
                 definition.health.clear_failures(at);
                 let outcome = if definition.update_count() > updates {
@@ -1060,7 +1085,9 @@ impl Task {
                     Outcome::Nothing
                 };
                 definition.health.record(outcome, at);
+                entry.outcome = outcome;
             }
+            definition.tell_later(entry.clone());
             failures = definition.health.failures;
             if completed.review.reviewer_session.is_some() {
                 let fresh = matches!(
@@ -1098,20 +1125,31 @@ impl Task {
                     .attempted_rechecks
                     .extend(rechecks.iter().map(|recheck| recheck.token));
             }
-            definition.last_review = Some(completed.review);
+            let mut review = completed.review;
+            for index in entry.findings.iter().collect::<BTreeSet<_>>() {
+                if let Some(record) = definition.findings.get(index) {
+                    let severity = record.finding.severity.label().to_owned();
+                    *review.findings.entry(severity).or_default() += 1;
+                }
+            }
+            definition.last_review = Some(review);
             Ok(Some(()))
         })?;
         if committed.is_none() {
             self.restore_trigger(control, trigger);
-            self.record_cancelled();
+            self.record_cancelled(entry);
             return Ok(());
         }
+        self.log(entry);
         let mut schedule = self.schedule.lock().unwrap();
         schedule.failures = failures;
         if !succeeded {
             // The next review covers the same activity, so this one is free.
             schedule.reviews.pop_back();
             return Ok(());
+        }
+        if !schedule.available(control.settings.reviews_per_hour) {
+            schedule.manual = None;
         }
         drop(schedule);
         self.attempted_rechecks
@@ -1129,13 +1167,40 @@ impl Task {
         Ok(())
     }
 
-    fn record_cancelled(&self) {
+    fn log(&self, entry: log::Review) {
+        let session = SessionKey {
+            provider: self.history.file.provider,
+            id: self.history.file.id.clone(),
+        };
+        self.store
+            .log()
+            .write(Some(&session), Some(self.id), log::Event::Review(entry));
+    }
+
+    fn record_skipped(&self, control: &Control, reason: &str, trigger: &ConsumedTrigger) {
+        let mut entry = log_entry(control, reason, trigger);
+        entry.outcome = Outcome::Skipped;
+        if control.settings.tell_user == TellUser::Verbose {
+            // Showing it is optional, so it does not wait for the state.
+            let _ = self.store.update(self.id, false, |definition| {
+                definition.tell_later(entry.clone());
+                Ok(Some(()))
+            });
+        }
+        self.log(entry);
+    }
+
+    fn record_cancelled(&self, mut entry: log::Review) {
+        entry.outcome = Outcome::Cancelled;
+        entry.findings.clear();
         let recorded = self.store.update(self.id, true, |definition| {
             definition
                 .health
                 .record(Outcome::Cancelled, state::now_ms());
+            definition.tell_later(entry.clone());
             Ok(Some(()))
         });
+        self.log(entry);
         if let Err(error) = recorded {
             eprintln!(
                 "seguimi: could not record a cancelled review of {}: {}",
@@ -1148,7 +1213,9 @@ impl Task {
     fn consume_trigger(&mut self, reason: &str, skipped: bool) -> ConsumedTrigger {
         let manual = if reason == "manual" {
             let mut schedule = self.schedule.lock().unwrap();
-            let manual = schedule.manual.take();
+            // A later request stays, because this check did not read the work before it.
+            let read = schedule.manual_at.is_none_or(|at| at <= self.read_at.0);
+            let manual = schedule.manual.take_if(|_| read);
             if skipped && let Some(outcome) = &manual {
                 outcome.send_replace(true);
                 schedule.last_review_skip_at = Some(state::now_ms());
@@ -1281,6 +1348,7 @@ impl Task {
             start: state::ReviewStartTime {
                 started_at: state::now_ms(),
             },
+            read_at: Some(self.read_at.1),
             id: Some(id),
             completed_at: None,
             reason: reason.to_owned(),
@@ -1295,6 +1363,8 @@ impl Task {
             retried: false,
             input_tokens: None,
             output_tokens: None,
+            prompt_bytes: None,
+            findings: Default::default(),
             timed_out: false,
             rotation_reason: rotate,
             error: None,
@@ -1372,6 +1442,7 @@ impl Task {
         let mut result = None;
         if let Some(saved) = saved {
             review.reviewer_start = Some(ReviewerStart::Resumed);
+            review.prompt_bytes = Some(prompt.len());
             match self
                 .assignment(control, Some(&saved.native_id), &prompt, deadline)
                 .await
@@ -1402,6 +1473,7 @@ impl Task {
             if rotated || self.restarting || self.reviewed || saved.is_some() {
                 prompt = format!("{}\n\n{prompt}", known_findings(definition));
             }
+            review.prompt_bytes = Some(prompt.len());
             // A resume that failed late must leave time for a useful attempt.
             deadline = deadline.max(Instant::now() + control.timeout / 2);
             let Some(native) = self.assignment(control, None, &prompt, deadline).await? else {
@@ -1534,6 +1606,22 @@ impl Task {
             return Ok(None);
         }
         result.map(Some)
+    }
+}
+
+fn log_entry(control: &Control, reason: &str, trigger: &ConsumedTrigger) -> log::Review {
+    log::Review {
+        trigger: reason.to_owned(),
+        tool_calls: trigger.tools,
+        directory: control.cwd.clone(),
+        started_at: state::now_ms(),
+        duration_ms: 0,
+        outcome: Outcome::Nothing,
+        error: None,
+        input_tokens: None,
+        output_tokens: None,
+        prompt_bytes: None,
+        findings: Vec::new(),
     }
 }
 

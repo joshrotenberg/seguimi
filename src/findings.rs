@@ -45,6 +45,24 @@ pub enum Evidence {
     Locations(Vec<Location>),
 }
 
+impl std::fmt::Display for Evidence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(text) => formatter.write_str(text),
+            Self::Locations(locations) => {
+                for (position, location) in locations.iter().enumerate() {
+                    let separator = if position == 0 { "" } else { ", " };
+                    write!(formatter, "{separator}{}", location.path)?;
+                    if let Some(line) = location.line {
+                        write!(formatter, ":{line}")?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct Location {
     /// Path referenced by the evidence.
@@ -362,6 +380,37 @@ impl Record {
             })
             .expect("finding document is serializable"),
         )
+    }
+
+    /// The finding for the user, cut to `limit` bytes. One that a review changed
+    /// after `since` names the change.
+    pub fn user_text(&self, since: u64, limit: usize) -> String {
+        const CUT: &str = " (cut)";
+        let finding = &self.finding;
+        let change = match self.status() {
+            _ if self.created_at.is_some_and(|at| at >= since) => "",
+            Status::New | Status::Delivered => ", reopened",
+            Status::Disputed => ", disputed",
+            Status::Acked | Status::Dismissed | Status::Resolved => ", closed",
+        };
+        let text = format!(
+            "{}{change}: {}\n{}\n{}",
+            finding.severity.label(),
+            finding.title,
+            finding.detail,
+            finding.evidence
+        );
+        // It goes to the user's terminal, so escape sequences are left out.
+        let text: String = text
+            .chars()
+            .filter(|char| *char == '\n' || !char.is_control())
+            .collect();
+        let mut text = bounded_redaction(&text, usize::MAX);
+        if text.len() > limit {
+            text.truncate(head(&text, limit.saturating_sub(CUT.len())).len());
+            text.push_str(CUT);
+        }
+        text
     }
 
     pub fn push_line(&self, id: Id) -> String {

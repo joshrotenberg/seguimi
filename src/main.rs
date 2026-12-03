@@ -6,9 +6,11 @@ mod findings;
 mod follower;
 mod health;
 mod hook;
+mod log;
 mod mcp;
 mod plugin;
 mod process;
+mod report;
 mod reviewer;
 mod runtime;
 mod session;
@@ -44,6 +46,8 @@ enum Command {
     /// Install, remove or inspect seguimi in Claude Code and Codex.
     #[command(subcommand)]
     Plugin(plugin::PluginCommand),
+    /// Count what reviewers did and added to sessions.
+    Report(report::ReportArgs),
     /// Read the bundled guides.
     #[command(subcommand)]
     Skills(skills::SkillsCommand),
@@ -63,6 +67,7 @@ fn main() -> ExitCode {
         }
         Command::Mcp => serve(),
         Command::Plugin(command) => plugin::run(command),
+        Command::Report(args) => report::run(&args),
         Command::Skills(command) => skills::run(command),
     };
     #[cfg(unix)]
