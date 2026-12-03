@@ -1358,7 +1358,8 @@ fn reflog_fields(line: &str) -> Option<(&str, u64, &str)> {
     Some((id, date.strip_suffix('}')?.parse().ok()?, subject))
 }
 
-/// The commits since the mark, oldest first, and the number after the newest reset.
+/// The commits since the mark, oldest first, and the number after the newest
+/// reset when reachability can be checked without losing rebased work.
 fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> (Vec<&'a str>, Option<usize>) {
     // Identical entries are ambiguous. Use the newest match.
     let position = mark.reflog_entry.and_then(|saved| {
@@ -1368,6 +1369,7 @@ fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> (Vec<&'a str>, Optio
     });
     let mut commits = Vec::new();
     let mut reset = None;
+    let mut rebased = false;
     let mut amended = false;
     for (index, line) in reflog.lines().enumerate() {
         if position == Some(index) {
@@ -1384,13 +1386,16 @@ fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> (Vec<&'a str>, Optio
         {
             break;
         }
-        if subject.starts_with("reset:") {
+        if subject.starts_with("reset:") && subject != "reset: moving to HEAD" {
             reset.get_or_insert(commits.len());
         }
-        if subject.starts_with("commit (merge)")
-            || !["commit", "cherry-pick", "revert", "am:"]
-                .iter()
-                .any(|action| subject.starts_with(action))
+        // A pull that rebases logs its steps as `pull (start)` and so on, with
+        // any arguments before the parenthesis.
+        rebased |= subject.starts_with("rebase")
+            || (subject.starts_with("pull") && subject.contains(" (finish): "));
+        if !["commit", "cherry-pick", "revert", "am:"]
+            .iter()
+            .any(|action| subject.starts_with(action))
         {
             amended = false;
             continue;
@@ -1401,7 +1406,7 @@ fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> (Vec<&'a str>, Optio
         }
     }
     commits.reverse();
-    (commits, reset)
+    (commits, if rebased { None } else { reset })
 }
 
 async fn capture_commits(
@@ -1413,6 +1418,7 @@ async fn capture_commits(
     let args = [
         "log",
         "-g",
+        "--no-show-signature",
         "-n",
         "500",
         "--date=unix",
@@ -1453,11 +1459,7 @@ async fn capture_commits(
     };
 
     let next_mark = CommitMark {
-        // If the position is lost, exclude dates already seen in this window.
-        at: text.lines().filter_map(reflog_fields).fold(
-            (state::now_ms() / 1000).max(mark.at),
-            |latest, (_, at, _)| latest.max(at),
-        ),
+        at: state::now_ms() / 1000,
         commit: Some(head.to_owned()),
         reflog_entry: Some(state::content_hash(first.as_bytes())),
     };
@@ -1493,6 +1495,7 @@ async fn committed_diff(
     let omitted = commits.len().saturating_sub(MAX_COMMITS);
     let mut args = vec![
         "show",
+        "--no-show-signature",
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
@@ -1503,22 +1506,41 @@ async fn committed_diff(
     args.extend(["--", ":(top)"]);
     let private = PRIVATE_NAMES.map(|name| format!(":(top,exclude,icase,glob)**/{name}"));
     args.extend(private.iter().map(String::as_str));
-    let (bytes, truncated) = match git_output(cwd, &args, 4 * 1024 * 1024, deadline).await {
-        Some(shown) => shown,
-        None => return Some("[committed diff could not be read]".into()),
+    let unreadable = "[committed diff could not be read]";
+    let note = match git_output(cwd, &args, 4 * 1024 * 1024, deadline).await {
+        Some((bytes, false)) if bytes.is_empty() => return None,
+        Some((bytes, false)) => {
+            if let Ok(diff) = tokio::task::spawn_blocking(move || {
+                format_committed_diff(&bytes, omitted, limit, None)
+            })
+            .await
+            {
+                return diff;
+            }
+            unreadable
+        }
+        Some((_, true)) => "[committed diff exceeded the capture limit]",
+        None => unreadable,
     };
-    if bytes.is_empty() {
-        return None;
-    }
-    if truncated {
-        return Some("[committed diff exceeded the capture limit]".into());
-    }
-    tokio::task::spawn_blocking(move || format_committed_diff(&bytes, omitted, limit))
-        .await
-        .unwrap_or_else(|_| Some("[committed diff could not be read]".into()))
+    args.insert(1, "--name-only");
+    let names = git_output(
+        cwd,
+        &args,
+        REFLOG_LIMIT,
+        Instant::now() + Duration::from_secs(2),
+    )
+    .await
+    .filter(|(_, truncated)| !truncated)
+    .map_or_else(Vec::new, |(bytes, _)| bytes);
+    format_committed_diff(&names, omitted, limit, Some(note))
 }
 
-fn format_committed_diff(bytes: &[u8], omitted: usize, limit: usize) -> Option<String> {
+fn format_committed_diff(
+    bytes: &[u8],
+    omitted: usize,
+    limit: usize,
+    note: Option<&str>,
+) -> Option<String> {
     let shown = String::from_utf8_lossy(bytes);
     let mut ids = Vec::new();
     let mut diff = String::with_capacity(shown.len());
@@ -1536,14 +1558,16 @@ fn format_committed_diff(bytes: &[u8], omitted: usize, limit: usize) -> Option<S
         }
     }
     if ids.is_empty() {
-        return None;
+        return note.map(str::to_owned);
     }
     let mut heading = format!("{}\n", ids.join(" "));
     if omitted > 0 {
         heading.push_str(&format!("[{omitted} earlier commits omitted]\n"));
     }
     let limit = limit.saturating_sub(heading.len());
-    if limit < 256 {
+    if let Some(note) = note {
+        heading.push_str(note);
+    } else if limit < 256 {
         heading.push_str("[committed diff omitted, snapshot limit reached]");
     } else {
         heading.push_str(&tracked_diff(&diff, limit));
@@ -1768,7 +1792,7 @@ mod tests {
         let reflog = "\
 i HEAD@{33} am: patch
 h HEAD@{32} revert: old change
-g HEAD@{31} commit (merge): unrelated
+g HEAD@{31} commit (merge): resolved conflicts
 f HEAD@{30} commit (amend): three again
 e HEAD@{29} commit: three
 d HEAD@{28} checkout: moving from main to older
@@ -1777,9 +1801,25 @@ b HEAD@{20} cherry-pick: two
 a HEAD@{20} commit: seen in the same second
 9 HEAD@{10} commit: old";
         let legacy = serde_json::from_str(r#"{"at":20,"commit":"a"}"#).unwrap();
-        assert_eq!(commits_since(reflog, &legacy).0, ["b", "f", "h", "i"]);
+        assert_eq!(commits_since(reflog, &legacy).0, ["b", "f", "g", "h", "i"]);
         let missing = serde_json::from_str(r#"{"at":20,"commit":"missing"}"#).unwrap();
-        assert_eq!(commits_since(reflog, &missing).0, ["a", "b", "f", "h", "i"]);
+        assert_eq!(
+            commits_since(reflog, &missing).0,
+            ["a", "b", "f", "g", "h", "i"]
+        );
+    }
+
+    #[test]
+    fn only_resets_that_move_head_trigger_reachability_without_a_rebase() {
+        let mark = serde_json::from_str(r#"{"at":20,"commit":null}"#).unwrap();
+        let noop = "a HEAD@{22} reset: moving to HEAD\na HEAD@{21} commit: work";
+        assert_eq!(commits_since(noop, &mark), (vec!["a"], None));
+        let reset = "b HEAD@{22} reset: moving to HEAD^\na HEAD@{21} commit: work";
+        assert_eq!(commits_since(reset, &mark), (vec!["a"], Some(0)));
+        for action in ["rebase (finish)", "pull -q (finish)"] {
+            let reflog = format!("c HEAD@{{23}} {action}: returning to branch\n{reset}");
+            assert_eq!(commits_since(&reflog, &mark), (vec!["a"], None));
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc::{self, Receiver},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
@@ -4906,6 +4906,17 @@ fn changes_committed_between_reviews_are_reviewed_once() {
     let path = fixture.transcript("claude");
     git(&["init", "-q"]);
     commit("BEFORE FOLLOWING\n");
+    git(&["config", "log.showSignature", "true"]);
+    let wrapper = fixture.root().join("bin/git");
+    executable(
+        &wrapper,
+        concat!(
+            "#!/bin/sh\ncase \" $* \" in\n",
+            "    *\" --no-show-signature \"*) ;;\n",
+            "    *\" log \"*|*\" show \"*) printf 'SIGNATURE PREAMBLE\\n' ;;\n",
+            "esac\nexec /usr/bin/git \"$@\"\n",
+        ),
+    );
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(json!({"session":ID,"provider":"claude","reviews_per_hour":20}));
     append_claude_turn(&fixture, &path, "First", "Ready");
@@ -4943,23 +4954,47 @@ fn changes_committed_between_reviews_are_reviewed_once() {
     assert!(!prompt.contains("withheld before visible"));
     assert!(!prompt.contains("SYNTHETICPW"));
     assert!(!prompt.contains("SECOND SYNTHETIC VALUE"));
+    assert!(!prompt.contains("SIGNATURE PREAMBLE"));
     assert!(!review(&mut peer, &id).contains("Committed since the last review"));
 
-    // An unreadable diff is reported once without exposing any unchecked IDs.
-    let wrapper = fixture.root().join("bin/git");
+    // The names-only fallback reports visible IDs without exposing withheld ones.
     fs::write(fixture.cwd.join(".pgpass"), "UNREADABLE PRIVATE\n").unwrap();
     git(&["commit", "-q", "-am", "withheld and unreadable"]);
     let withheld = git(&["rev-parse", "HEAD"]);
     commit("UNREADABLE\n");
+    let visible = git(&["rev-parse", "HEAD"]);
+    executable(
+        &wrapper,
+        concat!(
+            "#!/bin/sh\ncase \" $* \" in\n",
+            "    *\" --name-only \"*) ;;\n",
+            "    *\" show \"*) exit 1 ;;\n",
+            "esac\nexec /usr/bin/git \"$@\"\n",
+        ),
+    );
+    let prompt = review(&mut peer, &id);
+    assert!(prompt.contains("[committed diff could not be read]"));
+    assert!(prompt.contains(&visible[..12]));
+    assert!(!prompt.contains(&withheld[..7]));
+
+    commit("BOTH READS FAIL\n");
+    let unchecked = git(&["rev-parse", "HEAD"]);
     executable(
         &wrapper,
         "#!/bin/sh\ncase \" $* \" in *\" show \"*) exit 1 ;; esac\nexec /usr/bin/git \"$@\"\n",
     );
     let prompt = review(&mut peer, &id);
     assert!(prompt.contains("[committed diff could not be read]"));
-    assert!(!prompt.contains(&withheld[..7]));
+    assert!(!prompt.contains(&unchecked[..7]));
     fs::remove_file(&wrapper).unwrap();
     assert!(!review(&mut peer, &id).contains("Committed since the last review"));
+
+    commit(&"OVERSIZED DIFF\n".repeat(320_000));
+    let oversized = git(&["rev-parse", "HEAD"]);
+    let prompt = review(&mut peer, &id);
+    assert!(prompt.contains("[committed diff exceeded the capture limit]"));
+    assert!(prompt.contains(&oversized[..12]));
+    assert!(!prompt.contains("+OVERSIZED DIFF"));
 
     // A commit of withheld files alone is not mentioned.
     fs::write(fixture.cwd.join(".pgpass"), "db:5432:app:admin:OTHERPW\n").unwrap();
@@ -4999,7 +5034,7 @@ fn changes_committed_between_reviews_are_reviewed_once() {
         json!({"adopt":id,"session":OTHER,"provider":"claude"}),
     );
     append_claude_turn(&fixture, &other, "Other session", "Done");
-    wait_until(|| fixture.launches("codex").len() == 10);
+    wait_until(|| fixture.launches("codex").len() == 12);
     let prompt = fixture.last_launch("codex").prompt;
     assert!(!prompt.contains("COMMITTED FOR ANOTHER SESSION"));
     assert!(peer.close().unwrap().success());
@@ -5037,10 +5072,20 @@ fn committed_snapshot_uses_reflog_order_and_omits_commits_undone_by_reset() {
 
     let ordinary = commit("ORDINARY COMMIT", None);
     let backdated = commit("BACKDATED COMMIT", Some("2000-01-01T00:00:00Z"));
+    commit("FUTURE-DATED COMMIT", Some("2090-01-01T00:00:00Z"));
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let first_possible_mark = now();
     let prompt = review(&mut peer);
     assert!(prompt.contains(&ordinary[..12]), "{prompt}");
     assert!(prompt.contains(&backdated[..12]));
     assert!(!prompt.contains(&before[..7]));
+    let saved_at = fixture.state(&id)["commit_mark"]["at"].as_u64().unwrap();
+    assert!((first_possible_mark..=now()).contains(&saved_at));
 
     let kept = commit("ON ANOTHER BRANCH", None);
     git(&["branch", "retained"]);
@@ -5071,6 +5116,50 @@ fn committed_snapshot_uses_reflog_order_and_omits_commits_undone_by_reset() {
     let prompt = review(&mut peer);
     assert!(prompt.contains(&later[..12]));
     assert!(!prompt.contains(&earlier[..7]));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn stashing_and_rebasing_keeps_the_original_commit_in_the_review() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.root().join("bin/git")).unwrap();
+    let git = |args: &[&str]| snapshot_git(&fixture, args, None);
+    git(&["init", "-q"]);
+    fs::write(fixture.cwd.join("stash.txt"), "BASE\n").unwrap();
+    git(&["add", "stash.txt"]);
+    git(&["commit", "-qm", "base"]);
+    git(&["branch", "feature"]);
+    git(&["checkout", "-qb", "upstream"]);
+    git(&["commit", "--allow-empty", "-qm", "upstream change"]);
+    git(&["checkout", "-q", "feature"]);
+
+    let path = fixture.transcript("claude");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({ "session": ID, "provider": "claude" }));
+    append_claude_turn(&fixture, &path, "Review the starting point", "Done");
+    peer.wait_reviews(&id, 1);
+
+    // A real reset in the window must not discard the original rebased work.
+    git(&["commit", "--allow-empty", "-qm", "scratch"]);
+    git(&["reset", "--hard", "HEAD^"]);
+    fs::write(fixture.cwd.join("work.txt"), "ORIGINAL COMMITTED WORK\n").unwrap();
+    git(&["add", "work.txt"]);
+    git(&["commit", "-qm", "commit A"]);
+    let original = git(&["rev-parse", "HEAD"]);
+    fs::write(fixture.cwd.join("stash.txt"), "STASHED WORK\n").unwrap();
+    git(&["stash"]);
+    git(&["rebase", "upstream"]);
+    git(&["stash", "pop"]);
+    let rebased = git(&["rev-parse", "HEAD"]);
+    assert_ne!(original, rebased);
+
+    append_claude_turn(&fixture, &path, "Review the rebased work", "Done");
+    wait_until(|| fixture.launches("codex").len() == 2);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains(&original[..12]));
+    assert!(prompt.contains("+ORIGINAL COMMITTED WORK"));
+    assert!(!prompt.contains(&rebased[..12]));
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }

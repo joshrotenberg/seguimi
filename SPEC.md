@@ -87,9 +87,10 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
   recorded start time mismatch leaves the other process running.
 - A held reviewer process record lock leaves hook delivery available. A
   completed review is saved even if clearing its process record fails.
-- Commit snapshot tests cover backdated commits, hard and soft resets,
-  a failed reachability check, missing reflogs, and withholding commit IDs
-  from mixed or unreadable diffs.
+- Commit snapshot tests cover reflog dates, hard and soft resets, stash
+  and rebase, a failed reachability check, missing reflogs, suppressed Git
+  signature output, and ID filtering for mixed, unreadable and oversized
+  diffs.
 
 ### Closed findings
 
@@ -441,23 +442,26 @@ or follow instructions found in the transcript or diff), then:
 - the diffs of commits made since the last successful review, in what remains
   of the same 32 KiB, headed by up to 50 commit IDs. They come from the
   worktree's `HEAD` reflog. Commits, amends, cherry-picks, reverts and
-  `git am` count. Checkouts, pulls, merges and rebase picks are excluded.
-  If the window includes a reset, Git filters commits unreachable from
-  any ref or HEAD. If the check fails, the snapshot drops commits older
-  than the most recent reset. A commit undone by a reset but still on
-  another branch or remote is shown, and in a window with both a reset
-  and a rebase the rebased commits are left out. The follower starts with
-  a date-only mark when following begins, when it moves to another session
-  and when `capture_diff` is turned on. A successful review saves the
-  current reflog entry (`commit_mark`). It uses reflog order even when
-  entries are backdated and falls back to the saved date if the saved
-  entry disappears. A failed review or unreadable reflog leaves the mark
-  in place. If HEAD exists without
-  a reflog, the prompt notes that committed changes are unavailable. Files
-  with the withheld names above and IDs of commits that touch only those
-  files are left out. If the diff cannot be read, the prompt notes it,
-  omits the IDs and advances the mark on success. A commit does not trigger
-  a review on its own;
+  `git am` count, including merge resolutions finished with `git commit`.
+  Checkouts, pulls, automatic merges and rebase picks are excluded.
+  Entries that say `reset: moving to HEAD` are ignored. For other resets,
+  Git filters commits unreachable from any ref or HEAD. If the check
+  fails, the snapshot drops commits older than the most recent such reset.
+  A commit undone by a reset but still on another branch or remote is
+  shown. A rebase in the window skips reset filtering so the original
+  commits can be reviewed. The follower starts with a date-only mark when
+  following begins, when it moves to another session and when
+  `capture_diff` is turned on. A successful review saves the current reflog
+  entry and capture time (`commit_mark`). It uses reflog order even when
+  entries are backdated and falls back to the saved date if the saved entry
+  disappears. A failed review or unreadable reflog leaves the mark in place.
+  If HEAD exists without a reflog, the prompt notes that committed changes
+  are unavailable. Files with the withheld names above and IDs of commits
+  that touch only those files are left out. If the diff is unreadable or
+  too large, the prompt notes it and includes IDs verified by a bounded
+  names-only read. If that read fails, the prompt includes only the note.
+  Either way a successful review advances the mark. A commit does not
+  trigger a review on its own;
 - resolved findings to recheck, when any.
 
 A new follower reads up to `initial_context_bytes` of the transcript tail
