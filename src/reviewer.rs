@@ -722,6 +722,12 @@ fn private_paths(
     if let Some(path) = config_path {
         paths.push((path.to_owned(), false));
     }
+    // Shell history is often linked to /dev/null. Denying that breaks Git.
+    paths.retain(|(path, _)| {
+        !path
+            .canonicalize()
+            .is_ok_and(|path| path == Path::new("/dev/null"))
+    });
     Ok(PrivatePaths { claude_home, paths })
 }
 

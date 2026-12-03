@@ -26,6 +26,9 @@ This specification describes the standalone seguimi repository.
   root reads and denied the listed paths, writes and command network access.
   Directory denies covered descendants, symlink denies covered targets,
   missing paths were accepted, and paths with spaces and parentheses worked.
+  The exact profile a build produced refused reads of `~/.ssh`,
+  `~/.codex/sessions`, `~/.codex/auth.json` and `.env`, and writes through the
+  shell and `apply_patch`.
   The `.env` patterns were checked with absolute globs such as `/**/.env`
   and `/**/.env.*`. Relative globs were rejected. A literal `[` was treated
   as a glob and left the path readable.
@@ -581,7 +584,8 @@ reviewer uses activity already in memory and the review records a note.
   profile allows root reads, denies writes and command network access, and
   denies the fixed private paths listed below in literal and canonical form.
   It also denies the absolute globs `/**/.env`, `/**/.env.*` and `/**/.envrc`.
-  Codex uses only the fixed filesystem denies. The review fails with a bounded,
+  Codex uses only the fixed filesystem denies. For both reviewers, a private path that
+  links to `/dev/null` is skipped, because denying `/dev/null` stops Git. The review fails with a bounded,
   redacted path error if a protected path is relative, is invalid UTF-8, or
   contains glob metacharacters, a backslash, or a control character.
 - Claude uses print mode, strict MCP with an empty server list, empty

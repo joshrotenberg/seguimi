@@ -1977,6 +1977,8 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
     let ssh_store = fixture.root().join("managed-ssh");
     fs::create_dir(&ssh_store).unwrap();
     std::os::unix::fs::symlink(&ssh_store, fixture.root().join("home/.ssh")).unwrap();
+    let no_history = fixture.root().join("home/.bash_history");
+    std::os::unix::fs::symlink("/dev/null", &no_history).unwrap();
     let user_denied = claude_home.join("user-denied");
     let project_denied = fixture.cwd.join("project-denied");
     for (path, name) in [
@@ -2073,6 +2075,8 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
             codex_home.clone(),
             user_denied.clone(),
             project_denied.clone(),
+            no_history.clone(),
+            "/dev/null".into(),
         ] {
             assert!(!filesystem.contains_key(path.to_str().unwrap()), "{path:?}");
         }
