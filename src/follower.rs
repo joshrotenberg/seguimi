@@ -885,8 +885,8 @@ impl Task {
         self.reviewed = true;
         if succeeded {
             self.restarting = false;
+            self.history.transcript_note = None;
         }
-        self.history.transcript_note = None;
         Ok(())
     }
 

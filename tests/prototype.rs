@@ -3874,9 +3874,14 @@ fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
     );
     let start = path.metadata().unwrap().len();
     append_claude_turn(&fixture, &path, "Kept ask", "Kept activity marker");
-    new_finding_reply(&fixture);
+    // A failed review does not use up the notice.
+    fixture.fixture_reply("No structured output.");
     let mut restarted = Peer::start(&fixture, |_| {});
-    let review = restarted.wait_reviews(&id, 2)["last_review"].clone();
+    wait_until(|| restarted.follower(&id)["state"] == "error");
+    append_claude_turn(&fixture, &path, "Kept ask", "Kept activity marker");
+    new_finding_reply(&fixture);
+    wait_until(|| restarted.follower(&id)["findings"]["total"] == 2);
+    let review = restarted.follower(&id)["last_review"].clone();
     let note = format!(
         "Catch-up skipped {} transcript bytes outside the bounded tail, from saved byte {position} to the first retained byte {start}. At the checkpoint, the transcript's last modification time was {modified_ms} Unix milliseconds.",
         start - position,
