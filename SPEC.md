@@ -50,6 +50,19 @@ codex-cli 0.173.0.
   started and resumed with `~/.claude.json`, history files and the
   transcript directory denied, and `.env` stayed denied for Read and Bash.
 
+### Live results for the reviewer launch step
+
+These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
+0.173.0.
+
+- A Codex reviewer of a Claude session and a Claude reviewer of a Codex
+  session each ran a fresh and a resumed review without a retry.
+- The server was killed with SIGKILL during a review, once per provider. The
+  reviewer kept running, a new server stopped it before restoring the
+  follower, and the next review resumed the same native conversation.
+- The Claude sandbox denied a write and both ways of reading `.env`. The Codex
+  reviewer declined to try either, so this run does not show its sandbox.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
