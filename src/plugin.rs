@@ -3,7 +3,7 @@
 use std::{
     env, fs,
     hash::{DefaultHasher, Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -45,9 +45,9 @@ pub fn run(command: PluginCommand) -> Result<()> {
         PluginCommand::Install { host, dry_run } => {
             let hosts = Host::select(host)?;
             for host in &hosts {
-                if let Some(path) = host.manual_hooks() {
+                if let Some(path) = host.manual_setup() {
                     return Err(format!(
-                        "seguimi's hooks are already set up by hand in {}. Remove them first, or each hook runs twice.",
+                        "seguimi is already set up by hand in {}. Remove its hooks and MCP entry first, or both run twice.",
                         path.display()
                     )
                     .into());
@@ -65,7 +65,8 @@ pub fn run(command: PluginCommand) -> Result<()> {
         PluginCommand::Status => {
             println!("{}", binary()?.display());
             for host in Host::select(None)? {
-                println!("{}: {}", host.name, host.status()?);
+                let status = host.status().unwrap_or_else(|error| error.to_string());
+                println!("{}: {status}", host.name);
             }
         }
     }
@@ -74,6 +75,25 @@ pub fn run(command: PluginCommand) -> Result<()> {
 
 fn binary() -> Result<PathBuf> {
     Ok(std::path::absolute(env::current_exe()?)?)
+}
+
+fn read_settings(path: &Path) -> Option<Value> {
+    let text = fs::read_to_string(path).ok()?;
+    if path.extension()? == "toml" {
+        toml::from_str(&text).ok()
+    } else {
+        serde_json::from_str(&text).ok()
+    }
+}
+
+/// Whether any command in a hooks setting runs `seguimi hook`.
+fn has_hook(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains("seguimi") && text.contains(" hook"),
+        Value::Array(values) => values.iter().any(has_hook),
+        Value::Object(values) => values.values().any(has_hook),
+        _ => false,
+    }
 }
 
 struct Host {
@@ -222,8 +242,12 @@ impl Host {
     }
 
     fn uninstall(&self, dry_run: bool) -> Result<()> {
-        let installed = self.installed()?.is_some();
-        if !installed && !self.root.exists() {
+        // Codex cannot list anything once a package folder is gone, but can still remove it.
+        let installed = self.installed().map_or(true, |plugin| plugin.is_some());
+        let registered = self.plugin(&["marketplace", "list"]).map_or(true, |list| {
+            String::from_utf8_lossy(&list).contains(MARKETPLACE)
+        });
+        if !installed && !registered && !self.root.exists() {
             println!("{}: not installed", self.name);
             return Ok(());
         }
@@ -234,9 +258,8 @@ impl Host {
             };
             self.change(&[remove, PLUGIN], dry_run)?;
         }
-        // An interrupted install can leave a package that was never registered.
-        if let Err(error) = self.change(&["marketplace", "remove", MARKETPLACE], dry_run) {
-            eprintln!("seguimi: {error}");
+        if registered {
+            self.change(&["marketplace", "remove", MARKETPLACE], dry_run)?;
         }
         if dry_run {
             println!("remove {}", self.root.display());
@@ -250,7 +273,7 @@ impl Host {
     }
 
     fn status(&self) -> Result<String> {
-        if let Some(path) = self.manual_hooks() {
+        if let Some(path) = self.manual_setup() {
             return Ok(format!("set up by hand in {}", path.display()));
         }
         let Some(plugin) = self.installed()? else {
@@ -282,16 +305,29 @@ impl Host {
             .cloned())
     }
 
-    /// The host's hooks file, if it has seguimi's hooks without the plugin.
-    fn manual_hooks(&self) -> Option<PathBuf> {
-        let (variable, directory, file) = match self.provider {
-            HostProvider::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
-            HostProvider::Codex => ("CODEX_HOME", ".codex", "hooks.json"),
+    /// The host's settings file that has seguimi's hooks or MCP entry without the plugin.
+    fn manual_setup(&self) -> Option<PathBuf> {
+        let (hooks, mcp, servers) = match self.provider {
+            HostProvider::Claude => (
+                config::home_dir("CLAUDE_CONFIG_DIR", ".claude")?.join("settings.json"),
+                config::home_dir("CLAUDE_CONFIG_DIR", "")?.join(".claude.json"),
+                "mcpServers",
+            ),
+            HostProvider::Codex => {
+                let home = config::home_dir("CODEX_HOME", ".codex")?;
+                (
+                    home.join("hooks.json"),
+                    home.join("config.toml"),
+                    "mcp_servers",
+                )
+            }
         };
-        let path = config::home_dir(variable, directory)?.join(file);
-        fs::read_to_string(&path)
-            .is_ok_and(|text| text.contains("seguimi") && text.contains("hook --provider"))
-            .then_some(path)
+        if read_settings(&hooks).is_some_and(|settings| has_hook(&settings["hooks"])) {
+            return Some(hooks);
+        }
+        read_settings(&mcp)
+            .is_some_and(|settings| settings[servers]["seguimi"].is_object())
+            .then_some(mcp)
     }
 
     fn change(&self, args: &[&str], dry_run: bool) -> Result<()> {

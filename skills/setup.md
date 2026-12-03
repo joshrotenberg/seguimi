@@ -17,11 +17,11 @@ The user decides whether this project gets reviewers. None is a fine answer.
    Say which one you recommend and why. Also tell the user that:
    - reviews use their Claude Code or Codex account
    - with both CLIs installed, the reviewer is the other provider, so that provider sees the code. `reviewer` picks one.
-4. **Create what they chose** with one `follow` call per reviewer. Tell them they can change it with `configure`, pause it with `pause` or remove it with `unfollow`.
+4. **Create what they chose** with one `follow` call per reviewer. Tell them they can change it with `configure`, pause it with `pause` or remove it with `unfollow`, which also deletes its findings.
 5. **Offer to record the choice** in the project's instructions file, so later sessions do not ask. Write it only if they agree. For example:
-   - `At the start of a session, call seguimi's follow tool with {"focus":"Tests and error handling"}.`
+   - `At the start of a session, call seguimi's followers tool. If no reviewer covers tests and error handling, call follow with {"focus":"Tests and error handling"}.`
    - `Do not offer seguimi reviewers in this project.`
 
-A follower belongs to one session. Reloading that session brings its reviewer back, but a new session needs its own `follow` call.
+A follower belongs to one session. Reloading that session brings its reviewer back, but a new session needs its own `follow` call unless `auto_follow` is on. `follow` always adds a reviewer, so check `followers` first.
 
 Defaults for every project are in `~/.config/seguimi/config.toml`. Change that file only if the user asks.

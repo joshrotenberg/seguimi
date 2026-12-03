@@ -440,9 +440,12 @@ impl Service {
 
 fn default_static_view(base: &str, query: &str) -> bool {
     matches!(query, "" | "fields=")
-        && base
+        && (base
             .strip_prefix("seguimi://schemas/")
             .is_some_and(|name| documents::SCHEMAS.contains(&name))
+            || base
+                .strip_prefix("seguimi://skills/")
+                .is_some_and(|name| skills::GUIDES.iter().any(|guide| guide.0 == name)))
 }
 
 fn static_base(uri: &str) -> Option<&str> {

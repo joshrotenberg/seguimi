@@ -7130,7 +7130,16 @@ case "$*" in
     "plugin install "*|"plugin add "*)
         sed -n 's/.*"version": "\(.*\)".*/\1/p' "$XDG_DATA_HOME/seguimi/plugin/$name/seguimi/.$name-plugin/plugin.json" > "$state" ;;
     "plugin uninstall "*|"plugin remove "*) rm "$state" ;;
+    "plugin marketplace add "*) touch "$state.marketplace" ;;
+    "plugin marketplace list") [ ! -f "$state.marketplace" ] || echo seguimi-local ;;
+    "plugin marketplace remove "*)
+        [ ! -f "$XDG_DATA_HOME/locked" ] || exit 1
+        rm "$state.marketplace" ;;
     "plugin list --json")
+        if [ -f "$state" ] && [ ! -d "$XDG_DATA_HOME/seguimi/plugin/$name" ]; then
+            echo "marketplace folder is missing" >&2
+            exit 1
+        fi
         rows=
         if [ -f "$state" ]; then
             version=$(cat "$state")
@@ -7192,12 +7201,25 @@ fn plugin_install_status_and_uninstall_cover_both_hosts() {
     assert_eq!(status.matches(": installed ").count(), 2, "{status}");
     assert!(!status.contains("another build"), "{status}");
 
+    // A failed removal can be tried again.
+    fs::write(data.join("locked"), "").unwrap();
+    assert!(!plugin(&fixture, &["uninstall", "--host", "codex"]).0);
+    fs::remove_file(data.join("locked")).unwrap();
     let (ok, removed) = plugin(&fixture, &["uninstall", "--host", "codex"]);
     assert!(ok, "{removed}");
     let (_, status) = plugin(&fixture, &["status"]);
     assert!(status.contains("codex: not installed"), "{status}");
     assert!(status.contains("claude: installed"), "{status}");
     assert!(!data.join("seguimi/plugin/codex").exists());
+
+    // A deleted package folder makes the host's own list fail.
+    fs::remove_dir_all(data.join("seguimi/plugin/claude")).unwrap();
+    let (ok, status) = plugin(&fixture, &["status"]);
+    assert!(ok && status.contains("folder is missing"), "{status}");
+    assert!(status.contains("codex: not installed"), "{status}");
+    let (ok, removed) = plugin(&fixture, &["uninstall", "--host", "claude"]);
+    assert!(ok && removed.contains("claude: removed"), "{removed}");
+    assert!(!data.join("claude.installed").exists());
 }
 
 #[test]
@@ -7214,6 +7236,8 @@ fn guides_are_the_same_in_the_command_and_the_resources() {
         let uri = format!("seguimi://skills/{name}");
         let read = peer.call("resources/read", json!({"uri":uri}));
         assert_eq!(read["contents"][0]["text"], skills(&["show", name]));
+        let empty = peer.call("resources/read", json!({"uri":format!("{uri}?")}));
+        assert_eq!(empty["contents"][0]["text"], read["contents"][0]["text"]);
     }
     assert!(peer.close().unwrap().success());
 }
@@ -7243,13 +7267,13 @@ fn a_session_can_have_several_followers_and_adopt_the_older_one_after_a_reload()
 }
 
 #[test]
-fn plugin_install_refuses_hooks_set_up_by_hand() {
+fn plugin_install_refuses_a_setup_made_by_hand() {
     let fixture = plugin_fixture();
     let hooks = fixture.root().join("home/.codex/hooks.json");
     fs::create_dir_all(hooks.parent().unwrap()).unwrap();
     fs::write(
         &hooks,
-        r#"{"command":"/bin/seguimi hook --provider codex"}"#,
+        r#"{"hooks":{"Stop":[{"hooks":[{"command":"/bin/seguimi hook --provider codex"}]}]}}"#,
     )
     .unwrap();
     let (ok, refused) = plugin(&fixture, &["install"]);
@@ -7259,5 +7283,22 @@ fn plugin_install_refuses_hooks_set_up_by_hand() {
         fs::read_dir(fixture.root().join("data")).unwrap().count(),
         0
     );
+    fs::remove_file(&hooks).unwrap();
+    let config = fixture.root().join("home/.codex/config.toml");
+    fs::write(&config, "[mcp_servers.seguimi]\ncommand = \"seguimi\"\n").unwrap();
+    let (ok, refused) = plugin(&fixture, &["install"]);
+    assert!(
+        !ok && refused.contains(config.to_str().unwrap()),
+        "{refused}"
+    );
+
+    // Other tools' hooks and the plugin's own entry are not a setup made by hand.
+    let settings = fixture.root().join("home/.claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(
+        &settings,
+        r#"{"enabledPlugins":{"seguimi@seguimi-local":true},"hooks":{"Stop":[{"hooks":[{"command":"other hook --provider x"}]}]}}"#,
+    )
+    .unwrap();
     assert!(plugin(&fixture, &["install", "--host", "claude"]).0);
 }

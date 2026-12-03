@@ -38,7 +38,7 @@ seguimi plugin install
 `--host claude` or `--host codex` for one host, and `--dry-run` to see the
 files and commands first. It uses each host's own plugin commands and the full
 path of the `seguimi` that runs it, so run it again if that file moves. It
-refuses if seguimi's hooks are already set up by hand.
+refuses if seguimi's hooks or MCP server are already set up by hand.
 
 - **Claude Code:** restart open sessions.
 - **Codex:** trust seguimi's hooks in `/hooks`, then restart open sessions.
