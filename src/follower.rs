@@ -466,6 +466,7 @@ impl History {
     }
 
     fn initialize(&mut self, saved: Option<&Checkpoint>) -> std::io::Result<()> {
+        let mut between_turns = false;
         let (events, open) = if self.file.compressed {
             if let Some(saved) = saved {
                 self.start = saved.position;
@@ -514,7 +515,9 @@ impl History {
             self.start = start;
             let counts = follow.counts();
             self.follow = Some(follow);
-            (events, counts.open || counts.pending)
+            let open = counts.open || counts.pending;
+            between_turns = !open && counts.ended > 0;
+            (events, open)
         };
         self.opened = true;
         for event in events {
@@ -543,6 +546,9 @@ impl History {
                 self.ask_cut = false;
                 self.clear_activity();
             }
+        }
+        if between_turns {
+            self.turn.worked = false;
         }
         self.last_activity = (open || self.dirty).then(Instant::now);
         Ok(())
@@ -1117,7 +1123,7 @@ impl Task {
         self.restarting = false;
         self.history.transcript_note = None;
         self.history.dirty = false;
-        self.history.turn = TurnWork::default();
+        self.history.turn.dirty = false;
         Ok(())
     }
 

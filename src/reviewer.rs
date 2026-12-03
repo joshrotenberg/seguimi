@@ -940,32 +940,37 @@ fn claude_settings(
     );
     let mut deny = Vec::new();
     let mut warnings = Vec::new();
-    let mut budget = 64 * 1024;
-    // Preserve source limits and fail if rewriting makes accepted rules too large.
-    let mut source_budget = budget;
-    let mut remaining = 500;
+    // Bytes after rewriting, bytes in the source and rules, for the first
+    // directory and for the one a session moved to. Preserve source limits and
+    // fail if rewriting makes accepted rules too large.
+    let mut limits = [(64 * 1024_usize, 64 * 1024_usize, 500); 2];
     let mut sources = vec![(
         "user settings.json",
         claude_home.join("settings.json"),
         claude_home.as_path(),
+        false,
     )];
     // A session that moved on is still bound by the rules it started with.
-    let projects = [Some(started_in), Some(cwd).filter(|cwd| *cwd != started_in)];
-    for root in projects.into_iter().flatten() {
+    let moved = cwd != started_in;
+    let projects = [Some((started_in, false)), moved.then_some((cwd, true))];
+    for (root, new) in projects.into_iter().flatten() {
         sources.extend([
             (
                 "project settings.json",
                 root.join(".claude/settings.json"),
                 root,
+                new,
             ),
             (
                 "project settings.local.json",
                 root.join(".claude/settings.local.json"),
                 root,
+                new,
             ),
         ]);
     }
-    for (label, path, root) in sources {
+    for (label, path, root, new) in sources {
+        let (budget, source_budget, remaining) = &mut limits[usize::from(new)];
         match read_deny_rules(&path) {
             Ok(Some(settings)) => {
                 if let Some(rules) = settings
@@ -984,22 +989,36 @@ fn claude_settings(
                             continue;
                         };
                         let source_bytes = entry.to_string().len() + 1;
-                        if limited || remaining == 0 || source_bytes > source_budget {
+                        if limited || *remaining == 0 || source_bytes > *source_budget {
                             limited = true;
                             continue;
                         }
-                        if rule.len() > CLAUDE_DENY_RULE_LIMIT {
+                        let anchored = if moved && !new {
+                            anchor_deny_rule(&rule, started_in)?
+                        } else {
+                            Vec::new()
+                        };
+                        if anchored
+                            .iter()
+                            .map(String::len)
+                            .chain([rule.len()])
+                            .any(|length| length > CLAUDE_DENY_RULE_LIMIT)
+                        {
                             return Err(
                                 format!("Claude reviewer cannot run here. A deny rule from {label} exceeds {CLAUDE_DENY_RULE_LIMIT} bytes after rewriting.").into()
                             );
                         }
                         let bytes = serde_json::to_string(&rule)?.len() + 1;
-                        budget = budget.checked_sub(bytes).ok_or(
+                        *budget = budget.checked_sub(bytes).ok_or(
                             "Claude reviewer cannot run here. Imported deny rules exceed 64 KiB after rewriting.",
                         )?;
-                        deny.push(rule.into_owned());
-                        remaining -= 1;
-                        source_budget -= source_bytes;
+                        for rule in anchored.into_iter().chain([rule.into_owned()]) {
+                            if !deny.contains(&rule) {
+                                deny.push(rule);
+                            }
+                        }
+                        *remaining -= 1;
+                        *source_budget -= source_bytes;
                     }
                     let warning = match (invalid, limited) {
                         (true, true) => {
@@ -1142,6 +1161,40 @@ fn import_deny_rule<'a>(rule: &'a str, root: &Path) -> Result<Option<Cow<'a, str
         }
     }
     Ok(Some(Cow::Borrowed(rule)))
+}
+
+/// Claude resolves a relative pattern in the reviewer's working directory. These
+/// copies of `rule` protect the same paths in `root`.
+fn anchor_deny_rule(rule: &str, root: &Path) -> Result<Vec<String>> {
+    let Some((name @ ("Read" | "Glob" | "Grep"), pattern)) =
+        rule.strip_suffix(')').and_then(|rule| rule.split_once('('))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut pattern = pattern.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if pattern.starts_with(['/', '~']) {
+        return Ok(Vec::new());
+    }
+    let mut base = root;
+    loop {
+        if let Some(rest) = pattern.strip_prefix("./") {
+            pattern = rest;
+        } else if let Some(rest) = pattern.strip_prefix("../") {
+            pattern = rest;
+            base = base.parent().unwrap_or(base);
+        } else {
+            break;
+        }
+    }
+    let path = claude_path_pattern(base)?;
+    let path = path.trim_end_matches('/');
+    let path = if path.is_empty() { "/" } else { path };
+    let mut rules = vec![format!("{name}({path}/{pattern})")];
+    // A name on its own matches at any depth.
+    if base == root && !pattern.starts_with("**") {
+        rules.push(format!("{name}({path}/**/{pattern})"));
+    }
+    Ok(rules)
 }
 
 fn valid_deny_rule(rule: &str) -> bool {

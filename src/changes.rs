@@ -38,17 +38,20 @@ pub async fn review_directory(started_in: &Path, current: &Path, named: &Path) -
     let to = named.canonicalize().ok().filter(|to| to.is_dir())?;
     let deadline = Instant::now() + Duration::from_secs(2);
     let tree = working_tree(&to, deadline).await;
-    for (directory, plain) in [(started_in, true), (current, false)] {
+    let mut directory = named;
+    for (candidate, plain) in [(current, false), (started_in, true)] {
         // Without Git, only the first directory keeps its subdirectories.
         if (plain || tree.is_some())
-            && let Ok(from) = directory.canonicalize()
+            && let Ok(from) = candidate.canonicalize()
             && to.starts_with(&from)
             && (to == from || working_tree(&from, deadline).await == tree)
         {
-            return Some(directory.to_owned());
+            directory = candidate;
+            break;
         }
     }
-    Some(named.to_owned())
+    // A lookup that ran out of time looks like a directory without Git.
+    (Instant::now() < deadline).then(|| directory.to_owned())
 }
 
 pub async fn capture_diff(cwd: &Path) -> Option<Captured> {

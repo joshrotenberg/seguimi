@@ -258,7 +258,7 @@ hooks.
   setting sources and `dontAsk` permissions. It requires the sandbox and
   exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The
   launcher imports up to 500 valid deny rules from user and project
-  settings. Single-slash file patterns keep their source directory. The
+  settings, and up to 500 more from a directory the session moved to. Single-slash file patterns keep their source directory. The
   launcher drops path negations and appends the fixed rules after imports.
   A file with skipped rules, invalid JSON, or more than 1 MiB produces a
   review warning. Fixed Read and sandbox rules

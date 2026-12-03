@@ -6222,6 +6222,30 @@ fn reviews_follow_a_session_into_another_worktree_and_back() {
 }
 
 #[test]
+fn going_back_into_the_first_subdirectory_is_not_a_move() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.root().join("bin/git")).unwrap();
+    snapshot_git(&fixture, &["init", "-q", ".."], None);
+    let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"capture_diff":false}));
+    let visits = [
+        (fixture.cwd.as_path(), fixture.cwd.as_path(), "fresh"),
+        (fixture.root(), fixture.root(), "fresh"),
+        (&fixture.cwd, fixture.root(), "resumed"),
+    ];
+    for (index, (named, reviewed, start)) in visits.into_iter().enumerate() {
+        append_claude_turn_in(named, &path, &format!("Turn {index}"), "Done");
+        let view = peer.wait_reviews(&id, index + 1);
+        assert_eq!(view["target"]["cwd"], json!(reviewed), "visit {index}");
+        assert_eq!(view["last_review"]["reviewer_start"], start);
+    }
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.root().join("bin/git")).unwrap();
@@ -6232,11 +6256,33 @@ fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
         fs::create_dir(directory).unwrap();
     }
     let rule = "Read(//private/clients/**)";
-    fs::write(
-        settings.join("settings.local.json"),
-        json!({"permissions":{"deny":[rule]}}).to_string(),
-    )
-    .unwrap();
+    let relative = [
+        "Read(./secrets/**)",
+        "Read(notes.key)",
+        "Read(../shared/**)",
+    ];
+    let root = |path: &Path| format!("/{}", path.display());
+    let anchored = [
+        format!("Read({}/secrets/**)", root(&fixture.cwd)),
+        format!("Read({}/**/secrets/**)", root(&fixture.cwd)),
+        format!("Read({}/**/notes.key)", root(&fixture.cwd)),
+        format!("Read({}/shared/**)", root(fixture.root())),
+    ];
+    write_json(
+        &settings.join("settings.local.json"),
+        json!({"permissions":{"deny":[rule, relative[0], relative[1], relative[2]]}}),
+    );
+    // Both directories can use the whole allowance.
+    let shared: Vec<_> = (0..450)
+        .map(|index| format!("Bash(tool-{index}:*)"))
+        .collect();
+    for directory in [&fixture.cwd, &other] {
+        fs::create_dir_all(directory.join(".claude")).unwrap();
+        write_json(
+            &directory.join(".claude/settings.json"),
+            json!({"permissions":{"deny":shared}}),
+        );
+    }
     let path = fixture.transcript("claude");
     fixture.hook("claude", "SessionStart");
     let mut peer = Peer::start(&fixture, |_| {});
@@ -6258,7 +6304,14 @@ fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
         let args = fixture.last_launch("claude").argv();
         let settings: Value = serde_json::from_str(argument(&args, "--settings")).unwrap();
         let deny = settings["permissions"]["deny"].as_array().unwrap();
-        assert!(deny.contains(&json!(rule)), "visit {index}");
+        for rule in relative.iter().chain([&rule]) {
+            assert!(deny.contains(&json!(rule)), "visit {index}");
+        }
+        for rule in &anchored {
+            let moved = *reviewed != fixture.cwd;
+            assert_eq!(deny.contains(&json!(rule)), moved, "visit {index}: {rule}");
+        }
+        assert_eq!(view["last_review"]["warnings"], json!([]));
     }
     assert!(peer.close().unwrap().success());
 
@@ -6279,6 +6332,7 @@ fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
 fn a_turn_that_only_handles_findings_waits_for_the_next_review() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer
         .follow(json!({"session":ID, "capture_diff":false, "interval_seconds":1, "tool_calls":1}));
@@ -6311,6 +6365,13 @@ fn a_turn_that_only_handles_findings_waits_for_the_next_review() {
     assert!(prompt.contains("Tool mcp__plugin_seguimi_seguimi__finding"));
     assert!(prompt.contains("More work"));
     assert!(peer.close().unwrap().success());
+
+    let mut peer = Peer::start(&fixture, |_| {});
+    wait_until(|| peer.follower(&id)["restored"] == true);
+    turn("Ack after a reload", &["mcp__seguimi__finding"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(fixture.launches("codex").len(), 2);
+    assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }
 
@@ -6320,18 +6381,23 @@ fn a_codex_turn_that_only_handles_findings_waits_for_the_next_review() {
     let path = fixture.transcript("codex");
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(
-        json!({"session":ID, "provider":"codex", "reviewer":"codex", "capture_diff":false}),
+        json!({"session":ID, "provider":"codex", "reviewer":"codex", "capture_diff":false, "tool_calls":1}),
     );
-    let turn = |ask: &str, call: Value| {
+    let begin = |ask: &str, call: &Value| {
         append(
             &path,
             &[
                 json!({"type":"event_msg","payload":{"type":"task_started"}}),
                 json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":ask}]}}),
                 json!({"type":"response_item","payload":call}),
-                json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done"}}),
             ],
         );
+    };
+    let end =
+        json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done"}});
+    let turn = |ask: &str, call: Value| {
+        begin(ask, &call);
+        append(&path, std::slice::from_ref(&end));
     };
     let call = |space: &str, name: &str| json!({"type":"function_call","name":name,"namespace":space,"call_id":name,"arguments":"{}"});
     turn("Look it up", call("mcp__docs", "search"));
@@ -6349,6 +6415,21 @@ fn a_codex_turn_that_only_handles_findings_waits_for_the_next_review() {
             .prompt
             .contains("Tool mcp__docs__search")
     );
+
+    // Work before a review in the same turn still counts at its end.
+    begin("Start a long task", &call("mcp__docs", "build"));
+    peer.wait_reviews(&id, 3);
+    let ack = json!({"type":"response_item","payload":call("mcp__seguimi__", "finding")});
+    append(&path, &[ack, end.clone()]);
+    peer.wait_reviews(&id, 4);
+
+    // A review that the agent asked for is not followed by another.
+    begin("Review it now", &call("mcp__seguimi__", "review_now"));
+    wait_until(|| peer.tool("review_now", json!({"id":id}))["state"] != "nothing_new");
+    peer.wait_reviews(&id, 5);
+    append(&path, &[end]);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(fixture.launches("codex").len(), 5);
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }

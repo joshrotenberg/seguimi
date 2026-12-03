@@ -411,13 +411,16 @@ diff capture), `reviewer.rs` (one-shot launcher),
 5. Reviews follow the session to the directory named in its latest transcript
    record. Before each review, seguimi compares that directory with the one
    under review. A subdirectory of it in the same working tree does not count
-   as a move, and neither does a directory that does not exist. Anywhere below
-   the directory where reviews began leads back to that directory, also without
-   Git, unless it is another working tree. A move changes
-   the snapshot, the reviewer's working directory and sandbox root, and
+   as a move, and neither does a directory that does not exist. Otherwise,
+   anywhere below the directory where reviews began leads back to that
+   directory, also without Git, unless it is another working tree. If Git does
+   not answer within 2 seconds, the directory stays the same until the next
+   review. A move changes the snapshot, the reviewer's working directory and sandbox root, and
    `target.cwd` of the follower. The reviewer conversation starts again and is
    told the existing findings. Claude deny rules are read from the new directory
-   and from the one where reviews began (`started_in`). Records of subagents are
+   and from the one where reviews began (`started_in`). Relative Read, Glob and
+   Grep rules that applied there also protect it after the move: seguimi adds
+   copies of them with absolute patterns. Records of subagents are
    ignored.
 
 ### Recursion and reviewer sessions
@@ -813,8 +816,10 @@ reviewer uses activity already in memory and the review records a note.
   imported rules for their own paths. Each file with dropped entries
   contributes one review warning. Invalid JSON and files over 1 MiB also
   produce warnings. The imported rules have a combined 500-entry and
-  64 KiB serialized limit. If rewriting would push an accepted rule past
-  1024 bytes or the combined rules past 64 KiB, the review fails. Fixed Read
+  64 KiB serialized limit. After a move, the new directory's rules have a limit
+  of their own. If rewriting would push an accepted rule past
+  1024 bytes or the combined rules past 64 KiB, the review fails. Copies of
+  relative rules count only toward the 128 KiB limit for all settings. Fixed Read
   and sandbox deny patterns protect `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`,
   `~/.git-credentials`, `~/.config/gh`, `~/.config/gcloud`, `~/.azure`,
   `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`,
