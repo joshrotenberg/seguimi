@@ -512,7 +512,12 @@ impl TowerService<RouterRequest> for Service {
         let mut router = self.router.clone();
         let app = self.app.clone();
         Box::pin(async move {
-            app.restore_pending().await;
+            let meta = if matches!(request.inner, McpRequest::CallTool(_)) {
+                request.request_meta()
+            } else {
+                None
+            };
+            app.restore_pending(meta).await;
             let mut response = router.call(request).await?;
             match operation {
                 Request::Other => {}

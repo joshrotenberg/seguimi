@@ -13,11 +13,11 @@ use std::{
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tower_mcp::{
     CallToolResult, McpRouter, ProtocolSupport, StdioTransport, ToolBuilder,
-    extract::{Json, State},
+    extract::{Context, Json, State},
     transport::StdioPipes,
 };
 use uuid::Uuid;
@@ -86,6 +86,7 @@ impl LiveFollowers {
 
 #[derive(Default)]
 struct StartupAttempts {
+    hinted_session: Option<SessionKey>,
     logged_duplicates: HashSet<Uuid>,
     followers: HashMap<Uuid, StartupAttempt>,
     auto_follow: StartupAttempt,
@@ -337,8 +338,29 @@ impl App {
         }
     }
 
-    async fn follow(&self, input: FollowInput) -> Result<Value> {
+    fn hinted_registration<'a>(
+        registrations: &'a [Registration],
+        meta: Option<&Map<String, Value>>,
+    ) -> Option<&'a Registration> {
+        let meta = meta?;
+        if registrations.len() < 2 {
+            return None;
+        }
+        ["sessionId", "threadId"]
+            .into_iter()
+            .filter_map(|key| meta.get(key).and_then(Value::as_str))
+            .find_map(|id| {
+                registrations.iter().find(|registration| {
+                    registration.target.key.provider == crate::session::Provider::Codex
+                        && registration.target.key.id == id
+                })
+            })
+    }
+
+    async fn follow(&self, input: FollowInput, meta: Option<&Map<String, Value>>) -> Result<Value> {
         let registrations = self.registrations()?;
+        let registrations = Self::hinted_registration(&registrations, meta)
+            .map_or(registrations.as_slice(), std::slice::from_ref);
         let provider = input
             .provider
             .as_deref()
@@ -351,13 +373,13 @@ impl App {
                     input.session.as_deref(),
                     provider,
                     input.patch,
-                    &registrations,
+                    registrations,
                 )
                 .await;
         }
         let target = self
             .target(
-                &registrations,
+                registrations,
                 input.session.as_deref(),
                 provider,
                 input
@@ -366,7 +388,7 @@ impl App {
                     .unwrap_or(self.config.defaults.initial_context_bytes),
             )
             .await?;
-        let owner = self.owner_for(&registrations, &target);
+        let owner = self.owner_for(registrations, &target);
         let settings = self.config.defaults.clone().tool_patched(input.patch)?;
         let hint = if input.session.is_none() {
             self.adoption_hint(&target)?
@@ -403,7 +425,7 @@ impl App {
             }
         }
         Ok((!candidates.is_empty()).then(|| json!({
-            "message": "Inactive followers share this working directory. Use follow with adopt to take one over. It keeps following its earlier session unless you also pass session. If you do, unfollow the new follower.",
+            "message": "Inactive followers share this working directory. Use follow with adopt to take one over. It keeps following its earlier session unless you also pass session. If both then follow the same session, unfollow the new one.",
             "followers": candidates,
         })))
     }
@@ -1249,7 +1271,7 @@ impl App {
         Ok(())
     }
 
-    async fn startup_step(&self) -> Result<StartupProgress> {
+    async fn startup_step(&self, meta: Option<&Map<String, Value>>) -> Result<StartupProgress> {
         if self.startup_complete.load(Ordering::Acquire)
             && self.live.lock().unwrap().provisional.is_empty()
         {
@@ -1261,7 +1283,15 @@ impl App {
         if self.startup_complete.load(Ordering::Acquire) {
             return Ok(StartupProgress::Complete);
         }
-        let Some(target) = Self::current(&registrations)? else {
+        // Keep retrying the selected session while its registration is still eligible.
+        let selected = attempts
+            .hinted_session
+            .as_ref()
+            .and_then(|key| registrations.iter().find(|item| item.target.key == *key))
+            .or_else(|| Self::hinted_registration(&registrations, meta));
+        attempts.hinted_session = selected.map(|item| item.target.key.clone());
+        let registrations = selected.map_or(registrations.as_slice(), std::slice::from_ref);
+        let Some(target) = Self::current(registrations)? else {
             return Ok(StartupProgress::WaitingForRegistration);
         };
         if !self.startup_pass(target, &mut attempts).await? {
@@ -1276,7 +1306,7 @@ impl App {
         let deadline = Instant::now() + test_interval("SEGUIMI_TEST_STARTUP_MS", STARTUP_WAIT);
         let mut delay = Duration::from_millis(50);
         loop {
-            let pending = match timeout_at(deadline, self.startup_step()).await {
+            let pending = match timeout_at(deadline, self.startup_step(None)).await {
                 Ok(Ok(StartupProgress::Complete)) => return,
                 Ok(Ok(StartupProgress::WaitingForRegistration)) => {
                     "waiting for the nearest host's session registration"
@@ -1302,12 +1332,12 @@ impl App {
         let interval = test_interval("SEGUIMI_TEST_LATE_RESTORE_MS", Duration::from_secs(5));
         while !self.startup_complete.load(Ordering::Acquire) {
             tokio::time::sleep(interval).await;
-            self.restore_pending().await;
+            self.restore_pending(None).await;
         }
     }
 
-    async fn restore_pending(&self) {
-        if let Err(error) = self.startup_step().await {
+    async fn restore_pending(&self, meta: Option<&Map<String, Value>>) {
+        if let Err(error) = self.startup_step(meta).await {
             log_startup_error(&error);
         }
     }
@@ -1797,8 +1827,8 @@ fn router(app: Arc<App>) -> McpRouter {
         .instructions("Attach an independent reviewer with follow. Use followers for reviewer state and updates for findings. Use finding to read or update a finding by ID.")
         .tool(ToolBuilder::new("follow").description("Follow a provider session with an independent reviewer, or adopt an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
-            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowInput>| async move {
-                response(app.follow(input).await)
+            .extractor_handler(app.clone(), |ctx: Context, State(app): State<Arc<App>>, Json(input): Json<FollowInput>| async move {
+                response(app.follow(input, ctx.request_meta()).await)
             }).build())
         .tool(ToolBuilder::new("followers").description("List followers. Read seguimi://schemas/follower for field names and detail options.")
             .output_schema(documents::schema::<FollowersPage>())

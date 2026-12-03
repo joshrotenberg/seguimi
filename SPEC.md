@@ -202,7 +202,7 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | --- | --- |
 | A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
-| Several sessions registered to one Codex daemon make automatic restore and implicit follow ambiguous. | Select a session explicitly or adopt the follower. |
+| Startup cannot select among sessions on one Codex daemon until a tool call names a registered session. | The first matching call starts restore. Without a matching hint, implicit follow lists the candidates. |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
 | Workers outside seguimi ancestry can register as ordinary sessions if the hook environment omits their depth marker. | Open |
 | Installation uses manual Codex setup or Claude Code's `--plugin-dir`. | Open |
@@ -297,8 +297,10 @@ diff capture), `reviewer.rs` (one-shot launcher),
    ancestor only:
    - one live registration for that host: that session;
    - none: `follow` without `session` fails and asks for a session id;
-   - several (a shared Codex daemon): `follow` fails with the candidates'
-     session ids, working directories and start times.
+   - several (a shared Codex daemon): `follow` uses the first exact Codex
+     registration match for the tool call's `_meta.sessionId` or
+     `_meta.threadId`, in that order. Without a match, it reports the
+     candidates' session ids, providers, working directories and start times.
 4. `follow` with an explicit `session` (and `provider`) accepts a local session
    within the configured depth limit. A unique id prefix is accepted. An
    ambiguous prefix reports the match count and up to ten candidate IDs. A
@@ -439,8 +441,8 @@ session also starts a fresh reviewer.
 An active lease prevents adoption or a review in another server.
 The `follow` hint includes each candidate's id, owner and finding counts,
 and points to `adopt`. It says that an adopted follower keeps its earlier
-target unless `session` is also passed, and to unfollow the new follower in
-that case.
+target unless `session` is also passed, and to unfollow the new follower if
+both end up on the same session.
 
 ## 6. MCP resources
 
@@ -871,10 +873,12 @@ native ID.
 The startup pass checks for a missing nearest-host registration with
 backoff for the first 30 seconds. A five-second timer continues checking
 afterward, and tool or resource requests also attempt the pass while it is
-pending. Several registrations on the same host require explicit selection
-for automatic restore. Once registered, the pass claims process-owned
-followers and restores the most recently active follower per owner and
-target, preserving its id and pause state.
+pending. With several registrations for the nearest host, the first tool
+call with a matching Codex session hint selects the registration for
+restore and auto-follow. Pending retries use that selection while the
+registration remains eligible. The pass claims process-owned followers and
+restores the most recently active follower per owner and target, preserving
+its id and pause state.
 
 Missing registration and busy leases are waiting states. After first
 observing a busy lease, seguimi checks again with backoff for up to 60
