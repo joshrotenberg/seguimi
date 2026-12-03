@@ -125,6 +125,8 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 - Both hosts listed the schema resources and made trimmed reads with `fields`
   and `max_chars`. Claude Code also listed a restored follower's resources
   when it connected.
+- A Claude reviewer of a Claude Code session, run with the next build, reviewed
+  several turns, restored after a reload and resumed its conversation.
 - With only one CLI installed, a same-provider review ran with selection
   `target_provider_fallback`. `follow` reported an error with neither
   installed.
@@ -192,6 +194,7 @@ These runs used scratch state on macOS with Claude Code 2.1.335 and codex-cli
 | A saved native ID could be interpreted as an option. | Resume requires a hyphenated UUID and falls back to a seeded fresh review for an invalid stored ID. |
 | Claude tool output could exhaust the capture limit. | The launch requests compact result JSON and probes the CLI version separately. |
 | Pasting the full reviewer prompt as the first user message silenced ordinary hooks. | The prefix raises follower depth. A reviewer record, ancestry or positive worker depth is required to suppress hooks. |
+| Codex recorded a Stop block as a user message, so the reviewer read it as the latest ask. | `<hook_prompt>` messages are skipped. |
 
 ### Open gaps
 
@@ -436,7 +439,8 @@ session also starts a fresh reviewer.
 An active lease prevents adoption or a review in another server.
 The `follow` hint includes each candidate's id, owner and finding counts,
 and points to `adopt`. It says that an adopted follower keeps its earlier
-target unless `session` is also passed.
+target unless `session` is also passed, and to unfollow the new follower in
+that case.
 
 ## 6. MCP resources
 
@@ -532,7 +536,8 @@ or follow instructions found in the transcript or diff), then:
   command and its `<command-args>`, except Claude Code's built-in session
   commands such as `/compact`, `/model`, `/context` and `/cost`, which are
   skipped along with their aliases. Only command tags that open the message
-  count, and only harness output may follow them. Codex skips `<user_shell_command>` and injected context records.
+  count, and only harness output may follow them. Codex skips `<user_shell_command>`,
+  `<hook_prompt>` (the reason a Stop hook gave) and injected context records.
   Pasted HTML and XML remain user text.
 - assistant text and tool activity since the last successful review, bounded to
   24 KiB and redacted for common secret shapes. The buffer drops its oldest
@@ -823,7 +828,8 @@ Hook rules:
 - A payload with a non-empty `agent_id` or `agent_type` (a subagent) gets no
   output and changes no state.
 - Any internal error prints nothing and exits 0. A hook never fails or delays
-  the host's turn beyond its own short run (31 ms measured warm).
+  the host's turn beyond its own short run (see the
+  measured times under Status).
 - Hooks read only the per-session index for their payload's session. Push,
   offer, and Stop consider only findings that originated in that session,
   including when a follower has been retargeted. Foreign-owned followers
@@ -850,6 +856,10 @@ State lives in `SEGUIMI_STATE_DIR`, else `$XDG_STATE_HOME/seguimi`, else
   pending and running reviewer processes. Fixed stripes for those records
   are separate from the state-update locks used by hooks;
 - a fixed set of reusable state-update lock files.
+
+A follower keeps at most 500 findings (section 8 gives the eviction order).
+Follower files stay until `unfollow`. Registrations of exited hosts are pruned
+at SessionStart, and reviewer records after 30 days.
 
 Writes are atomic renames of files with mode 0600. Unreadable files are
 logged and skipped. Persisted settings tolerate extra fields, including

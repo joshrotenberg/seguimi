@@ -1007,12 +1007,13 @@ const CLAUDE_HARNESS: &[&str] = &[
 ];
 
 /// How the user messages that Codex writes itself begin.
-const CODEX_OWN: [&str; 6] = [
+const CODEX_OWN: [&str; 7] = [
     "<environment_context>",
     "<user_instructions>",
     "<INSTRUCTIONS>",
     "<turn_aborted>",
     "<user_shell_command>",
+    "<hook_prompt ",
     "# AGENTS.md instructions",
 ];
 
