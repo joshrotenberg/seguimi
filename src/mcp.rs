@@ -519,7 +519,7 @@ impl App {
         let mut live = self.live.lock().unwrap();
         live.admit()?;
         let id = Uuid::new_v4();
-        let definition = Definition {
+        let mut definition = Definition {
             id,
             owner,
             depth,
@@ -546,6 +546,7 @@ impl App {
             update_log: None,
             update_events: Default::default(),
         };
+        definition.track_commits();
         let lease = self.store.create(&definition)?;
         if matches!(definition.owner, Some(Owner::Process(_))) {
             live.provisional.insert(id);
@@ -687,6 +688,7 @@ impl App {
             }
             stored.target = target;
             stored.settings = control.settings.clone();
+            stored.track_commits();
             if stored.saved_session.as_ref().is_some_and(|saved| {
                 saved.provider != control.reviewer.provider
                     || saved.cwd != control.cwd
@@ -1120,6 +1122,7 @@ impl App {
                 definition.review_generation = definition.review_generation.wrapping_add(1);
                 changed.generation = definition.review_generation;
                 definition.settings = changed.settings.clone();
+                definition.track_commits();
                 if definition.reviewer.provider != changed.reviewer.provider
                     || definition.reviewer.model != changed.reviewer.model
                     || definition.reviewer.effort != changed.reviewer.effort

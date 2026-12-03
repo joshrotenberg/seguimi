@@ -173,7 +173,6 @@ impl Live {
             attempted_rechecks: definition.attempted_rechecks.clone(),
             last_check: Instant::now(),
             last_diff: None,
-            commit_mark: definition.commit_mark.clone(),
             reviewed: definition.last_review.is_some(),
             restarting: restored_at.is_some(),
             last_position,
@@ -635,7 +634,6 @@ struct Task {
     attempted_rechecks: HashSet<Uuid>,
     last_check: Instant,
     last_diff: Option<String>,
-    commit_mark: Option<CommitMark>,
     reviewed: bool,
     restarting: bool,
     last_position: u64,
@@ -665,7 +663,6 @@ impl Task {
                 changed = self.settings.changed() => { if changed.is_err() { return Ok(()) } }
             }
             let control = self.settings.borrow_and_update().clone();
-            self.track_commits(&control).await?;
             if let Err(error) = self.history.poll()
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -677,27 +674,6 @@ impl Task {
                 self.check(&control, reason, position).await?;
             }
         }
-    }
-
-    /// Starts tracking commits when the follower starts or turns the snapshot
-    /// on, and forgets the mark when it is off, so commits made meanwhile are
-    /// never sent.
-    async fn track_commits(&mut self, control: &Control) -> Result<()> {
-        let mark = match (control.settings.capture_diff, &self.commit_mark) {
-            (true, None) => tokio::select! {
-                biased;
-                _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
-                mark = commit_mark(&control.cwd) => Some(mark),
-            },
-            (false, Some(_)) => None,
-            _ => return Ok(()),
-        };
-        self.commit_mark.clone_from(&mark);
-        self.store.update(self.id, true, |definition| {
-            definition.commit_mark = mark;
-            Ok(Some(()))
-        })?;
-        Ok(())
     }
 
     fn trigger(&mut self, control: &Control) -> Option<&'static str> {
@@ -780,7 +756,7 @@ impl Task {
         rechecks.truncate(32);
         let changed = diff.as_deref().filter(|_| diff_changed);
         let mut committed = None;
-        if let (Some(mark), Some(_)) = (&self.commit_mark, &next_mark) {
+        if let (Some(mark), Some(_)) = (&definition.commit_mark, &next_mark) {
             let limit = DIFF_LIMIT.saturating_sub(changed.map_or(0, str::len));
             let captured = tokio::select! {
                 biased;
@@ -881,7 +857,7 @@ impl Task {
             if succeeded {
                 definition.saved_session = completed.saved;
                 if next_mark.is_some() {
-                    definition.commit_mark.clone_from(&next_mark);
+                    definition.commit_mark = next_mark;
                 }
             }
             if let Ok(checkpoint) = checkpoint {
@@ -911,9 +887,6 @@ impl Task {
         self.reviewed = true;
         if succeeded {
             self.restarting = false;
-            if next_mark.is_some() {
-                self.commit_mark = next_mark;
-            }
         }
         self.history.transcript_note = None;
         Ok(())
@@ -1384,7 +1357,9 @@ fn commits_since(reflog: &str, mark: &CommitMark) -> Vec<String> {
         else {
             continue;
         };
-        if at < mark.at || (at == mark.at && mark.commit.as_deref() == Some(id)) {
+        if at < mark.at
+            || (at == mark.at && mark.commit.as_deref().is_none_or(|commit| commit == id))
+        {
             break;
         }
         if !["commit", "cherry-pick", "revert", "am:"]

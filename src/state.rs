@@ -298,7 +298,7 @@ impl SavedReviewer {
 }
 
 /// A point in a worktree's `HEAD` history. The commit separates entries made
-/// within the same second.
+/// within the same second. Without one, that whole second counts as before.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CommitMark {
     /// Unix seconds, the resolution of the reflog.
@@ -464,6 +464,21 @@ impl Definition {
         Id {
             follower: self.id,
             index,
+        }
+    }
+
+    /// Starts looking for commits now if the snapshot is on and nothing is
+    /// saved. With the snapshot off, commits made meanwhile are never sent.
+    /// Call it inside the write that changes the settings: hooks skip a
+    /// follower whose state is locked, so a write of its own can cost a delivery.
+    pub fn track_commits(&mut self) {
+        if !self.settings.capture_diff {
+            self.commit_mark = None;
+        } else if self.commit_mark.is_none() {
+            self.commit_mark = Some(CommitMark {
+                at: now_ms() / 1000,
+                commit: None,
+            });
         }
     }
 
