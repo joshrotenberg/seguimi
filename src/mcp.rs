@@ -4,10 +4,7 @@ mod resources;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -55,9 +52,8 @@ struct App {
     host: Option<process::Identity>,
     live: Mutex<LiveFollowers>,
     resources: resources::Subscriptions,
-    /// The registered Codex session that last named itself in a tool call.
+    /// The Codex session that last named itself in a tool call.
     caller: Mutex<Option<SessionKey>>,
-    startup_complete: AtomicBool,
     startup_lock: tokio::sync::Mutex<StartupAttempts>,
 }
 
@@ -89,6 +85,7 @@ impl LiveFollowers {
 #[derive(Default)]
 struct StartupAttempts {
     session: Option<SessionKey>,
+    complete: bool,
     logged_duplicates: HashSet<Uuid>,
     followers: HashMap<Uuid, StartupAttempt>,
     auto_follow: StartupAttempt,
@@ -349,36 +346,20 @@ impl App {
     }
 
     /// Codex names the calling session in each tool call. One daemon can host
-    /// several sessions, so this picks among those registered to it.
-    pub fn note_caller(&self, meta: &Map<String, Value>) -> Result<()> {
+    /// several sessions, and the caller may not have registered yet.
+    pub fn note_caller(&self, meta: &Map<String, Value>) {
         let id = |key| meta.get(key).and_then(Value::as_str);
-        let Some(id) = id("sessionId").or_else(|| id("threadId")) else {
-            return Ok(());
+        let Some(session) = id("sessionId").or_else(|| id("threadId")) else {
+            return;
         };
         // A subagent's thread differs from its session.
-        if meta
-            .get("threadId")
-            .and_then(Value::as_str)
-            .is_some_and(|thread| thread != id)
-            || self
-                .caller
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|key| key.id == id)
-        {
-            return Ok(());
+        if id("threadId").is_some_and(|thread| thread != session) {
+            return;
         }
-        let Some(registration) = self.ordinary_registrations()?.into_iter().find(|item| {
-            item.target.key.provider == crate::session::Provider::Codex && item.target.key.id == id
-        }) else {
-            return Ok(());
-        };
-        let mut caller = self.caller.lock().unwrap();
-        *caller = Some(registration.target.key);
-        // Startup may have run for another session that registered first.
-        self.startup_complete.store(false, Ordering::Release);
-        Ok(())
+        *self.caller.lock().unwrap() = Some(SessionKey {
+            provider: crate::session::Provider::Codex,
+            id: session.to_owned(),
+        });
     }
 
     async fn follow(&self, input: FollowInput) -> Result<Value> {
@@ -540,6 +521,13 @@ impl App {
         settings: Settings,
         automatic: bool,
     ) -> Result<Option<Uuid>> {
+        let provisional = matches!(owner, Some(Owner::Process(_)))
+            && self
+                .caller
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|caller| *caller == target.key);
         if automatic && self.reviewer_target(&target)? {
             return Ok(None);
         }
@@ -593,7 +581,7 @@ impl App {
         };
         definition.track_commits();
         let lease = self.store.create(&definition)?;
-        if matches!(definition.owner, Some(Owner::Process(_))) {
+        if provisional {
             live.provisional.insert(id);
         }
         live.followers.insert(
@@ -1294,14 +1282,18 @@ impl App {
     }
 
     async fn startup_step(&self) -> Result<StartupProgress> {
-        if self.startup_complete.load(Ordering::Acquire)
-            && self.live.lock().unwrap().provisional.is_empty()
-        {
-            return Ok(StartupProgress::Complete);
-        }
         let mut attempts = self.startup_lock.lock().await;
-        self.claim_process_followers(&self.ordinary_registrations()?)?;
-        if self.startup_complete.load(Ordering::Acquire) {
+        if !self.live.lock().unwrap().provisional.is_empty() {
+            self.claim_process_followers(&self.ordinary_registrations()?)?;
+        }
+        if attempts.complete
+            && self
+                .caller
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|caller| attempts.session.as_ref() == Some(caller))
+        {
             return Ok(StartupProgress::Complete);
         }
         let registrations = self.registrations()?;
@@ -1317,13 +1309,7 @@ impl App {
         if !self.startup_pass(target, &mut attempts).await? {
             return Ok(StartupProgress::WaitingForFollowers);
         }
-        {
-            let caller = self.caller.lock().unwrap();
-            if caller.as_ref().is_some_and(|key| *key != target.key) {
-                return Ok(StartupProgress::WaitingForFollowers);
-            }
-            self.startup_complete.store(true, Ordering::Release);
-        }
+        attempts.complete = true;
         eprintln!("seguimi startup: restore and auto-follow complete");
         Ok(StartupProgress::Complete)
     }
@@ -1969,7 +1955,6 @@ pub async fn serve() -> Result<()> {
         live: Mutex::default(),
         resources: resources::Subscriptions::default(),
         caller: Mutex::default(),
-        startup_complete: AtomicBool::new(false),
         startup_lock: tokio::sync::Mutex::default(),
     });
     let resource_app = app.clone();

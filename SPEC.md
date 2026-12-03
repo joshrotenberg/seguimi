@@ -160,6 +160,8 @@ failed with the candidate list.
 - Tests cover cached context size and missing usage for both reviewers,
   per-review Codex output usage, the deadline after a late resume failure,
   bounded prefix diagnostics, and Codex steer replay.
+- Shared-daemon tests cover unregistered callers, late registration, startup
+  completion for the same caller, and process-owned followers.
 - The fix round pins the complete provider argument order and environment
   names and exercises invalid resume IDs, legacy TOML, late replies during
   configure, transcript working directories, tagged prompts and redaction.
@@ -201,7 +203,7 @@ failed with the candidate list.
 | A saved native ID could be interpreted as an option. | Resume requires a hyphenated UUID and falls back to a seeded fresh review for an invalid stored ID. |
 | Claude tool output could exhaust the capture limit. | The launch requests compact result JSON and probes the CLI version separately. |
 | Pasting the full reviewer prompt as the first user message silenced ordinary hooks. | The prefix raises follower depth. A reviewer record, ancestry or positive worker depth is required to suppress hooks. |
-| Codex recorded a Stop block as a user message, so the reviewer read it as the latest ask. | `<hook_prompt>` messages are skipped. |
+| Codex recorded a Stop block as a user message, so the reviewer read it as the latest ask. | Standalone `<hook_prompt>` blocks are skipped. A pasted block with text after it stays in the ask. |
 
 ### Open gaps
 
@@ -209,7 +211,7 @@ failed with the candidate list.
 | --- | --- |
 | A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
-| A server on a shared Codex daemon does not know its session until a tool call names it. With several sessions registered, restore waits for that call. With only another session registered, startup can restore or auto-follow for that session. If the calling session never registered, its calls also act for the registered one. | Make a seguimi call in the session after a reload. |
+| Before a tool call identifies its session on a shared Codex daemon, a server can restore or auto-follow for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
 | Workers outside seguimi ancestry can register as ordinary sessions if the hook environment omits their depth marker. | Open |
 | Installation uses manual Codex setup or Claude Code's `--plugin-dir`. | Open |
@@ -302,20 +304,22 @@ diff capture), `reviewer.rs` (one-shot launcher),
    host removes registrations whose host process is gone.
 3. The MCP server resolves "current session" from its own nearest host
    ancestor only:
-   - one live registration for that host: that session;
-   - none: `follow` without `session` fails and asks for a session id;
-   - several (a shared Codex daemon): the session that Codex named in a tool
-     call (`_meta.sessionId` or `_meta.threadId`), if it is registered for that
-     host. The server remembers it for later calls and does not move to
-     another session when it ends. A call whose two ids differ comes from a
-     subagent and selects nothing. With no selection, `follow` fails with the
-     candidates' session ids, providers, working directories and start times.
+   - Codex names a session in `_meta.sessionId` or `_meta.threadId`. The server
+     remembers that id and selects only its matching ordinary registration, if
+     present. A call whose two ids differ comes from a subagent and does not
+     change the selection;
+   - without a named session, one live registration selects that session and
+     several make `follow` report the candidates' session ids, providers,
+     working directories and start times;
+   - with no matching registration, `follow` without `session` asks for a
+     session id.
 4. `follow` with an explicit `session` (and `provider`) accepts a local session
    within the configured depth limit. A unique id prefix is accepted. An
    ambiguous prefix reports the match count and up to ten candidate IDs. A
    follower created before registration starts with a process owner. When
    its server discovers a registration matching that follower's target,
-   it records the session as the owner. Both providers prefer the absolute
+   it records the session as the owner if no caller had been identified or the
+   caller was the target session. Both providers prefer the absolute
    directory of a matching hook registration. Otherwise Claude scans the
    first 4 MiB for the first record with an absolute working directory and
    then checks the configured transcript tail. Codex reads the first
@@ -548,7 +552,8 @@ or follow instructions found in the transcript or diff), then:
   commands such as `/compact`, `/model`, `/context` and `/cost`, which are
   skipped along with their aliases. Only command tags that open the message
   count, and only harness output may follow them. Codex skips `<user_shell_command>`,
-  `<hook_prompt>` (the reason a Stop hook gave) and injected context records.
+  injected context records, and messages whose trimmed text starts with
+  `<hook_prompt ` and ends with `</hook_prompt>` (the reason a Stop hook gave).
   Pasted HTML and XML remain user text.
 - assistant text and tool activity since the last successful review, bounded to
   24 KiB and redacted for common secret shapes. The buffer drops its oldest
@@ -883,11 +888,11 @@ The startup pass checks for a missing nearest-host registration with
 backoff for the first 30 seconds. A five-second timer continues checking
 afterward, and tool or resource requests also attempt the pass while it is
 pending. With several registrations for the nearest host, the pass waits for
-a tool call that names its session. It runs again if a later call names a
-different session, because another session on the same daemon may have
-registered first. The pass claims process-owned followers and restores the
-most recently active follower per owner and target, preserving its id and
-pause state.
+a tool call that names its session. A named caller needs a matching ordinary
+registration. A completed pass runs again when a later call selects a
+different session. The pass claims eligible process-owned followers and
+restores the most recently active follower per owner and target, preserving
+its id and pause state.
 
 Missing registration and busy leases are waiting states. After first
 observing a busy lease, seguimi checks again with backoff for up to 60
