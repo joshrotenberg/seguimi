@@ -1136,8 +1136,8 @@ inactive followers and gives a count of the rest.
 and the sentence after it. The head never changes. The recursion guard
 (section 4) matches the head, and also the whole prefix of build 0.1.0, so
 reviewer transcripts written before the change still count. A test pins
-both. Section 4 and the README change with it. Everything after the head can
-be tuned and holds the `{max_items}` placeholder.
+both. Section 4 and `docs/reference.md` change with it. Everything after the
+head can be tuned and holds the `{max_items}` placeholder.
 
 The same for every follower: the head, the safety rules, the reply shape,
 the item limit, checking before reporting and the handling of "Already
@@ -1636,8 +1636,8 @@ follower that is ignored on purpose, and one session that changes
 directory. The report's numbers are recorded under Status and set the final
 defaults.
 
-**Release work.** A README for a newcomer, recommended models and effort
-from the measured cost (issue 20), a `tower-mcp` release, a list of
+**Release work.** Recommended models and effort from the measured cost
+(issue 20), a `tower-mcp` release, a list of
 supported CLI versions, and publishing.
 
 Issue 60 maps to this plan as follows.
@@ -1652,7 +1652,8 @@ Issue 60 maps to this plan as follows.
 | Cost measured, with recommended models and effort (issue 20) | Round A3 and stream C; the recommendation is release work. |
 | Install and update commands (issue 3) | Done. |
 | A version number in the saved state | Round A4, as a field in the follower files. The journal has its own schema version. |
-| A `tower-mcp` release; a README | Release work. |
+| A `tower-mcp` release | Release work. |
+| A README | Done. |
 | "Not needed for the first release": SQLite storage (issue 21) | Open. Issue 21 is stream B. Whether the release waits for it is decided when the branch is ready to merge. |
 
 #### Decisions
@@ -1715,6 +1716,7 @@ These are not part of the first release. Each needs its own decision.
   session. They add the item kinds `answer` and `summary`. Focused review
   presets are not planned: a focus is a prompt, and the guides give examples.
 - **Write access for followers (issue 26).**
+- **Support for other CLIs.** Being researched.
 - **General transcript handling.** Other projects of the author search and
   recall session transcripts in general (Due's recall). It may be useful
   here later, for example to let a follower look further back than its

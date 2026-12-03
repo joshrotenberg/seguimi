@@ -1,472 +1,298 @@
 # seguimi
 
-seguimi attaches independent reviewers to a Claude Code or Codex session.
-The host runs a stdio MCP server for the life of the session. Each follower
-reads its target's transcript and launches a provider process for each
-review. The next process resumes the saved reviewer conversation. The
-server cancels active reviews on shutdown.
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![Rust 1.90+](https://img.shields.io/badge/rust-1.90%2B-orange)](Cargo.toml)
 
-On macOS and Linux, SessionStart registers each session under the nearest
-non-shell host's PID and process start time. SessionEnd removes that session's
-registration. SessionStart also prunes registrations for hosts that are gone.
+seguimi attaches independent reviewers to a running Claude Code or Codex
+session. A reviewer is a separate Claude Code or Codex process that reads the
+session's activity and the repository as the work happens. It reports findings
+to the session's agent, which checks each one and fixes or dismisses it.
+Reviewers are read-only. seguimi works with only Claude Code, only Codex, or
+both.
 
-Codex 0.173 can run several TUI sessions through one app-server daemon.
-ChatGPT desktop can also start the MCP server from the Codex configuration.
-Seguimi checks the nearest host only. When Codex names a session in a tool
-call, `follow {}` uses its matching registration. Without a named session,
-`follow {}` uses the sole registration or lists the candidate session IDs,
-providers, working directories and registration start times. With no matching
-registration, pass `{"session":"SESSION_ID","provider":"codex"}` using the
-session ID from the provider or its transcript filename.
-Explicit follows prefer the absolute working directory from a matching
-hook registration. Otherwise Codex reads its first transcript record up
-to 4 MiB. Claude looks for the first recorded directory within 4 MiB,
-then checks the transcript tail. The follow fails if it cannot resolve
-an absolute directory.
+## Requirements
+
+- macOS or Linux. seguimi has been tested with real sessions on macOS only.
+- Rust 1.90 or newer, to build it.
+- Claude Code or Codex, installed, on `PATH` and signed in. One is enough. The
+  tested versions are Claude Code 2.1.335 and codex-cli 0.173.0.
+
+Reviews use your own sign-in or API key for the reviewer's provider and count
+toward its usage.
 
 ## Install
 
-Build from this checkout with Rust 1.90 or newer, then set up Claude Code and
-Codex.
+seguimi is not on crates.io. Install it from GitHub:
 
 ```sh
-cargo install --path . --locked
+cargo install --git https://github.com/joshrotenberg/seguimi --locked
+```
+
+Then set up every host whose CLI is on `PATH`:
+
+```sh
 seguimi plugin install
 ```
 
-`plugin install` sets up every host whose CLI is on `PATH`. Use
-`--host claude` or `--host codex` for one host, and `--dry-run` to see the
-files and commands first. It uses each host's own plugin commands and the full
-path of the `seguimi` that runs it, so run it again if that file moves. It
-refuses if seguimi's hooks or MCP server are already set up by hand.
+This adds a plugin with seguimi's MCP server, its hooks and a short skill.
+`--host claude` or `--host codex` sets up one host, and `--dry-run` shows the
+files and commands without changing anything.
 
 - **Claude Code:** restart open sessions.
 - **Codex:** trust seguimi's hooks in `/hooks`, then restart open sessions.
 
-`seguimi plugin status` shows where seguimi is installed (`--json` for scripts),
-and `seguimi plugin uninstall` removes it. Findings and settings are kept.
+`seguimi plugin status` shows where it is installed.
 
-The plugin includes a short skill. The first time you use seguimi in a project,
-the agent can offer to set up reviewers for it. The longer guides cover setup,
-reviewer patterns and handling findings. Read them with `seguimi skills list`
-and `seguimi skills show NAME`.
+### Update
 
-### Try it
+Run the same two commands again, then restart open sessions.
 
-1. Sign in to the provider CLIs you plan to use.
-2. Ask the session to call seguimi's `follow` tool with `{}`, then give it a
-   task that makes a small tracked edit. With both CLIs installed, the reviewer
-   is the other provider. `{"reviewer":"claude"}` or `{"reviewer":"codex"}`
-   selects one.
-3. On the next prompt, ask it to call `followers` and then `updates` with the
-   returned follower ID. A completed review can return an empty findings page.
-   Pass `detail:true` to `followers` to inspect the review reason, native
-   reviewer session and any error.
+### Uninstall
 
-### Live smoke checklist
-
-Run the following pairs in a scratch workspace. For each, complete two small
-turns, reconnect the MCP server or resume the same host session, then complete
-one more turn. In `followers`, look for the same follower ID and native
-reviewer ID, with `reviewer_start: resumed` after reconnect.
-
-- In Codex, use `follow {"reviewer":"claude"}` and check that Claude reviews and resumes.
-- In Claude Code, use `follow {"reviewer":"codex"}` and check that Codex reviews and resumes.
-- In Claude Code, use `follow {"reviewer":"claude"}` and check that the separate reviewer session loads no MCP tools.
-- In Codex, use `follow {"reviewer":"codex"}` and check that the reviewer has no agent or MCP tools.
-
-All four paths pass with fake providers. The [specification](SPEC.md#status)
-tracks live verification.
-
-## MCP tools
-
-| Tool | Arguments and behavior |
-| --- | --- |
-| `follow` | `{}` selects the current session. The result can suggest inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
-| `followers` | Lists local live followers and inactive followers in the current session's working directory. Pass `all:true` for all stored followers. Default rows include id, state, target, focus (120 characters), finding counts, budget and last review summary. `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
-| `updates` | Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`. The result includes the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
-| `finding` | Pass `id` and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `note`. Pass `text` for a note. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `notes_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. |
-| `review_now` | Pass `id` to request a review outside the automatic schedule. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. A resolution qualifies as a change until its first recheck. |
-| `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
-| `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
-| `unfollow` | Pass `id` to stop the follower, cancel any running review and remove its stored definition and findings. |
-
-State-changing calls return the id, resulting status or state, and
-`updated_at`. An implicit `follow` can also suggest adoption candidates.
-Finding actions can edit an owned inactive follower's stored findings
-without starting it, provided no other server holds its lease. Resolving a
-finding this way leaves a pending recheck for the restored follower.
-
-## MCP resources
-
-`resources/list` uses the same project scope as `followers`. It lists
-follower documents, their findings indexes, up to 50 of the newest live
-findings, the guides, and the five schema resources. A raw MCP client can pass
-`{"cursor":"all"}` to list follower documents and indexes across projects.
-Specific URIs and `finding get` can read any stored finding or follower.
-Tool and resource timestamps use Unix milliseconds. The store also writes
-the legacy review start time in seconds for older readers.
-
-Both `followers` and the follower resource show counts by status. `open`
-excludes dismissed and resolved items. `unread` counts findings after the
-read cursor. The `budget` object shows the hourly `limit`, reviews `used` and
-`next_available_at` in Unix milliseconds. A refused review reports when one
-becomes available.
-
-`seguimi --version` prints the version, the commit and whether the tree was
-clean, for example `seguimi 0.1.0 (81243eda3c9b, clean)`. Every `followers`
-result carries the same text in `version`. The detailed follower view and its
-resource also report `build.version`, `build.commit` and `build.tree`, and MCP
-initialization includes the commit in the server version and description.
-The build script reads the revision from Git. For a build without Git
-metadata, supply `SEGUIMI_BUILD_COMMIT` or `GITHUB_SHA`; otherwise it reports
-`unknown`.
-
-| Resource URI | JSON document |
-| --- | --- |
-| `seguimi://findings/{id}` | The finding ID, follower, target session, severity, title, detail, evidence, fingerprint, status, timestamps, originating review, transcript range, notes and rechecks. Evidence is free text or a list of paths with optional line numbers. |
-| `seguimi://followers/{follower_id}` | Follower settings and target, reviewer and last review, state, finding counts, owner and restore information. |
-| `seguimi://followers/{follower_id}/findings` | Summary index with id, severity, status, title and URI. Use `?limit=10&after=FINDING_ID` to page. |
-| `seguimi://skills/{name}` | The `setup`, `patterns` and `findings` guides, as Markdown. |
-| `seguimi://schemas/{name}` | Static schemas for `finding`, `follower`, `findings-index`, `update` and `review`. |
-
-Read any of these with `resources/read`. Use the schema resources to
-check field names before requesting detail. A finding view keeps full detail
-and evidence, and the five latest notes and verdicts, with counts of earlier
-entries. Use `notes_limit` and `rechecks_limit` in the tool or URI to change
-these limits. Both the tool and a URI such as
-`seguimi://findings/{id}?fields=title,detail&max_chars=400` support
-projection and character limits. Follower projections always include
-`id` and `state`. An empty query (`?` or `?fields=`) uses the default
-view. Truncated text includes its original
-character count. A finding's ID stays the same when it
-is updated or reopened. The originating review includes reviewer provenance
-and the CLI version when the launcher observed one. Finding timestamps and the review's
-completion time are Unix milliseconds.
-The transcript range uses byte offsets with an inclusive start and exclusive
-end. Findings created before this format have null creation times, ranges
-and review attribution when that information is unavailable.
-
-Clients can subscribe to a URI with `resources/subscribe` and unsubscribe
-with `resources/unsubscribe`, including a query string when used.
-A `notifications/resources/updated` frame identifies the URI whose
-requested view changed. Review completions and finding
-actions update subscribers, and the server also observes delivery changes
-made by hooks. When a follower is added, restored, adopted or removed, or
-a review adds findings, `notifications/resources/list_changed` tells
-the client to refresh discovery.
-
-### Status and recheck
-
-New findings start as `new`. Push delivery or a Stop block moves them to
-`delivered`. An offer leaves the status unchanged. The `ack` and `dismiss`
-actions set `acked` and `dismissed` and suppress hook delivery. `note`
-appends timestamped text without changing the status. `reopen` returns a
-finding to `new` and makes it eligible for delivery again.
-
-`resolve` sets `resolved`. The next review asks the reviewer to confirm the
-fix or report it still open. Each recheck records its review id, verdict,
-time and detail. Confirmation leaves the finding resolved and emits
-`recheck_confirmed`. A still-open result typically returns it to `new`,
-appends a note and emits `reopened`. A missing verdict appears as
-`pending` until the next review with fresh input.
-Use `review_now` to request the check outside the automatic schedule.
-
-After two recheck-driven reopens by default, another still-open verdict
-sets `disputed`. Push or offer delivers it once with the reopen count and
-asks the host to consult the user before another fix. A dispute bypasses
-minimum delivery severity and never blocks Stop. Resolving it schedules
-no recheck. Manually reopening it resets the count and allows rechecks
-again. Set `max_reopens = 0` to disable disputes.
-
-## Configuration
-
-Put TOML in `$XDG_CONFIG_HOME/seguimi/config.toml` (defaulting to
-`$HOME/.config/seguimi/config.toml`) or set `SEGUIMI_CONFIG` to a file.
-
-```toml
-auto_follow = false
-restore = true
-max_depth = 0
-max_concurrent_reviews = 2
-
-[hooks]
-enabled = true
-
-[defaults]
-reviewer = "auto"
-delivery = "push"
-turn_end = true
-interval_seconds = 300
-idle_seconds = 300
-tool_calls = 15
-reviews_per_hour = 6
-min_severity = "low"
-block_severity = "high"
-notes_per_delivery = 3
-capture_diff = true
-initial_context_bytes = 65536
-max_reopens = 2
-rotate_after_input_tokens = 200000
-
-# Optional reviewer settings
-# effort = "medium"
-# focus = "Error handling and regressions"
-# timeout_seconds = 120
-
-# [reviewers.claude]
-# model = "claude-model-name"
-# effort = "low"
-
-# [reviewers.codex]
-# model = "codex-model-name"
-# effort = "medium"
-
+```sh
+seguimi plugin uninstall
 ```
 
-- `restore` and `auto_follow` check for missing nearest-host registrations
-  during startup and on the late timer. A held follower lease is retried
-  with backoff for 60 seconds, then every 30 seconds while the server
-  lives. Startup logs each skip and its outcome. When the host has several
-  active registrations, startup logs the candidates and waits for a tool
-  call from the session, which Codex names in the call.
-- `reviewer` accepts `auto`, `claude` or `codex`. Auto prefers the other
-  provider on PATH and falls back to the target's provider. The follower
-  and review record show the selection and its reason.
-- Model, effort and timeout use tool arguments first, then the resolved
-  provider's table, then `[defaults]`. A model in `[defaults]` applies to
-  both providers as a fallback. Effort accepts `low`, `medium` or `high`.
-  The default timeout is 120 seconds. The follower reports the resolved
-  model and effort with `model_source` and `effort_source`. Old
-  `profile`, `[profiles]` and `native_args` entries are ignored, with one
-  warning per key in `followers`. Other unknown settings are errors.
-- `max_concurrent_reviews` limits processes across all followers in one
-  server. Waiting reviews start their timeout and spend a budget slot when
-  admitted. Each follower runs one review at a time.
-- When the last model call exceeds `rotate_after_input_tokens` or a review
-  times out, the next review starts a fresh conversation seeded with open
-  findings. The token threshold defaults to 200,000. Set it to 0 to disable
-  token-based rotation. Timeouts still rotate the conversation. Detailed
-  `followers` results show `reviewer_reviews` for the current conversation,
-  `input_tokens` for the last call's context including cached tokens, and
-  `output_tokens` for the review. Token counts appear when available.
-- `turn_end` reacts to transcript completion or interruption. `tool_calls`
-  counts calls including edits. The interval runs only within `idle_seconds`
-  of activity. Zero disables the interval or tool-count trigger. A zero
-  `reviews_per_hour` budget disables all reviews.
-- `push` adds one `[seguimi]` line per undelivered finding at or above
-  `min_severity`. Each line tells the host to verify before acting and includes
-  severity, a title of up to 200 characters, and the finding URI.
-  `notes_per_delivery` caps push lines per follower per prompt or post-tool
-  hook. Stop can block once per event on up to five new or delivered findings
-  at or above `block_severity` when a server holds the lease for an unpaused
-  follower owned by the target session. The block names `finding` and the
-  `ack`, `dismiss` and `resolve` actions that clear it. Inactive and
-  foreign-owned followers can still push findings.
-  Continuations marked `stop_hook_active` and subagent hooks do not block.
-- `offer` announces new findings once and points to `updates`. `quiet`
-  leaves delivery to `updates`. Severities are `low`, `medium`, `high`, and
-  `critical`.
-- Environment overrides use `SEGUIMI_AUTO_FOLLOW`, `SEGUIMI_RESTORE`,
-  `SEGUIMI_MAX_DEPTH`, `SEGUIMI_MAX_CONCURRENT_REVIEWS`, `SEGUIMI_HOOKS_ENABLED`,
-  `SEGUIMI_REVIEWER_PROVIDER` for `reviewer`, or the other uppercase settings
-  names with `SEGUIMI_` prepended. Use raw strings
-  for string settings and JSON for booleans, numbers and arrays. Settings
-  passed to `follow` or `configure` take precedence.
+```sh
+cargo uninstall seguimi
+```
 
-### Reviewer policy
+Findings and settings are kept in `~/.local/state/seguimi` and
+`~/.config/seguimi`. Reviewer conversations stay in the session history of
+Claude Code or Codex.
 
-Every launch sends the prompt on stdin in the target's working directory
-with a JSON Schema for the final answer. Reviewers can read and run
-sandboxed commands. The fixed policy disables writes, MCP, agents and
-hooks.
+## First use
 
-- Codex uses `exec` and `exec resume` with a per-launch permissions profile and
-  approvals set to `never`. It ignores user config and rules, disables plugins,
-  apps, hooks and `multi_agent`, and sets `agents.enabled=false`. Web search,
-  image generation, browser and computer use, and goal tools are disabled.
-  The profile denies writes, command network access, and the same fixed
-  private paths and `.env` patterns as Claude Code.
-- Claude Code uses print mode with an empty strict MCP configuration, empty
-  setting sources and `dontAsk` permissions. It requires the sandbox and
-  exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The
-  launcher imports up to 500 valid deny rules from user and project
-  settings. Single-slash file patterns keep their source directory. The
-  launcher drops path negations and appends the fixed rules after imports.
-  A file with skipped rules, invalid JSON, or more than 1 MiB produces a
-  review warning. Fixed Read and sandbox rules
-  deny access to credential and history files, `.env`, `.env.*`,
-  `.envrc`, native transcript directories, and seguimi state and
-  configuration. The launcher denies both literal and canonical forms of
-  protected paths and covers both forms of the working directory in its
-  write rules. Balanced parentheses work in these paths. If a path cannot
-  be quoted, the follower reports the path and why the review cannot run.
-  Bash permissions also deny commands starting with
-  `security`, `gh auth`, and `git credential` (a prefix match, so not a
-  complete barrier).
-  Claude returns compact JSON and reports the model when `modelUsage` has
-  one entry. The launcher caches the CLI version probe for each provider.
-- The child environment uses an allowlist for operating system settings and
-  certificates, plus the selected provider's sign-in and endpoint variables.
-  For Claude, enabled Bedrock and Vertex routing switches admit the
-  corresponding cloud credentials. The launcher supplies its own depth
-  marker.
+1. Open a Claude Code or Codex session in a Git repository and ask it:
 
-### Recursion depth
+   > Call seguimi's follow tool with {}.
 
-`max_depth` defaults to 0. A nested MCP server finds its launcher via
-an owner-checked breadcrumb in
-`<password-home>/.local/state/seguimi-runtime/` (directory 0700, files
-0600). If validation fails, seguimi logs the reason and still checks the
-legacy default state registry. The installed reader sees the numeric depth
-in the `.json` record. Current readers also read the launcher's depth limit
-from a sibling `.limit` file. The home comes from the password database. A provider running with the user's
-home as its writable working directory can still write these files.
+   The result has the ID of the new follower. A follower is one reviewer
+   attached to one session.
+2. Give the session a task that edits a file. It is reviewed when the turn ends,
+   or sooner after 15 tool calls. The turn that called `follow` can be reviewed
+   too.
+3. Continue working. New findings reach the agent with your next prompt or after
+   its next tool call.
+4. To see what happened, ask the session to call `followers`, and `updates` with
+   the follower ID. A review can finish with no findings. If the state is `error`,
+   `followers` with `detail:true` gives the reason.
 
-The nested server shares the launcher's state, config and depth limit.
-Seguimi uses the largest of ancestry depth, `SEGUIMI_REVIEWER_DEPTH` and the
-legacy `DUE_WORKER_DEPTH` marker. Servers over the limit initialize
-with empty tools and resources and write no registration or breadcrumb.
-Hooks skip work under reviewer ancestry or positive worker depth.
+The bundled guides cover choosing reviewers for a project, common settings and
+handling findings. The agent can read them, and so can you:
 
-Recorded reviewer sessions skip hook delivery, automatic selection, restore and
-adoption hints. A first user message starting with `[seguimi reviewer session]`
-and the fixed review instructions raises follower depth to at least 1. Hooks
-continue to run when only the prefix is present. With both the full prefix and a
-reviewer record, `SessionStart` skips registration. If the prefix is absent, an
-interactive `SessionStart` registers the session and clears any reviewer record.
-A live host registration prevents writing a reviewer record unless its
-transcript starts with the full prefix. To follow a recorded reviewer
-deliberately, set `max_depth >= 1` as needed and pass the session ID explicitly.
-These followers deliver through tools and resources only.
+```sh
+seguimi skills list
+```
 
-## Review input and local state
+## Choosing the reviewer's provider
 
-Each review sends the latest user ask, bounded assistant text, tool calls
-and available results, the focus, and a bounded working-tree snapshot
-when it changes. Known harness records and Claude Code's built-in session
-commands (such as `/compact` and `/model`) leave the user ask intact.
-Other slash commands count as the ask with their arguments, and pasted
-HTML and XML remain user text. Calls without a result in the activity are marked still
-running. A new follower starts at the latest turn boundary available in
-its `initial_context_bytes` tail, which defaults to 65,536 bytes. Restart
-catch-up uses a separate 512 KiB limit.
-Seguimi strips `[seguimi]` hook lines and Stop reasons from the activity and
-redacts common secret patterns before sending it. The snapshot includes
-the tracked diff against HEAD, untracked paths, and the contents of small
-untracked UTF-8 text files. Credential file patterns, including `.env`,
-`.envrc`, private key extensions and password databases, are listed by
-path only. The [specification](SPEC.md#prompt) lists every pattern. Changes
-since the last successful review that were committed in the session's worktree
-are included from the HEAD reflog. The snapshot omits matching files and
-IDs of commits that touch only those files. If HEAD exists without a
-reflog, the review notes that committed changes are unavailable.
-An unavailable diff leaves transcript review
-available. Seguimi redacts the tracked diff before clipping it to the
-prompt budget and omits tracked diffs that exceed the 4 MiB capture limit. Structured replies include `findings` and `rechecks` arrays. If the provider
-returns plain text, seguimi reads bare JSON and fenced
-blocks with an empty info string or `json` as its first word. The last
-fenced answer with a readable finding or recheck verdict wins, including
-recheck-only replies. The last bare answer is the fallback. An explicit
-fenced empty answer takes precedence over arrays of findings supported
-only by descriptions. The `description` and `details` fields can supply
-missing or null `detail`. A missing severity defaults to low, irregular
-evidence is retained, and missing fingerprints come from titles.
+A reviewer can use the same provider as the session or the other one. It is a
+separate conversation in both cases. The default depends on which CLIs are on
+`PATH`:
 
-The strict scan looks first for complete JSON and limits failures per line
-and text section. It can scan past malformed fragments in prose. If there
-is no strict candidate, repair tries the last JSON fence or the earliest
-unclosed top-level opener of the bare answer. It can close the outer
-delimiters, but drops the last array item if it would have to close a
-delimiter or string inside it. The warning identifies the dropped item.
-A repair must retain a readable finding or recheck verdict.
+| On `PATH` | Reviewer with `follow {}` |
+| --- | --- |
+| Only Claude Code | Claude |
+| Only Codex | Codex |
+| Both | The provider the session does not use |
 
-If the reply is still unreadable, seguimi can resume the reviewer once
-to request valid JSON in the same budget slot. The retry uses the time remaining
-in the review timeout, with a 20-second minimum, and records `retried: true`.
-A pause during the first turn suppresses the retry, even after resume.
-A second failure reports whether the reply lacked JSON or had a syntax
-or content error.
+With both installed, name the provider to keep the reviewer on the session's own:
 
-Host registrations and follower state live under `SEGUIMI_STATE_DIR` or
-`$XDG_STATE_HOME/seguimi` (default `$HOME/.local/state/seguimi`). Atomic
-replacement and a fixed set of reusable locks protect cursors and delivery
-flags. Hooks read the follower index for the payload's session and skip busy
-or unreadable records. A follower keeps up to 500 findings, evicting the
-oldest dismissed or resolved findings first. The working-tree and committed
-diffs share a 32 KiB snapshot budget. Redaction covers common
-secret shapes, including URL passwords, Basic authentication, password and
-token command flags, and PGP private key blocks. Review prompts can still contain private project content.
+- In Claude Code: `follow {"reviewer":"claude"}`
+- In Codex: `follow {"reviewer":"codex"}`
 
-## Restart and adoption
+The CLI you name must be installed, or its reviews fail.
 
-A new server restores the most recently active follower for each target
-owned by the same registered session. Older duplicates stay inactive.
-The original follower id, settings, findings, read cursor and pause state
-carry over. Tool and resource requests attempt the startup pass while it
-is pending, and a timer continues after the first 30 seconds. A missing
-registration or busy lease consumes no restore attempts. `followers`
-shows `leased_elsewhere` during the lease wait, including the slower
-30-second polls after the first minute. After detecting a hard failure,
-seguimi schedules three attempts at 1, 5 and 15 seconds. It writes a new
-`restore_error` after those attempts fail. An error saved by an earlier
-server can appear immediately.
-An explicit `resume` or `adopt` tries again. A follower created before
-SessionStart becomes session-owned when the server learns that its
-target registered, provided no caller had been identified or the caller was
-the target session.
+To use one provider for every new reviewer, in both hosts, set it in
+`~/.config/seguimi/config.toml`:
 
-With restore enabled, `resume`, `review_now`, `configure` and `pause`
-can reactivate an owned inactive follower. If another follower is live for
-the same owner and target, the error names it and points to `follow` with
-`adopt` or to `unfollow`. Each live follower holds an exclusive lease.
-If another server holds it, `adopt` fails immediately and reports that the
-lease is held. The server releases the lease after any running review
-process has stopped. On macOS and Linux, if the old server is killed during
-a review, the next lease holder checks the recorded process group and
-stops it if the leader still matches its recorded start time. Activation
-waits up to one second for that leader to stop.
+```toml
+[defaults]
+reviewer = "claude"
+```
 
-Followers owned by another session remain inactive in this server. If the
-lease is free, use `followers` to find the owner and `follow` with `adopt` to
-take over a follower. Pass the new `session` when continuing in another
-transcript. The `auto` reviewer is resolved against the new target provider.
-A change of reviewer provider or working directory starts a fresh reviewer.
-Earlier findings retain their original session and stay out of the new
-session's hook notifications and Stop decisions.
+Restart open sessions after editing the file. To change an existing reviewer, use
+`configure {"id":"FOLLOWER_ID","reviewer":"claude"}`.
 
-Set `restore = false` or `SEGUIMI_RESTORE=false` to leave activation of
-existing inactive followers to explicit `resume` or `follow` with `adopt`.
-With `auto_follow = true`, seguimi can still create a follower when no
-matching definition exists.
+## How it works
 
-Seguimi saves the transcript byte position after a successful review, or
-after a failed review when there is no saved checkpoint yet. The checkpoint
-records the transcript identity, a hash of up to 4 KiB before the position,
-and a hash of up to 64 KiB of the first record.
-It catches up within the 512 KiB tail limit. When that skips activity, each
-review's prompt and `transcript_note` until one succeeds include the skipped byte range
-and count, with the saved transcript modification time when available.
-Restore starts from the bounded tail after replacement, a detected rewrite,
-truncation, rotation, or retargeting. An older definition without a checkpoint
-starts at the current end. The next review records transcript recovery in
-`transcript_note`. If the transcript disappears before checkpointing, the
-review uses activity already in memory.
-After a failure, the next review can use the retained transcript activity
-and working-tree diff. Activity retained after a failure does not trigger
-another automatic attempt by itself, except once after a restart. A manual
-request can retry it.
-Compressed archives must be streamed to find their tail.
+1. A hook registers each session when it starts. The session's host also starts
+   `seguimi mcp`, which runs the followers.
+2. A follower reads the session's transcript. A review starts when a turn ends,
+   after 15 tool calls, or every 5 minutes while the session is active. Each
+   follower runs at most 6 reviews an hour. A reload resets that count.
+3. Each review starts a separate `claude` or `codex` process with your latest
+   request, the recent activity, and the uncommitted and newly committed
+   changes. The next review resumes the same reviewer conversation.
+4. Hooks give the agent one line for each new finding, with its severity, title
+   and link. The agent reads the detail when it needs it.
+5. The agent answers a finding with `resolve`, `dismiss` or `ack`. The next review
+   checks a resolved finding and can reopen it.
 
-The next review resumes the saved native conversation when available. A
-fresh reviewer after restart receives up to 50 of the newest open findings
-within 16 KiB, including acknowledged findings, and the number omitted.
-Older saved reviewer records supply the native ID, provider and working
-directory. A stored native ID must be a hyphenated UUID. An invalid ID or
-a provider refusal records `resume_error` and starts a fresh seeded
-conversation with the rest of the review timeout, or half of it if less is left. A failed review preserves
-a saved ID for the next attempt unless the conversation was rotated.
-Look in `last_review` for `reviewer_start` (`resumed`, `fresh_after_restart`,
-`fresh` when first opened, or `rotated`). A failed native resume records
-`resume_error`. Rotation records `rotation_reason` (`input_tokens` or
-`timeout`).
+With `push` delivery, the default, a finding of `high` or `critical` severity
+blocks the end of a turn once. It does so again on later turns until the agent
+answers it.
+
+A follower belongs to one session. When you resume that session, its most
+recently active follower comes back with its findings and its conversation.
+
+## Tools and commands
+
+These are MCP tools. Ask the session's agent to use them.
+
+| Tool | Purpose |
+| --- | --- |
+| `follow` | Attach a reviewer to the current session, or adopt an inactive one. |
+| `followers` | List reviewers with their state, finding counts and review budget. |
+| `updates` | Read new findings and changes to existing ones. |
+| `finding` | Read a finding, or `ack`, `dismiss`, `resolve`, `reopen` or add a `note` to it. |
+| `review_now` | Request a review now. |
+| `pause`, `resume` | Stop and restart automatic reviews. |
+| `configure` | Change the settings of one reviewer. |
+| `unfollow` | Remove an active reviewer and its findings. |
+
+| Command | Purpose |
+| --- | --- |
+| `seguimi plugin install`, `uninstall`, `status` | Manage the plugin in Claude Code and Codex. |
+| `seguimi skills list`, `show NAME` | Read the bundled guides. |
+| `seguimi mcp`, `seguimi hook` | Run by the hosts. |
+
+The [reference](docs/reference.md) describes every tool argument, the MCP
+resources and the saved state.
+
+## Settings
+
+Defaults for new reviewers go in `~/.config/seguimi/config.toml`. Restart open
+sessions after changing it. Existing reviewers keep their settings until you
+change them with `configure`.
+
+Every setting in the first table can also be passed to `follow`, for example
+`{"focus":"Tests and error handling"}`, or to `configure` with the follower's
+`id`. Check the spelling: these tools ignore names they do not know.
+
+Under `[defaults]`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `reviewer` | `"auto"` | `auto`, `claude` or `codex`. See [Choosing the reviewer's provider](#choosing-the-reviewers-provider). |
+| `focus` | none | What the reviewer should look for. |
+| `model`, `effort` | provider's default | Model name, and `low`, `medium` or `high` effort. To set them per provider, use `[reviewers.claude]` and `[reviewers.codex]`. |
+| `delivery` | `"push"` | `push` sends findings to the agent, `offer` announces them, `quiet` waits for `updates`. |
+| `min_severity` | `"low"` | Lowest severity sent with prompts and tool calls. |
+| `block_severity` | `"high"` | Lowest severity that can stop a turn from ending, with `push` delivery. |
+| `turn_end` | `true` | Review when a turn ends. |
+| `tool_calls` | `15` | Review after this many tool calls. `0` turns it off. |
+| `interval_seconds` | `300` | Review at this interval during activity. `0` turns it off. |
+| `reviews_per_hour` | `6` | Limit for each reviewer. `0` turns off reviews. |
+| `timeout_seconds` | `120` | Time limit for one review. |
+
+At the top level of the file:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `auto_follow` | `false` | Attach a reviewer to every session that has none. |
+| `restore` | `true` | Bring a session's reviewer back when the session resumes. |
+| `max_concurrent_reviews` | `2` | Reviews running at the same time in one session. |
+
+The [reference](docs/reference.md#configuration) lists the remaining settings and
+the environment variables.
+
+## What a reviewer can and cannot do
+
+The policy is fixed. No setting weakens it.
+
+| A reviewer can | A reviewer cannot |
+| --- | --- |
+| Read files. | Read common credential files, `.env` files, shell history, or saved Claude Code and Codex sessions. |
+| Run commands in a read-only sandbox. | Write files or use the network from a command. |
+| Report findings. | Use MCP servers, start other agents or run hooks. |
+
+Reads are not limited to the repository. A Claude reviewer also follows the deny
+rules in your Claude Code settings. A Codex reviewer does not.
+
+### Who sees the session's content
+
+Each review sends your latest request, recent messages and tool results, and
+changed code to the reviewer's provider. That can be a different company from
+the one the session uses. [Choosing the reviewer's
+provider](#choosing-the-reviewers-provider) says which one it is and how to
+change it.
+
+Claude reviews go to Anthropic and Codex reviews to OpenAI, unless endpoint
+variables in the environment say otherwise. Provider settings in Codex's
+`config.toml` are not used.
+
+seguimi removes common secret patterns from what it sends. It does not recognize
+every secret, and the reviewer can read other files itself. **If a `.env` or key
+file is tracked or staged in Git, its uncommitted changes are sent too.**
+
+## Known limits
+
+- Windows is not supported.
+- A Claude reviewer needs Claude Code's sandbox. Reviews fail where it is not
+  available.
+- The session is not told when a review fails. `followers` shows it.
+- After a reload, only the most recently active reviewer of a session returns on
+  its own. `follow` with `adopt` brings back another.
+- Work done inside subagents is not in the reviewed activity. Their file changes
+  are.
+- Claude Code sessions started with `--agent` are not registered and get no
+  findings from hooks.
+- A new reviewer starts near the latest turn. It does not read the whole session.
+- Each review gets at most 24 KiB of activity and 32 KiB of changes. Older
+  activity is dropped without a mark.
+- If several Codex sessions share a process, a session's reviewer returns after
+  its first seguimi call.
+- A Claude reviewer can be refused when it searches outside the session's working
+  directory. The review does not report this.
+- On macOS, a Claude reviewer's sandbox can reach the keychain service. In a
+  test it read an item's metadata. Whether it can read a secret is not known.
+- Reviews by Claude fail in a directory whose path contains any of
+  `[ ] { } * ? \` or unbalanced parentheses.
+
+The [specification](SPEC.md#open-gaps) tracks open gaps and what has been tested.
+
+## Planned and possible features
+
+None of these are built. Details are in the [specification](SPEC.md#12-plans).
+
+Planned:
+
+- Stricter default instructions, with at most three items per review.
+- Review pacing with a minimum gap, and back-off when findings are rejected.
+- Hourly limits on the lines added to a session.
+- A status line when a reviewer fails or stops.
+- A recorded outcome and coverage for each review.
+- Every reviewer of a session returns after a reload.
+- `seguimi report`, with counts of reviews, findings and tokens.
+- `review_now` that can wait for the result.
+- Closing several findings in one call.
+- Renaming "finding" to "item" in the tools and resources.
+- Blocking the end of a turn and rechecking resolved findings become opt-in.
+- A SQLite store for findings and review history.
+
+Possible:
+
+- Findings shared between sessions.
+- Asking a reviewer questions.
+- A running summary of a session.
+- Write access for followers.
+- Support for other CLIs.
+
+## Contributing
+
+Report problems in [GitHub issues](https://github.com/joshrotenberg/seguimi/issues).
+Before opening a pull request, run:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo +1.90 check --all-targets
+```
+
+## License
+
+Licensed under either the [MIT license](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), at your option.
