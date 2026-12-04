@@ -13,6 +13,7 @@ fn journal() -> (TempDir, PathBuf, Journal, Uuid) {
         doc: Map::from_iter([("target".into(), json!({"provider": "claude", "id": "a"}))]),
         items: BTreeMap::from([(0, json!({"title": "one"}))]),
         last_review: Some(json!({"id": "r1", "started_at": 1})),
+        added: Added::default(),
     };
     journal.create(id, &follower).unwrap();
     (root, path, journal, id)
@@ -114,6 +115,35 @@ fn each_review_is_kept_once() {
         assert_eq!(journal.get(id).unwrap().unwrap().last_review, Some(review));
         assert_eq!(count(&journal, "reviews"), rows);
     }
+}
+
+#[test]
+fn the_latest_answers_outlast_old_attempts() {
+    let (_root, _, journal, id) = journal();
+    for at in 2..10 {
+        // Every other attempt was cancelled.
+        let answer = (at % 2 == 0).then(|| json!({"id": at, "completed_at": at}));
+        journal
+            .update(id, true, |mut follower| {
+                follower.last_review = answer.or(follower.last_review);
+                follower.added.review = Some(json!({"at": at}));
+                Ok(Some((follower, ())))
+            })
+            .unwrap();
+    }
+    assert_eq!(count(&journal, "reviews"), 9);
+    let last = journal.get(id).unwrap().unwrap().last_review.unwrap();
+    assert_eq!(last["id"], 8);
+    let keep = |before| journal.remove_history(id, before, 3, |_| Ok(None));
+    keep(1).unwrap();
+    assert_eq!(count(&journal, "reviews"), 9);
+    keep(i64::MAX as u64).unwrap();
+    assert_eq!(count(&journal, "reviews"), 3);
+    let times = journal.reviews(id, 2).unwrap();
+    assert_eq!(
+        times,
+        [6, 8].map(|at| json!({"id": at, "completed_at": at}))
+    );
 }
 
 #[test]

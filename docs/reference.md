@@ -153,7 +153,9 @@ New items start as `new`. Push delivery or a Stop block moves them to
 `delivered`. An offer leaves the status unchanged. The `ack` and `dismiss`
 actions set `acked` and `dismissed` and suppress hook delivery. `comment`
 appends timestamped text without changing the status. `reopen` returns an
-item to `new` and makes it eligible for delivery again.
+item to `new` and makes it eligible for delivery again. An item that nobody
+dealt with for `retention_days` becomes `expired`. If a later review reports the
+same point again, the item reopens.
 
 `resolve` sets `resolved`. If a later review reports the same point again, the
 item returns to `new` with the new detail as a comment, and emits `reopened`.
@@ -194,6 +196,7 @@ auto_follow = false
 restore = true
 max_depth = 0
 max_concurrent_reviews = 2
+retention_days = 30
 
 [hooks]
 enabled = true
@@ -256,6 +259,10 @@ rotate_after_input_tokens = 200000
 - `max_concurrent_reviews` limits processes across all followers in one
   server. Waiting reviews start their timeout and spend a budget slot when
   admitted. Each follower runs one review at a time.
+- `retention_days` takes effect when a server starts. Items that were closed
+  for that long are removed. Items that were open for that long become
+  `expired`, which closes them. A follower that was not used for that long is
+  removed, unless a server runs it.
 - When the last model call exceeds `rotate_after_input_tokens` or a review
   times out, the next review starts a fresh conversation, which gets the
   whole list of what was already raised. The token threshold defaults to 200,000. Set it to 0 to disable

@@ -56,6 +56,25 @@ pub struct Follower {
     pub doc: Map<String, Value>,
     pub items: BTreeMap<usize, Value>,
     pub last_review: Option<Value>,
+    /// What a save adds to the history. It is empty in a follower that was read.
+    pub added: Added,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Added {
+    /// The figures of an attempted review.
+    pub review: Option<Value>,
+    pub events: Vec<Event>,
+    /// With the number of the item and who changed it.
+    pub item_events: Vec<(usize, &'static str, Event)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    /// Unix milliseconds.
+    pub at: u64,
+    pub name: &'static str,
+    pub text: Option<String>,
 }
 
 /// The rows a follower was read from, to write back only what changed.
@@ -223,6 +242,22 @@ impl Journal {
         })
     }
 
+    /// The answers of the latest reviews, oldest first.
+    pub fn reviews(&self, id: Uuid, limit: u32) -> Result<Vec<Value>> {
+        self.read(|transaction| {
+            let mut query = transaction.prepare(
+                "SELECT doc FROM reviews WHERE follower = ?1 AND doc IS NOT NULL \
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let mut rows = query.query(params![id.to_string(), limit])?;
+            let mut reviews = Vec::new();
+            while let Some(row) = rows.next()? {
+                reviews.insert(0, serde_json::from_str(row.get_ref(0)?.as_str()?)?);
+            }
+            Ok(reviews)
+        })
+    }
+
     /// Replaces a follower when `change` returns one. Without `blocking` a busy
     /// journal is skipped, like a missing follower.
     pub fn update<T>(
@@ -260,6 +295,65 @@ impl Journal {
             Ok((removed > 0).then_some(()))
         })?
         .ok_or_else(|| "unknown follower ID".into())
+    }
+
+    /// Followers that were last changed or removed before that time.
+    pub fn idle(&self, before: u64) -> Result<Vec<Uuid>> {
+        self.read(|transaction| {
+            let mut query = transaction.prepare(
+                "SELECT id FROM followers WHERE coalesce(removed_at, updated_at) < ?1 ORDER BY id",
+            )?;
+            uuids(query.query([i64::try_from(before)?])?)
+        })
+    }
+
+    /// Deletes a follower that is still idle, with its history.
+    pub fn delete(&self, id: Uuid, before: u64) -> Result<()> {
+        self.write(true, |transaction| {
+            Ok(Some(transaction.execute(
+                "DELETE FROM followers WHERE id = ?1 AND coalesce(removed_at, updated_at) < ?2",
+                params![id.to_string(), i64::try_from(before)?],
+            )?))
+        })
+        .map(drop)
+    }
+
+    /// Deletes a follower's old events and reviews, except its latest reviews,
+    /// and replaces the follower when `change` returns one. This does not count
+    /// as activity.
+    pub fn remove_history(
+        &self,
+        id: Uuid,
+        before: u64,
+        reviews: u32,
+        change: impl FnOnce(Follower) -> Result<Option<Follower>>,
+    ) -> Result<()> {
+        self.write(true, |transaction| {
+            let Some((follower, stored)) = load(transaction, id)? else {
+                return Ok(None);
+            };
+            let (key, before) = (id.to_string(), i64::try_from(before)?);
+            let mut deleted = transaction.execute(
+                "DELETE FROM follower_events WHERE follower = ?1 AND at < ?2",
+                params![key, before],
+            )?;
+            deleted += transaction.execute(
+                "DELETE FROM reviews WHERE follower = ?1 AND at < ?2 AND id NOT IN \
+                 (SELECT id FROM reviews WHERE follower = ?1 AND doc IS NOT NULL \
+                 ORDER BY id DESC LIMIT ?3)",
+                params![key, before, reviews],
+            )?;
+            let Some(follower) = change(follower)? else {
+                return Ok((deleted > 0).then_some(()));
+            };
+            let query = "SELECT updated_at FROM followers WHERE id = ?1";
+            let at: i64 = transaction.query_row(query, [&key], |row| row.get(0))?;
+            save(transaction, id, &follower, &stored)?;
+            let update = "UPDATE followers SET updated_at = ?2 WHERE id = ?1";
+            transaction.execute(update, params![key, at])?;
+            Ok(Some(()))
+        })
+        .map(drop)
     }
 
     fn with<T>(
@@ -460,7 +554,8 @@ fn load(transaction: &Transaction, id: Uuid) -> Result<Option<(Follower, Stored)
     }
     stored.review = transaction
         .query_row(
-            "SELECT id, doc FROM reviews WHERE follower = ?1 ORDER BY id DESC LIMIT 1",
+            "SELECT id, doc FROM reviews WHERE follower = ?1 AND doc IS NOT NULL \
+             ORDER BY id DESC LIMIT 1",
             [&id],
             |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
         )
@@ -497,27 +592,51 @@ fn save(transaction: &Transaction, id: Uuid, follower: &Follower, stored: &Store
             )?;
         }
     }
-    let Some(review) = &follower.last_review else {
-        return Ok(());
-    };
-    match &stored.review {
-        // A build that writes other fields must not add a second row.
-        Some((row, last))
-            if last["id"] == review["id"] && last["started_at"] == review["started_at"] =>
-        {
-            if last != review {
-                transaction.execute(
-                    "UPDATE reviews SET doc = ?2 WHERE id = ?1",
-                    params![row, review.to_string()],
-                )?;
-            }
-        }
-        _ => {
+    for (index, actor, event) in &follower.added.item_events {
+        transaction.execute(
+            "INSERT INTO item_events (follower, idx, at, event, actor, text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                i64::try_from(*index)?,
+                i64::try_from(event.at)?,
+                event.name,
+                actor,
+                event.text
+            ],
+        )?;
+    }
+    for event in &follower.added.events {
+        transaction.execute(
+            "INSERT INTO follower_events (follower, at, event, text) VALUES (?1, ?2, ?3, ?4)",
+            params![id, i64::try_from(event.at)?, event.name, event.text],
+        )?;
+    }
+    let mut answer = follower.last_review.as_ref();
+    // A build that writes other fields must not add a second row.
+    if let (Some((row, last)), Some(review)) = (&stored.review, answer)
+        && last["id"] == review["id"]
+        && last["started_at"] == review["started_at"]
+    {
+        if last != review {
             transaction.execute(
-                "INSERT INTO reviews (follower, doc) VALUES (?1, ?2)",
-                params![id, review.to_string()],
+                "UPDATE reviews SET doc = ?2 WHERE id = ?1",
+                params![row, review.to_string()],
             )?;
         }
+        answer = None;
+    }
+    if answer.is_some() || follower.added.review.is_some() {
+        transaction.execute(
+            "INSERT INTO reviews (follower, at, doc, entry) \
+             VALUES (?1, coalesce(?2, CAST(unixepoch('subsec') * 1000 AS INTEGER)), ?3, ?4)",
+            params![
+                id,
+                answer.and_then(|review| review["completed_at"].as_i64()),
+                answer.map(Value::to_string),
+                follower.added.review.as_ref().map(Value::to_string),
+            ],
+        )?;
     }
     Ok(())
 }

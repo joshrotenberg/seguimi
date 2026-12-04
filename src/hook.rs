@@ -229,7 +229,7 @@ impl Lines {
 }
 
 fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
-    let Some(mut lines) = quiet(store.batch(|batch| stop_lines(store, key, batch)))? else {
+    let Some(mut lines) = quiet(store.batch("Stop", |batch| stop_lines(store, key, batch)))? else {
         return Ok(None);
     };
     if lines.text.is_empty() {
@@ -287,7 +287,7 @@ fn stop_lines(store: &Store, key: &SessionKey, batch: &mut Batch) -> Result<Line
                 return Ok(None);
             };
             let tell_user = definition.settings.tell_user;
-            record.stop_blocked = true;
+            record.block_stop(crate::state::now_ms());
             let mut note = record.push_line(id, version);
             if level != Some(tell_user) {
                 note = format!("{}\n{note}", tell_line(tell_user));
@@ -330,7 +330,7 @@ fn log_delivery(
 
 fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>> {
     const RELOAD: &str = "[seguimi] status, not a review item. This session runs an older seguimi, so its reviews are not shown. Reload the session to show them. Tell the user.";
-    let saved = store.batch(|batch| new_lines(store, key, event, batch));
+    let saved = store.batch(event, |batch| new_lines(store, key, event, batch));
     let mut lines = quiet(saved)?.unwrap_or_default();
     lines.log(store, key, event);
     if event == "UserPromptSubmit"

@@ -499,6 +499,7 @@ impl Task {
         eprintln!("seguimi: follower {id} ended: {error}");
         store
             .update_when_free(id, stopped, &waiting, |definition| {
+                definition.log("error", Some(error.clone()));
                 definition.error = Some(error);
                 definition.health.task_ended();
                 Ok(Some(()))
@@ -592,6 +593,7 @@ impl Task {
         let progress = &mut self.history.progress;
         let (trigger, reviewing) = self.turns.begin(reason, progress);
         let mut entry = log_entry(control, reason, &trigger);
+        entry.range = Some((range.start_byte, range.end_byte));
         let input = Input {
             body,
             cuts,
@@ -798,10 +800,10 @@ impl Task {
     fn record_skipped(&self, control: &Control, reason: &str, trigger: &ConsumedTrigger) {
         let mut entry = log_entry(control, reason, trigger);
         entry.outcome = Outcome::Skipped;
-        if control.settings.tell_user == TellUser::Verbose {
-            // Showing it is optional, so it does not wait for the state.
+        if self.store.has_history() || control.settings.tell_user == TellUser::Verbose {
+            // The record is optional, so it does not wait for the store.
             let _ = self.store.update(self.id, false, |definition| {
-                definition.tell_later(entry.clone());
+                definition.record_review(entry.clone());
                 Ok(Some(()))
             });
         }
@@ -818,7 +820,7 @@ impl Task {
             definition
                 .health
                 .record(Outcome::Cancelled, state::now_ms());
-            definition.tell_later(entry);
+            definition.record_review(entry);
             Ok(Some(()))
         });
         let recorded = saving.await;
@@ -1047,6 +1049,8 @@ impl Task {
         others: &[Definition],
         rotated: bool,
     ) -> Option<Response<ReviewReply>> {
+        let earlier = self.store.recent_reviews(self.id).unwrap_or_default();
+        let earlier = prompt::earlier_reviews(&earlier, state::now_ms());
         let prompt = |resumed: Option<&SavedReviewer>| {
             let known = resumed.map_or(Known::Nothing, |saved| {
                 let raised = definition.raised.as_ref();
@@ -1055,7 +1059,10 @@ impl Task {
                     .map_or(Known::Unsure, |raised| Known::Until(raised.at))
             });
             let raised = prompt::already_raised(definition, others, known);
-            prompt::review(control.settings.max_items, raised.as_deref(), &input.body)
+            let earlier = earlier.as_ref().filter(|_| resumed.is_none());
+            let known: Vec<_> = earlier.into_iter().chain(&raised).cloned().collect();
+            let known = (!known.is_empty()).then(|| known.join("\n"));
+            prompt::review(control.settings.max_items, known.as_deref(), &input.body)
         };
         let seen = |id: &str| {
             let key = SessionKey {
@@ -1185,7 +1192,7 @@ impl Finished<'_> {
             definition.health.record(outcome, at);
             entry.outcome = outcome;
         }
-        definition.tell_later(entry.clone());
+        definition.record_review(entry.clone());
         if completed.review.reviewer_session.is_some() {
             let fresh = matches!(
                 completed.review.reviewer_start,

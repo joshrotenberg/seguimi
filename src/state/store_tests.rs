@@ -136,7 +136,7 @@ fn a_change_caps_the_history_and_is_activity(journal: bool) {
     store.create(&written).unwrap();
     store.update(written.id, true, |_| Ok(Some(()))).unwrap();
     let read = store.get(written.id).unwrap().unwrap();
-    assert_eq!(read.findings.len(), MAX_FINDINGS);
+    assert_eq!(read.findings.len(), MAX_FINDINGS + usize::from(journal));
     assert!(now_ms().abs_diff(store.last_active(&read)) < 60_000);
 }
 
@@ -344,7 +344,7 @@ fn a_batch_keeps_the_changes_that_return_a_value(journal: bool) {
         store.create(&definition).unwrap();
         definition.id
     });
-    let seen = store.batch(|batch| {
+    let seen = store.batch("Stop", |batch| {
         for id in ids {
             batch.update(id, |definition| {
                 definition.cursor = 5;
@@ -376,7 +376,9 @@ fn a_hook_waits_for_the_journal_only_to_save_a_change() {
     let other = rusqlite::Connection::open(root.path().join("journal.db")).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     for changes in [false, true] {
-        let saved = store.batch(|batch| batch.update(definition.id, |_| Ok(changes.then_some(()))));
+        let saved = store.batch("Stop", |batch| {
+            batch.update(definition.id, |_| Ok(changes.then_some(())))
+        });
         assert_eq!(saved.unwrap().is_none(), changes);
     }
 }
@@ -511,4 +513,61 @@ fn a_follower_file_replaces_the_journals_copy() {
     assert_eq!(document(&imported), document(&definition));
     assert_eq!(store.ids().unwrap(), [definition.id]);
     assert!(!store.path(definition.id).exists());
+}
+
+#[test]
+fn old_history_is_removed_and_old_open_items_expire() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path(), true);
+    let used = definition("a", &["open", "closed", "recent", "no time"]);
+    let lease = store.create(&used).unwrap();
+    let [idle, removed] = ["b", "c"].map(|session| definition(session, &["one"]));
+    drop(store.create(&idle).unwrap());
+    store.create(&removed).unwrap();
+    store.remove(removed.id).unwrap();
+    store
+        .update(used.id, true, |definition| {
+            let mut items: Vec<_> = definition.findings.values_mut().collect();
+            items[0].set_status(Status::Delivered, 5);
+            items[1].set_status(Status::Dismissed, 5);
+            items[2].updated_at = Some(now_ms() + 120_000);
+            items[3].updated_at = None;
+            items[3].created_at = None;
+            Ok(Some(()))
+        })
+        .unwrap();
+    let read = |id| store.get(id).unwrap();
+    store.remove_before(5).unwrap();
+    assert_eq!(read(used.id).unwrap().findings.len(), 4);
+
+    let active = store.last_active(&read(used.id).unwrap());
+    store.remove_before(now_ms() + 60_000).unwrap();
+    // A server runs the first one.
+    assert!(read(idle.id).is_none());
+    assert_eq!(store.ids().unwrap(), [used.id]);
+    let kept = read(used.id).unwrap();
+    let statuses = kept
+        .findings
+        .iter()
+        .map(|(index, item)| (*index, item.status()));
+    let expected = [(0, Status::Expired), (2, Status::New), (3, Status::New)];
+    assert!(statuses.eq(expected));
+    assert_eq!(kept.next_finding, 7);
+    assert_eq!(store.last_active(&kept), active);
+    assert!(kept.last_review.is_some());
+    drop(lease);
+    store.remove_before(now_ms() + 60_000).unwrap();
+    assert!(read(used.id).is_none());
+    let journal = rusqlite::Connection::open(store.journal_path()).unwrap();
+    for table in [
+        "followers",
+        "items",
+        "item_events",
+        "reviews",
+        "follower_events",
+    ] {
+        let query = format!("SELECT count(*) FROM {table}");
+        let rows: i64 = journal.query_row(&query, [], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
 }

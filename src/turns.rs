@@ -919,6 +919,7 @@ pub fn log_entry(control: &Control, reason: &str, trigger: &ConsumedTrigger) -> 
         output_tokens: None,
         prompt_bytes: None,
         coverage: None,
+        range: None,
         dropped: 0,
         repeats: 0,
         findings: Vec::new(),

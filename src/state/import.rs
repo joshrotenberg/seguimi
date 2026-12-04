@@ -38,14 +38,18 @@ impl Store {
         let Some(mut definition) = read::<Definition>(&path)? else {
             return Ok(());
         };
-        definition.cap_history();
+        definition.cap_updates();
         for record in definition.findings.values_mut() {
             record.upgrade_status();
         }
         definition.reviewer_indexed |= self.index_reviewer(&definition);
         let imported = self.followers().join("imported");
         fs::create_dir_all(&imported)?;
-        journal.import(id, &definition.to_rows()?, modified_ms(&path).unwrap_or(0))?;
+        journal.import(
+            id,
+            &definition.to_rows()?,
+            modified_ms(&path).unwrap_or_else(now_ms),
+        )?;
         fs::rename(&path, imported.join(format!("{id}.json")))?;
         if SessionKey::valid_id(&definition.target.key.id) {
             // An obsolete entry is harmless because its file is gone.

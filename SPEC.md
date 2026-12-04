@@ -797,6 +797,8 @@ read does not set the class there. Everything on stderr counts. The count is sav
 Every prompt has the fixed head and the whole instructions (section 12, The
 default follower), also in a resumed conversation. Then come:
 
+- in a fresh conversation, the time, trigger, outcome and coverage of the last
+  ten reviews, when the journal has them;
 - what was already raised, within 8 KiB, with the follower's own items in this
   order: open ones, those already delivered first; 20 dismissed ones with their
   reason; acked ones; delivered notes; 10 resolved ones. The titles of open items
@@ -1282,6 +1284,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `restore` | `true` | Reactivate saved followers owned by the current session. |
 | `max_depth` | `0` | Maximum server and follower depth. Zero allows only depth 0. |
 | `max_concurrent_reviews` | `2` | Maximum simultaneous review processes per server. |
+| `retention_days` | `30` | Age at which a server start removes closed items, unused followers and their history, and closes open items as `expired`. Needs the journal. |
 | `hooks.enabled` | `true` | Hook delivery on or off. |
 | `defaults.reviewer` | `auto` | `auto`, `other`, `claude` or `codex`. |
 | `defaults.delivery` | `push` | `push`, `offer` or `quiet`. |
@@ -1685,15 +1688,15 @@ the same methods. It uses the files. A debug build uses the journal when
 `SEGUIMI_TEST_STORE` is `journal`, and `tests/journal.rs` runs the
 integration tests a second time that way. The switch and the file store are
 removed before the branch merges. Followers, items and reviews are stored as
-JSON documents with generated columns for what is queried.
+JSON documents. Followers and items have generated columns for what is queried.
 
 | Table | Rows |
 | --- | --- |
 | `followers` | Definition, owner, target, settings, saved reviewer conversation, transcript checkpoint, commit mark and pause flag. |
 | `items` | The envelope, status, originating review and transcript range. |
-| `item_events` | One row per change to an item: created, delivered (with the hook event), blocked a Stop, acked, dismissed, resolved, reopened, recheck verdict, disputed, expired, comment. Each has a time, an actor (follower, session or hook) and optional text. |
-| `reviews` | One row per attempt: trigger, tool calls since the last review, directory, start and end time, outcome (`items`, `nothing`, `failed`, `cancelled`), coverage and its reason, error and its class, warnings, reviewer provenance, prompt size, token counts and transcript range. |
-| `follower_events` | Created, activated, restored, not restored, adopted, paused, resumed, configured (with the changed settings), stopped, error, budget spent, back-off started or cleared, and held triggers with their reason. |
+| `item_events` | One row per change to an item: created, delivered (with the hook event), blocked a Stop, acked, dismissed, resolved, reopened, recheck verdict, disputed, expired, comment. Each has a time, an actor (follower, session, hook or server) and optional text: the reason, the comment or the hook event. |
+| `reviews` | One row per attempt. `entry` is the line of the review log, with the transcript range. `doc` is the review as `followers` shows it, with the coverage reason, error text, warnings and provenance. A `skipped` or `cancelled` attempt has no `doc`. An imported review has no `entry`, because the review log has it. |
+| `follower_events` | Created, restored, not restored (with the reason), adopted, paused, resumed, configured (with the changed settings) and error. Budget spent, back-off started or cleared, and held triggers with their reason follow with round A6. `followers` has the time of an `unfollow`. |
 | `session_io` | One row per hook output and per seguimi tool result: source, lines, bytes and time. It is the measure for the first principle. |
 
 - **Pointers, not copies.** An item and a review store the transcript range
@@ -1707,16 +1710,18 @@ JSON documents with generated columns for what is queried.
 - **Memory and back-off.** They read the journal instead of the follower
   files. Their content and rules do not change.
 - **Catch-up.** A fresh reviewer conversation also gets the follower's last
-  ten reviews, one line each: time, trigger, outcome and coverage. The
-  activity itself is read from the transcript, as today.
-- **Retention.** Closed items and their events older than `retention_days`
-  (default 30) are removed at server start. An item that was never pushed,
-  and a finding left `delivered`, become `expired` after `retention_days`. A
-  follower with no activity for `retention_days` is removed with its
-  history. `reviews`, `follower_events` and `session_io` rows follow the same
-  limit, except the last ten reviews of each follower. These replace the cap
-  of 500 findings. `unfollow` hides the follower from every read, and
-  retention deletes its rows, so the report keeps its figures.
+  ten reviews that were not cancelled, one line each: time, trigger, outcome
+  and coverage. The activity itself is read from the transcript, as today.
+- **Retention.** A server start removes what is older than `retention_days`
+  (default 30), after the import. Closed items go with their events. An open
+  or disputed item becomes `expired`, and is removed after another
+  `retention_days`. A new report of its point reopens it. A follower that was
+  not used for that long is removed with its history, unless a server holds
+  its lease. This applies to imported followers too, whose files stay in
+  `followers/imported/`. `reviews`, `follower_events` and `session_io` rows
+  follow the same limit, except the last ten reviews of each follower. These
+  replace the cap of 500 findings. `unfollow` hides the follower from every
+  read, and retention deletes its rows, so the report keeps its figures.
 - **Report.** `seguimi report` reads the journal instead of the follower
   files. It also reads the review log, which only servers without the journal
   still write. The log is not imported. A review in both is

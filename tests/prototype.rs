@@ -227,7 +227,7 @@ esac
             .into();
         state["last_review"] = journal
             .query_row(
-                "SELECT doc FROM reviews WHERE follower = ?1 ORDER BY id DESC LIMIT 1",
+                "SELECT doc FROM reviews WHERE follower = ?1 AND doc IS NOT NULL ORDER BY id DESC LIMIT 1",
                 [id],
                 |row| row.get(0).map(parse),
             )
@@ -277,7 +277,7 @@ esac
         if let Some(review) = review {
             journal
                 .execute(
-                    "INSERT INTO reviews (follower, doc) VALUES (?1, ?2)",
+                    "INSERT INTO reviews (follower, at, doc) VALUES (?1, 0, ?2)",
                     [id, &review.to_string()],
                 )
                 .unwrap();
@@ -8518,6 +8518,66 @@ fn another_sessions_imported_follower_asks_for_a_reload() {
     assert!(hook().is_none());
     assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
+}
+
+#[test]
+fn the_journal_keeps_what_happened_and_tells_a_fresh_reviewer() {
+    if !JOURNAL {
+        return;
+    }
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"reviewer":"codex", "capture_diff":false}));
+    append_claude_turn(&fixture, &path, "First ask", "Done");
+    peer.wait_reviews(&id, 1);
+    assert!(fixture.hook("claude", "PostToolUse").is_some());
+    let item = format!("{id}-1");
+    peer.tool(
+        "item",
+        json!({"id":item, "action":"dismiss", "text":"Wrong"}),
+    );
+    peer.tool(
+        "item",
+        json!({"id":item, "action":"comment", "text":"Later"}),
+    );
+    peer.tool("pause", json!({"id":id}));
+    peer.tool("resume", json!({"id":id}));
+    peer.tool("configure", json!({"id":id, "model":"other"}));
+    append_claude_turn(&fixture, &path, "Second ask", "Done");
+    wait_until(|| fixture.launches("codex").len() == 2);
+    let launches = fixture.launches("codex");
+    let earlier =
+        "\n\nYour reviews before this conversation\n0 minutes ago (turn_end): items, coverage ";
+    assert!(!launches[0].prompt.contains("before this conversation"));
+    assert!(launches[1].prompt.contains(earlier));
+    assert!(launches[1].prompt.contains("\n\nAlready raised\n"));
+    assert!(peer.close().unwrap().success());
+
+    let journal = fixture.journal();
+    let rows = |query: &str| -> Vec<String> {
+        let mut query = journal.prepare(query).unwrap();
+        let rows = query.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    assert_eq!(
+        rows(
+            "SELECT concat_ws(' ', event, actor, text) FROM item_events WHERE idx = 0 ORDER BY id"
+        ),
+        [
+            "created follower",
+            "delivered hook PostToolUse",
+            "dismissed session Wrong",
+            "comment session Later"
+        ]
+    );
+    assert_eq!(
+        rows("SELECT concat_ws(' ', event, text) FROM follower_events ORDER BY id"),
+        ["created", "paused", "resumed", "configured model"]
+    );
+    let outcome = "SELECT entry ->> 'outcome' FROM reviews WHERE entry ->> 'range' IS NOT NULL";
+    assert_eq!(rows(outcome)[0], "items");
 }
 
 #[test]

@@ -5,6 +5,7 @@ use uuid::Uuid;
 use crate::{
     config::Severity,
     coverage::Coverage,
+    journal,
     storage::{ReviewerStart, SessionKey, Unknown},
     text::{CUT, bounded_redaction, head, shortened},
 };
@@ -81,6 +82,8 @@ pub enum Status {
     Dismissed,
     Resolved,
     Disputed,
+    /// Nobody dealt with it in time.
+    Expired,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -224,13 +227,21 @@ pub struct Record {
     pub rechecks: Vec<Recheck>,
     #[serde(default)]
     pub pending_recheck_at: Option<u64>,
+    /// What the current change adds to the item's history, and who made it.
+    #[serde(skip)]
+    pub events: Vec<(&'static str, journal::Event)>,
     #[serde(flatten)]
     unknown: Unknown,
 }
 
+pub const FOLLOWER: &str = "follower";
+pub const SESSION: &str = "session";
+pub const HOOK: &str = "hook";
+const SERVER: &str = "server";
+
 impl Record {
     pub fn new(finding: Finding, review: &Attribution, range: Range) -> Self {
-        Self {
+        let mut record = Self {
             finding,
             status: Some(Status::New),
             disposition: None,
@@ -250,8 +261,16 @@ impl Record {
             pending_recheck: None,
             rechecks: Vec::new(),
             pending_recheck_at: None,
+            events: Vec::new(),
             unknown: Unknown::default(),
-        }
+        };
+        record.log(FOLLOWER, "created", review.completed_at);
+        record
+    }
+
+    fn log(&mut self, actor: &'static str, name: &'static str, at: u64) {
+        let text = None;
+        self.events.push((actor, journal::Event { at, name, text }));
     }
 
     pub fn status(&self) -> Status {
@@ -275,6 +294,17 @@ impl Record {
         if previous == status {
             return;
         }
+        let (actor, name) = match status {
+            Status::New if self.reopens > 0 => (FOLLOWER, "reopened"),
+            Status::New => (SESSION, "reopened"),
+            Status::Delivered => (HOOK, "delivered"),
+            Status::Acked => (SESSION, "acked"),
+            Status::Dismissed => (SESSION, "dismissed"),
+            Status::Resolved => (SESSION, "resolved"),
+            Status::Disputed => (FOLLOWER, "disputed"),
+            Status::Expired => (SERVER, "expired"),
+        };
+        self.log(actor, name, at);
         self.status = Some(status);
         self.disposition = None;
         self.delivered = None;
@@ -315,9 +345,14 @@ impl Record {
         self.is_open() && is_finding(&self.finding.kind) && !self.stop_blocked
     }
 
-    /// Whether a new report of a resolved point opens it again.
+    pub fn block_stop(&mut self, at: u64) {
+        self.stop_blocked = true;
+        self.log(HOOK, "blocked_stop", at);
+    }
+
+    /// Whether a new report of a resolved or expired point opens it again.
     pub fn can_reopen(&self, limit: u32, read_at: u64) -> bool {
-        self.status() == Status::Resolved
+        matches!(self.status(), Status::Resolved | Status::Expired)
             && (limit == 0 || self.reopens < limit)
             && self
                 .resolved_at
@@ -348,6 +383,11 @@ impl Record {
         self.pending_recheck = None;
         self.pending_recheck_at = None;
         self.updated_at = Some(review.completed_at);
+        let verdict = match result.verdict {
+            Verdict::Confirmed => "recheck_confirmed",
+            _ => "recheck_still_open",
+        };
+        self.log(FOLLOWER, verdict, review.completed_at);
         self.rechecks.push(Recheck {
             review: Some(review.id),
             verdict: result.verdict,
@@ -370,9 +410,17 @@ impl Record {
     pub fn notify_dispute(&mut self, at: u64) {
         self.disputed_notified = true;
         self.updated_at = Some(at);
+        self.log(HOOK, "delivered", at);
     }
 
+    /// Adds a comment of the session, or the reason for the change just made.
     pub fn add_note(&mut self, text: String, action: Option<&str>, at: u64) {
+        if self.events.is_empty() {
+            self.log(SESSION, "comment", at);
+        }
+        if let Some((_, event)) = self.events.last_mut() {
+            event.text = Some(text.clone());
+        }
         self.notes.push(Note {
             text,
             action: action.map(str::to_owned),
@@ -427,7 +475,7 @@ impl Record {
             _ if self.created_at.is_some_and(|at| at >= since) => "",
             Status::New | Status::Delivered => ", reopened",
             Status::Disputed => ", disputed",
-            Status::Acked | Status::Dismissed | Status::Resolved => ", closed",
+            Status::Acked | Status::Dismissed | Status::Resolved | Status::Expired => ", closed",
         };
         let text = format!(
             "{label}{change}: {}\n{}\n{}",

@@ -633,6 +633,7 @@ impl App {
             update_base: 0,
             update_log: None,
             update_events: Default::default(),
+            added: Default::default(),
             unknown: Default::default(),
         };
         definition.track_commits();
@@ -796,6 +797,7 @@ impl App {
             stored.reviewer_timeout = Some(control.timeout);
             stored.error = None;
             stored.restore_error = None;
+            stored.log(if adopt { "adopted" } else { "restored" }, None);
             stored.health.task_started(restored_at);
             if adopt {
                 stored.health.clear_failures(restored_at);
@@ -1344,6 +1346,7 @@ impl App {
             .ok_or("Follower is inactive. Use follow with adopt to start it.")?;
         let response = self.update(id, |definition| {
             definition.paused = paused;
+            definition.log(if paused { "paused" } else { "resumed" }, None);
             if !paused {
                 definition.health.clear_failures(crate::state::now_ms());
             }
@@ -1366,6 +1369,9 @@ impl App {
                 definition.review_generation = definition.review_generation.wrapping_add(1);
                 changed.generation = definition.review_generation;
                 definition.settings = changed.settings.clone();
+                if !keys.is_empty() {
+                    definition.log("configured", Some(keys.join(", ")));
+                }
                 definition.track_commits();
                 if definition.reviewer.provider != changed.reviewer.provider
                     || definition.reviewer.model != changed.reviewer.model
@@ -1657,6 +1663,7 @@ impl App {
                         || !saved.health.is_unrestored())
                 {
                     saved.restore_error = Some(reason.clone());
+                    saved.log("not_restored", Some(reason.clone()));
                     saved.health.not_restored();
                     Ok(Some(()))
                 } else {
@@ -1862,7 +1869,7 @@ fn log_startup_error(error: &crate::Error) {
 }
 
 fn item_counts(definition: &Definition) -> Counts {
-    let mut counts = [0; 6];
+    let mut counts = [0; 7];
     for record in definition.findings.values() {
         counts[match record.status() {
             Status::New => 0,
@@ -1871,6 +1878,7 @@ fn item_counts(definition: &Definition) -> Counts {
             Status::Dismissed => 3,
             Status::Resolved => 4,
             Status::Disputed => 5,
+            Status::Expired => 6,
         }] += 1;
     }
     // Only a recheck can settle a disputed item.
@@ -1891,6 +1899,7 @@ fn item_counts(definition: &Definition) -> Counts {
         dismissed: counts[3],
         resolved: counts[4],
         disputed: counts[5],
+        expired: counts[6],
         open: open.count() + disputed,
         unread: definition.unread_count(),
     }
@@ -2198,6 +2207,7 @@ pub async fn serve() -> Result<()> {
         None
     });
     store.index_saved_followers()?;
+    store.remove_old_history(config.retention_days);
     store.rotate_log();
     let app = Arc::new(App {
         launcher: Arc::new(Launcher::new(

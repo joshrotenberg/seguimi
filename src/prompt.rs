@@ -7,7 +7,7 @@ use crate::{
     Result,
     findings::{Record, Status},
     runtime::HEAD,
-    state::{Definition, PendingRecheck},
+    state::{Definition, PendingRecheck, Review},
     text::{bounded_redaction, head},
 };
 
@@ -175,6 +175,29 @@ impl Context<'_> {
     }
 }
 
+/// What a fresh conversation is told about the reviews before it.
+pub fn earlier_reviews(reviews: &[Review], now: u64) -> Option<String> {
+    let mut lines = String::from("Your reviews before this conversation\n");
+    for review in reviews {
+        let at = review.completed_at.unwrap_or(review.start.started_at);
+        let minutes = now.saturating_sub(at) / 60_000;
+        let outcome = match (&review.error, review.findings.is_empty()) {
+            (Some(_), _) => "failed",
+            (None, true) => "no items",
+            (None, false) => "items",
+        };
+        let coverage = review
+            .coverage
+            .as_ref()
+            .map_or("unknown", |coverage| coverage.level.label());
+        lines.push_str(&format!(
+            "{minutes} minutes ago ({}): {outcome}, coverage {coverage}\n",
+            review.reason
+        ));
+    }
+    (!reviews.is_empty()).then_some(lines)
+}
+
 /// What a reviewer's conversation knows about the items already raised.
 pub enum Known {
     /// It is a fresh one.
@@ -270,6 +293,7 @@ fn line(record: &Record) -> serde_json::Value {
         Status::Acked => "acked",
         Status::Dismissed => "dismissed",
         Status::Resolved => "resolved",
+        Status::Expired => "expired",
     };
     let mut line = json!({
         "status": status,

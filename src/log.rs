@@ -92,6 +92,9 @@ pub struct Review {
     pub prompt_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Level>,
+    /// The bytes of the transcript that it covered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<(u64, u64)>,
     /// Items beyond `max_items` that were dropped.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: usize,

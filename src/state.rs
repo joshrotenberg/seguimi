@@ -12,7 +12,7 @@ use std::{
 
 use crate::session::Provider;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
@@ -22,7 +22,7 @@ use crate::{
     coverage::Coverage,
     findings::{Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict},
     health::{Health, Level, Outcome},
-    journal::Journal,
+    journal::{self, Journal},
     log::{self, Log},
     process::{self, Identity},
     storage::{
@@ -67,7 +67,7 @@ pub enum Owner {
     Process(Identity),
 }
 
-fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+pub fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
@@ -134,6 +134,9 @@ pub struct Definition {
     pub update_log: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub update_events: BTreeMap<usize, UpdateEvent>,
+    /// What the current change adds to the follower's history.
+    #[serde(skip)]
+    pub added: journal::Added,
     #[serde(flatten)]
     pub unknown: Unknown,
 }
@@ -477,9 +480,16 @@ impl Definition {
         }
     }
 
-    /// Keeps a review for the user until the next hook can show it.
-    pub fn tell_later(&mut self, review: log::Review) {
+    pub fn log(&mut self, name: &'static str, text: Option<String>) {
+        let at = now_ms();
+        self.added.events.push(journal::Event { at, name, text });
+    }
+
+    /// Adds an attempted review to the history, and keeps it until the next hook
+    /// can show it to the user.
+    pub fn record_review(&mut self, review: log::Review) {
         const LIMIT: usize = 10;
+        self.added.review = Some(json!(review));
         if self.settings.tell_user == TellUser::Verbose {
             self.untold.push(review);
             if self.untold.len() > LIMIT {
@@ -576,13 +586,6 @@ impl Definition {
     }
 
     fn cap_history(&mut self) {
-        if self.findings.len() > MAX_FINDINGS {
-            self.next_finding = self.next_finding.max(
-                self.findings
-                    .last_key_value()
-                    .map_or(0, |(last, _)| last + 1),
-            );
-        }
         while self.findings.len() > MAX_FINDINGS {
             let expired = self
                 .findings
@@ -594,10 +597,24 @@ impl Definition {
                 })
                 .map(|(index, _)| *index)
                 .unwrap();
-            self.update_log
-                .get_or_insert_with(|| self.findings.keys().copied().collect());
-            self.findings.remove(&expired);
+            self.remove_item(expired);
         }
+        self.cap_updates();
+    }
+
+    /// Its number is not used again.
+    fn remove_item(&mut self, index: usize) {
+        self.next_finding = self.next_finding.max(
+            self.findings
+                .last_key_value()
+                .map_or(0, |(last, _)| last + 1),
+        );
+        self.update_log
+            .get_or_insert_with(|| self.findings.keys().copied().collect());
+        self.findings.remove(&index);
+    }
+
+    fn cap_updates(&mut self) {
         if let Some(log) = &mut self.update_log {
             let excess = log.len().saturating_sub(MAX_UPDATES);
             log.drain(..excess);
@@ -801,6 +818,11 @@ impl Store {
             hook: true,
             ..Self::new(root)
         }
+    }
+
+    /// Whether it keeps what each review did.
+    pub fn has_history(&self) -> bool {
+        self.journal.is_some()
     }
 
     pub fn log(&self) -> Log {
@@ -1504,6 +1526,7 @@ fn modified_ms(path: &Path) -> Option<u64> {
 
 mod import;
 mod journaled;
+mod retention;
 pub use journaled::Batch;
 #[cfg(test)]
 mod store_tests;
@@ -1522,7 +1545,7 @@ mod tests {
                 "trigger":"interval", "tool_calls":number, "directory":"/", "started_at":1,
                 "duration_ms":1, "outcome":"nothing", "findings":if number == 0 { vec![0] } else { vec![] }
             });
-            definition.tell_later(serde_json::from_value(review).unwrap());
+            definition.record_review(serde_json::from_value(review).unwrap());
         }
         let waiting: Vec<_> = definition.untold.iter().map(|old| old.tool_calls).collect();
         assert_eq!(waiting, [0, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
@@ -1577,6 +1600,7 @@ mod tests {
             update_base: 0,
             update_log: None,
             update_events: Default::default(),
+            added: Default::default(),
             unknown: Default::default(),
         }
     }

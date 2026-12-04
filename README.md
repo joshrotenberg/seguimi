@@ -197,6 +197,7 @@ At the top level of the file:
 | `auto_follow` | `false` | Attach a reviewer to every session that has none. |
 | `restore` | `true` | Bring a session's reviewers back when the session resumes. |
 | `max_concurrent_reviews` | `2` | Reviews running at the same time in one session. |
+| `retention_days` | `30` | Days until old items and unused reviewers are removed. |
 
 The [reference](docs/reference.md#configuration) lists the remaining settings and
 the environment variables.

@@ -1,7 +1,10 @@
 //! The follower operations of a store that keeps followers in the journal.
 
 use super::*;
-use crate::journal::{Follower, Rows};
+use crate::journal::{Event, Follower, Rows};
+
+/// A fresh reviewer conversation is told about these reviews.
+pub(super) const KEPT_REVIEWS: u32 = 10;
 
 impl Definition {
     pub(super) fn to_rows(&self) -> Result<Follower> {
@@ -12,7 +15,15 @@ impl Definition {
             Some(Value::Object(items)) => items,
             _ => unreachable!("findings are an object"),
         };
+        let mut added = self.added.clone();
+        for (index, record) in &self.findings {
+            let events = record.events.iter().cloned();
+            added
+                .item_events
+                .extend(events.map(|(actor, event)| (*index, actor, event)));
+        }
         Ok(Follower {
+            added,
             last_review: doc.remove("last_review").filter(|review| !review.is_null()),
             items: items
                 .into_iter()
@@ -32,7 +43,9 @@ impl Definition {
                 .collect(),
         );
         doc.insert("last_review".into(), follower.last_review.into());
-        Ok(serde_json::from_value(doc.into())?)
+        let mut definition: Self = serde_json::from_value(doc.into())?;
+        definition.added = follower.added;
+        Ok(definition)
     }
 }
 
@@ -72,10 +85,15 @@ impl Store {
     /// saved, so that a hook with nothing to say does not write. It runs again
     /// inside the transaction that saves its changes. `None` means that the
     /// store was busy.
-    pub fn batch<T>(&self, work: impl Fn(&mut Batch) -> Result<T>) -> Result<Option<T>> {
+    pub fn batch<T>(
+        &self,
+        event: &str,
+        work: impl Fn(&mut Batch) -> Result<T>,
+    ) -> Result<Option<T>> {
         let Some(journal) = self.journal()? else {
             let mut batch = Batch {
                 store: self,
+                event,
                 read: None,
                 changed: BTreeMap::new(),
             };
@@ -84,6 +102,7 @@ impl Store {
         let run = |read: &Read| {
             let mut batch = Batch {
                 store: self,
+                event,
                 read: Some(read),
                 changed: BTreeMap::new(),
             };
@@ -101,6 +120,17 @@ impl Store {
             }
             Ok(result)
         })
+    }
+
+    /// The last ten reviews that were not cancelled, oldest first.
+    pub fn recent_reviews(&self, id: Uuid) -> Result<Vec<Review>> {
+        let Some(journal) = self.journal()? else {
+            return Ok(Vec::new());
+        };
+        let reviews = journal.reviews(id, KEPT_REVIEWS)?.into_iter();
+        Ok(reviews
+            .map(serde_json::from_value)
+            .collect::<std::result::Result<_, _>>()?)
     }
 
     pub(super) fn lease_journaled(&self, journal: &Journal, id: Uuid) -> Result<Option<Lease>> {
@@ -121,7 +151,13 @@ impl Store {
         definition: &Definition,
     ) -> Result<Lease> {
         check_target(definition)?;
-        let rows = definition.to_rows()?;
+        let mut rows = definition.to_rows()?;
+        let (at, name) = (now_ms(), "created");
+        rows.added.events.push(Event {
+            at,
+            name,
+            text: None,
+        });
         let lease = self
             .open_lease(definition.id)?
             .ok_or("new follower lease is already held")?;
@@ -165,7 +201,7 @@ impl Store {
             if definition.target.key != target {
                 check_target(&definition)?;
             }
-            definition.cap_history();
+            definition.cap_updates();
             let added = definition.next_finding > next_finding;
             Ok(Some((definition.to_rows()?, (result, added))))
         });
@@ -198,6 +234,8 @@ type Read<'a> = dyn Fn(Uuid) -> Result<Option<Follower>> + 'a;
 /// The changes of one hook.
 pub struct Batch<'a> {
     store: &'a Store,
+    /// The hook event.
+    event: &'a str,
     /// Set with the journal. The file store saves each change at once.
     read: Option<&'a Read<'a>>,
     changed: BTreeMap<Uuid, Follower>,
@@ -232,6 +270,11 @@ impl Batch<'_> {
         };
         let result = change(&mut definition)?;
         if result.is_some() {
+            for record in definition.findings.values_mut() {
+                for (_, event) in &mut record.events {
+                    event.text = Some(self.event.to_owned());
+                }
+            }
             self.changed.insert(id, definition.to_rows()?);
         }
         Ok(result)
