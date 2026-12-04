@@ -8346,7 +8346,7 @@ fn pausing_during_the_first_reviewer_turn_suppresses_the_json_retry() {
 
 #[test]
 fn a_busy_store_delays_a_review_and_does_not_end_the_follower() {
-    for released in [true, false] {
+    for end in ["released", "unfollowed", "closed"] {
         let fixture = Fixture::new();
         let transcript = fixture.transcript("claude");
         let provider = fixture.root().join("codex");
@@ -8357,14 +8357,24 @@ fn a_busy_store_delays_a_review_and_does_not_end_the_follower() {
         wait_until(|| fixture.launches("codex").len() == 1);
         let held = fixture.hold_store(&id);
         fs::write(provider.join("release-review"), "").unwrap();
+        wait_until(|| peer.follower(&id)["state"] == "waiting_for_store");
         thread::sleep(Duration::from_secs(2));
-        if released {
+        assert_eq!(peer.follower(&id)["state"], "waiting_for_store");
+        if end == "released" {
             drop(held);
             peer.wait_reviews(&id, 1);
             assert_eq!(fixture.launches("codex").len(), 1);
+            wait_until(|| peer.follower(&id)["state"] == "idle");
+        } else if end == "unfollowed" {
+            // Its state cannot be removed yet, but it no longer waits.
+            let reply = peer.tool_reply("unfollow", json!({"id":id}));
+            assert!(reply.to_string().contains("busy"), "{reply}");
+            assert_eq!(peer.follower(&id)["state"], "inactive");
         }
-        // A server that still waits can stop.
+        // Stopping the server ends the wait.
+        let stopping = std::time::Instant::now();
         assert!(peer.close().unwrap().success());
+        assert!(stopping.elapsed() < Duration::from_millis(900));
         fixture.assert_stopped("codex");
     }
 }

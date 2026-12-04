@@ -1429,7 +1429,17 @@ impl App {
         } else {
             Some(self.lease(id).await?)
         };
-        self.store.remove(id)?;
+        if let Err(error) = self.store.remove(id) {
+            let waiting = {
+                let followers = &mut self.live.lock().unwrap().followers;
+                let waits = followers.get(&id).is_some_and(Live::waiting);
+                waits.then(|| followers.remove(&id)).flatten()
+            };
+            if let Some(follower) = waiting {
+                follower.stop().await?;
+            }
+            return Err(error);
+        }
         self.notify_resource_list();
         let follower = {
             let mut live = self.live.lock().unwrap();
@@ -1769,6 +1779,8 @@ fn follower_document(
     let failures = definition.health.failures;
     let state = if worker.is_some_and(Live::reviewing) {
         "reviewing"
+    } else if worker.is_some_and(Live::waiting) {
+        "waiting_for_store"
     } else if worker.is_some() && definition.error.is_some()
         || active && failures.is_some_and(|failures| failures.stopped)
     {

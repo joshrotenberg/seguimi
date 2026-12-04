@@ -3,7 +3,10 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -1556,30 +1559,34 @@ impl Store {
 
     /// Like `update`, but tries a busy store again until it is free or the
     /// follower is stopped, which returns `None`. Other work of the server goes
-    /// on in between.
+    /// on in between, and `waiting` is set.
     pub async fn update_when_free<T>(
         &self,
         id: Uuid,
         mut stopped: watch::Receiver<bool>,
+        waiting: &AtomicBool,
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         // An attempt can block the server for 100 ms.
         const PAUSE: Duration = Duration::from_secs(1);
         let mut change = Some(change);
-        loop {
+        let result = loop {
             let result = self.update(id, true, |definition| {
                 change.take().expect("runs once")(definition)
             });
             match result {
                 Err(error) if is_busy(&error) && change.is_some() => {
+                    waiting.store(true, Ordering::Relaxed);
                     let stop = stopped.wait_for(|stopped| *stopped);
                     if tokio::time::timeout(PAUSE, stop).await.is_ok() {
-                        return Ok(None);
+                        break Ok(None);
                     }
                 }
-                result => return result,
+                result => break result,
             }
-        }
+        };
+        waiting.store(false, Ordering::Relaxed);
+        result
     }
 
     fn remove_from_index(&self, id: Uuid, key: &SessionKey) -> io::Result<()> {

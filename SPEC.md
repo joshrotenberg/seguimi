@@ -603,7 +603,7 @@ at depth 0 until the record or the reviewer prompt in the first user message is 
 | `unfollow` | `id`. | Stops the follower, cancels its active review and deletes its state. An inactive follower is removed if its lease is free, whichever session owns it. |
 
 Compact follower rows include id, state (`idle`, `reviewing`, `paused`,
-`error`, `inactive`), target provider, id and working directory, focus
+`error`, `inactive`, `waiting_for_store`), target provider, id and working directory, focus
 limited to 120 characters, counts, budget and the last review's reason,
 completion time and failure flag. `last_outcome` is how the last review ended
 and when: `items` (it added something to `updates`), `nothing`, `failed` or
@@ -1718,6 +1718,8 @@ JSON documents with generated columns for what is queried.
 - **Servers.** A server runs on one thread, so a single attempt waits at most
   100 ms for the store. The follower task keeps a finished review and tries a
   busy store again every second, until it is free or the follower is stopped.
+  Meanwhile `followers` shows the state `waiting_for_store`. Known limit: a
+  finished review is lost if its server stops during the wait.
   The server does other work in between. A tool call reports that the store
   is busy. The import and the retention pass commit one follower at a time.
   Hook time under a held write lock is measured and recorded under Status.

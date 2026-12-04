@@ -55,6 +55,8 @@ pub struct Live {
     schedule: Arc<Mutex<Schedule>>,
     manual_requested: Arc<Notify>,
     reviewing: Arc<AtomicBool>,
+    /// A change waits for the busy store.
+    waiting: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
     reviewing_process: Arc<AsyncMutex<()>>,
     join: JoinHandle<Result<()>>,
@@ -162,6 +164,7 @@ impl Live {
         }));
         let manual_requested = Arc::new(Notify::new());
         let reviewing = Arc::new(AtomicBool::new(false));
+        let waiting = Arc::new(AtomicBool::new(false));
         let last_position = history.start;
         let task = Task {
             launcher,
@@ -175,6 +178,7 @@ impl Live {
             schedule: schedule.clone(),
             manual_requested: manual_requested.clone(),
             reviewing: reviewing.clone(),
+            waiting: waiting.clone(),
             attempted_rechecks: definition.attempted_rechecks.clone(),
             read_at: (Instant::now(), state::now_ms()),
             last_check: Instant::now(),
@@ -194,6 +198,7 @@ impl Live {
             schedule,
             manual_requested,
             reviewing,
+            waiting,
             stop,
             reviewing_process,
             join,
@@ -279,6 +284,10 @@ impl Live {
 
     pub fn reviewing(&self) -> bool {
         self.reviewing.load(Ordering::Relaxed)
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed)
     }
 
     pub fn restored_at(&self) -> Option<u64> {
@@ -779,6 +788,7 @@ struct Task {
     schedule: Arc<Mutex<Schedule>>,
     manual_requested: Arc<Notify>,
     reviewing: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
     attempted_rechecks: HashSet<Uuid>,
     /// When the activity in memory was read.
     read_at: (Instant, u64),
@@ -801,7 +811,7 @@ struct ConsumedTrigger {
 impl Task {
     async fn run(mut self, _lease: Lease) -> Result<()> {
         let (store, id, stopped) = (self.store.clone(), self.id, self.stopped.clone());
-        let reviewing = self.reviewing.clone();
+        let (reviewing, waiting) = (self.reviewing.clone(), self.waiting.clone());
         let ended = tokio::spawn(async move { self.poll().await }).await;
         reviewing.store(false, Ordering::Relaxed);
         let Some(error) = end_error(ended) else {
@@ -810,7 +820,7 @@ impl Task {
         let error = bounded_redaction(&error, 1024);
         eprintln!("seguimi: follower {id} ended: {error}");
         store
-            .update_when_free(id, stopped, |definition| {
+            .update_when_free(id, stopped, &waiting, |definition| {
                 definition.error = Some(error);
                 definition.health.task_ended();
                 Ok(Some(()))
@@ -1215,7 +1225,9 @@ impl Task {
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         let stopped = self.stopped.clone();
-        self.store.update_when_free(self.id, stopped, change).await
+        self.store
+            .update_when_free(self.id, stopped, &self.waiting, change)
+            .await
     }
 
     fn log(&self, entry: log::Review) {
