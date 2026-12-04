@@ -488,6 +488,20 @@ Checked on 2026-12-04 on macOS with fake providers and builds with debug asserti
 
 Not covered: the real CLIs, and the Codex host in `dev/host-smoke.py`.
 
+### Live results for `automatic`
+
+On 2026-12-04 on macOS, with scratch state and the real CLIs, from `99c595c` to
+`7e19131` and back.
+
+- With a Codex host and a reviewer of each provider, a reviewer that was paused
+  before the upgrade came back with `automatic` off and started no review.
+  `review_now` worked on it, and a call to `pause` named the replacement.
+- Reviews started after `automatic` was turned on, and stopped after it was turned
+  off. After a rollback, the older build showed the reviewer as paused and started
+  no review until `resume`.
+- With a Claude Code host and a reviewer of each provider, a reviewer that was not
+  paused resumed its conversation after the upgrade and reviewed as before.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
