@@ -165,11 +165,15 @@ fn tail(file: &SessionFile, limit: usize, at_turn: bool) -> io::Result<(Vec<u8>,
     let mut last_user = None;
     for line in bytes.split_inclusive(|byte| *byte == b'\n') {
         steps.line_at(&String::from_utf8_lossy(line), position, &mut events);
-        if events
-            .drain(..)
-            .any(|event| matches!(event, Event::Prompt { tag: None, .. }))
-        {
-            last_user = Some(position);
+        for event in events.drain(..) {
+            if let Event::Prompt {
+                during, tag: None, ..
+            } = event
+            {
+                // A steer belongs to the turn that was open.
+                let turn = during.and(steps.context_offset());
+                last_user = Some(turn.unwrap_or(position));
+            }
         }
         position += line.len() as u64;
     }
@@ -448,9 +452,13 @@ mod tests {
             Follow::open_tail_after(&file, 8192, follow.position().unwrap()).unwrap();
         assert!(events.is_empty());
 
-        // The latest turn starts at its first prompt.
-        let (_, start, _) = replay_turn_tail(&file, 8192).unwrap();
-        assert_eq!(start, (P1.len() + END.len() + 2) as u64);
+        // The turn of the latest ask starts at its first prompt, also after a turn
+        // that the harness started.
+        let turn = (P1.len() + END.len() + 2) as u64;
+        assert_eq!(replay_turn_tail(&file, 8192).unwrap().1, turn);
+        const TASK: &str = r#"{"type":"user","message":{"content":"<task-notification>Done</task-notification>"}}"#;
+        append(&file, &format!("{END}\n{TASK}\n{TOOL}\n"));
+        assert_eq!(replay_turn_tail(&file, 8192).unwrap().1, turn);
     }
 
     #[test]

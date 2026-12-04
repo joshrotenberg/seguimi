@@ -861,7 +861,8 @@ default follower), also in a resumed conversation. Then come:
   Pasted HTML and XML remain user text. A message that the user sends during a
   Claude Code turn is an attachment of type `queued_command`. It counts as a user
   prompt if its `commandMode` is `prompt` and its `origin.kind` is `human`. Task
-  notifications and messages of other agents are queued too and do not count;
+  notifications and messages of other agents are queued too and do not count.
+  Messages that arrive at the same time count as one for back-off;
 - assistant text and tool activity since the last successful review, bounded to
   24 KiB and redacted for common secret shapes. The buffer drops its oldest
   entries when full, including activity retained after a failure, and the
