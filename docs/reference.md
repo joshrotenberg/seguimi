@@ -32,6 +32,13 @@ one, in a fresh reviewer conversation. Moving into a subdirectory of the same
 working tree changes nothing. Claude deny rules of the directory where reviews began
 stay in force.
 
+### Suggestions
+
+When a session starts work that changes code over more than a few steps, its agent can suggest a
+reviewer, once. It calls `follow` only after you agree, or when the project's instructions file asks
+for a reviewer. To turn suggestions off for a project, add a line to its `AGENTS.md` or
+`CLAUDE.md`: `Do not suggest seguimi reviewers in this project.`
+
 ## MCP tools
 
 | Tool | Arguments and behavior |

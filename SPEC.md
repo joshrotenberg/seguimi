@@ -8,6 +8,7 @@ repeated here.
 - [Purpose](#purpose)
 - [Parts](#parts)
 - [Sessions](#sessions)
+- [Suggesting a reviewer](#suggesting-a-reviewer)
 - [When a review starts](#when-a-review-starts)
 - [What a reviewer gets](#what-a-reviewer-gets)
 - [Reviewer policy](#reviewer-policy)
@@ -41,7 +42,7 @@ Four principles decide most design questions:
 
 | Part | Code | What it does |
 | --- | --- | --- |
-| Plugin | `plugin.rs` | Registers the MCP server and the hooks with each host, through the host's own plugin commands. |
+| Plugin | `plugin.rs`, `skills.rs` | Registers the MCP server, the hooks and a skill with each host, through the host's own plugin commands. |
 | Hook | `hook.rs`, `delivery.rs` | A short process for each host event. It registers sessions and prints item lines. |
 | Server | `mcp.rs` | `seguimi mcp`, started by the host over stdio. It has the tools and runs the followers. |
 | Follower | `follower.rs`, `turns.rs` | A task in the server. It reads one session's transcript and starts its reviews. |
@@ -67,8 +68,8 @@ nothing when something is wrong, and exits with 0.
 The exception is a usage error, which exits with 2. Hosts treat that as blocking. Installed plugins
 run `seguimi hook --provider claude` or `codex`, so these arguments must never be renamed.
 
-The server never writes to the session. Text reaches it only through hook output and tool
-results.
+The server never writes to the session. Text reaches it only through hook output, tool results,
+and what the host shows of the server and the skill.
 
 ## Sessions
 
@@ -103,6 +104,25 @@ belongs to a reviewer when a seguimi server is among its ancestors or its enviro
 reviewer depth above zero. Each server leaves a record of its process for this check, in
 `~/.local/state/seguimi-runtime` under the home directory of the password database. That
 location does not depend on the environment, because a host can start hooks with another one.
+
+## Suggesting a reviewer
+
+Nothing follows a session on its own. Its agent suggests a reviewer, and calls `follow` only after the
+user agrees or when the project's instructions file says so.
+
+Before it reads anything, an agent knows seguimi only from two texts: the `description` in
+`skills/seguimi.md` and the server instructions in `src/mcp.rs`. A host can leave one out or cut it
+short, so each has the whole rule, with the trigger first. A test checks that the rule is the same in
+both.
+
+- Work in scope changes code over more than a few steps. Questions, small edits, reading and planning
+  are out of scope.
+- The agent suggests one reviewer once in a session, and does not wait for the answer.
+- The user hears that reviews use their account and which provider gets the session's content. The
+  agent then passes `reviewer`, so that a default in the settings file cannot send it to another one.
+- The `setup` guide has the longer answers.
+
+`dev/suggest.py` measures this with real sessions.
 
 ## When a review starts
 

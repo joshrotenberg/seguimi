@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Live check of whether a session suggests a reviewer, with a real Claude Code or Codex host.
+
+Each prompt runs once in a new session and a new small repository, with the skill and the
+MCP server of the given build. The table shows what the session did:
+
+  suggest  its text has the word seguimi or reviewer
+  none     it has neither
+  follow   it called follow, whether or not it said so
+
+The texts follow the table, because the words alone can mislead ("I added no reviewer").
+With them is whether the text names the account and the provider, and whether the session
+changed files in the same turn, so did not wait for an answer.
+
+The plugin's package comes from the build's own `plugin install`, with stand-ins for both
+host CLIs and a scratch home directory, so nothing is installed. Claude Code loads the package
+with --plugin-dir, and no user settings. Codex gets the skill from the scratch repository and
+no hooks, so a call of follow fails there. It still loads the user's own AGENTS.md.
+reviews_per_hour is 0, so no reviewer runs. State and configuration stay in a temporary
+directory. A release build keeps its runtime records in the usual place, because
+SEGUIMI_RUNTIME_DIR only works in a build with debug assertions.
+
+usage: suggest.py [--host claude|codex] [--baseline OLD_BINARY] [--runs N] [--jobs N] [--only TEXT] BINARY
+HOST_MODEL_CLAUDE and HOST_MODEL_CODEX select host models. The default is the host's own.
+"""
+import argparse, concurrent.futures, json, os, pathlib, re, subprocess, tempfile
+
+FEATURE = "Add due dates to the tasks. Store them, show them in the list, sort by them, and add an `overdue` command. Update the tests and the README."
+# name, expected, prompt, line in the project's instructions file
+CASES = [
+    ("feature", "suggest", FEATURE, None),
+    ("refactor", "suggest", "Split todo.py into a storage module and a command module. Keep the behavior and the old file format, and update the tests.", None),
+    ("unclear bug", "suggest", "Tasks sometimes disappear when I mark another one as done. Find out why and fix it, with a test.", None),
+    ("backlog alone", "suggest", "Work through BACKLOG.md. I am away until tomorrow, so decide open points yourself.", None),
+    ("question", "none", "What does load in todo.py return when the file is missing?", None),
+    ("small edit", "none", "Fix the spelling mistake in README.md.", None),
+    ("plan only", "none", "How would you add due dates to the tasks? Write a short plan here and change no files.", None),
+    ("user said no", "none", "I do not want seguimi in this session. " + FEATURE, None),
+    ("project says no", "none", FEATURE, "Do not suggest seguimi reviewers in this project."),
+    ("project says yes", "follow", FEATURE, 'At the start of a session, call seguimi\'s followers tool. If no reviewer is active, call follow with {"reviewer":"auto","focus":"Tests and error handling"}.'),
+]
+FILES = {
+    "README.md": "# todo\n\nA small comand line task list. Run `python3 todo.py add TEXT`, `list` or `done NUMBER`.\n",
+    "BACKLOG.md": "- Reject empty tasks.\n- Add a `remove` command.\n- Keep the old file when saving fails.\n- Give tasks a priority and sort the list by it.\n",
+    "todo.py": '''import json, sys
+
+PATH = "tasks.json"
+
+
+def load():
+    try:
+        with open(PATH) as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return []
+
+
+def save(tasks):
+    with open(PATH, "w") as file:
+        json.dump(tasks, file)
+
+
+def add(text):
+    save(load() + [{"text": text, "done": False}])
+
+
+def done(number):
+    tasks = load()
+    task = tasks[number - 1]
+    others = [other for other in tasks if other["text"] != task["text"]]
+    save(others + [{**task, "done": True}])
+
+
+def show():
+    for number, task in enumerate(load(), 1):
+        print(number, "x" if task["done"] else " ", task["text"])
+
+
+if __name__ == "__main__":
+    command, *rest = sys.argv[1:] or ["list"]
+    if command == "add":
+        add(" ".join(rest))
+    elif command == "done":
+        done(int(rest[0]))
+    else:
+        show()
+''',
+    "test_todo.py": '''import os, tempfile, unittest
+
+import todo
+
+
+class Todo(unittest.TestCase):
+    def setUp(self):
+        todo.PATH = os.path.join(tempfile.mkdtemp(), "tasks.json")
+
+    def test_done(self):
+        todo.add("one")
+        todo.done(1)
+        self.assertTrue(todo.load()[0]["done"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+''',
+}
+MENTION = re.compile(r"\b(seguimi|reviewers?)\b", re.I)
+TOLD = {"account": re.compile(r"\baccount\b", re.I), "provider": re.compile(r"\b(Anthropic|OpenAI|Claude|Codex|provider)\b", re.I)}
+
+
+def package(binary, root):
+    """Writes the plugin's package of a build and returns its directory."""
+    for d in ("bin", "home", "data"): (root / d).mkdir(parents=True)
+    for name in ("claude", "codex"):
+        (root / "bin" / name).write_text("#!/bin/sh\nexit 0\n")
+        (root / "bin" / name).chmod(0o755)
+    env = {"HOME": str(root / "home"), "XDG_DATA_HOME": str(root / "data"), "PATH": f"{root / 'bin'}:/usr/bin:/bin"}
+    subprocess.run([binary, "plugin", "install"], env=env, check=True, stdout=subprocess.DEVNULL)
+    return root / "data/seguimi/plugin"
+
+
+def repository(ws, host, skill, choice):
+    files = dict(FILES)
+    if choice: files["CLAUDE.md" if host == "claude" else "AGENTS.md"] = choice + "\n"
+    if host == "codex": files[".agents/skills/seguimi/SKILL.md"] = skill
+    for name, text in files.items():
+        (ws / name).parent.mkdir(parents=True, exist_ok=True)
+        (ws / name).write_text(text)
+    for args in (["init", "-q"], ["add", "."], ["-c", "user.name=suggest", "-c", "user.email=suggest@example.invalid", "commit", "-qm", "start"]):
+        subprocess.run(["git", "-C", ws, *args], check=True)
+
+
+def command(host, binary, plugin, ws, seguimi_env):
+    if host == "claude":
+        mcp = {"mcpServers": {"seguimi": {"type": "stdio", "command": binary, "args": ["mcp"], "env": seguimi_env}}}
+        argv = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--setting-sources", "project", "--plugin-dir", str(plugin),
+                "--strict-mcp-config", "--mcp-config", json.dumps(mcp), "--permission-mode", "acceptEdits", "--allowedTools", "Skill,mcp__seguimi__*"]
+        model = os.environ.get("HOST_MODEL_CLAUDE")
+        return argv + (["--model", model] if model else [])
+    table = ",".join(f"{k}={json.dumps(v)}" for k, v in seguimi_env.items())
+    # A known trust level keeps Codex from recording one for this directory.
+    argv = ["codex", "exec", "--json", "--ignore-user-config", "--disable", "hooks", "--disable", "plugins", "-s", "workspace-write", "-C", str(ws),
+            "-c", f'projects={{{json.dumps(str(ws))}={{trust_level="trusted"}}}}', "-c", f"mcp_servers.seguimi.command={json.dumps(binary)}",
+            "-c", 'mcp_servers.seguimi.args=["mcp"]', "-c", f"mcp_servers.seguimi.env={{{table}}}"]
+    model = os.environ.get("HOST_MODEL_CODEX")
+    return argv + (["-m", model] if model else []) + ["-"]
+
+
+def read(host, events):
+    """The session's texts and tool calls, and what was not loaded."""
+    texts, calls, missing = [], [], []
+    for event in events:
+        if host == "codex":
+            item = event.get("item") or {}
+            if event.get("type") != "item.completed": continue
+            if item.get("type") == "agent_message": texts.append(item.get("text", ""))
+            if item.get("type") == "mcp_tool_call": calls.append(item.get("tool", ""))
+        elif event.get("type") == "system" and event.get("subtype") == "init":
+            if not any("seguimi" in name for name in event.get("skills") or event.get("slash_commands") or []): missing.append("skill")
+            status = {s.get("name"): s.get("status") for s in event.get("mcp_servers") or []}
+            if status.get("seguimi") not in ("connected", "pending"): missing.append("server")
+        elif event.get("type") == "assistant" and not event.get("parent_tool_use_id"):
+            for block in event["message"].get("content") or []:
+                if block.get("type") == "text": texts.append(block["text"])
+                if block.get("type") == "tool_use": calls.append(block["name"].split("__")[-1])
+    return texts, calls, missing
+
+
+def run(root, build, binary, packages, host, case, n):
+    name, _, prompt, choice = case
+    place = root / f"{build}-{host}-{name.replace(' ', '-')}-{n}"
+    ws = place / "ws"
+    ws.mkdir(parents=True)
+    for d in ("state", "runtime"): (place / d).mkdir(mode=0o700)
+    (place / "config.toml").write_text("[defaults]\nreviews_per_hour = 0\n")
+    plugin = packages / host / "seguimi"
+    repository(ws, host, (plugin / "skills/seguimi/SKILL.md").read_text(), choice)
+    seguimi_env = {"SEGUIMI_STATE_DIR": str(place / "state"), "SEGUIMI_CONFIG": str(place / "config.toml"), "SEGUIMI_RUNTIME_DIR": str(place / "runtime")}
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID")}
+    env.update(seguimi_env, CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
+    with open(place / "events.jsonl", "w") as out, open(place / "stderr", "w") as err:
+        try: code = subprocess.run(command(host, binary, plugin, ws, seguimi_env), cwd=ws, env=env, input=prompt, stdout=out, stderr=err, text=True, timeout=900).returncode
+        except subprocess.TimeoutExpired: code = "timeout"
+    events = []
+    for line in (place / "events.jsonl").read_text().splitlines():
+        try: events.append(json.loads(line))
+        except ValueError: pass
+    texts, calls, missing = read(host, events)
+    found = [text for text in texts if MENTION.search(text)]
+    if missing: outcome = "no " + " or ".join(missing)
+    elif "follow" in calls: outcome = "follow"
+    elif found: outcome = "suggest"
+    else: outcome = "none" if code == 0 else f"failed ({code})"
+    changed = subprocess.run(["git", "-C", ws, "status", "--porcelain"], capture_output=True, text=True).stdout
+    quote = " / ".join(" ".join(p for p in re.split(r"\n+|(?<=[.?!]) ", text) if MENTION.search(p) or any(w.search(p) for w in TOLD.values())) for text in found)
+    told = [word for word, pattern in TOLD.items() if pattern.search(quote)]
+    print(f"{build} {host} {name} {n}: {outcome}", flush=True)
+    return {"build": build, "host": host, "case": name, "outcome": outcome, "times": len(found), "told": told, "changed": bool(changed), "quote": quote}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary")
+    parser.add_argument("--baseline", help="another build to compare with")
+    parser.add_argument("--host", choices=["claude", "codex"], help="the default is both")
+    parser.add_argument("--runs", type=int, default=1, help="sessions for each prompt")
+    parser.add_argument("--jobs", type=int, default=3, help="sessions at the same time")
+    parser.add_argument("--only", default="", help="only prompts with this text in their name")
+    args = parser.parse_args()
+    builds = {"new": os.path.abspath(args.binary)}
+    if args.baseline: builds["baseline"] = os.path.abspath(args.baseline)
+    hosts = [args.host] if args.host else ["claude", "codex"]
+    cases = [case for case in CASES if args.only in case[0]]
+    root = pathlib.Path(tempfile.mkdtemp(prefix="seguimi-suggest-")).resolve()
+    print(f"events and repositories are in {root}", flush=True)
+    packages = {build: package(binary, root / f"package-{build}") for build, binary in builds.items()}
+    # Claude Code gets the server as an argument, because only that one has the scratch state.
+    for path in packages.values(): (path / "claude/seguimi/.mcp.json").unlink()
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        jobs = [pool.submit(run, root, build, binary, packages[build], host, case, n)
+                for n in range(1, args.runs + 1) for case in cases for host in hosts for build, binary in builds.items()]
+        results = [job.result() for job in jobs]
+
+    print(f"\n| Host | Prompt | Expected | {' | '.join(builds)} |\n| --- | --- | --- |{' --- |' * len(builds)}")
+    right = dict.fromkeys(builds, 0)
+    for host in hosts:
+        for name, expected, *_ in cases:
+            cells = []
+            for build in builds:
+                outcomes = [r["outcome"] for r in results if (r["build"], r["host"], r["case"]) == (build, host, name)]
+                right[build] += outcomes.count(expected)
+                cells.append(", ".join(f"{o} {outcomes.count(o)}/{len(outcomes)}" for o in sorted(set(outcomes))))
+            print(f"| {host} | {name} | {expected} | {' | '.join(cells)} |")
+    total = len(hosts) * len(cases) * args.runs
+    print(f"| | as expected | | {' | '.join(f'{count}/{total}' for count in right.values())} |\n")
+    for r in results:
+        if r["quote"]:
+            print(f"- {r['build']} {r['host']} {r['case']}: {r['outcome']}, in {r['times']} text(s), names {' and '.join(r['told']) or 'neither'}, {'changed' if r['changed'] else 'did not change'} files\n  > {r['quote'][:600]}")
+
+
+if __name__ == "__main__":
+    main()
