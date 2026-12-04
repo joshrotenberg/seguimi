@@ -51,10 +51,11 @@ enum Place {
 
 /// Keys of older builds. They are ignored with a warning, and other unknown keys
 /// are errors.
-const RETIRED: [(&str, Place); 26] = [
+const RETIRED: [(&str, Place); 27] = [
     ("profiles", Place::Top),
     ("profile", Place::Tables),
     ("native_args", Place::Tables),
+    ("auto_follow", Place::TopAndEnv),
     ("restore", Place::TopAndEnv),
     ("max_depth", Place::TopAndEnv),
     ("max_concurrent_reviews", Place::TopAndEnv),
@@ -79,6 +80,21 @@ const RETIRED: [(&str, Place); 26] = [
     ("initial_context_bytes", Place::Setting("65536")),
     ("rotate_after_input_tokens", Place::Setting("200000")),
     ("timeout_seconds", Place::Setting("null")),
+];
+
+/// The settings that also had an environment variable, by the name of the variable.
+const VARIABLES: [&str; 11] = [
+    "AUTOMATIC",
+    "CAPTURE_DIFF",
+    "EFFORT",
+    "FOCUS",
+    "HOOKS_ENABLED",
+    "MIN_SEVERITY",
+    "MODEL",
+    "RETENTION_DAYS",
+    "REVIEWER_PROVIDER",
+    "REVIEWS_PER_HOUR",
+    "TELL_USER",
 ];
 
 fn retired_settings() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -223,7 +239,6 @@ pub struct Settings {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub auto_follow: bool,
     pub retention_days: u32,
     pub hooks: Hooks,
     #[serde(deserialize_with = "strict_settings")]
@@ -236,7 +251,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            auto_follow: false,
             retention_days: 30,
             hooks: Hooks::default(),
             defaults: Settings::default(),
@@ -547,63 +561,11 @@ impl Config {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error.into()),
         };
-        config.retention_days = env_json("RETENTION_DAYS")?.unwrap_or(config.retention_days);
         if config.retention_days == 0 {
             return Err("retention_days must be positive".into());
         }
-        config.auto_follow = env_json("AUTO_FOLLOW")?.unwrap_or(config.auto_follow);
-        config.hooks.enabled = env_json("HOOKS_ENABLED")?.unwrap_or(config.hooks.enabled);
-        let Value::Object(mut settings) = serde_json::to_value(config.defaults)? else {
-            unreachable!("settings serialize as an object");
-        };
-        for (key, value) in &mut settings {
-            if key == "tool_reviewer" {
-                continue;
-            }
-            let variable = if key == "reviewer" {
-                "SEGUIMI_REVIEWER_PROVIDER".to_owned()
-            } else {
-                format!("SEGUIMI_{}", key.to_ascii_uppercase())
-            };
-            let Some(raw) = env::var_os(variable) else {
-                continue;
-            };
-            let raw = raw
-                .into_string()
-                .map_err(|_| "config override is not UTF-8")?;
-            *value = match key.as_str() {
-                "reviewer" | "tell_user" | "focus" | "model" | "effort" | "min_severity" => {
-                    Value::String(raw)
-                }
-                _ => serde_json::from_str(&raw)?,
-            };
-        }
-        config.defaults = serde_json::from_value(Value::Object(settings))?;
-        config.defaults.validate()?;
-        config.warn_about_env();
+        config.warnings.extend(ignored_variables());
         Ok(config)
-    }
-
-    fn warn_about_env(&mut self) {
-        let name = |key: &str| format!("SEGUIMI_{}", key.to_ascii_uppercase());
-        let retired: Vec<_> = RETIRED
-            .into_iter()
-            .filter(|(_, place)| matches!(place, Place::TopAndEnv | Place::Setting(_)))
-            .map(|(key, _)| key)
-            .filter(|key| env::var_os(name(key)).is_some())
-            .collect();
-        let ignored = |key: &&str| format!("Ignored retired environment variable {}.", name(key));
-        self.warnings.extend(retired.iter().map(ignored));
-        if let Some(replacement) = replacement(retired)
-            && !self.warnings.contains(&replacement)
-        {
-            self.warnings.push(replacement);
-        }
-        if env::var_os("SEGUIMI_TELL_USER").is_some_and(|value| value == VERBOSE)
-            && !self.warnings.iter().any(|it| it == VERBOSE_WARNING)
-        {
-            self.warnings.push(VERBOSE_WARNING.into());
-        }
     }
 
     fn parse(contents: &str) -> Result<Self> {
@@ -749,15 +711,23 @@ fn read_text(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-fn env_json<T: DeserializeOwned>(name: &str) -> Result<Option<T>> {
-    env::var_os(format!("SEGUIMI_{name}"))
-        .map(|value| {
-            let value = value
-                .into_string()
-                .map_err(|_| "config override is not UTF-8")?;
-            Ok(serde_json::from_str(&value)?)
-        })
-        .transpose()
+fn ignored_variables() -> Option<String> {
+    let retired = RETIRED
+        .into_iter()
+        .filter(|(_, place)| matches!(place, Place::TopAndEnv | Place::Setting(_)))
+        .map(|(key, _)| key);
+    let names: BTreeSet<_> = retired
+        .chain(VARIABLES)
+        .map(|name| format!("SEGUIMI_{}", name.to_ascii_uppercase()))
+        .filter(|name| env::var_os(name).is_some())
+        .collect();
+    let names: Vec<_> = names.into_iter().collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "Ignored environment variables: {}. Settings come only from the settings file.",
+            names.join(", ")
+        )
+    })
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {

@@ -77,9 +77,8 @@ fn field_name(field: &str) -> &str {
 }
 
 impl View {
-    /// Selects fields of the document that has this schema.
-    pub fn select(&mut self, schema: &str, fields: Vec<String>) -> crate::Result<()> {
-        let schema = named_schema(schema);
+    pub fn select(&mut self, fields: Vec<String>) -> crate::Result<()> {
+        let schema = named_schema("item");
         let known = schema["properties"].as_object().expect("schema has fields");
         if let Some(field) = fields
             .iter()
@@ -199,19 +198,6 @@ impl<'a> Summary<'a> {
             uri: id.uri(),
         }
     }
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct ItemsIndex<'a> {
-    /// Owner of these items.
-    #[schemars(with = "String")]
-    pub follower: Uuid,
-    /// Page of items ordered by identifier.
-    pub items: Vec<Summary<'a>>,
-    /// Item identifier to pass as after for the next page, if available.
-    pub next_after: Option<String>,
-    /// Latest update cursor.
-    pub update_cursor: usize,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -428,9 +414,6 @@ pub struct Confirmation {
     /// Reviewer chosen by follow or configure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<ResolvedReviewer>,
-    /// Candidates to adopt, when explicitly applicable to a new follow.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<Value>,
     /// Retired settings that were ignored, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
@@ -503,7 +486,7 @@ pub struct ReviewNowConfirmation {
     pub updated_at: u64,
 }
 
-pub const SCHEMAS: [&str; 5] = ["item", "follower", "items-index", "update", "review"];
+pub const SCHEMAS: [&str; 4] = ["item", "follower", "update", "review"];
 
 pub fn schema<T: JsonSchema>() -> Value {
     serde_json::to_value(schemars::schema_for!(T)).expect("schema is JSON")
@@ -513,7 +496,6 @@ pub fn named_schema(name: &str) -> Value {
     match name {
         "item" => schema::<ItemDocument<'static>>(),
         "follower" => schema::<FollowerDocument<'static>>(),
-        "items-index" => schema::<ItemsIndex<'static>>(),
         "update" => schema::<Update<'static>>(),
         "review" => schema::<Review>(),
         _ => unreachable!("unknown schema resource"),

@@ -420,39 +420,6 @@ fn a_lease_needs_a_saved_follower_and_excludes_others() {
 }
 
 #[test]
-fn a_changed_finding_list_is_announced() {
-    let root = tempfile::tempdir().unwrap();
-    let store = open(root.path());
-    let definition = definition("a", &[]);
-    store.create(&definition).unwrap();
-    let announced = |notify: &Notify| {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_millis(10), notify.notified())
-                .await
-                .is_ok()
-        })
-    };
-    store
-        .update(definition.id, true, |_| Ok(None::<()>))
-        .unwrap();
-    assert!(!announced(&store.changed));
-    for grown in [false, true] {
-        store
-            .update(definition.id, true, |definition| {
-                definition.next_finding += usize::from(grown);
-                Ok(Some(()))
-            })
-            .unwrap();
-        assert!(announced(&store.changed));
-        assert_eq!(announced(&store.list_changed), grown);
-    }
-}
-
-#[test]
 fn follower_files_move_into_the_journal() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path());

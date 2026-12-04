@@ -135,13 +135,8 @@ impl History {
         Self::open_initial(file, None, None, true, Some(limit))
     }
 
-    pub fn restore(
-        file: SessionFile,
-        saved: Option<Checkpoint>,
-        retargeted: bool,
-        rotated: bool,
-    ) -> Result<Self> {
-        let baseline = saved.is_none() && !retargeted;
+    pub fn restore(file: SessionFile, saved: Option<Checkpoint>, rotated: bool) -> Result<Self> {
+        let baseline = saved.is_none();
         let (checkpoint, note) = match saved {
             Some(saved) => match FileIdentity::read(&file.path) {
                 Ok(identity) if identity.continues(&saved, file.compressed) => {
@@ -180,10 +175,6 @@ impl History {
                     ),
                 ),
             },
-            None if retargeted => (
-                None,
-                Some("Follower was retargeted. Started from the new transcript tail."),
-            ),
             None => (
                 None,
                 Some("No saved transcript position. Started at the current end."),

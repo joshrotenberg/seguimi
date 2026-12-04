@@ -417,10 +417,6 @@ impl Record {
         }
     }
 
-    pub fn preserve_origin(&mut self, session: &SessionKey) {
-        self.origin_session.get_or_insert_with(|| session.clone());
-    }
-
     pub fn is_from_current_target(&self, target: &SessionKey) -> bool {
         self.origin_session
             .as_ref()

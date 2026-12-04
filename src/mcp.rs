@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Config, Patch, Reviewer, Settings, WithSettings},
+    config::{self, Config, Patch, Settings, WithSettings},
     documents::{
         self, ChangedItem, ChangedItems, Confirmation, Counts, FollowerDetail, FollowerDocument,
         FollowerTarget, FollowersPage, LastReview, PublicReview, ReviewNowConfirmation,
@@ -57,7 +57,6 @@ struct App {
     store: Store,
     host: Option<process::Identity>,
     live: Mutex<LiveFollowers>,
-    resources: resources::Subscriptions,
     /// The Codex session that last named itself in a tool call.
     caller: Mutex<Option<SessionKey>>,
     startup_lock: tokio::sync::Mutex<StartupAttempts>,
@@ -97,7 +96,6 @@ struct StartupAttempts {
     session: Option<SessionKey>,
     complete: bool,
     followers: HashMap<Uuid, StartupAttempt>,
-    auto_follow: StartupAttempt,
 }
 
 #[derive(Default)]
@@ -180,8 +178,6 @@ enum StartupProgress {
 
 /// Inactive followers that one `followers` result lists.
 const INACTIVE_FOLLOWERS: usize = 10;
-/// Inactive followers that the hint of one `follow` result names.
-const HINTED_FOLLOWERS: usize = 3;
 /// Items that one `item` call can change.
 const MAX_CHANGED_ITEMS: usize = 50;
 
@@ -198,8 +194,9 @@ struct FollowInput {
     session: Option<String>,
     /// Provider of the target session, either claude or codex.
     provider: Option<String>,
-    /// Adopt an inactive follower instead of creating a new one.
-    adopt: Option<String>,
+    /// An agent can know it from an older build.
+    #[schemars(skip)]
+    adopt: Option<IgnoredAny>,
     #[serde(flatten)]
     patch: Patch,
 }
@@ -394,76 +391,22 @@ impl App {
     }
 
     async fn follow(&self, input: FollowInput) -> Result<Value> {
+        if input.adopt.is_some() {
+            return Err("adopt no longer exists, and nothing was started. A reviewer stays with its session. Call follow without adopt for a new one.".into());
+        }
         let registrations = self.registrations()?;
         let provider = input
             .provider
             .as_deref()
             .map(str::parse::<crate::session::Provider>)
             .transpose()?;
-        if let Some(id) = input.adopt.as_deref() {
-            return self
-                .adopt(
-                    id,
-                    input.session.as_deref(),
-                    provider,
-                    input.patch,
-                    &registrations,
-                )
-                .await;
-        }
         let target = self
             .target(&registrations, input.session.as_deref(), provider)
             .await?;
         let owner = self.owner_for(&registrations, &target);
         let settings = self.config.defaults.clone().tool_patched(input.patch)?;
-        let hint = if input.session.is_none() {
-            self.adoption_hint(&target)?
-        } else {
-            None
-        };
-        let id = self
-            .start(owner, target, settings, false)
-            .await?
-            .expect("explicit follow creates a follower");
-        let mut result = self.with_reviewer(id, confirmation(id, "idle"));
-        if let Some(hint) = hint {
-            result["hint"] = hint;
-        }
-        Ok(result)
-    }
-
-    fn adoption_hint(&self, target: &Target) -> Result<Option<Value>> {
-        let Some(cwd) = &target.cwd else {
-            return Ok(None);
-        };
-        let mut candidates = Vec::new();
-        for id in self.store.ids()? {
-            if let Some(definition) = self.store.get_readable(id)
-                && definition.target.cwd.as_ref() == Some(cwd)
-                && !self.reviewer_target(&definition.target)?
-                && !self.store.is_leased(id)?
-            {
-                candidates.push((self.store.last_active(&definition), definition));
-            }
-        }
-        candidates.sort_unstable_by_key(|(at, item)| Reverse((*at, item.id)));
-        let more = candidates.len().saturating_sub(HINTED_FOLLOWERS);
-        let followers: Vec<_> = candidates
-            .iter()
-            .take(HINTED_FOLLOWERS)
-            .map(|(_, item)| {
-                json!({
-                    "id": item.id,
-                    "owner": item.owner,
-                    "items": item_counts(item),
-                })
-            })
-            .collect();
-        Ok((!followers.is_empty()).then(|| json!({
-            "message": "Inactive followers share this working directory. Use follow with adopt to take one over. It keeps following its earlier session unless you also pass session. If both then follow the same session, unfollow the new one.",
-            "followers": followers,
-            "more": more,
-        })))
+        let id = self.start(owner, target, settings).await?;
+        Ok(self.with_reviewer(id, confirmation(id, "idle")))
     }
 
     async fn target(
@@ -541,21 +484,12 @@ impl App {
         }
     }
 
-    fn has_saved_target(&self, owner: Option<&Owner>, target: &SessionKey) -> Result<bool> {
-        Ok(self.store.ids()?.into_iter().any(|id| {
-            self.store
-                .get_readable(id)
-                .is_some_and(|item| item.owner.as_ref() == owner && item.target.key == *target)
-        }))
-    }
-
     async fn start(
         &self,
         owner: Option<Owner>,
         target: Target,
         settings: Settings,
-        automatic: bool,
-    ) -> Result<Option<Uuid>> {
+    ) -> Result<Uuid> {
         let provisional = matches!(owner, Some(Owner::Process(_)))
             && self
                 .caller
@@ -563,27 +497,12 @@ impl App {
                 .unwrap()
                 .as_ref()
                 .is_none_or(|caller| *caller == target.key);
-        if automatic && self.reviewer_target(&target)? {
-            return Ok(None);
-        }
         self.refuse_reviewers(&target)?;
         let control = self.control(&target, settings)?;
         let file = target.file();
         let initial_limit = limits().initial_context_bytes;
         let history =
             tokio::task::spawn_blocking(move || History::open(file, initial_limit)).await??;
-        let _startup_lock = if automatic {
-            if self.reviewer_target(&target)? {
-                return Ok(None);
-            }
-            let lock = self.store.lock_auto_follow()?;
-            if self.has_saved_target(owner.as_ref(), &target.key)? {
-                return Ok(None);
-            }
-            Some(lock)
-        } else {
-            None
-        };
         let mut live = self.live.lock().unwrap();
         live.admit()?;
         let id = Uuid::new_v4();
@@ -641,8 +560,7 @@ impl App {
                 None,
             ),
         );
-        self.notify_resource_list();
-        Ok(Some(id))
+        Ok(id)
     }
 
     async fn lease(&self, id: Uuid) -> Result<Lease> {
@@ -650,44 +568,6 @@ impl App {
             .try_lease(id)
             .await?
             .ok_or_else(|| "Follower lease is held by a live server.".into())
-    }
-
-    async fn adopt(
-        &self,
-        id: &str,
-        session: Option<&str>,
-        provider: Option<crate::session::Provider>,
-        patch: Patch,
-        registrations: &[Registration],
-    ) -> Result<Value> {
-        let id = id.parse().map_err(|_| "invalid follower ID")?;
-        if self.store.get(id)?.is_none() {
-            return Err("unknown follower ID".into());
-        }
-        let lease = self.lease(id).await?;
-        let definition = self.store.get(id)?.ok_or("unknown follower ID")?;
-        let target = if session.is_some() {
-            let mut target = self.target(registrations, session, provider).await?;
-            let saved = &definition.target;
-            if saved.key == target.key && saved.cwd.as_ref().is_some_and(|cwd| cwd.is_dir()) {
-                target.cwd.clone_from(&saved.cwd);
-            }
-            target
-        } else {
-            Self::current(registrations)?.ok_or_else(|| missing_registration(ADOPTING))?;
-            if provider.is_some_and(|provider| provider != definition.target.key.provider) {
-                return Err("provider does not match the saved target session".into());
-            }
-            self.recover_target_cwd(definition.target.clone()).await?
-        };
-        let Some(owner @ Owner::Session(_)) = self.owner_for(registrations, &target) else {
-            Self::current(registrations)?.ok_or_else(|| missing_registration(ADOPTING))?;
-            return Err("Adopting requires a registered owner session.".into());
-        };
-        let control = self.patch_control(&definition, &target, patch)?;
-        self.activate_saved(&definition, lease, owner, target, control, true)
-            .await?;
-        Ok(self.with_reviewer(id, confirmation(id, "idle")))
     }
 
     fn with_reviewer(&self, id: Uuid, mut confirmation: Value) -> Value {
@@ -707,31 +587,24 @@ impl App {
         owner: Owner,
         target: Target,
         control: Control,
-        adopt: bool,
     ) -> Result<bool> {
-        let retargeted = definition.target.key != target.key;
-        let checkpoint = if retargeted {
-            None
-        } else {
-            definition.transcript.clone()
-        };
+        let checkpoint = definition.transcript.clone();
         let prior_path = definition.target.transcript_path.clone();
         let (target, history) = tokio::task::spawn_blocking(move || {
             let mut target = target;
             let file = recovery_file(&target);
             target.transcript_path.clone_from(&file.path);
             let rotated = prior_path != file.path;
-            let history =
-                History::restore(file, checkpoint, retargeted, rotated).map_err(|error| {
-                    format!(
-                        "Could not restore transcript {}: {error}",
-                        target.transcript_path.display()
-                    )
-                })?;
+            let history = History::restore(file, checkpoint, rotated).map_err(|error| {
+                format!(
+                    "Could not restore transcript {}: {error}",
+                    target.transcript_path.display()
+                )
+            })?;
             Ok::<_, crate::Error>((target, history))
         })
         .await??;
-        if !adopt && self.reviewer_target(&target)? {
+        if self.reviewer_target(&target)? {
             return Ok(false);
         }
         self.refuse_reviewers(&target)?;
@@ -749,15 +622,6 @@ impl App {
             stored.version_at = Some(restored_at);
             stored.owner = Some(owner);
             stored.depth = 0;
-            if retargeted {
-                for record in stored.findings.values_mut() {
-                    record.preserve_origin(&stored.target.key);
-                }
-                stored.transcript = None;
-                stored.commit_mark = None;
-                stored.started_in = None;
-                stored.sent = Default::default();
-            }
             stored.target = target;
             stored.settings = control.settings.clone();
             stored.track_commits();
@@ -776,14 +640,9 @@ impl App {
             stored.error = None;
             stored.restore_error = None;
             let keys = (!keys.is_empty()).then(|| keys.join(", "));
-            stored.log(if adopt { "adopted" } else { "restored" }, keys);
+            stored.log("restored", keys);
             stored.health.task_started(restored_at);
             stored.rejections.restarted();
-            if adopt {
-                stored.health.clear_failures(restored_at);
-                stored.stop_backing_off(restored_at);
-                stored.health.forget_reviews();
-            }
             Ok(Some(()))
         })?;
         if updated.is_none() {
@@ -803,7 +662,6 @@ impl App {
                 Some(restored_at),
             ),
         );
-        self.notify_resource_list();
         Ok(true)
     }
 
@@ -812,12 +670,8 @@ impl App {
         resolved_control(target, settings, reviewer)
     }
 
-    fn patch_control(
-        &self,
-        definition: &Definition,
-        target: &Target,
-        patch: Patch,
-    ) -> Result<Control> {
+    fn patch_control(&self, definition: &Definition, patch: Patch) -> Result<Control> {
+        let target = &definition.target;
         let changes_provider = patch.reviewer.is_some();
         let changes_reviewer = patch.changes_reviewer();
         let mut settings = definition.settings.clone();
@@ -825,10 +679,7 @@ impl App {
             settings = settings.without_blank_model();
         }
         let settings = settings.tool_patched(patch)?;
-        if changes_provider
-            || matches!(settings.reviewer, Reviewer::Auto | Reviewer::Other)
-                && definition.target.key.provider != target.key.provider
-        {
+        if changes_provider {
             self.control(target, settings)
         } else if changes_reviewer {
             let current = &definition.reviewer;
@@ -970,21 +821,16 @@ impl App {
         {
             return Ok(id);
         }
-        let foreign = definition
-            .owner
-            .as_ref()
-            .filter(|_| !self.owns(current.map(|target| &target.key), &definition));
-        let reason = if self.store.is_leased(id)? {
-            "leased elsewhere".to_owned()
-        } else if let Some(owner) = foreign {
-            format!("owned by {}", owner.name())
-        } else {
-            "inactive".to_owned()
-        };
-        Err(
-            format!("Follower {id} is {reason}. Use follow with adopt when it is available.")
-                .into(),
-        )
+        if self.store.is_leased(id)? {
+            return Err(leased_elsewhere(id));
+        }
+        // Another call can start it again.
+        if session_owner.is_some() {
+            return Err(format!("Follower {id} is inactive. Use configure to start it.").into());
+        }
+        let owner = definition.owner.as_ref();
+        let foreign = owner.filter(|_| !self.owns(current.map(|target| &target.key), &definition));
+        Err(not_ours(id, foreign))
     }
 
     async fn mutation_id(&self, id: &str, access: AccessFollower) -> Result<Uuid> {
@@ -1110,14 +956,11 @@ impl App {
                     ..View::default()
                 };
                 if let Some(fields) = input.fields {
-                    view.select("item", fields)?;
+                    view.select(fields)?;
                 }
-                let definition = self.store.get(id.follower)?.ok_or("unknown item ID")?;
-                let record = definition
-                    .findings
-                    .get(&id.index)
-                    .ok_or("unknown item ID")?;
-                return Ok(record.document(id, &definition.target.key, &view));
+                return self
+                    .item_document(id, &view)?
+                    .ok_or_else(|| "unknown item ID".into());
             }
             (None, Some(ids)) => ids,
             _ => return Err("pass either id or ids".into()),
@@ -1154,6 +997,13 @@ impl App {
         Ok(serde_json::to_value(ChangedItems { items })?)
     }
 
+    fn item_document(&self, id: Id, view: &View) -> Result<Option<Value>> {
+        Ok(self.store.get(id.follower)?.and_then(|definition| {
+            let record = definition.findings.get(&id.index)?;
+            Some(record.document(id, &definition.target.key, view))
+        }))
+    }
+
     fn change_item(&self, id: Id, action: ItemAction, text: Option<&str>) -> Result<Confirmation> {
         let live = self.live.lock().unwrap();
         let active = live.followers.get(&id.follower).is_some_and(Live::active);
@@ -1169,19 +1019,12 @@ impl App {
         self.store.update(id.follower, true, |definition| {
             if !active {
                 if self.store.is_leased(id.follower)? {
-                    return Err(format!(
-                        "Follower {} is leased elsewhere. Use follow with adopt when it is available.",
-                        id.follower,
-                    ).into());
+                    return Err(leased_elsewhere(id.follower));
                 }
-                match (&definition.owner, current) {
-                    (Some(Owner::Session(key)), Some(target)) if *key == target.key => {}
-                    (Some(owner), _) => return Err(format!(
-                        "Follower {} is owned by {}. Use follow with adopt when it is available.", id.follower, owner.name(),
-                    ).into()),
-                    (None, _) => return Err(format!(
-                        "Follower {} is inactive. Use follow with adopt when it is available.", id.follower,
-                    ).into()),
+                let owner = definition.owner.as_ref();
+                let own = matches!((owner, current), (Some(Owner::Session(key)), Some(target)) if *key == target.key);
+                if !own {
+                    return Err(not_ours(id.follower, owner));
                 }
             }
             let record = definition
@@ -1214,7 +1057,6 @@ impl App {
                 status: Some(status),
                 updated_at: at,
                 reviewer: None,
-                hint: None,
                 warnings: None,
             });
             Ok(Some(()))
@@ -1240,7 +1082,7 @@ impl App {
                 .followers
                 .get(&id)
                 .filter(|worker| worker.active())
-                .ok_or("Follower became inactive. Use follow with adopt to start it.")?;
+                .ok_or("Follower became inactive. Use configure to start it.")?;
             follower.review_now()?
         };
         let mut state = outcome.await;
@@ -1319,7 +1161,7 @@ impl App {
             // It can search PATH, which must not keep the store busy. Settings
             // only change under the lock on `live`.
             let saved = self.store.get(id)?.ok_or("unknown follower ID")?;
-            let mut changed = self.patch_control(&saved, &saved.target, input.patch)?;
+            let mut changed = self.patch_control(&saved, input.patch)?;
             let keys = changed_keys(&saved.settings, &changed.settings);
             let backs_off = !automatic && !keys.iter().any(|key| key == "focus");
             let mut response = self.update(id, |definition| {
@@ -1404,7 +1246,6 @@ impl App {
             }
             return Err(error);
         }
-        self.notify_resource_list();
         let follower = {
             let mut live = self.live.lock().unwrap();
             live.provisional.remove(&id);
@@ -1414,21 +1255,6 @@ impl App {
             follower.stop().await?;
         }
         Ok(confirmation(id, "removed"))
-    }
-
-    fn live_target(
-        &self,
-        live: &LiveFollowers,
-        owner: &Owner,
-        target: &SessionKey,
-    ) -> Option<Uuid> {
-        live.followers.iter().find_map(|(&id, follower)| {
-            (follower.active()
-                && self.store.get_readable(id).is_some_and(|definition| {
-                    definition.owner.as_ref() == Some(owner) && definition.target.key == *target
-                }))
-            .then_some(id)
-        })
     }
 
     fn claim_process_followers(&self, registrations: &[Registration]) -> Result<()> {
@@ -1509,7 +1335,7 @@ impl App {
             return Ok(StartupProgress::WaitingForFollowers);
         }
         attempts.complete = true;
-        eprintln!("seguimi startup: restore and auto-follow complete");
+        eprintln!("seguimi startup: restore complete");
         Ok(StartupProgress::Complete)
     }
 
@@ -1562,11 +1388,9 @@ impl App {
         saved.sort_unstable_by_key(|(at, item)| Reverse((*at, item.id)));
 
         let mut settled = true;
-        let mut followed = false;
         for (_, definition) in saved {
             let id = definition.id;
             let key = &definition.target.key;
-            followed |= *key == current.key;
             if self
                 .live
                 .lock()
@@ -1637,46 +1461,6 @@ impl App {
                 "seguimi startup: skipped follower {id}: {reason} (left inactive after 3 attempts)"
             );
         }
-        let auto = &mut attempts.auto_follow;
-        if self.config.auto_follow
-            && !auto.exhausted()
-            && !followed
-            && self
-                .live_target(&self.live.lock().unwrap(), &owner, &current.key)
-                .is_none()
-        {
-            if auto.waiting() {
-                settled = false;
-            } else {
-                let reason = match self
-                    .start(
-                        Some(owner),
-                        current.clone(),
-                        self.config.defaults.clone(),
-                        true,
-                    )
-                    .await
-                {
-                    Ok(Some(id)) => {
-                        eprintln!("seguimi startup: started auto-follow follower {id}");
-                        return Ok(settled);
-                    }
-                    Ok(None) => {
-                        auto.busy_lease();
-                        return Ok(false);
-                    }
-                    Err(error) => bounded_redaction(&error.to_string(), 1024),
-                };
-                let retry = auto.hard_failure();
-                settled &= !retry;
-                let next = if retry {
-                    "will retry"
-                } else {
-                    "stopped after 3 attempts"
-                };
-                eprintln!("seguimi startup: auto-follow skipped: {reason} ({next})");
-            }
-        }
         Ok(settled)
     }
 
@@ -1716,7 +1500,7 @@ impl App {
         let (settings, reviewer) = (definition.settings.clone(), definition.reviewer.clone());
         let control = resolved_control(&target, settings, reviewer)?;
         let restored = self
-            .activate_saved(&definition, lease, owner.clone(), target, control, false)
+            .activate_saved(&definition, lease, owner.clone(), target, control)
             .await?;
         Ok(if restored {
             RestoreOutcome::Restored
@@ -1886,7 +1670,6 @@ fn confirmation(id: Uuid, state: &str) -> Value {
         status: None,
         updated_at: crate::state::now_ms(),
         reviewer: None,
-        hint: None,
         warnings: None,
     })
     .expect("confirmation is serializable")
@@ -1953,8 +1736,22 @@ fn server_router() -> McpRouter {
 
 /// What is still possible without a registered session.
 const FOLLOWING: &str = "You can pass the session ID in 'session', but without hooks no item reaches the session on its own.";
-const ADOPTING: &str =
-    "Only a registered session can adopt a follower, also when 'session' is passed.";
+
+fn leased_elsewhere(id: Uuid) -> crate::Error {
+    format!("Follower {id} is leased elsewhere. Try again when no other server runs it.").into()
+}
+
+/// An inactive follower that this session cannot start.
+fn not_ours(id: Uuid, owner: Option<&Owner>) -> crate::Error {
+    let state = owner.map_or_else(
+        || "inactive".to_owned(),
+        |owner| format!("owned by {}", owner.name()),
+    );
+    format!(
+        "Follower {id} is {state}. Use follow for a new reviewer, or unfollow to remove this one."
+    )
+    .into()
+}
 
 fn missing_registration(hint: &str) -> crate::Error {
     format!("No session is registered for this process. Seguimi's hooks register it. Check `seguimi plugin status`. If Codex's plugin is installed and current, look in /hooks whether Codex trusts its hooks. Other likely causes: the plugin is not installed, hooks are turned off in seguimi's configuration, or the session was opened before the install and needs a restart. {hint}").into()
@@ -2082,11 +1879,12 @@ fn response<T: Serialize>(result: Result<T>) -> tower_mcp::Result<(String, CallT
 
 fn router(app: Arc<App>) -> McpRouter {
     resources::templates(server_router(), &app)
-        .resources_list_changed(true)
+        .resource_subscriptions(false)
+        .resources_list_changed(false)
         .tools_list_changed(false)
         .mcp_logging(false)
         .instructions("Attach an independent reviewer with follow. Use followers for reviewer state and updates for its items. Use item to read or change an item. For the first use in a project, read seguimi://skills/setup. seguimi://skills/patterns and seguimi://skills/items cover settings and handling items.")
-        .tool(ToolBuilder::new("follow").description("Follow a provider session with an independent reviewer, or adopt an inactive follower.")
+        .tool(ToolBuilder::new("follow").description("Follow a provider session with an independent reviewer.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<WithSettings<FollowInput>>| async move {
                 let result = app.follow(input.input).await.map(|reply| with_warnings(reply, input.warnings));
@@ -2112,7 +1910,6 @@ fn router(app: Arc<App>) -> McpRouter {
                 let first = input.id.as_ref().or_else(|| input.ids.as_ref()?.first());
                 let follower = first.and_then(|id| Id::from_reference(id).ok()).map(|id| id.follower);
                 let result = app.item(input);
-                app.refresh_subscriptions();
                 app.respond("item", follower, result)
             }).build())
         .tool(ToolBuilder::new("review_now").description("Request a review outside the automatic schedule. Returns nothing_new if the change check quickly finds nothing to review, or queued if a review can still run. With wait_seconds it returns completed and a summary once the review ends. See last_review_skip_at in followers for later skips. The budget still applies.")
@@ -2180,7 +1977,6 @@ pub async fn serve() -> Result<()> {
         store,
         host: process::host(),
         live: Mutex::default(),
-        resources: resources::Subscriptions::default(),
         caller: Mutex::default(),
         startup_lock: tokio::sync::Mutex::default(),
         startup_error: Mutex::default(),
@@ -2210,7 +2006,6 @@ pub async fn serve() -> Result<()> {
                 .map_err(Into::into).and(shutdown);
         }
         () = auto => Ok(()),
-        () = app.watch_subscriptions() => Ok(()),
     };
     result.and(cleanup.await)
 }

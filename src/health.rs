@@ -466,15 +466,6 @@ impl Health {
         }
     }
 
-    /// For another session, the earlier reviews do not matter.
-    pub fn forget_reviews(&mut self) {
-        self.first = Condition::default();
-        self.backing_off = Condition::default();
-        self.lines = Condition::default();
-        self.partial = 0;
-        self.blind = Condition::default();
-    }
-
     /// Drops what `notify` has not told the session yet.
     pub fn drop_notices(&mut self) {
         for condition in [
