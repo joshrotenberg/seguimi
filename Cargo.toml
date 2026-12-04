@@ -9,8 +9,8 @@ publish = false
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
-claude-wrapper = { version = "=0.14.14", default-features = false, features = ["async", "json"] }
-codex-wrapper = "=0.5.1"
+claude-wrapper = { version = "=0.14.17", default-features = false, features = ["async", "json"] }
+codex-wrapper = "=0.5.4"
 regex = "1"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 schemars = "1.2"
@@ -23,7 +23,9 @@ tower = { version = "0.5.3", default-features = false }
 tower-mcp = { git = "https://github.com/joshrotenberg/tower-mcp", rev = "7601f0702c06f8bc6d58900f66b9bd6b4b50b6f1", default-features = false, features = ["stateless"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 which = "8"
-zstd = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+zstd = "0.14"

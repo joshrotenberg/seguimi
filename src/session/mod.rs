@@ -9,7 +9,9 @@ pub mod redact;
 use events::Counts;
 pub use events::Event;
 pub use files::{Roots, SessionFile, find, find_active, find_by_provider, session_cwd};
-pub use follow::{Follow, first_prompt, replay_tail, replay_turn_tail, transcript_tail};
+pub use follow::{
+    Follow, first_prompt, first_record, replay_tail, replay_turn_tail, transcript_tail,
+};
 pub use provider::Provider;
 
 #[cfg(test)]

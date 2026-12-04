@@ -1,134 +1,119 @@
 //! Follow new transcript events or replay a bounded suffix.
 
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::session::events::Steps;
-use crate::session::{Counts, Event, SessionFile};
+use claude_wrapper::history::TranscriptLines;
+use codex_wrapper::history as codex;
 
-fn read_from(file: &SessionFile, offset: u64, limit: Option<u64>) -> io::Result<(Vec<u8>, u64)> {
-    let mut source = File::open(&file.path)?;
-    let size = source.metadata()?.len();
-    let end = limit.map_or(size, |limit| size.min(limit));
-    if size < offset {
-        // What was read is no longer what the file holds, so the turns
-        // counted so far are not its turns.
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the file is shorter than it was",
-        ));
+use crate::session::events::Steps;
+use crate::session::{Counts, Event, Provider, SessionFile};
+
+/// The complete lines of a transcript, with their offsets.
+pub(super) enum Lines {
+    Claude(TranscriptLines),
+    Codex(codex::Lines),
+}
+
+impl Lines {
+    pub(super) fn at_offset(file: &SessionFile, offset: u64) -> io::Result<Self> {
+        regular(file)?;
+        Ok(match file.provider {
+            Provider::Claude => Self::Claude(TranscriptLines::at_offset(&file.path, offset)?),
+            Provider::Codex => Self::Codex(codex::Lines::at_offset(&file.path, offset)?),
+        })
     }
-    if end <= offset {
-        return Ok((Vec::new(), offset));
+
+    fn before_end(file: &SessionFile, bytes: u64) -> io::Result<Self> {
+        regular(file)?;
+        Ok(match file.provider {
+            Provider::Claude => Self::Claude(TranscriptLines::before_end(&file.path, bytes)?),
+            Provider::Codex => Self::Codex(codex::Lines::before_end(&file.path, bytes)?),
+        })
     }
-    let mut bytes = vec![0; (end - offset) as usize];
-    source.seek(SeekFrom::Start(offset))?;
-    source.read_exact(&mut bytes)?;
-    match bytes.iter().rposition(|byte| *byte == b'\n') {
-        Some(last) => {
-            bytes.truncate(last + 1);
-            let next = offset + bytes.len() as u64;
-            Ok((bytes, next))
+
+    /// Cut longer lines instead of holding them. A cut record does not parse.
+    pub(super) fn max_line_bytes(self, bytes: usize) -> Self {
+        match self {
+            Self::Claude(lines) => Self::Claude(lines.max_line_bytes(bytes)),
+            Self::Codex(lines) => Self::Codex(lines.max_line_bytes(bytes)),
         }
-        None => Ok((Vec::new(), offset)),
+    }
+
+    /// Where the next line starts.
+    fn offset(&self) -> u64 {
+        match self {
+            Self::Claude(lines) => lines.offset(),
+            Self::Codex(lines) => lines.offset(),
+        }
     }
 }
 
-fn feed(steps: &mut Steps, bytes: &[u8], events: &mut Vec<Event>) {
-    for line in bytes.split(|byte| *byte == b'\n') {
-        if !line.is_empty() {
-            steps.line(&String::from_utf8_lossy(line), events);
-        }
+impl Iterator for Lines {
+    type Item = io::Result<(u64, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(match self {
+            Self::Claude(lines) => lines.next()?.map(|line| (line.offset, line.bytes)),
+            Self::Codex(lines) => lines.next()?.map(|line| (line.offset, line.bytes)),
+        })
     }
+}
+
+/// Opening a pipe could wait forever.
+fn regular(file: &SessionFile) -> io::Result<()> {
+    if !file.path.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+/// The lines in the last bytes of a transcript. An unfinished last record is
+/// left for the live follower, unless the transcript is compressed.
+struct Tail {
+    lines: Vec<(u64, Vec<u8>)>,
+    start: u64,
+    end: u64,
 }
 
 /// Read at most the last `limit` bytes, starting on a record boundary.
-/// A plain transcript's unfinished final record is left for the live follower.
 pub fn transcript_tail(file: &SessionFile, limit: usize) -> io::Result<(Vec<u8>, u64)> {
-    if !file.path.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    let source = File::open(&file.path)?;
-    let capacity = limit.saturating_add(1);
-    let (mut bytes, mut start) = if file.compressed {
-        let mut reader = zstd::Decoder::new(source)?;
-        let mut bytes = VecDeque::new();
-        let mut buffer = [0; 8192];
-        let mut dropped = 0;
-        loop {
-            let count = reader.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            bytes.extend(&buffer[..count]);
-            let excess = bytes.len().saturating_sub(capacity);
-            bytes.drain(..excess);
-            dropped += excess as u64;
-        }
-        (Vec::from(bytes), dropped)
-    } else {
-        let mut source = source;
-        let size = source.metadata()?.len();
-        let start = size.saturating_sub(capacity as u64);
-        source.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::with_capacity((size - start) as usize);
-        source.take(size - start).read_to_end(&mut bytes)?;
-        (bytes, start)
-    };
-
-    if start > 0 || bytes.len() > limit {
-        let skip = bytes
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(bytes.len(), |index| index + 1);
-        bytes.drain(..skip);
-        start += skip as u64;
-    }
-    if !file.compressed {
-        bytes.truncate(
-            bytes
-                .iter()
-                .rposition(|byte| *byte == b'\n')
-                .map_or(0, |index| index + 1),
-        );
-    }
-    Ok((bytes, start))
+    let tail = tail(file, Lines::before_end(file, limit as u64)?, false)?;
+    let lines: Vec<_> = tail.lines.into_iter().map(|(_, line)| line).collect();
+    Ok((lines.concat(), tail.start))
 }
 
-/// Read the first user prompt, stopping before the rest of the transcript.
+/// Read at most `limit` bytes of the first record.
+pub fn first_record(file: &SessionFile, limit: usize) -> io::Result<Vec<u8>> {
+    let mut lines = Lines::at_offset(file, 0)?.max_line_bytes(limit);
+    let first = lines.next().transpose()?;
+    Ok(first.map(|(_, line)| line).unwrap_or_default())
+}
+
+/// Read the first user prompt, stopping before the rest of the transcript. A
+/// record over 1 MiB is passed over.
 pub fn first_prompt(file: &SessionFile) -> io::Result<Option<String>> {
-    if !file.path.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
     let mut steps = Steps::new(file.provider);
     let mut events = Vec::new();
-    let mut prompt = None;
-    file.lines_from(0, 1024 * 1024, |line, complete| {
-        if complete {
-            steps.line(&String::from_utf8_lossy(line), &mut events);
-            prompt = events.drain(..).find_map(|event| match event {
-                Event::Prompt {
-                    text, tag: None, ..
-                } => Some(text),
-                _ => None,
-            });
-        }
+    for line in Lines::at_offset(file, 0)?.max_line_bytes(1024 * 1024) {
+        let (offset, line) = line?;
+        steps.line(offset, &line, &mut events);
+        let prompt = events.drain(..).find_map(|event| match event {
+            Event::Prompt {
+                text, tag: None, ..
+            } => Some(text),
+            _ => None,
+        });
         if prompt.is_some() {
-            std::ops::ControlFlow::Break(())
-        } else {
-            std::ops::ControlFlow::Continue(())
+            return Ok(prompt);
         }
-    })?;
-    Ok(prompt)
+    }
+    Ok(None)
 }
 
 /// Decode a bounded suffix and report the starting and ending byte offsets.
@@ -146,40 +131,45 @@ fn decode_tail(
     limit: usize,
     at_turn: bool,
 ) -> io::Result<(Vec<Event>, u64, u64)> {
-    let (bytes, start) = tail(file, limit, at_turn)?;
+    let tail = tail(file, Lines::before_end(file, limit as u64)?, at_turn)?;
     let mut steps = Steps::new(file.provider);
     let mut events = Vec::new();
-    feed(&mut steps, &bytes, &mut events);
+    for (offset, line) in &tail.lines {
+        steps.line(*offset, line, &mut events);
+    }
     steps.flush(&mut events);
-    Ok((events, start, start + bytes.len() as u64))
+    Ok((events, tail.start, tail.end))
 }
 
-fn tail(file: &SessionFile, limit: usize, at_turn: bool) -> io::Result<(Vec<u8>, u64)> {
-    let (mut bytes, start) = transcript_tail(file, limit)?;
+fn tail(file: &SessionFile, mut reader: Lines, at_turn: bool) -> io::Result<Tail> {
+    let lines: Vec<_> = reader.by_ref().collect::<io::Result<_>>()?;
+    let end = reader.offset();
+    // Not the offset before reading: a record that the reader started inside may
+    // have grown since.
+    let start = lines.first().map_or(end, |(offset, _)| *offset);
+    let mut tail = Tail { lines, start, end };
     if !at_turn {
-        return Ok((bytes, start));
+        return Ok(tail);
     }
-    let mut steps = Steps::for_turn_starts(file.provider);
+    let mut steps = Steps::new(file.provider);
     let mut events = Vec::new();
-    let mut position = start;
     let mut last_user = None;
-    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-        steps.line_at(&String::from_utf8_lossy(line), position, &mut events);
+    for (offset, line) in &tail.lines {
+        steps.line(*offset, line, &mut events);
         if events
             .drain(..)
             .any(|event| matches!(event, Event::Prompt { tag: None, .. }))
         {
             // A prompt in an open turn belongs to that turn.
             let turn = steps.open_turn().and(steps.context_offset());
-            last_user = Some(turn.unwrap_or(position));
+            last_user = Some(turn.unwrap_or(*offset));
         }
-        position += line.len() as u64;
     }
     // A harness-only turn can begin after the last genuine ask.
     let from = steps.context_offset().unwrap_or(start);
-    let from = from.min(last_user.unwrap_or(from));
-    bytes.drain(..(from - start) as usize);
-    Ok((bytes, from))
+    tail.start = from.min(last_user.unwrap_or(from));
+    tail.lines.retain(|(offset, _)| *offset >= tail.start);
+    Ok(tail)
 }
 
 const PIECE: u64 = 8 * 1024 * 1024;
@@ -232,24 +222,37 @@ impl Follow {
                 "cannot follow a compressed session",
             ));
         }
-        let (bytes, start) = tail(file, limit, at_turn)?;
-        let mut steps = Steps::new(file.provider);
-        let mut events = Vec::new();
-        let offset = start + bytes.len() as u64;
+        let reader = Lines::before_end(file, limit as u64)?;
+        Self::open_lines(file, reader, position, at_turn)
+    }
+
+    fn open_lines(
+        file: &SessionFile,
+        reader: Lines,
+        position: Option<u64>,
+        at_turn: bool,
+    ) -> io::Result<(Self, Vec<Event>, u64)> {
+        let Tail { lines, start, end } = tail(file, reader, at_turn)?;
         let from = position.unwrap_or(start).max(start);
-        if from > offset || (from > start && bytes[(from - start) as usize - 1] != b'\n') {
+        let (before, after) = lines.split_at(lines.partition_point(|(offset, _)| *offset < from));
+        if from != after.first().map_or(end, |(offset, _)| *offset) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "saved position is outside the complete transcript records",
             ));
         }
-        let (before, after) = bytes.split_at((from - start) as usize);
+        let mut steps = Steps::new(file.provider);
+        let mut events = Vec::new();
+        for (offset, line) in before {
+            steps.line(*offset, line, &mut events);
+        }
         if !before.is_empty() {
-            feed(&mut steps, before, &mut events);
             steps.flush(&mut events);
             events.clear();
         }
-        feed(&mut steps, after, &mut events);
+        for (offset, line) in after {
+            steps.line(*offset, line, &mut events);
+        }
         if position.is_none() {
             steps.flush(&mut events);
         }
@@ -257,7 +260,7 @@ impl Follow {
             Self {
                 file: file.clone(),
                 steps,
-                offset,
+                offset: end,
                 ready: VecDeque::new(),
                 active: Instant::now(),
             },
@@ -291,28 +294,45 @@ impl Follow {
     /// Looks at the file once and queues what it finds. It reads one piece
     /// at most, unless a single line is longer than that.
     fn look(&mut self) -> io::Result<()> {
-        let window = Some(self.offset.saturating_add(PIECE));
-        let (mut bytes, mut offset) = match read_from(&self.file, self.offset, window) {
+        let mut events = Vec::new();
+        let size = match self.file.path.metadata() {
             // Nothing more can come from a missing file.
             Err(error) if error.kind() == io::ErrorKind::NotFound && self.settled() => {
-                let mut events = Vec::new();
                 self.steps.flush(&mut events);
                 self.ready.extend(events);
                 return Ok(());
             }
-            read => read?,
+            metadata => metadata?.len(),
         };
-        if offset == self.offset
-            && self.file.path.metadata()?.len() > self.offset.saturating_add(PIECE)
-        {
-            (bytes, offset) = read_from(&self.file, self.offset, None)?;
+        let start = self.offset;
+        if size < start {
+            // What was read is no longer what the file holds, so the turns
+            // counted so far are not its turns.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the file is shorter than it was",
+            ));
+        }
+        if size > start {
+            let mut lines = Lines::at_offset(&self.file, start)?;
+            self.offset = lines.offset();
+            while let Some(line) = lines.next() {
+                let (offset, line) = match line {
+                    Ok(line) => line,
+                    // The next look reports it, after the events so far.
+                    Err(_) if self.offset > start => break,
+                    Err(error) => return Err(error),
+                };
+                if offset > start && lines.offset() > start + PIECE {
+                    break;
+                }
+                self.steps.line(offset, &line, &mut events);
+                self.offset = lines.offset();
+            }
         }
         // One time for everything this read brought.
         let (seen, now) = (SystemTime::now(), Instant::now());
-        self.offset = offset;
-        let mut events = Vec::new();
-        if !bytes.is_empty() {
-            feed(&mut self.steps, &bytes, &mut events);
+        if self.offset > start {
             self.steps.mark_seen(seen);
             self.active = now;
         } else if self.settled() {
@@ -595,6 +615,50 @@ mod tests {
         let (events, _, position) = replay_tail(&file, 4096).unwrap();
         assert!(matches!(events.last(), Some(Event::Ended { .. })));
         assert_eq!(position, text.len() as u64);
+    }
+
+    #[test]
+    fn a_record_can_grow_while_the_file_is_opened_inside_it() {
+        for (name, record, next) in [("s.jsonl", END, P1), (NAME, STARTED, PROMPT)] {
+            for added in ["more", "more\n", &format!("more\n{next}\n")] {
+                for at_turn in [false, true] {
+                    let dir = TestDir::new();
+                    let file = write(&dir, name, &[record]);
+                    append(&file, &record[..40]);
+                    let reader = Lines::before_end(&file, 10).unwrap();
+                    append(&file, added);
+                    let (follow, _, start) =
+                        Follow::open_lines(&file, reader, None, at_turn).unwrap();
+                    let size = file.path.metadata().unwrap().len();
+                    assert_eq!(follow.position(), Some(size));
+                    assert_eq!(
+                        start,
+                        size - if added.len() > 5 {
+                            next.len() as u64 + 1
+                        } else {
+                            0
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_over_the_limit_is_passed_over() {
+        let long = "x".repeat(5 * 1024 * 1024);
+        for (name, prompt) in [("s.jsonl", P1), (NAME, PROMPT)] {
+            let dir = TestDir::new();
+            let text = if name == NAME { "Review." } else { "Fix it." };
+            let file = write(&dir, name, &[&prompt.replace(text, &long), prompt]);
+            assert_eq!(first_prompt(&file).unwrap().as_deref(), Some(text));
+            assert_eq!(first_record(&file, 64).unwrap().len(), 64);
+        }
+        let meta =
+            format!(r#"{{"type":"session_meta","payload":{{"cwd":"/work","text":"{long}"}}}}"#);
+        let dir = TestDir::new();
+        let file = write(&dir, NAME, &[&meta]);
+        assert_eq!(crate::session::session_cwd(&file, 4096).unwrap(), None);
     }
 
     #[test]
