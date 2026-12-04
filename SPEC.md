@@ -1556,7 +1556,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `defaults.automatic` | `true` | Automatic reviews. When off, only `review_now` starts one. |
 | `defaults.reviews_per_hour` | `12` | Budget per follower; 0 disables reviews. |
 | `defaults.min_severity` | `medium` | Minimum severity pushed. |
-| `defaults.capture_diff` | `true` | Include the working-tree snapshot. |
+| `defaults.capture_diff` | `true` | Include the working-tree snapshot. `SEGUIMI_CAPTURE_DIFF` replaces it. |
 | `reviewers.claude`, `reviewers.codex` | unset | Provider tables for `model` and `effort`. |
 | `defaults.model`, `effort`, `focus` | unset | Reviewer settings. |
 

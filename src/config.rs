@@ -83,9 +83,9 @@ const RETIRED: [(&str, Place); 27] = [
 ];
 
 /// The settings that also had an environment variable, by the name of the variable.
-const VARIABLES: [&str; 11] = [
+/// `SEGUIMI_CAPTURE_DIFF` still works.
+const VARIABLES: [&str; 10] = [
     "AUTOMATIC",
-    "CAPTURE_DIFF",
     "EFFORT",
     "FOCUS",
     "HOOKS_ENABLED",
@@ -564,6 +564,12 @@ impl Config {
         if config.retention_days == 0 {
             return Err("retention_days must be positive".into());
         }
+        // Without it, a machine that turned diffs off this way would send them.
+        if let Some(value) = env::var_os("SEGUIMI_CAPTURE_DIFF") {
+            let value = value.to_str().and_then(|value| value.trim().parse().ok());
+            config.defaults.capture_diff =
+                value.ok_or("SEGUIMI_CAPTURE_DIFF must be true or false")?;
+        }
         config.warnings.extend(ignored_variables());
         Ok(config)
     }
@@ -724,7 +730,7 @@ fn ignored_variables() -> Option<String> {
     let names: Vec<_> = names.into_iter().collect();
     (!names.is_empty()).then(|| {
         format!(
-            "Ignored environment variables: {}. Settings come only from the settings file.",
+            "Ignored environment variables: {}. Except for SEGUIMI_CAPTURE_DIFF, settings come only from the settings file.",
             names.join(", ")
         )
     })

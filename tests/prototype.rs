@@ -3436,7 +3436,7 @@ tell_user = "verbose"
             "Ignored retired config key rechecks.",
             "Ignored retired config key stop_block.",
             verbose,
-            "Ignored environment variables: SEGUIMI_DELIVERY, SEGUIMI_STOP_BLOCK. Settings come only from the settings file.",
+            "Ignored environment variables: SEGUIMI_DELIVERY, SEGUIMI_STOP_BLOCK. Except for SEGUIMI_CAPTURE_DIFF, settings come only from the settings file.",
         ])
     );
 
@@ -9586,7 +9586,7 @@ timeout_seconds = 60
         );
     }
     for warning in [
-        "Ignored environment variables: SEGUIMI_MAX_DEPTH, SEGUIMI_TURN_END. Settings come only from the settings file.",
+        "Ignored environment variables: SEGUIMI_MAX_DEPTH, SEGUIMI_TURN_END. Except for SEGUIMI_CAPTURE_DIFF, settings come only from the settings file.",
         replaced,
     ] {
         assert!(
@@ -9952,7 +9952,7 @@ fn settings_do_not_come_from_the_environment() {
         page["warnings"],
         json!([
             "Ignored retired config key auto_follow.",
-            "Ignored environment variables: SEGUIMI_AUTOMATIC, SEGUIMI_AUTO_FOLLOW, SEGUIMI_REVIEWER_PROVIDER, SEGUIMI_REVIEWS_PER_HOUR. Settings come only from the settings file.",
+            "Ignored environment variables: SEGUIMI_AUTOMATIC, SEGUIMI_AUTO_FOLLOW, SEGUIMI_REVIEWER_PROVIDER, SEGUIMI_REVIEWS_PER_HOUR. Except for SEGUIMI_CAPTURE_DIFF, settings come only from the settings file.",
         ])
     );
     let id = peer.follow(json!({}));
@@ -9961,6 +9961,27 @@ fn settings_do_not_come_from_the_environment() {
     assert_eq!(follower["settings"]["automatic"], true);
     assert_eq!(follower["budget"]["limit"], 12);
     assert!(peer.close().unwrap().success());
+    fixture.assert_no_provider();
+}
+
+#[test]
+fn one_variable_still_keeps_diffs_from_the_reviewer() {
+    let fixture = Fixture::new();
+    let config = fs::read_to_string(fixture.root().join("seguimi.toml")).unwrap();
+    let config = config.replace("[defaults]", "[defaults]\ncapture_diff = true");
+    assert!(config.contains("capture_diff = true"));
+    fs::write(fixture.root().join("seguimi.toml"), config).unwrap();
+    fixture.hook("claude", "SessionStart");
+    for (value, captured) in [("false", false), ("true", true)] {
+        let mut peer = Peer::start(&fixture, |command| {
+            command.env("SEGUIMI_CAPTURE_DIFF", value);
+        });
+        assert!(peer.tool("followers", json!({})).get("warnings").is_none());
+        let id = peer.follow(json!({}));
+        assert_eq!(peer.follower(&id)["settings"]["capture_diff"], captured);
+        peer.tool("unfollow", json!({"id":id}));
+        assert!(peer.close().unwrap().success());
+    }
     fixture.assert_no_provider();
 }
 

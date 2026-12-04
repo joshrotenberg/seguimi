@@ -169,7 +169,7 @@ quotes or square brackets. An empty one removes it.
 | `automatic` | With it off, only `review_now` starts a review. Items of earlier reviews still reach the session. Passing it to `configure` also ends back-off. |
 | `reviews_per_hour` | Limit for each follower. Zero turns off all reviews, also from `review_now`. |
 | `min_severity` | `low`, `medium`, `high` or `critical`. Items below it are only in `updates`. |
-| `capture_diff` | Whether the reviewer gets diffs of the code changes. |
+| `capture_diff` | Whether the reviewer gets diffs of the code changes. `SEGUIMI_CAPTURE_DIFF`, set to `true` or `false`, replaces the value in the settings file for new followers. |
 | `hooks.enabled` | With it off, sessions are not registered and no items are sent. |
 | `retention_days` | When a server starts, it removes items that were closed for that long and followers that were not used for that long. Items that were open for that long become `expired`. |
 
@@ -188,7 +188,7 @@ ones for a reviewer with a warning, except `profile` and `native_args`.
 | `min_tool_calls`, `min_gap_seconds`, `idle_seconds`, `timeout_seconds`, `initial_context_bytes`, `rotate_after_input_tokens`, `max_items`, `max_reopens`, `lines_per_delivery`, `lines_per_hook`, `lines_per_hour`, `max_concurrent_reviews`, `restore`, `max_depth` | The earlier default always applies. |
 | `auto_follow`, `delivery`, `stop_block`, `block_severity`, `rechecks`, `profile`, `profiles`, `native_args` | Removed. Items that waited with `quiet` or `offer` delivery are not sent. `updates` and `item` still read them. |
 | `tell_user = "verbose"` | Means `detailed`. |
-| An environment variable for a setting, such as `SEGUIMI_MODEL` | Settings come from the settings file, `follow` and `configure`. |
+| An environment variable for a setting, such as `SEGUIMI_MODEL` | Settings come from the settings file, `follow` and `configure`. The exception is `SEGUIMI_CAPTURE_DIFF`, which still works. |
 
 ## Pace
 
