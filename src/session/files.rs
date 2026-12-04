@@ -359,7 +359,7 @@ fn find_in(
 
 /// Read the original working directory, falling back to recent Claude records.
 pub fn session_cwd(file: &SessionFile, tail_limit: usize) -> io::Result<Option<PathBuf>> {
-    const LIMIT: u64 = 4 * 1024 * 1024;
+    const LIMIT: usize = 4 * 1024 * 1024;
     let cwd = |line: &[u8]| {
         let line = String::from_utf8_lossy(line);
         let cwd = match file.provider {
@@ -371,9 +371,9 @@ pub fn session_cwd(file: &SessionFile, tail_limit: usize) -> io::Result<Option<P
         };
         Some(cwd).filter(|cwd: &PathBuf| cwd.is_absolute())
     };
-    for line in Lines::at_offset(file, 0)? {
+    for line in Lines::at_offset(file, 0)?.max_line_bytes(LIMIT + 1) {
         let (offset, line) = line?;
-        if offset + line.len() as u64 > LIMIT {
+        if offset + line.len() as u64 > LIMIT as u64 {
             break;
         }
         let found = cwd(&line);

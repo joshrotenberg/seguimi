@@ -437,6 +437,8 @@ wrapper sources that were then released.
   session reader gives with recorded results. It covers transcripts of both CLIs,
   and partial, long, invalid, truncated, replaced and compressed files. The results
   did not change when the reader moved to the wrappers.
+- Transcript tests cover a record that grows while the transcript is opened inside it,
+  and records over the size limits.
 - A test with a real repository moves a session into another worktree,
   reloads it there and moves it back. Reviews follow each time.
 - Commit snapshot tests cover reflog dates, squash merges, stash and rebase,

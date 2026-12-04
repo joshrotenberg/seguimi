@@ -34,6 +34,14 @@ impl Lines {
         })
     }
 
+    /// Cut longer lines instead of holding them. A cut record does not parse.
+    pub(super) fn max_line_bytes(self, bytes: usize) -> Self {
+        match self {
+            Self::Claude(lines) => Self::Claude(lines.max_line_bytes(bytes)),
+            Self::Codex(lines) => Self::Codex(lines.max_line_bytes(bytes)),
+        }
+    }
+
     /// Where the next line starts.
     fn offset(&self) -> u64 {
         match self {
@@ -75,22 +83,24 @@ struct Tail {
 
 /// Read at most the last `limit` bytes, starting on a record boundary.
 pub fn transcript_tail(file: &SessionFile, limit: usize) -> io::Result<(Vec<u8>, u64)> {
-    let tail = tail(file, limit, false)?;
+    let tail = tail(file, Lines::before_end(file, limit as u64)?, false)?;
     let lines: Vec<_> = tail.lines.into_iter().map(|(_, line)| line).collect();
     Ok((lines.concat(), tail.start))
 }
 
-/// Read the first record.
-pub fn first_record(file: &SessionFile) -> io::Result<Vec<u8>> {
-    let first = Lines::at_offset(file, 0)?.next().transpose()?;
+/// Read at most `limit` bytes of the first record.
+pub fn first_record(file: &SessionFile, limit: usize) -> io::Result<Vec<u8>> {
+    let mut lines = Lines::at_offset(file, 0)?.max_line_bytes(limit);
+    let first = lines.next().transpose()?;
     Ok(first.map(|(_, line)| line).unwrap_or_default())
 }
 
-/// Read the first user prompt, stopping before the rest of the transcript.
+/// Read the first user prompt, stopping before the rest of the transcript. A
+/// record over 1 MiB is passed over.
 pub fn first_prompt(file: &SessionFile) -> io::Result<Option<String>> {
     let mut steps = Steps::new(file.provider);
     let mut events = Vec::new();
-    for line in Lines::at_offset(file, 0)? {
+    for line in Lines::at_offset(file, 0)?.max_line_bytes(1024 * 1024) {
         let (offset, line) = line?;
         steps.line(offset, &line, &mut events);
         let prompt = events.drain(..).find_map(|event| match event {
@@ -121,7 +131,7 @@ fn decode_tail(
     limit: usize,
     at_turn: bool,
 ) -> io::Result<(Vec<Event>, u64, u64)> {
-    let tail = tail(file, limit, at_turn)?;
+    let tail = tail(file, Lines::before_end(file, limit as u64)?, at_turn)?;
     let mut steps = Steps::new(file.provider);
     let mut events = Vec::new();
     for (offset, line) in &tail.lines {
@@ -131,14 +141,13 @@ fn decode_tail(
     Ok((events, tail.start, tail.end))
 }
 
-fn tail(file: &SessionFile, limit: usize, at_turn: bool) -> io::Result<Tail> {
-    let mut reader = Lines::before_end(file, limit as u64)?;
-    let start = reader.offset();
-    let mut tail = Tail {
-        lines: reader.by_ref().collect::<io::Result<_>>()?,
-        start,
-        end: reader.offset(),
-    };
+fn tail(file: &SessionFile, mut reader: Lines, at_turn: bool) -> io::Result<Tail> {
+    let lines: Vec<_> = reader.by_ref().collect::<io::Result<_>>()?;
+    let end = reader.offset();
+    // Not the offset before reading: a record that the reader started inside may
+    // have grown since.
+    let start = lines.first().map_or(end, |(offset, _)| *offset);
+    let mut tail = Tail { lines, start, end };
     if !at_turn {
         return Ok(tail);
     }
@@ -213,7 +222,17 @@ impl Follow {
                 "cannot follow a compressed session",
             ));
         }
-        let Tail { lines, start, end } = tail(file, limit, at_turn)?;
+        let reader = Lines::before_end(file, limit as u64)?;
+        Self::open_lines(file, reader, position, at_turn)
+    }
+
+    fn open_lines(
+        file: &SessionFile,
+        reader: Lines,
+        position: Option<u64>,
+        at_turn: bool,
+    ) -> io::Result<(Self, Vec<Event>, u64)> {
+        let Tail { lines, start, end } = tail(file, reader, at_turn)?;
         let from = position.unwrap_or(start).max(start);
         let (before, after) = lines.split_at(lines.partition_point(|(offset, _)| *offset < from));
         if from != after.first().map_or(end, |(offset, _)| *offset) {
@@ -596,6 +615,50 @@ mod tests {
         let (events, _, position) = replay_tail(&file, 4096).unwrap();
         assert!(matches!(events.last(), Some(Event::Ended { .. })));
         assert_eq!(position, text.len() as u64);
+    }
+
+    #[test]
+    fn a_record_can_grow_while_the_file_is_opened_inside_it() {
+        for (name, record, next) in [("s.jsonl", END, P1), (NAME, STARTED, PROMPT)] {
+            for added in ["more", "more\n", &format!("more\n{next}\n")] {
+                for at_turn in [false, true] {
+                    let dir = TestDir::new();
+                    let file = write(&dir, name, &[record]);
+                    append(&file, &record[..40]);
+                    let reader = Lines::before_end(&file, 10).unwrap();
+                    append(&file, added);
+                    let (follow, _, start) =
+                        Follow::open_lines(&file, reader, None, at_turn).unwrap();
+                    let size = file.path.metadata().unwrap().len();
+                    assert_eq!(follow.position(), Some(size));
+                    assert_eq!(
+                        start,
+                        size - if added.len() > 5 {
+                            next.len() as u64 + 1
+                        } else {
+                            0
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_over_the_limit_is_passed_over() {
+        let long = "x".repeat(5 * 1024 * 1024);
+        for (name, prompt) in [("s.jsonl", P1), (NAME, PROMPT)] {
+            let dir = TestDir::new();
+            let text = if name == NAME { "Review." } else { "Fix it." };
+            let file = write(&dir, name, &[&prompt.replace(text, &long), prompt]);
+            assert_eq!(first_prompt(&file).unwrap().as_deref(), Some(text));
+            assert_eq!(first_record(&file, 64).unwrap().len(), 64);
+        }
+        let meta =
+            format!(r#"{{"type":"session_meta","payload":{{"cwd":"/work","text":"{long}"}}}}"#);
+        let dir = TestDir::new();
+        let file = write(&dir, NAME, &[&meta]);
+        assert_eq!(crate::session::session_cwd(&file, 4096).unwrap(), None);
     }
 
     #[test]

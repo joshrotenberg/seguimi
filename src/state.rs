@@ -291,6 +291,8 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    const FIRST_RECORD_LIMIT: usize = 64 * 1024;
+
     pub fn read(file: &crate::session::SessionFile, position: u64) -> io::Result<Self> {
         Self::read_samples(file, position, true)
     }
@@ -314,7 +316,8 @@ impl Checkpoint {
         let first_record_hash = if !sample_first_record || position == 0 {
             None
         } else if file.compressed {
-            Self::hash_first_record(&crate::session::first_record(file)?[..], position)?
+            let first = crate::session::first_record(file, Self::FIRST_RECORD_LIMIT)?;
+            Self::hash_first_record(&first[..], position)?
         } else {
             Self::hash_first_record(&mut source, position)?
         };
@@ -346,9 +349,8 @@ impl Checkpoint {
     }
 
     fn hash_first_record(source: impl Read, position: u64) -> io::Result<Option<u64>> {
-        const FIRST_RECORD_LIMIT: u64 = 64 * 1024;
         let mut bytes = Vec::new();
-        BufReader::new(source.take(position.min(FIRST_RECORD_LIMIT)))
+        BufReader::new(source.take(position.min(Self::FIRST_RECORD_LIMIT as u64)))
             .read_until(b'\n', &mut bytes)?;
         Ok((!bytes.is_empty()).then(|| content_hash(&bytes)))
     }
