@@ -233,7 +233,9 @@ struct FollowersInput {
 #[serde(deny_unknown_fields)]
 struct Updates {
     id: String,
-    /// Read after this cursor. Omit to continue from the shared read cursor.
+    /// Read the changes after this position, without the one at it. Omit it to read
+    /// what is pending. A position ahead of the shared cursor skips changes, and
+    /// they stay pending.
     after: Option<usize>,
     /// Maximum updates to return, from 1 to 100. Defaults to 10.
     limit: Option<usize>,
@@ -1912,7 +1914,7 @@ fn router(app: Arc<App>) -> McpRouter {
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowersInput>| async move {
                 app.respond("followers", None, app.followers(input))
             }).build())
-        .tool(ToolBuilder::new("updates").description("Read item changes and advance the shared cursor. Read seguimi://schemas/update for fields.")
+        .tool(ToolBuilder::new("updates").description("Read the pending item changes and advance the shared cursor. Read seguimi://schemas/update for fields.")
             .output_schema(documents::schema::<UpdatesPage>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<Updates>| async move {
                 let follower = input.id.parse().ok();
