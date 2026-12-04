@@ -1404,8 +1404,8 @@ impl Store {
         Ok(result)
     }
 
-    /// Like `update`, but tries a busy store again until it is free or the
-    /// follower is stopped, which returns `None`. Other work of the server goes
+    /// Like `update`, but tries a busy store again until it is free. `None` also
+    /// means that it was still busy after the follower was stopped. Other work of the server goes
     /// on in between, and `waiting` is set.
     pub async fn update_when_free<T>(
         &self,
@@ -1417,17 +1417,19 @@ impl Store {
         // An attempt can block the server for 100 ms.
         const PAUSE: Duration = Duration::from_secs(1);
         let mut change = Some(change);
+        let mut stopping = false;
         let result = loop {
             let result = self.update(id, true, |definition| {
                 change.take().expect("runs once")(definition)
             });
             match result {
                 Err(error) if is_busy(&error) && change.is_some() => {
-                    waiting.store(true, Ordering::Relaxed);
-                    let stop = stopped.wait_for(|stopped| *stopped);
-                    if tokio::time::timeout(PAUSE, stop).await.is_ok() {
+                    if stopping {
                         break Ok(None);
                     }
+                    waiting.store(true, Ordering::Relaxed);
+                    let stop = stopped.wait_for(|stopped| *stopped);
+                    stopping = tokio::time::timeout(PAUSE, stop).await.is_ok();
                 }
                 result => break result,
             }

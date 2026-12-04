@@ -1200,6 +1200,9 @@ fn assert_provider_pair(reviewer: &str, target: &str) {
     let last = fixture.last_launch(reviewer);
     assert_ne!(last.pid, log[1].pid);
     assert_eq!(last.resume, native);
+    let unsure = "Your last replies may not have been recorded in full.";
+    assert!(!log[1].prompt.contains(unsure));
+    assert!(last.prompt.contains(unsure));
     assert_eq!(
         restarted.tool("item", json!({"id":format!("{id}-3"), "action":"get"}))["title"],
         "After restart"
@@ -8500,8 +8503,16 @@ fn another_sessions_imported_follower_asks_for_a_reload() {
     assert!(added_context(&hook().unwrap()).contains("Reload the session"));
     assert!(hook().is_none());
     // The session reloads.
-    let mut peer = Peer::start(&fixture, |_| {});
+    let mut peer = Peer::start(&fixture, |command| {
+        command.env("SEGUIMI_TEST_LATE_RESTORE_MS", "50");
+    });
     wait_until(|| peer.follower(ID)["restored"] == true);
+    // The process can go on to a session that still has the mark.
+    let journal = fixture.journal();
+    let mark = "UPDATE followers SET schema_seen = 0";
+    journal.execute(mark, []).unwrap();
+    let seen = "SELECT schema_seen FROM followers";
+    wait_until(|| journal.query_row(seen, [], |row| row.get(0)) == Ok(1));
     let told = format!("state/reload-told/claude-{ID}");
     fs::remove_file(fixture.root().join(told)).unwrap();
     assert!(hook().is_none());

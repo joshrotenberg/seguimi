@@ -802,8 +802,8 @@ default follower), also in a resumed conversation. Then come:
   reason; acked ones; delivered notes; 10 resolved ones. The titles of open items
   from the session's other followers follow. A fresh conversation gets all of it.
   A resumed one gets the items that were closed, and the other followers' new
-  items, since it was last told. After a failed or cancelled review, or one with items that
-  were dropped or unreadable, it gets all of it again. A line before the block then
+  items, since it was last told. After a failed or cancelled review, one with items that
+  were dropped or unreadable, or a server start, it gets all of it again. A line before the block then
   says that its last replies may not have been recorded in full;
 - the trigger, and whether the turn is still running;
 - the follower's focus;
@@ -1748,8 +1748,8 @@ JSON documents with generated columns for what is queried.
   100 ms for the store. The follower task keeps a finished review and tries a
   busy store again every second, until it is free or the follower is stopped.
   Meanwhile `followers` shows the state `waiting_for_store`. Known limit: a
-  finished review is lost if its server stops during the wait. The reviewer
-  conversation has then reported its items already and may not repeat them.
+  finished review is lost if its server stops while the store is busy. The
+  next review asks the reviewer to report again what was not recorded.
   The server does other work in between. A tool call reports that the store
   is busy. The import and the retention pass commit one follower at a time.
   Hook time under a held write lock is measured and recorded under Status.
@@ -1765,12 +1765,14 @@ JSON documents with generated columns for what is queried.
   the owning session's startup pass does so when it restores the follower.
   Until then the follower is read from its file: it counts as a saved
   follower for auto-follow, `followers` shows it as `leased_elsewhere`, and a
-  change to it is refused with a request to reload its session. An imported
+  change to it is refused with a request to reload its session. Without a
+  lease on the file, a change imports it first. An imported
   follower is marked until a server with the journal takes it, or until the
   owning session has such a server, whether it restores the follower or not.
   Known limit: `unfollow` in an older server removes the records that tell the
   reviewer sessions of imported followers from ordinary ones. The next review
-  of each follower writes its record again. Hooks run the installed binary, so
+  of each follower writes its record again. Until then the reviewer prompt at
+  the start of the conversation still counts for the depth limit. Hooks run the installed binary, so
   they read the journal from the moment of the install. The intended results:
 
   | Case | Result |

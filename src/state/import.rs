@@ -74,11 +74,15 @@ impl Store {
         if modified_ms(&told).is_some_and(|at| now_ms().saturating_sub(at) < hour) {
             return Ok(false);
         }
+        #[derive(Deserialize)]
+        struct Owned {
+            owner: Option<Owner>,
+        }
         let owner = Owner::Session(key.clone());
         let runs_file = ids(&self.followers())?.into_iter().any(|id| {
             self.is_leased(id).unwrap_or(false)
-                && read_logged::<Definition>(&self.path(id))
-                    .is_some_and(|definition| definition.owner.as_ref() == Some(&owner))
+                && read_logged::<Owned>(&self.path(id))
+                    .is_some_and(|follower| follower.owner.as_ref() == Some(&owner))
         });
         let outdated = runs_file
             || match self.journal() {

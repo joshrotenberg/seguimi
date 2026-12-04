@@ -140,12 +140,18 @@ impl Store {
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         if self.path(id).try_exists()? {
-            if blocking {
-                return Err(
-                    "An older server still runs this follower. Reload its session first.".into(),
-                );
+            if !blocking {
+                return Ok(None);
             }
-            return Ok(None);
+            match self.open_lease(id)? {
+                Some(_lease) => self.import(journal, id)?,
+                None => {
+                    return Err(
+                        "An older server still runs this follower. Reload its session first."
+                            .into(),
+                    );
+                }
+            }
         }
         let mut readable = false;
         let updated = journal.update(id, blocking, |follower| {

@@ -485,12 +485,8 @@ fn follower_files_move_into_the_journal() {
     assert!(change(used.id).is_err());
     assert!(change(old.id).unwrap().is_some());
     drop(lease);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    drop(runtime.block_on(store.try_lease(used.id)).unwrap().unwrap());
     assert!(change(used.id).unwrap().is_some());
+    assert!(!files.path(used.id).exists());
 
     let told = root.path().join("reload-told/claude-a");
     fs::remove_file(&told).unwrap();

@@ -789,6 +789,8 @@ impl App {
                 stored.saved_session = None;
                 stored.reviewer_reviews = 0;
             }
+            // A server that stopped may not have saved the last review.
+            stored.raised = None;
             stored.activated_at = Some(restored_at);
             stored.reviewer = control.reviewer.clone();
             stored.reviewer_timeout = Some(control.timeout);
@@ -1504,6 +1506,11 @@ impl App {
         if !self.live.lock().unwrap().provisional.is_empty() {
             self.claim_process_followers(&self.ordinary_registrations()?)?;
         }
+        // The session of a process can change after the startup is complete.
+        let registrations = self.registrations()?;
+        if let [registration] = &*registrations {
+            self.store.session_reloaded(&registration.target.key)?;
+        }
         if attempts.complete
             && self
                 .caller
@@ -1513,10 +1520,6 @@ impl App {
                 .is_none_or(|caller| attempts.session.as_ref() == Some(caller))
         {
             return Ok(StartupProgress::Complete);
-        }
-        let registrations = self.registrations()?;
-        for registration in &registrations {
-            self.store.session_reloaded(&registration.target.key)?;
         }
         let Some(target) = Self::current(&registrations)? else {
             return Ok(StartupProgress::WaitingForRegistration);
