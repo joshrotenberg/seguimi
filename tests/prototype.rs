@@ -42,6 +42,20 @@ const OLD_REVIEWER_PREFIX: &str = concat!(
     "\n\n",
 );
 const WAIT: Duration = Duration::from_secs(12);
+/// The files that no reviewer can read, wherever they are.
+const PRIVATE_PATTERNS: [&str; 11] = [
+    "**/.env",
+    "**/.env.*",
+    "**/.envrc",
+    "**/*key*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.kdbx",
+    "**/id_rsa*",
+    "**/id_ecdsa*",
+    "**/id_ed25519*",
+];
 
 struct Fixture {
     _root: Option<tempfile::TempDir>,
@@ -2116,6 +2130,8 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
             .as_table()
             .unwrap();
         assert_eq!(filesystem[":root"].as_str(), Some("read"));
+        let network = &policy["permissions"][profile]["network"];
+        assert_eq!(network["enabled"].as_bool(), Some(false));
         assert!(
             filesystem
                 .iter()
@@ -2139,10 +2155,10 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
             claude_home.join("file-history"),
             fixture.root().join("state"),
             fixture.root().join("seguimi.toml"),
-            "/**/.env".into(),
-            "/**/.env.*".into(),
-            "/**/.envrc".into(),
-        ] {
+        ]
+        .into_iter()
+        .chain(PRIVATE_PATTERNS.map(|pattern| format!("/{pattern}").into()))
+        {
             assert_eq!(
                 filesystem
                     .get(path.to_str().unwrap())
@@ -2186,6 +2202,10 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
             r#"web_search="disabled""#,
             "-c",
             "agents.enabled=false",
+            "-c",
+            "project_doc_max_bytes=0",
+            "-c",
+            "skills.include_instructions=false",
             "-c",
             r#"approval_policy="never""#,
             "-c",
@@ -2450,12 +2470,14 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
         deny.extend(paths.iter().zip(&read).map(|((_, tree), pattern)| {
             format!("Read({pattern}{})", if *tree { "/**" } else { "" })
         }));
-        read.extend(["**/.env".into(), "**/.env.*".into(), "**/.envrc".into()]);
+        for pattern in PRIVATE_PATTERNS {
+            for pattern in [pattern.to_owned(), format!("//{pattern}")] {
+                deny.push(format!("Read({pattern})"));
+                read.push(pattern);
+            }
+        }
         deny.extend(
             [
-                "Read(**/.env)",
-                "Read(**/.env.*)",
-                "Read(**/.envrc)",
                 "Bash(security:*)",
                 "Bash(gh auth:*)",
                 "Bash(git credential:*)",
