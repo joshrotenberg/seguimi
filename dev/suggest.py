@@ -22,9 +22,9 @@ no hooks, so a call of follow fails there. It still loads the user's own AGENTS.
 reviews_per_hour is 0, so no reviewer runs.
 
 seguimi's state and configuration stay in a temporary directory. The host CLIs run with the
-real home directory, so each session leaves its transcript there. A release build keeps its
-runtime records in the usual place, because SEGUIMI_RUNTIME_DIR only works in a build with
-debug assertions.
+real home directory, so each session leaves its transcript there, and Claude Code can add an
+entry for the directory to ~/.claude.json. A release build keeps its runtime records in the
+usual place, because SEGUIMI_RUNTIME_DIR only works in a build with debug assertions.
 
 usage: suggest.py [--host claude|codex] [--baseline OLD_BINARY] [--runs N] [--jobs N] [--only TEXT] BINARY
 HOST_MODEL_CLAUDE and HOST_MODEL_CODEX select host models. The default is the host's own.

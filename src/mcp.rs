@@ -1924,7 +1924,8 @@ fn response<T: Serialize>(result: Result<T>) -> tower_mcp::Result<(String, CallT
 const INSTRUCTIONS: &str = "\
 When you start work that changes code over more than a few steps and this session has no \
 reviewer, use the seguimi skill, or read seguimi://skills/setup, to offer the user one. Call \
-follow only after they agree or if the project's instructions file says so.
+follow only after they agree or if the project's instructions file says so. Do not offer one in a \
+subagent or after the user said no.
 
 Read seguimi://skills/items when a line starts with [seguimi], and seguimi://skills/patterns \
 for settings.";

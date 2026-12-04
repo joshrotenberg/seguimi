@@ -5,13 +5,13 @@ description: Offer and add a reviewer, answer the user's questions about it, and
 
 # Set up seguimi for a project
 
-The `seguimi` skill has the same steps. Do not repeat what you did there, and never offer a reviewer twice in a session. If the user asked for one, start at step 5.
+The `seguimi` skill has the same steps. Do not repeat what you did there, and never offer a reviewer twice in a session. Do not offer one in a subagent or after the user said no.
 
-1. If the project's `AGENTS.md` or `CLAUDE.md` has a line about seguimi, do what it says and skip the rest.
-2. Call `followers`. If a reviewer is active, skip the rest. Leave its `automatic` as it is.
+1. If the project's `AGENTS.md` or `CLAUDE.md` has a line about seguimi, do what it says and skip the rest, unless the user asked for a reviewer.
+2. Call `followers`. Each `follow` adds another reviewer. If the user asked for a reviewer and no active one covers it, go to step 5 now. If one is active, skip the rest. Leave its `automatic` as it is.
 3. Do the user's task. Do not wait for an answer, and do not call `follow` yet.
 4. End the reply that reports the work with the offer, in one or two sentences. Recommend one focus that fits the task, and say that reviews use the user's account.
-5. If the user agrees, call `follow {"focus":"Tests and error handling"}`, and then `review_now` with its `id`, to review the uncommitted changes. Pass `reviewer` only if they name a provider.
+5. If the user agrees, call `follow {"focus":"Tests and error handling"}`. Pass `reviewer` only if they name a provider. If there is work to review already, then call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`.
 
 ## Record the choice
 
@@ -30,7 +30,7 @@ If the user wants a reviewer in every session of this project, or does not want 
 ## Limits
 
 - A reviewer comes back when its session is reloaded. A new session has none.
-- It starts near the latest turn. For a focus on something earlier, name a file that has it.
+- It starts near the latest turn. For a focus on something earlier, name a file or commit that has it.
 - If `coverage` in `followers` is `partial` or `none`, it did not see all it needed, and `reason` says why.
 - Inactive reviewers can belong to other sessions. Remove one only if the user agrees, because its items are hidden too.
 - A session that was never in a Git repository gives a reviewer its activity and no diff.

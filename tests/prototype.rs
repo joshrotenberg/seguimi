@@ -8593,6 +8593,7 @@ fn the_skill_and_the_server_say_when_to_offer_a_reviewer() {
     let trigger = "when you start work that changes code over more than a few steps";
     for text in [description, instructions] {
         assert!(text.to_lowercase().contains(trigger), "{text}");
+        assert!(text.contains("subagent") && text.contains("after the user said no"));
     }
     for name in ["setup", "patterns", "items"] {
         assert!(instructions.contains(&format!("seguimi://skills/{name}")));

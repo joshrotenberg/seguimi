@@ -129,7 +129,7 @@ no steps.
 - The user hears that reviews use their account. The `setup` guide has the longer answers, such as
   which provider gets the session's content.
 - The agent passes `reviewer` only if the user names a provider, so that their settings file decides.
-- A reviewer that is added after the work starts no review of it by itself. The agent calls `review_now`.
+- A reviewer that is added after the work waits for more work, so the agent calls `review_now`.
 
 `dev/suggest.py` measures this with real sessions.
 
@@ -490,6 +490,8 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
 - Offers of a reviewer. With Claude Code 2.1.337, 8 of 8 sessions in scope had one, and none of 9
   others: questions, small edits, planning, after a no, and projects with a recorded choice. With
   codex-cli 0.173.0, 2 of 3 sessions in scope had one.
+- The whole path with Claude Code 2.1.337. After the task and the offer, the user agreed. The agent
+  called `follow` and `review_now`, and fixed a bug that the review found.
 
 `dev/` has the scripts for live tests. The automated tests use fake CLIs and need no account.
 
