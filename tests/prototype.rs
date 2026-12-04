@@ -5406,9 +5406,40 @@ fn a_review_whose_commands_could_not_run_is_partial() {
     wait_until(|| peer.follower(&id)["last_review"].is_object());
     assert_eq!(
         peer.follower(&id)["last_review"]["coverage"],
-        json!({"level":"partial", "reason":"The shell failed."})
+        json!({"level":"partial", "reason":"The reviewer's commands could not run. The shell failed."})
     );
     assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn a_refused_command_does_not_lower_coverage() {
+    for (provider, denied) in [
+        (
+            "claude",
+            r#""permission_denials":[{"tool_name":"Bash","tool_input":{"command":"git log"}}]"#,
+        ),
+        (
+            "codex",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"status\":\"declined\"}}\n",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        fs::write(fixture.root().join(provider).join("denied-calls"), denied).unwrap();
+        let said = json!({"level":"full", "reason":null, "commands":"none_tried"});
+        fixture.provider_reply(provider, &json!({"items":[], "coverage":said}).to_string());
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID, "reviewer":provider, "capture_diff":false}));
+        append_claude_turn(&fixture, &path, "First ask", "First answer");
+        wait_until(|| peer.follower(&id)["last_review"].is_object());
+        let review = peer.follower(&id)["last_review"].clone();
+        assert_eq!(review["coverage"], json!({"level":"full"}));
+        assert_eq!(review["warnings"].as_array().unwrap().len(), 1);
+        let prompt = fixture.last_launch(provider).prompt;
+        assert!(prompt.contains("policy refused does not count as tried"));
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped(provider);
+    }
 }
 
 #[test]
@@ -6321,18 +6352,7 @@ fn coverage_names_the_repository_that_was_reviewed() {
         fs::write(tree.join("new.txt"), name).unwrap();
         tree
     });
-    let mut visit = |tree: &Path| {
-        append_claude_turn_in(tree, &path, "Visit", "Done");
-        wait_until(|| peer.follower(&id)["target"]["cwd"] == json!(tree));
-        append_claude_turn_in(&fixture.cwd, &path, "Put back", "Done");
-        wait_until(|| peer.follower(&id)["target"]["repository"] == json!(tree));
-        // Git can need too long to find the second one.
-        if tree == second {
-            executable(
-                &git,
-                "#!/bin/sh\nif mkdir \"$0.slow\" 2>/dev/null; then exec sleep 3; fi\nexec /usr/bin/git \"$@\"\n",
-            );
-        }
+    let review = |peer: &mut Peer| {
         let reply = peer.tool("review_now", json!({"id":id,"wait_seconds":20}));
         let reason = reply["review"]["coverage"]["reason"].clone();
         let note = format!("The diff is from {}, ", first.display());
@@ -6340,8 +6360,19 @@ fn coverage_names_the_repository_that_was_reviewed() {
         let reviewed = fixture.last_launch("codex").read("native-cwd");
         assert_eq!(Path::new(reviewed.trim()), first);
     };
-    visit(&first);
-    visit(&second);
+    append_claude_turn_in(&first, &path, "Visit", "Done");
+    wait_until(|| peer.follower(&id)["target"]["cwd"] == json!(first));
+    append_claude_turn_in(&fixture.cwd, &path, "Put back", "Done");
+    review(&mut peer);
+    // Git needs too long to find the second one.
+    executable(
+        &git,
+        "#!/bin/sh\ncase \"$*\" in *--show-toplevel*) exec sleep 3;; esac\nexec /usr/bin/git \"$@\"\n",
+    );
+    for directory in [&second, &fixture.cwd] {
+        append_claude_turn_in(directory, &path, "Visit", "Done");
+        review(&mut peer);
+    }
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }

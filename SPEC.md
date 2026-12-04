@@ -483,6 +483,7 @@ All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 
 | The session visits another repository only while a review runs. | If it is then put back outside Git, reviews stay in the earlier repository, or have no diff. |
 | A server restarts after the session was put back outside Git, and before the next review. | A repository that was not reviewed yet is forgotten. The same happens when `follow` runs after the session was put back. |
 | The session is compacted or resumed in a repository, and `follow` runs after that. | The repository counts as its first directory. When the session is put back outside Git, reviews follow it and have no diff. |
+| A directory on a network drive stops answering. | The server can hang until it answers, with all its tools and followers. |
 | Two sessions share a worktree. | A review can include the other session's commits. |
 | More than 512 KiB of transcript while no server ran. | The oldest part is skipped, and the review says so. |
 | The first review of a compressed Codex transcript fails. | After a restart, its activity is skipped. |

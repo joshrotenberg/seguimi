@@ -35,9 +35,13 @@ impl Coverage {
             .as_str()
             .map(|reason| reason.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|reason| !reason.is_empty())
-            .map(|reason| shortened(&reason, 300))
-            .or_else(|| no_commands.then(|| "The reviewer's commands could not run.".into()));
-        Some(Self { level, reason })
+            .map(|reason| shortened(&reason, 300));
+        let said = Self { level, reason };
+        Some(if no_commands {
+            said.with_note("The reviewer's commands could not run.")
+        } else {
+            said
+        })
     }
 
     /// Lowers it to what seguimi knows. A review that had nothing to look at
@@ -58,8 +62,8 @@ impl Coverage {
         }
     }
 
-    /// Adds where the diff is from, or why there is none.
-    pub fn with_diff(mut self, note: &str) -> Self {
+    /// Puts what seguimi knows before what the reviewer said.
+    pub fn with_note(mut self, note: &str) -> Self {
         let said = self.reason.unwrap_or_default();
         self.reason = Some(shortened(format!("{note} {said}").trim_end(), 300));
         self
@@ -171,10 +175,16 @@ mod tests {
             ("full", "none_could_run", Level::Partial),
             ("none", "none_could_run", Level::None),
         ] {
-            let value = serde_json::json!({"level":level, "reason":null, "commands":commands});
+            let value = serde_json::json!({
+                "level":level, "reason":"Read all files.", "commands":commands
+            });
             let coverage = Coverage::parse(&value).unwrap();
             assert_eq!(coverage.level, expected);
-            assert_eq!(coverage.reason.is_some(), commands == "none_could_run");
+            let reason = match commands {
+                "none_could_run" => "The reviewer's commands could not run. Read all files.",
+                _ => "Read all files.",
+            };
+            assert_eq!(coverage.reason.as_deref(), Some(reason));
         }
     }
 

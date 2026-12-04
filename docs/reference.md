@@ -119,8 +119,8 @@ follower and five in total, and a follower sends at most 12 in an hour. One line
 says how many items are waiting.
 
 A prompt or a tool call can also bring a status line, at most four in an hour. It is
-about a follower that keeps failing, has ended or was not restored, the first review
-of a new follower, reviews without coverage, back-off, or a used-up hourly limit.
+about a follower that keeps failing, has no sandbox, has ended or was not restored, the
+first review of a new follower, reviews without coverage, back-off, or a used-up hourly limit.
 
 ### Coverage
 

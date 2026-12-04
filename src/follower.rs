@@ -588,6 +588,7 @@ impl Task {
         } else {
             let found = review_directory(&self.started_in, &self.cwd, &latest, &named);
             let Some(found) = self.turns.unless_stopped(found).await? else {
+                self.looked_up = None;
                 self.next_lookup = Instant::now() + Duration::from_secs(30);
                 return None;
             };
@@ -736,10 +737,13 @@ impl Task {
 
     /// Names the repository, when the session is not in it any more.
     fn repository_note(&self, control: &Control) -> Option<String> {
-        // A lookup that failed leaves what the one before it found.
-        let directory = self.turns.directory.lock().unwrap();
-        let left =
-            directory.session.is_some() && directory.session.as_deref() == self.history.cwd();
+        let named = self.history.cwd()?;
+        let left = if self.looked_up.as_deref() == Some(named) {
+            self.turns.directory.lock().unwrap().session.is_some()
+        } else {
+            // The lookup failed, so the review stays where the last one was.
+            !named.starts_with(&control.cwd)
+        };
         (control.settings.capture_diff && left).then(|| {
             format!(
                 "The diff is from {}, which the session has left.",
@@ -1079,7 +1083,7 @@ impl Task {
                 let said = reply.coverage.take().unwrap_or(Coverage::UNKNOWN);
                 let seen = said.checked(input.empty, path.as_deref());
                 review.coverage = Some(match &input.diff_note {
-                    Some(note) => seen.with_diff(note),
+                    Some(note) => seen.with_note(note),
                     None => seen,
                 });
                 reply
