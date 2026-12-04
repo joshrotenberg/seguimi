@@ -171,14 +171,16 @@ def items(old, new):
         server = start(old)
         print("old build", server.version, flush=True)
         off = server.off()
-        reply = server.tool("follow", off if "automatic" in off else {**off, "lines_per_delivery": 1})
+        reply = server.tool("follow", off)
         fid = reply.get("id") or sys.exit(f"follow: {reply}")
         server.close()
+        # Builds with this setting read it here.
+        sql("UPDATE followers SET doc = json_set(doc, '$.settings.notes_per_delivery', 1) WHERE id = ?", fid)
         for n in range(6): sql("INSERT INTO items (follower, idx, doc) VALUES (?, ?, ?)", fid, n, json.dumps(item(n + 1)))
 
         server = start(old, fid)
         # Newer builds show a value in place of a null, and do not show removed settings.
-        settings = {key: value for key, value in server.follower(fid)["settings"].items() if value is not None and key not in REMOVED}
+        settings = {key: value for key, value in server.follower(fid)["settings"].items() if value is not None and key not in (*REMOVED, "automatic")}
         saved = saved_settings()
         change = lambda number, action, **more: server.tool("item", {"id": f"{fid}-{number}", "action": action, **more})
         change(1, "ack")
@@ -230,12 +232,14 @@ def items(old, new):
         check("the coverage survived the rollback", follower["last_review"].get("coverage"), coverage)
         check("an item without a severity still has none", change(6, "get").get("severity"), None)
         server.close()
-        if "turn_end" in saved and "automatic" not in settings:
+        if ("automatic" in kept) != ("automatic" in off):
+            # `with_switch` has the setting, and `without` has the settings that it replaced.
+            with_switch, without = (new, old) if "automatic" in kept else (old, new)
             now = saved_settings()
-            check("the new build leaves the saved values of removed settings", {key: now.get(key) for key in REMOVED}, {key: saved.get(key) for key in REMOVED})
-            check("automatic reviews are off in both builds", (automatic(old), automatic(new, True)), (False, False))
-            check("the old build starts them after the new one turned them on", (automatic(old), automatic(new, False)), (True, True))
-            check("and does not after the new one turned them off", (automatic(old), automatic(new)), (False, False))
+            check("the saved values of removed settings are unchanged", {key: now[key] for key in REMOVED if key in saved}, {key: saved[key] for key in REMOVED if key in saved})
+            check("automatic reviews are off in both builds", (automatic(without), automatic(with_switch, True)), (False, False))
+            check("they are on in both after they were turned on", (automatic(without), automatic(with_switch, False)), (True, True))
+            check("and off in both after they were turned off", (automatic(without), automatic(with_switch)), (False, False))
         check("no reviewer was started", (root / "started").exists(), False)
         print("all checks passed", flush=True)
 
