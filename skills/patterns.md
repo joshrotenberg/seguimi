@@ -5,7 +5,7 @@ description: Follower settings for common needs.
 
 # Reviewer patterns
 
-Each example is the arguments of a `follow` call. Settings combine. `configure` accepts the same settings for an existing follower, with its `id`.
+Each example is the arguments of a `follow` call. Settings combine. `configure` accepts the same settings for an existing follower, with its `id`. If the user asks for a setting that your tool definition does not list, pass it anyway, because the definition can be from an older build. seguimi rejects a name it does not know.
 
 | Need | Arguments |
 | --- | --- |

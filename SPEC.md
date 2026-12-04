@@ -416,6 +416,20 @@ On 2026-12-04 on macOS, with scratch state and the real CLIs.
   The stored error named the `model` setting, and `review_now` had `failure` and `stopped`.
 - `dev/migrate.py items` passed on `9f72332` with `4279f24` as the old build.
 
+### Live results for tool definitions after an update
+
+On 2026-12-04 on macOS, with Claude Code in print mode. A session was started with
+`5debe7c`, which has no `label`, and resumed with a later build (issue 140).
+
+- The resumed session used the new build and kept the old definition of `follow`,
+  without `label`. A new session had the new one.
+- `notifications/tools/list_changed` from the server did not change that, although
+  Claude Code asked for the list again. Loading the definition again with ToolSearch
+  did not either.
+- After `/compact` the definition had `label`, also after another resume.
+- `follow` with `label` was accepted in a resumed session whose definition did not list it.
+- Not tested: `/clear`, Codex, and the desktop app.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
