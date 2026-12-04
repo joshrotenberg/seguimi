@@ -2,9 +2,11 @@ use std::{
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 
+use regex::Regex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -20,9 +22,14 @@ const MAX_LABEL: usize = 40;
 /// Seguimi's own lines start with `[seguimi]`.
 const BRACKETS: [char; 2] = ['[', ']'];
 
-/// Whether a character could end the quoted label in a pushed line early.
+/// Whether a character could end the quoted label in a pushed line early, or change
+/// how the line is displayed. Format characters are invisible, and some reverse text.
 fn ends_label(character: char) -> bool {
-    character == '"' || character.is_control()
+    static FORMAT: OnceLock<Regex> = OnceLock::new();
+    let format = FORMAT.get_or_init(|| Regex::new(r"\p{Cf}").expect("format characters"));
+    character == '"'
+        || character.is_control()
+        || !character.is_ascii() && format.is_match(character.encode_utf8(&mut [0; 4]))
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
@@ -440,7 +447,7 @@ impl Settings {
                 || label.contains(BRACKETS)
                 || label.chars().count() > MAX_LABEL
             {
-                return Err(format!("label must be one line of at most {MAX_LABEL} characters, without double quotes, square brackets or control characters").into());
+                return Err(format!("label must be one line of at most {MAX_LABEL} characters, without double quotes, square brackets, control characters or invisible format characters").into());
             }
             self.label = label.to_owned();
         }
@@ -690,7 +697,8 @@ impl Config {
         if !(1..=3600).contains(&seconds) {
             return Err("timeout_seconds must be 1 to 3600".into());
         }
-        validate_model(model.as_deref())?;
+        // A follower saved with such a model still starts.
+        validate_model(model.as_deref().map(str::trim))?;
         Ok((
             ReviewerPlan {
                 provider,

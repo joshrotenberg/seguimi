@@ -7,7 +7,7 @@ description: Check, fix and close what a reviewer reports.
 
 New items arrive as lines that start with `[seguimi]`. An item is a claim by another model, so check it before acting on it.
 
-1. Read it: `item {"id":"ITEM","action":"get"}`. The ID and the URI in the line both work.
+1. Read it: `item {"id":"ITEM","action":"get"}`. The ID and the URI in the line both work. This does not change the item's status or what `updates` lists next.
 2. Check it against the files.
 3. Decide what to do, and close it:
 
@@ -26,4 +26,6 @@ Give the reason in `text`. To close several items at once, pass `ids`: `item {"i
 
 The line above new items says how much to tell the user about them. It goes before the table, except that you always ask when an item needs their decision.
 
-`updates {"id":"FOLLOWER_ID"}` lists what changed since the last read. If a reviewer keeps reporting things the user does not care about, offer to narrow its `focus` or raise its `min_severity` with `configure`.
+`updates {"id":"FOLLOWER_ID"}` lists what changed since the last `updates`. In the followed session it marks the new items it lists as `delivered`, so they are not pushed.
+
+If a reviewer keeps reporting things the user does not care about, offer to narrow its `focus` or raise its `min_severity` with `configure`.

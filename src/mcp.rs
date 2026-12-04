@@ -34,6 +34,7 @@ use crate::{
     log::{self, Size},
     process,
     reviewer::Launcher,
+    session::redact::redact_str,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target, UpdateEvent},
     text::bounded_redaction,
     turns::{Budget, Control, Live, ReviewNow},
@@ -1036,18 +1037,20 @@ impl App {
         {
             return Ok(id);
         }
+        let foreign = definition
+            .owner
+            .as_ref()
+            .filter(|_| !self.owns(current.map(|target| &target.key), &definition));
         let reason = if self.store.is_leased(id)? {
-            "leased elsewhere"
-        } else if definition.owner.is_some()
-            && !self.owns(current.map(|target| &target.key), &definition)
-        {
-            "owned by another session"
+            "leased elsewhere".to_owned()
+        } else if let Some(owner) = foreign {
+            format!("owned by {}", owner.name())
         } else if session_owner.is_some() && !self.config.restore {
             return Err(format!(
                 "Follower {id} is inactive and restore is disabled. Use resume or follow with adopt."
             ).into());
         } else {
-            "inactive"
+            "inactive".to_owned()
         };
         Err(
             format!("Follower {id} is {reason}. Use follow with adopt when it is available.")
@@ -1098,18 +1101,22 @@ impl App {
             let mut changed = definition.cursor != previous;
             if caller.is_some_and(|caller| caller.key == definition.target.key) {
                 for (position, index) in &read {
+                    // An item from an earlier session waits for that session.
+                    let Some(record) = definition
+                        .findings
+                        .get_mut(index)
+                        .filter(|record| record.is_from_current_target(&definition.target.key))
+                    else {
+                        continue;
+                    };
+                    if record.status() == Status::New {
+                        record.set_status(Status::Delivered, now);
+                        changed = true;
+                    }
                     let raised = definition.raised_again.get_mut(index);
                     if let Some(raised) = raised.filter(|raised| raised.position == *position) {
                         changed |= !raised.told;
                         raised.told = true;
-                    }
-                    let record = definition.findings.get_mut(index);
-                    if let Some(record) = record.filter(|record| {
-                        record.status() == Status::New
-                            && record.is_from_current_target(&definition.target.key)
-                    }) {
-                        record.set_status(Status::Delivered, now);
-                        changed = true;
                     }
                 }
             }
@@ -1241,8 +1248,8 @@ impl App {
                 }
                 match (&definition.owner, current) {
                     (Some(Owner::Session(key)), Some(target)) if *key == target.key => {}
-                    (Some(_), _) => return Err(format!(
-                        "Follower {} is owned by another session. Use follow with adopt when it is available.", id.follower,
+                    (Some(owner), _) => return Err(format!(
+                        "Follower {} is owned by {}. Use follow with adopt when it is available.", id.follower, owner.name(),
                     ).into()),
                     (None, _) => return Err(format!(
                         "Follower {} is inactive. Use follow with adopt when it is available.", id.follower,
@@ -1879,6 +1886,7 @@ fn follower_document(
         transcript_path: detail.then_some(definition.target.transcript_path.as_path()),
     };
     let last_review = definition.last_review.as_ref();
+    let focus = redact_str(&definition.settings.focus);
     serde_json::to_value(FollowerDocument {
         id: definition.id,
         label: definition.settings.shown_label(),
@@ -1891,9 +1899,9 @@ fn follower_document(
         delivery: definition.settings.delivery,
         target,
         focus: if detail {
-            definition.settings.focus.clone()
+            focus.into_owned()
         } else {
-            definition.settings.focus.chars().take(120).collect()
+            focus.chars().take(120).collect()
         },
         last_review: if detail {
             LastReview::Detail(last_review.map(PublicReview))
@@ -1945,6 +1953,7 @@ fn effective_settings(definition: &Definition) -> Value {
     if let Some(settings) = settings.as_object_mut() {
         settings.remove("tool_reviewer");
     }
+    settings["focus"] = json!(redact_str(&definition.settings.focus));
     settings["model"] = json!(definition.reviewer.model);
     settings["effort"] = json!(definition.reviewer.effort);
     settings["timeout_seconds"] = json!(definition.timeout().as_secs());
