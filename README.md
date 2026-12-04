@@ -117,8 +117,9 @@ Restart open sessions after editing the file. To change an existing reviewer, us
    `seguimi mcp`, which runs the followers.
 2. A follower reads the session's transcript. A review starts when a turn ends,
    after 15 tool calls, or every 5 minutes while the session is active. Each
-   follower runs at most 6 reviews an hour. A reload resets that count. A turn
-   in which the agent only handles items does not start a review.
+   follower has an hourly limit, [`reviews_per_hour`](#settings), and a reload
+   does not reset its count. A turn in which the agent only handles items does
+   not start a review.
 3. Each review starts a separate `claude` or `codex` process with your latest
    request, the recent activity, and the uncommitted and newly committed
    changes. The next review resumes the same reviewer conversation.
@@ -169,7 +170,8 @@ change them with `configure`.
 
 Every setting in the first table can also be passed to `follow`, for example
 `{"focus":"Tests and error handling"}`, or to `configure` with the follower's
-`id`.
+`id`. Both also accept `label`, a short name that shows which of several
+reviewers an item is from.
 
 Under `[defaults]`:
 

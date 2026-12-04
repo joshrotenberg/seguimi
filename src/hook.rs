@@ -327,7 +327,7 @@ fn stop_lines(
                 return Ok(None);
             };
             let heading = tell_line(settings.tell_user);
-            let line = record.push_line(id, version);
+            let line = record.push_line(id, version, settings);
             if !out.reserve(id.follower, settings, &definition.sent)
                 || !out.item(id.follower, settings, &mut definition.sent, heading, &line)
             {
@@ -499,7 +499,7 @@ fn push(
         else {
             continue;
         };
-        let line = record.push_line(Id { follower, index }, version);
+        let line = record.push_line(Id { follower, index }, version, settings);
         if !out.item(follower, settings, &mut definition.sent, heading, &line) {
             break;
         }
@@ -545,7 +545,7 @@ fn offer(definition: &mut Definition, session: &SessionKey, out: &mut Outgoing) 
         .filter(|(_, record)| record.is_from_current_target(session))
     {
         if settings.rechecks && record.pending_dispute() {
-            let line = record.push_line(Id { follower, index }, version);
+            let line = record.push_line(Id { follower, index }, version, settings);
             if out.reserve(follower, settings, &definition.sent)
                 && out.item(follower, settings, &mut definition.sent, heading, &line)
             {

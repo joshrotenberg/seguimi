@@ -32,7 +32,7 @@ A focus can only use files the reviewer can read. What works outside the session
 | Claude | Searches can be refused. Opening a file by its path is not tested. |
 | Codex | Files can be read. |
 
-Neither reads credentials, `.env` files or session transcripts. Refused calls appear under `warnings` in `followers` with `detail:true`.
+Neither can open credentials, `.env` files or session transcripts. Excerpts of this session's recent activity are part of each review's prompt. Refused calls appear under `warnings` in `followers` with `detail:true`.
 
 A review without items is only good news if the reviewer saw the work. `followers` shows its `coverage` under `last_review`: `full`, `partial`, `none`, or `unknown` when the reviewer did not say.
 
@@ -56,5 +56,12 @@ You can change these settings without asking. Tell the user when you pause or re
 ## Several reviewers
 
 Call `follow` once for each, with a different `focus`. Two or three is usually enough, because each one uses its own review budget.
+
+Give each one a `label` to tell them apart:
+
+- `follow {"label":"Tests","focus":"Missing cases and tests that cannot fail"}`
+- `follow {"label":"Docs","focus":"Claims in the docs that the code contradicts","delivery":"quiet"}`
+
+An item from the first one arrives as `[seguimi] reviewer finding from "Tests", ...`. Items from the second one are in `updates`, whose result has the label `Docs`. `followers` lists each label with its follower ID, and `item` with `get` names the follower of an item.
 
 After a reload, all reviewers of a session come back on their own. A new session can take over a reviewer of an earlier one with `follow {"adopt":"FOLLOWER_ID","session":"SESSION_ID"}`, where the session is the new one.

@@ -1087,31 +1087,11 @@ impl App {
                 return Err("cursor is beyond the end of this follower's items".into());
             }
             let mut entries = definition.updates_after(after).peekable();
-            let mut read = Vec::new();
-            let page = entries
-                .by_ref()
-                .take(limit)
-                .map(|(position, index)| {
-                    let record = &definition.findings[&index];
-                    read.push(index);
-                    Update {
-                        summary: Summary::new(definition.finding_id(index), record),
-                        event: definition.event_at(position, index),
-                        detail: input.detail.then_some(record.finding.detail.as_str()),
-                        evidence: input.detail.then_some(&record.finding.evidence),
-                    }
-                })
-                .collect();
+            let read: Vec<_> = entries.by_ref().take(limit).collect();
             let cursor = entries
                 .peek()
                 .map_or(definition.update_count(), |(position, _)| position - 1);
             let more = entries.count();
-            response = Some(serde_json::to_value(UpdatesPage {
-                id,
-                cursor,
-                more,
-                updates: page,
-            })?);
             if after <= previous {
                 definition.cursor = previous.max(cursor);
             }
@@ -1119,8 +1099,8 @@ impl App {
             let now = crate::state::now_ms();
             let mut changed = definition.cursor != previous;
             if caller.is_some_and(|caller| caller.key == definition.target.key) {
-                for index in read {
-                    let record = definition.findings.get_mut(&index);
+                for (_, index) in &read {
+                    let record = definition.findings.get_mut(index);
                     if let Some(record) = record.filter(|record| {
                         record.status() == Status::New
                             && record.is_from_current_target(&definition.target.key)
@@ -1130,6 +1110,25 @@ impl App {
                     }
                 }
             }
+            let updates = read
+                .into_iter()
+                .map(|(position, index)| {
+                    let record = &definition.findings[&index];
+                    Update {
+                        summary: Summary::new(definition.finding_id(index), record),
+                        event: definition.event_at(position, index),
+                        detail: input.detail.then_some(record.finding.detail.as_str()),
+                        evidence: input.detail.then_some(&record.finding.evidence),
+                    }
+                })
+                .collect();
+            response = Some(serde_json::to_value(UpdatesPage {
+                id,
+                label: definition.settings.shown_label(),
+                cursor,
+                more,
+                updates,
+            })?);
             Ok(changed.then_some(()))
         })?;
         response.ok_or_else(|| "unknown follower ID".into())
@@ -1336,6 +1335,9 @@ impl App {
                 .last_review
                 .filter(|review| review.read_at >= Some(requested_at))
             {
+                let input_shortened = review
+                    .input_shortened()
+                    .then_some("See warnings in followers with detail:true.");
                 return (
                     ReviewNow::Completed,
                     Some(documents::ReviewOutcome {
@@ -1343,6 +1345,7 @@ impl App {
                         completed_at: review.completed_at,
                         failed: review.error.is_some(),
                         coverage: review.coverage,
+                        input_shortened,
                         items: review.findings,
                     }),
                 );
@@ -1860,11 +1863,14 @@ fn follower_document(
     let last_review = definition.last_review.as_ref();
     serde_json::to_value(FollowerDocument {
         id: definition.id,
+        label: definition.settings.shown_label(),
         state,
         restore_error: (!active && !leased_elsewhere)
             .then_some(definition.restore_error.as_deref())
             .flatten(),
         leased_elsewhere: (detail || leased_elsewhere).then_some(leased_elsewhere),
+        reviewer_provider: definition.reviewer.provider,
+        delivery: definition.settings.delivery,
         target,
         focus: if detail {
             definition.settings.focus.clone()
@@ -2028,7 +2034,7 @@ const ADOPTING: &str =
     "Only a registered session can adopt a follower, also when 'session' is passed.";
 
 fn missing_registration(hint: &str) -> crate::Error {
-    format!("No session is registered for this process. Seguimi's hooks register it. Likely causes: hooks are turned off in seguimi's configuration, the plugin is not installed (check with `seguimi plugin status`), Codex does not trust its hooks (see /hooks), or the session was opened before the install and needs a restart. {hint}").into()
+    format!("No session is registered for this process. Seguimi's hooks register it. Check `seguimi plugin status`. If Codex's plugin is installed and current, look in /hooks whether Codex trusts its hooks. Other likely causes: the plugin is not installed, hooks are turned off in seguimi's configuration, or the session was opened before the install and needs a restart. {hint}").into()
 }
 
 fn target_cwd(

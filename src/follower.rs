@@ -977,7 +977,7 @@ impl Task {
         .into_iter()
         .filter_map(|(cut, what)| cut.then_some(what))
         .collect();
-        (!cuts.is_empty()).then(|| format!("Shortened in the prompt: {}.", cuts.join(", ")))
+        (!cuts.is_empty()).then(|| format!("{}{}.", state::SHORTENED, cuts.join(", ")))
     }
 
     async fn review(

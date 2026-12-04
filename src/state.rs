@@ -230,6 +230,15 @@ pub struct Review {
     pub unknown: Unknown,
 }
 
+/// How the warning about a shortened prompt starts.
+pub const SHORTENED: &str = "Shortened in the prompt: ";
+
+impl Review {
+    pub fn input_shortened(&self) -> bool {
+        self.warnings.iter().any(|it| it.starts_with(SHORTENED))
+    }
+}
+
 #[derive(Debug, schemars::JsonSchema)]
 pub struct ReviewStartTime {
     /// Review start time in Unix milliseconds.

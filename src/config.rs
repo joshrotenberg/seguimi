@@ -9,10 +9,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::{Result, session::Provider, storage::Unknown};
+use crate::{Result, session::Provider, storage::Unknown, text::line};
 
 /// How much of a transcript is read at once, in bytes.
 pub const HISTORY_LIMIT: usize = 512 * 1024;
+
+/// The length of a follower's label, in characters.
+const MAX_LABEL: usize = 40;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,6 +79,9 @@ pub struct Settings {
     pub model: Option<String>,
     pub effort: Option<Effort>,
     pub focus: String,
+    /// Build 5debe7c keeps it as a field that it does not know.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
     pub delivery: Delivery,
     pub tell_user: TellUser,
     pub turn_end: bool,
@@ -220,6 +226,9 @@ pub struct ReviewerPlan {
     pub effort_source: ReviewerSource,
 }
 
+/// `explicit` is a provider that was named, `other_provider` is from `other`, and
+/// `target_provider_fallback` is the session's own provider, from `auto`. `legacy`
+/// is from a build that did not save it.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewerSelection {
@@ -235,6 +244,11 @@ pub enum ReviewerSelection {
 
 fn strict_settings<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<Settings, D::Error> {
     let patch = Patch::deserialize(input)?;
+    if patch.label.is_some() {
+        return Err(serde::de::Error::custom(
+            "label names one follower. Set it with follow or configure.",
+        ));
+    }
     Settings::default()
         .patched(patch)
         .map_err(serde::de::Error::custom)
@@ -262,6 +276,8 @@ pub struct Patch {
     pub effort: Option<Option<Effort>>,
     /// What the reviewer should look for.
     pub focus: Option<String>,
+    /// A short name for this follower, shown with its items. Empty removes it.
+    pub label: Option<String>,
     /// `push` sends items to the agent, `quiet` waits for `updates`.
     pub delivery: Option<Delivery>,
     /// How much the agent tells the user about items.
@@ -344,6 +360,7 @@ impl Default for Settings {
             model: None,
             effort: None,
             focus: String::new(),
+            label: String::new(),
             delivery: Delivery::Push,
             tell_user: TellUser::default(),
             turn_end: true,
@@ -409,8 +426,22 @@ impl Settings {
             max_reopens,
             rotate_after_input_tokens,
         );
+        if let Some(label) = patch.label {
+            let label = label.trim();
+            if label.lines().count() > 1 || label.chars().count() > MAX_LABEL {
+                return Err(
+                    format!("label must be one line of at most {MAX_LABEL} characters").into(),
+                );
+            }
+            self.label = label.to_owned();
+        }
         self.validate()?;
         Ok(self)
+    }
+
+    /// The label as hooks and tools show it.
+    pub fn shown_label(&self) -> Option<String> {
+        Some(line(&self.label, MAX_LABEL)).filter(|label| !label.is_empty())
     }
 
     pub fn tool_patched(mut self, mut patch: Patch) -> Result<Self> {
@@ -426,6 +457,7 @@ impl Settings {
     /// The settings as tools show them.
     pub fn public(&self) -> Value {
         let mut settings = serde_json::json!(Self {
+            label: self.shown_label().unwrap_or_default(),
             unknown: Unknown::default(),
             ..self.clone()
         });
@@ -439,24 +471,48 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.initial_context_bytes > HISTORY_LIMIT {
-            return Err("initial_context_bytes must be at most 524288".into());
-        }
-        if !(1..=20).contains(&self.lines_per_delivery)
-            || !(1..=20).contains(&self.lines_per_hook)
-            || !(1..=1000).contains(&self.lines_per_hour)
-            || !(1..=32).contains(&self.max_items)
-            || [self.timeout_seconds, self.tool_reviewer.timeout_seconds]
+        let timeouts = [self.timeout_seconds, self.tool_reviewer.timeout_seconds];
+        let mut invalid: Vec<_> = [
+            ("lines_per_delivery", self.lines_per_delivery, 1, 20),
+            ("lines_per_hook", self.lines_per_hook, 1, 20),
+            ("lines_per_hour", self.lines_per_hour, 1, 1000),
+            ("max_items", self.max_items, 1, 32),
+            (
+                "idle_seconds",
+                self.idle_seconds as usize,
+                1,
+                u32::MAX as usize,
+            ),
+            ("reviews_per_hour", self.reviews_per_hour as usize, 0, 3600),
+            (
+                "initial_context_bytes",
+                self.initial_context_bytes,
+                0,
+                HISTORY_LIMIT,
+            ),
+        ]
+        .into_iter()
+        .chain(
+            timeouts
                 .into_iter()
                 .flatten()
-                .any(|seconds| !(1..=3600).contains(&seconds))
-            || self.idle_seconds == 0
-            || self.reviews_per_hour > 3600
-            || self.focus.len() > 4096
-        {
-            return Err("invalid settings: lines_per_delivery and lines_per_hook must be 1 to 20, lines_per_hour 1 to 1000, max_items 1 to 32, timeout_seconds 1 to 3600, idle_seconds positive, reviews_per_hour at most 3600, and focus at most 4096 bytes".into());
+                .map(|seconds| ("timeout_seconds", seconds as usize, 1, 3600)),
+        )
+        .filter(|(_, value, lowest, highest)| !(lowest..=highest).contains(&value))
+        .map(|(key, value, lowest, highest)| {
+            format!("{key} is {value} and must be {lowest} to {highest}")
+        })
+        .collect();
+        if self.focus.len() > 4096 {
+            invalid.push(format!(
+                "focus has {} bytes and must have at most 4096",
+                self.focus.len()
+            ));
         }
-        Ok(())
+        if invalid.is_empty() {
+            return Ok(());
+        }
+        Err(format!("invalid settings: {}", invalid.join(", ")).into())
     }
 }
 

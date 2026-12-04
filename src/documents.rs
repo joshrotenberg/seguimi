@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    config::{ReviewerSelection, Severity},
+    config::{Delivery, ReviewerSelection, Severity},
     coverage::Coverage,
     findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Status, Verdict},
     health::{Failures, LastOutcome},
@@ -250,6 +250,9 @@ pub struct UpdatesPage<'a> {
     /// Follower whose changes are reported.
     #[schemars(with = "String")]
     pub id: Uuid,
+    /// Name of the follower, if it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Pass this cursor to continue reading.
     pub cursor: usize,
     /// Number of updates after this page.
@@ -313,6 +316,9 @@ pub struct FollowerDocument<'a> {
     /// Stable follower identifier.
     #[schemars(with = "String")]
     pub id: Uuid,
+    /// Name of the follower, if it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Current follower state.
     pub state: &'static str,
     /// Reason the saved follower could not be restored, when present.
@@ -321,6 +327,11 @@ pub struct FollowerDocument<'a> {
     /// Whether another server holds the lease, omitted in compact output when false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leased_elsewhere: Option<bool>,
+    /// Provider that runs the reviews.
+    #[schemars(with = "String")]
+    pub reviewer_provider: Provider,
+    /// How items reach the session.
+    pub delivery: Delivery,
     /// Target provider, session ID and working directory.
     pub target: FollowerTarget<'a>,
     /// Review focus limited to 120 characters in compact output.
@@ -474,6 +485,9 @@ pub struct ReviewOutcome {
     /// Whether the reviewer saw what the review is about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Coverage>,
+    /// Where to read what seguimi shortened in the reviewer's input, if it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_shortened: Option<&'static str>,
     /// Items it added or changed, by severity, or by kind without one.
     pub items: BTreeMap<String, usize>,
 }
