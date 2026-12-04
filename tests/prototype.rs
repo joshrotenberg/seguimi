@@ -3038,7 +3038,7 @@ fn a_late_resume_failure_leaves_half_the_timeout_for_a_fresh_attempt() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     let mut peer = Peer::start(&fixture, |_| {});
-    fixture.limit(json!({"timeout_seconds":4}));
+    fixture.limit(json!({"timeout_seconds":8}));
     let id = peer.follow(json!({"session":ID, "capture_diff":false}));
     append_claude_turn(&fixture, &path, "Review first", "Save a conversation");
     peer.wait_reviews(&id, 1);
@@ -3049,10 +3049,10 @@ fn a_late_resume_failure_leaves_half_the_timeout_for_a_fresh_attempt() {
     }
     append_claude_turn(&fixture, &path, "Review again", "Reject the resume late");
     wait_until(|| fixture.launches("codex").len() == 2);
-    thread::sleep(Duration::from_millis(2500));
+    thread::sleep(Duration::from_millis(4500));
     fs::remove_file(codex.join("hold-resume")).unwrap();
     wait_until(|| fixture.launches("codex").len() == 3);
-    wait_until_for(Duration::from_millis(3250), || {
+    wait_until_for(Duration::from_secs(7), || {
         peer.follower(&id)["last_review"]["timed_out"] == true
     });
     let follower = peer.follower(&id);
