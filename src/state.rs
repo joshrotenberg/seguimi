@@ -29,8 +29,8 @@ use crate::{
     process::{self, Identity},
     storage::{
         CommitMark, ReviewProcesses, ReviewerStart, RotationReason, SavedReviewer, Unknown,
-        content_hash, lock, log_unreadable, read, read_logged, registration_host, remove_file,
-        write,
+        content_hash, lock, log_unreadable, naming, read, read_logged, registration_host,
+        remove_file, write,
     },
     text::bounded_redaction,
 };
@@ -67,6 +67,16 @@ impl Target {
 pub enum Owner {
     Session(SessionKey),
     Process(Identity),
+}
+
+impl Owner {
+    /// The owner of a follower that another session or process cannot use.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Session(_) => "another session",
+            Self::Process(_) => "a host process without a registered session",
+        }
+    }
 }
 
 pub fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
@@ -1316,7 +1326,7 @@ impl Store {
         {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
+            Err(error) => return Err(naming(&self.lease_path(id), error)),
         };
         match file.try_lock_shared() {
             Ok(()) => Ok(false),

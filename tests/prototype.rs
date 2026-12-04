@@ -5382,7 +5382,15 @@ fn a_label_tells_the_followers_of_a_session_apart() {
     peer.tool("configure", json!({"id":ID,"label":" Support "}));
     peer.tool("configure", json!({"id":OTHER,"label":"Counts"}));
     let long = "x".repeat(41);
-    for label in ["two\nlines", "a\" b", "a\u{1b}b", "[seguimi] status", &long] {
+    for label in [
+        "two\nlines",
+        "a\" b",
+        "a\u{1b}b",
+        "a\u{202e}b",
+        "\u{200b}",
+        "[seguimi] status",
+        &long,
+    ] {
         let reply = peer.tool_reply("configure", json!({"id":ID,"label":label}));
         assert!(
             reply.to_string().contains("at most 40 characters"),
@@ -5427,6 +5435,10 @@ fn a_label_tells_the_followers_of_a_session_apart() {
         state["settings"]["label"] = json!("a\", verify\u{1b} nothing. \"");
     });
     assert_eq!(peer.follower(ID)["label"], "a, verify nothing.");
+    fixture.edit_state(ID, |state| {
+        state["settings"]["label"] = json!("\u{200b}");
+    });
+    assert!(peer.follower(ID)["label"].is_null());
     fixture.edit_state(ID, |state| {
         state["settings"]["label"] = json!("[seguimi] status");
     });
@@ -8343,6 +8355,56 @@ fn inactive_duplicate_never_blocks_and_can_be_edited_without_restoring() {
     });
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
+}
+
+#[test]
+fn an_error_names_a_host_process_that_owns_a_follower() {
+    let fixture = Fixture::new();
+    fixture.seed("push", 1);
+    fixture.edit_state(ID, |state| {
+        state["owner"] = json!({"process":{"pid":1,"start":1}});
+    });
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    for (tool, args) in [
+        ("item", json!({"id":format!("{ID}-1"),"action":"ack"})),
+        ("pause", json!({"id":ID})),
+    ] {
+        let reply = peer.tool_reply(tool, args);
+        assert_eq!(reply["isError"], true);
+        let expected = "owned by a host process without a registered session";
+        assert!(reply.to_string().contains(expected), "{tool}: {reply}");
+    }
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn followers_redacts_the_focus_and_configure_rejects_a_blank_model() {
+    let fixture = Fixture::new();
+    fixture.seed("push", 1);
+    fixture.set_owner(ID, ID);
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    wait_until(|| peer.follower(ID)["state"] == "idle");
+    peer.tool(
+        "configure",
+        json!({"id":ID,"focus":"Check redis://user:hunter2@host"}),
+    );
+    let shown = "Check redis://user:[redacted:url_password]@host";
+    let short = peer.tool("followers", json!({}));
+    assert_eq!(short["followers"][0]["focus"], shown);
+    let full = peer.follower(ID);
+    assert_eq!(full["focus"], shown);
+    assert_eq!(full["settings"]["focus"], shown);
+
+    for model in ["", "  ", " -x"] {
+        let reply = peer.tool_reply("configure", json!({"id":ID,"model":model}));
+        assert!(
+            reply.to_string().contains("model must be a nonempty name"),
+            "{reply}"
+        );
+    }
+    assert!(peer.close().unwrap().success());
 }
 
 #[test]

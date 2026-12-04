@@ -39,6 +39,23 @@ fn count(journal: &Journal, table: &str) -> i64 {
 }
 
 #[test]
+fn an_error_names_the_path_that_cannot_be_written() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    fs::write(&file, "").unwrap();
+    let directory = root.path().join("directory");
+    fs::create_dir(&directory).unwrap();
+    for (path, named) in [
+        (file.join("journal.db"), &file),
+        (directory.clone(), &directory),
+    ] {
+        let error = Journal::open(path).err().unwrap().to_string();
+        let expected = format!("cannot write {}", named.display());
+        assert!(error.starts_with(&expected), "{error}");
+    }
+}
+
+#[test]
 fn servers_starting_together_create_one_journal() {
     let root = tempfile::tempdir().unwrap();
     let open = || Journal::open(root.path().join("journal.db")).unwrap();

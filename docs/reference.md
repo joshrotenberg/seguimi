@@ -52,6 +52,9 @@ reviews began stay in force.
 | `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
 | `unfollow` | Pass `id` to stop the follower, cancel any running review and hide it with its items. They stay in `journal.db` until a server start deletes them after `retention_days`. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
 
+Errors are JSON with an `error` text, except for arguments that do not fit a tool's
+schema. Those are rejected in plain text, starting with `Invalid input`.
+
 State-changing calls return the id, resulting status or state, and
 `updated_at`. `follow` and `configure` also return the `reviewer` with its
 provider and why it was selected. An implicit `follow` can also suggest adoption candidates.
