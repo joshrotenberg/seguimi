@@ -1592,9 +1592,16 @@ owns its reviewer launcher and tests. It uses `claude-wrapper` and
 
 ## 12. Plans
 
-The two design subsections below are not built. Each part moves into the
+The two design subsections below, "Design for the first release" and
+"After the first release", are not built. Each part moves into the
 sections above when it lands. The smoke checklist and the repository notes
 at the end of this section are current.
+
+### Scope of the first release
+
+Decided on 2026-12-04 and recorded in `docs/release-scope.md`: what stays,
+what is parked and the order of work. Where the subsections below differ from
+that page, the page applies.
 
 ### Design for the first release
 
