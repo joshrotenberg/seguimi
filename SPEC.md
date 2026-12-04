@@ -401,6 +401,21 @@ commits changed only which characters a label can have, its tests and the guides
 - `dev/migrate.py items` passed with `5debe7c` as the old build.
 - Not covered: pushed lines in Codex, and a rollback after a label was set.
 
+### Live results for repeats at the reopen limit and stopped reviewers
+
+On 2026-12-04 on macOS, with scratch state and the real CLIs.
+
+- On `9f72332`, a Claude reviewer of a Codex session reported two defects, with
+  `max_reopens = 1`. Both were resolved without a fix. The next review reopened them.
+  After the second resolve they stayed resolved, and the next hook had one line for each
+  with "ask the user before another fix". Two later reviews reported them again without
+  another line. The hook commands were run by hand, because the Codex run had hooks
+  switched off.
+- On `c99b4b7`, a Claude Code session had a reviewer with an unknown model. After the
+  second failed review, the status line came with the next tool call in the same turn.
+  The stored error named the `model` setting, and `review_now` had `failure` and `stopped`.
+- `dev/migrate.py items` passed on `9f72332` with `4279f24` as the old build.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
