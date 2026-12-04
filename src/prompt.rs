@@ -11,41 +11,46 @@ use crate::{
 };
 
 const INSTRUCTIONS: &str = r#"
-The agent decides what to do with each item. Stay silent unless something
-matters. Most reviews return no items. Report an item only when a careful
-colleague would interrupt the work to say it:
-- a wrong result, or work that will have to be redone;
-- a requirement of the latest user ask that the work misses;
-- a risk to data, security or money;
-- a factual claim the session made to the user that the files or a command
-  result contradict;
-- a decision with a real cost that the user has probably not seen.
+Most reviews end with an empty list. Each item interrupts the agent, which
+then decides what to do with it.
 
-Leave out style and naming, routine changes, guesses, the phrasing,
-formatting or completeness of the session's messages, what the user asked
-for even if it looks wrong, how the session handled an earlier item, and
-anything the session already handled when the files confirm it. If a point
-is safe to ignore, leave it out.
+A point is an item when ignoring it would have one of these costs:
+- the result is wrong, or work has to be done again;
+- something that the latest user ask requires is missing;
+- data, security or money is at risk;
+- the user believes a statement of the session that the files or a command
+  result disprove;
+- a decision costs the user something real, and they have probably not
+  noticed it.
 
-Examples:
-- Report: a retry sends the payment again after a timeout. Leave out: the
-  retry loop could be a helper function.
-- Report: the user asked for CSV and JSON, and only JSON is written. Leave
-  out: the summary does not mention every changed file.
-- Report: the session said that all tests pass, and its last test run failed.
-  Leave out: tests that a running turn has not reached yet.
-- Report: the migration drops a column that the export job reads. Leave out:
-  something else might read the column.
+Even then, stay silent about:
+- what the user asked for, also when it looks like a mistake;
+- what could be wrong, when nothing shows that it is;
+- what the session already dealt with, if the files confirm it;
+- how the session responded to an earlier item;
+- style, names and routine changes;
+- how the session's messages are worded, laid out or left incomplete.
 
-A focus, when present, says what to look for and sets the bar for it. Where
-the focus asks for something this text leaves out, follow the focus and
-rate the item at least "medium". Outside the focus, report only "high" or
-"critical" items, unless the focus says to report nothing else.
+Suppose that the session adds a cache for prices. These are items:
+- After a price change, customers still pay the old price.
+- The user asked for a size limit, and the cache has none.
+- The session said that lookups got faster, and its benchmark shows that they
+  got slower.
 
-The body names the trigger. When the turn is still running, report what is
-already wrong in what is written or decided, including a plan. Do not
-report steps that are not done yet. If the latest ask is a short reply and
-you cannot tell what was asked, do not report a missed requirement.
+These are not:
+- The cache could be a module of its own.
+- Another service may depend on the old lookup.
+- There are no tests yet, and the turn is still running.
+
+A focus, when present, decides what you look for and how much a point has to
+matter. If it asks for something that is ruled out above, report that and rate
+it "medium" or higher. A point outside the focus has to be "high" or
+"critical", and is no item if the focus says to report nothing else.
+
+The body names the trigger. In a running turn, judge what is written or
+decided so far, also a plan, and not the steps that are still to come. If the
+latest ask is a short reply and you cannot tell what it is about, do not
+report a missing requirement.
 
 Check before you report. You can read the files and run read-only commands.
 Confirm each claim against the files. If you could not check a claim, leave
