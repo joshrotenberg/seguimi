@@ -213,6 +213,9 @@ pub struct Record {
     recheck_suspended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_at: Option<u64>,
+    /// When a hook last put it into the session, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_at: Option<u64>,
     /// Note creation time in Unix milliseconds.
     pub created_at: Option<u64>,
     pub updated_at: Option<u64>,
@@ -252,6 +255,7 @@ impl Record {
             stop_blocked: false,
             recheck_suspended: false,
             resolved_at: None,
+            pushed_at: None,
             created_at: Some(review.completed_at),
             updated_at: Some(review.completed_at),
             range: Some(range),
@@ -301,7 +305,8 @@ impl Record {
         let (actor, name) = match status {
             Status::New if self.reopens > 0 => (FOLLOWER, "reopened"),
             Status::New => (SESSION, "reopened"),
-            Status::Delivered => (HOOK, "delivered"),
+            Status::Delivered if self.pushed_at == Some(at) => (HOOK, "delivered"),
+            Status::Delivered => (SESSION, "read"),
             Status::Acked => (SESSION, "acked"),
             Status::Dismissed => (SESSION, "dismissed"),
             Status::Resolved => (SESSION, "resolved"),
@@ -325,6 +330,19 @@ impl Record {
             self.offered = false;
             self.stop_blocked = false;
         }
+    }
+
+    /// Records that a hook put it into the session.
+    pub fn pushed(&mut self, at: u64) {
+        self.pushed_at = Some(at);
+        self.set_status(Status::Delivered, at);
+    }
+
+    /// When it was pushed, if it needs an answer and got none.
+    pub fn untouched_since(&self) -> Option<u64> {
+        self.pushed_at.filter(|at| {
+            self.status() == Status::Delivered && self.is_open() && self.updated_at() <= *at
+        })
     }
 
     pub fn reopen(&mut self, at: u64) {

@@ -14,20 +14,20 @@ use crate::{
     config::{HISTORY_LIMIT, TellUser},
     coverage::{self, Coverage},
     findings::{self, Attribution, Range, ReviewReply},
-    health::{ErrorClass, Outcome},
+    health::{ErrorClass, Hold, Outcome, frees_at, within_hour},
     log,
     prompt::{self, Context, Known},
     reviewer::{self, Launcher},
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
-        self, Checkpoint, Definition, FileIdentity, Lease, PendingRecheck, Raised, Review,
+        self, Checkpoint, Definition, FileIdentity, Lease, Owner, PendingRecheck, Raised, Review,
         SessionKey, Store,
     },
     storage::{CommitMark, ReviewerStart, RotationReason, SavedReviewer},
     text::{self, bounded_redaction},
     turns::{
-        ConsumedTrigger, Control, Live, Progress, Record, Request, Response, Turns, log_entry,
-        rotation_reason, without_hook_lines,
+        ConsumedTrigger, Control, Live, Past, Progress, Record, Request, Response, Turns,
+        log_entry, rotation_reason, without_hook_lines,
     },
 };
 
@@ -47,32 +47,36 @@ pub fn start(
         ..control
     };
     let cwd = control.cwd.clone();
-    let (id, depth, failures) = (definition.id, definition.depth, definition.health.failures);
-    Live::start(
-        launcher,
-        id,
-        depth,
-        control,
-        failures,
-        restored_at,
-        |turns| {
-            let last_position = history.start;
-            let task = Task {
-                turns,
-                store,
-                id,
-                depth,
-                history,
-                attempted_rechecks: definition.attempted_rechecks.clone(),
-                last_diff: None,
-                started_in: definition.started_in.clone().unwrap_or_else(|| cwd.clone()),
-                cwd,
-                reviewed: definition.last_review.is_some(),
-                last_position,
-            };
-            task.run(lease)
-        },
-    )
+    let (id, depth) = (definition.id, definition.depth);
+    let past = Past {
+        started: definition.review_starts.clone(),
+        ended: definition
+            .last_review
+            .as_ref()
+            .and_then(|review| review.completed_at),
+        failures: definition.health.failures,
+    };
+    let mut history = history;
+    for at in definition.rejections.prompts {
+        history.progress.prompted(at);
+    }
+    Live::start(launcher, id, depth, control, past, restored_at, |turns| {
+        let last_position = history.start;
+        let task = Task {
+            turns,
+            store,
+            id,
+            depth,
+            history,
+            attempted_rechecks: definition.attempted_rechecks.clone(),
+            last_diff: None,
+            started_in: definition.started_in.clone().unwrap_or_else(|| cwd.clone()),
+            cwd,
+            reviewed: definition.last_review.is_some(),
+            last_position,
+        };
+        task.run(lease)
+    })
 }
 
 pub struct History {
@@ -300,6 +304,7 @@ impl History {
             self.progress.turn.dirty = false;
             self.progress.ended = false;
             self.progress.tools = 0;
+            self.progress.unreviewed = 0;
             if self.transcript_note.is_some() {
                 self.start = self.position().unwrap_or(self.start);
                 self.latest_ask.clear();
@@ -521,15 +526,35 @@ impl Task {
                 }
                 Err(error) => return Err(error.into()),
             }
-            if let Some(position) = self.history.position()
-                && let Some(reason) = self.turns.trigger(&control, &self.history.progress)
-            {
+            let Some(position) = self.history.position() else {
+                continue;
+            };
+            let trigger = self.turns.trigger(&control, &self.history.progress);
+            self.record_held();
+            if let Some(reason) = trigger {
                 self.follow_directory().await?;
                 control.cwd.clone_from(&self.cwd);
                 self.check(&control, reason, position).await?;
             }
         }
         Ok(())
+    }
+
+    /// Adds a trigger that has to wait to the history. One that back-off skipped has
+    /// a review of its own there.
+    fn record_held(&self) {
+        let Some((trigger, reason)) = self.turns.new_hold() else {
+            return;
+        };
+        if self.store.has_history() && reason != Hold::BackOff {
+            // The record is optional, so it does not wait for the store.
+            let _ = self.store.update(self.id, false, |definition| {
+                let reason = serde_json::to_string(&reason)?;
+                let text = format!("{trigger}: {}", reason.trim_matches('"'));
+                definition.log("held", Some(text));
+                Ok(Some(()))
+            });
+        }
     }
 
     /// Reviews cover the directory that the session is working in.
@@ -580,6 +605,9 @@ impl Task {
         let Some(subject) = self.subject(control, reason, &definition).await? else {
             return Ok(());
         };
+        if reason != "manual" && self.backs_off(control, reason).await? {
+            return Ok(());
+        }
         let (body, cuts) = self.prompt(control, reason, &subject)?;
         let range = Range {
             start_byte: self.last_position.max(self.history.start),
@@ -672,8 +700,32 @@ impl Task {
         self.history.clear_activity();
         self.history.transcript_note = None;
         self.history.progress.dirty = false;
+        self.history.progress.unreviewed = 0;
         self.history.progress.turn.dirty = false;
         Ok(())
+    }
+
+    /// Whether this trigger is skipped, because the last reviews were rejected.
+    async fn backs_off(&mut self, control: &Control, reason: &'static str) -> Result<bool> {
+        let prompts = self.history.progress.prompts;
+        let saving = self.save(|definition| {
+            let own = matches!(&definition.owner, Some(Owner::Session(owner)) if *owner == definition.target.key);
+            if !own || definition.review_generation != control.generation {
+                return Ok(None);
+            }
+            let skip = definition.rejections.skip(&definition.findings, prompts);
+            definition.check_back_off(state::now_ms());
+            Ok(skip)
+        });
+        let skip = saving.await?;
+        if skip != Some(true) {
+            return Ok(false);
+        }
+        let progress = &mut self.history.progress;
+        let trigger = self.turns.consume_trigger(reason, true, progress);
+        self.turns.pass_over(reason, Hold::BackOff, progress);
+        self.record_skipped(control, reason, &trigger, Some(Hold::BackOff));
+        Ok(true)
     }
 
     /// What there is to review. With nothing, the trigger is used up and the
@@ -681,7 +733,7 @@ impl Task {
     async fn subject(
         &mut self,
         control: &Control,
-        reason: &str,
+        reason: &'static str,
         definition: &Definition,
     ) -> Result<Option<Subject>> {
         let last_review = definition.last_review.as_ref();
@@ -721,7 +773,17 @@ impl Task {
             if !self.turns.reconfigured() {
                 let progress = &mut self.history.progress;
                 let trigger = self.turns.consume_trigger(reason, true, progress);
-                self.record_skipped(control, reason, &trigger);
+                self.record_skipped(control, reason, &trigger, None);
+            }
+            return Ok(None);
+        }
+        let unreviewed = self.history.progress.unreviewed;
+        // After a restart, an unchanged tree cannot be told from a changed one.
+        let changed = diff_changed && (self.last_diff.is_some() || unreviewed > 0);
+        if reason != "manual" && unreviewed < control.settings.min_tool_calls && !changed {
+            if !self.turns.reconfigured() {
+                self.turns
+                    .pass_over(reason, Hold::Floor, &mut self.history.progress);
             }
             return Ok(None);
         }
@@ -797,8 +859,15 @@ impl Task {
             .write(Some(&session), Some(self.id), log::Event::Review(entry));
     }
 
-    fn record_skipped(&self, control: &Control, reason: &str, trigger: &ConsumedTrigger) {
+    fn record_skipped(
+        &self,
+        control: &Control,
+        reason: &str,
+        trigger: &ConsumedTrigger,
+        held: Option<Hold>,
+    ) {
         let mut entry = log_entry(control, reason, trigger);
+        entry.held = held.or(entry.held);
         entry.outcome = Outcome::Skipped;
         if self.store.has_history() || control.settings.tell_user == TellUser::Verbose {
             // The record is optional, so it does not wait for the store.
@@ -1163,6 +1232,7 @@ impl Finished<'_> {
         let lost = completed.reply.skipped > 0
             || completed.review.dropped > 0
             || !completed.reply.warnings.is_empty();
+        let returned = completed.reply.findings.len();
         let read_at = completed.review.read_at.unwrap_or_default();
         let updates = definition.update_count();
         entry.repeats = definition.apply_review(
@@ -1192,6 +1262,19 @@ impl Finished<'_> {
             };
             definition.health.record(outcome, at);
             entry.outcome = outcome;
+            definition
+                .rejections
+                .reviewed(returned, &entry.findings, entry.repeats);
+            entry.rejected = std::mem::take(&mut definition.rejections.unlogged);
+            definition.check_back_off(at);
+            let starts = &mut definition.review_starts;
+            starts.retain(|start| within_hour(*start, at));
+            starts.push_back(entry.started_at);
+            let limit = definition.settings.reviews_per_hour as usize;
+            let spent = frees_at(starts, limit, at).is_some();
+            if definition.health.budget_spent(spent, at) && spent {
+                definition.log("budget_spent", None);
+            }
         }
         definition.record_review(entry.clone());
         if completed.review.reviewer_session.is_some() {

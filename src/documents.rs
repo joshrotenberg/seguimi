@@ -12,7 +12,7 @@ use crate::{
     health::{Failures, LastOutcome},
     session::Provider,
     state::{Review, SessionKey, UpdateEvent},
-    turns::{Budget, ReviewNow},
+    turns::{Budget, Held, ReviewNow},
 };
 
 impl Record {
@@ -335,6 +335,9 @@ pub struct FollowerDocument<'a> {
     /// Failed reviews since the last one that worked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failures: Option<Failures>,
+    /// A trigger that has not started a review yet, and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
     /// Last review summary, or its complete record in a detailed view.
     pub last_review: LastReview<'a>,
     /// Unix milliseconds when a manual review was last skipped because nothing was new.

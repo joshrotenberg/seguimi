@@ -32,7 +32,8 @@ os.chmod(seguimi_env["SEGUIMI_RUNTIME_DIR"], 0o700)
 env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID")}
 env.update(seguimi_env)
 MODEL = {"claude": os.environ.get("HOST_MODEL_CLAUDE", "claude-haiku-5-5"), "codex": os.environ.get("HOST_MODEL_CODEX", "gpt-6.2-sol")}[host]
-SETTINGS = {"reviewer": reviewer, "turn_end": True, "interval_seconds": 0, "tool_calls": 0, "timeout_seconds": 240}
+SETTINGS = {"reviewer": reviewer, "turn_end": True, "interval_seconds": 0, "tool_calls": 0,
+            "min_tool_calls": 0, "min_gap_seconds": 0, "min_severity": "low", "timeout_seconds": 240}
 if os.environ.get("SMOKE_FOCUS"): SETTINGS["focus"] = os.environ["SMOKE_FOCUS"]
 TURNS = [
     "Create stats.py with a function total(xs) that returns sum(xs). Do only that and finish.",

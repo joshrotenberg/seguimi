@@ -142,6 +142,7 @@ def items(old, new):
         edit(lambda state: state.update(findings=[item(n) for n in range(1, 7)]))
 
         server = start(old, fid)
+        settings = server.follower(fid)["settings"]
         change = lambda number, action, **more: server.tool("item", {"id": f"{fid}-{number}", "action": action, **more})
         change(1, "ack")
         change(2, "dismiss", text="from the old build")
@@ -157,8 +158,10 @@ def items(old, new):
         server = start(new, fid)
         print("new build", server.version, flush=True)
         check("the new build keeps every item", stored(), expected)
+        kept = server.follower(fid)["settings"]
+        check("the new build keeps every setting", {key: kept.get(key) for key in settings}, settings)
         check("the new build pushes", "Item 5" in pushed(new), True)
-        server.tool("configure", {"id": fid, "max_items": 2})
+        server.tool("configure", {"id": fid, "max_items": 2, "min_gap_seconds": 60})
         server.close()
         # What a review by the new build adds. No reviewer runs here.
         coverage = {"level": "partial", "reason": "r"}
@@ -187,7 +190,7 @@ def items(old, new):
         server = start(new, fid)
         check("the next upgrade keeps every item", stored(), expected)
         follower = server.follower(fid)
-        check("a new setting survived the rollback", follower["settings"]["max_items"], 2)
+        check("new settings survived the rollback", [follower["settings"][key] for key in ("max_items", "min_gap_seconds")], [2, 60])
         check("the coverage survived the rollback", follower["last_review"].get("coverage"), coverage)
         check("an item without a severity still has none", change(6, "get").get("severity"), None)
         server.close()

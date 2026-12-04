@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    health::{ErrorClass, Level, Outcome},
+    health::{ErrorClass, Hold, Level, Outcome},
     storage::{SessionKey, now_ms},
 };
 
@@ -78,6 +78,9 @@ pub struct Review {
     pub trigger: String,
     /// Tool calls in the session since the last trigger.
     pub tool_calls: u32,
+    /// Why the trigger waited or was passed over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Hold>,
     pub directory: PathBuf,
     pub started_at: u64,
     pub duration_ms: u64,
@@ -101,6 +104,9 @@ pub struct Review {
     /// Closed points that it raised again and that were dropped.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub repeats: usize,
+    /// Earlier reviews that turned out to be rejected since the last entry.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rejected: usize,
     /// The numbers of the items it added or changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<usize>,
