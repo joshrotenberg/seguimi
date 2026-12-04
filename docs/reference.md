@@ -45,7 +45,7 @@ reviews began stay in force.
 | --- | --- |
 | `follow` | `{}` selects the current session. The result can suggest up to three inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
 | `followers` | Lists local live followers, the session's own inactive ones, and inactive followers in its working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, label, state, reviewer provider, delivery, target, focus (120 characters), item counts, budget, last review summary with its `coverage`, and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `held` shows a trigger that has not started a review yet (see [Pace](#pace)). `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
-| `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, kind, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`, and an item with several events has several rows. The status is the one after this call, which can mark an item `delivered` (see [Status and recheck](#status-and-recheck)). The result includes the follower's label, the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
+| `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, kind, severity, status, title and URI. Events include `new`, `reopened`, `raised_again`, `recheck_confirmed` and `disputed`, and an item with several events has several rows. The status is the one after this call, which can mark an item `delivered` (see [Status and recheck](#status-and-recheck)). The result includes the follower's label, the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
 | `item` | Pass `id` (an ID or an item URI) and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `comment`. Pass `text` for a comment, or as the reason for `ack`, `dismiss` or `resolve`. The reason is kept as a comment. For those three, `ids` takes up to 50 items in place of `id`. The result then has one entry for each item, with its new `status` or an `error`. Nothing changes if one of them is not an ID. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `comments_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. |
 | `review_now` | Pass `id` to request a review outside the automatic schedule. Add `wait_seconds` (1 to 300, below the host's limit for a tool call) to wait for a review that includes the work up to the request. If it ends in time, the state is `completed` and `review` has its `reason`, `completed_at`, `failed`, `coverage` and item counts by severity, or by kind for items without one. If seguimi shortened the reviewer's input, `input_shortened` says where to read what was cut. `coverage` is still the reviewer's own judgment. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. With `rechecks`, a resolution qualifies as a change until its first recheck. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
@@ -160,8 +160,11 @@ same point again, the item reopens.
 `resolve` sets `resolved`. If a later review reports the same point again, the
 item returns to `new` with the new detail as a comment, and emits `reopened`.
 This happens at most `max_reopens` times (2 by default, 0 for no limit) since
-the last manual reopen. A later repeat is dropped, and so is one that matches a
-dismissed or acked item. The review counts them in `repeats`.
+the last manual reopen. At the limit the item stays `resolved` and emits
+`raised_again` once, with a comment. The session gets one line that says how often it
+reopened and asks the agent to ask the user before another fix. With `quiet`
+delivery the same text is the `hint` in `updates`. Later repeats are dropped, and so
+are those that match a dismissed or acked item. The review counts them in `repeats`.
 
 Each review tells the reviewer what was already raised: its open, dismissed,
 acked and resolved items, the reasons for dismissals, and the titles of open
@@ -302,9 +305,9 @@ rotate_after_input_tokens = 200000
   `ack`, `dismiss` and `resolve` actions.
   Continuations marked `stop_hook_active` and subagent hooks do not block.
 - `offer` announces new items once and points to `updates`. `quiet`
-  leaves delivery to `updates`. In every mode, a user prompt can bring one
+  leaves delivery to `updates`. In every mode, a user prompt or a tool call can bring one
   status line about a follower that keeps failing, has ended or was not
-  restored. With `push` and `offer` there is also one after the first review of a
+  restored. With `push` and `offer` a user prompt can also bring one after the first review of a
   new follower, when back-off starts, and when the reviews or lines of the hour
   are used up. A session gets at most four status lines an hour. Severities are `low`, `medium`, `high`, and
   `critical`.

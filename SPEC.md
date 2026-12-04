@@ -792,7 +792,7 @@ of range is rejected with the name of the setting, the value and the accepted
 range. A value of the wrong type can be rejected without the name.
 
 Changes return `id`, `state` or `status`, and `updated_at` in Unix
-milliseconds. Updates report `new`, `reopened`, `recheck_confirmed` or
+milliseconds. Updates report `new`, `reopened`, `raised_again`, `recheck_confirmed` or
 `disputed`. Each event has its own row, so a page can name an item more than
 once. A page starting at or before the shared read cursor advances it when there is progress.
 
@@ -1280,6 +1280,15 @@ new detail as a comment, and emits `reopened`. This happens at most
 `max_reopens` times, and only if the item was resolved before the review read the
 session. Any other repeat is dropped, and the review counts it in `repeats`.
 
+With rechecks off, a repeat past `max_reopens` is not dropped without a word. The
+item stays `resolved`, gets the new detail as a comment and emits `raised_again`,
+once until it reopens. Push or offer delivers one line with the reopen count that
+asks the host to consult the user before another fix, whatever the minimum
+severity. `updates` gives the same text in `hint`, and the line is not sent when the
+followed session has read that. These repeats do not count as rejected reviews, so
+they do not lead to back-off. The follower keeps them in `raised_again`, which build
+`4279f24` carries along without reading it. That build shows the event as `reopened`.
+
 With `rechecks`, off by default, every repeat of a closed item is dropped, and
 reviews check resolved items:
 
@@ -1351,6 +1360,8 @@ The first four say that it stopped working:
 
 `[seguimi] status, not a review item. Follower {id} {condition}. Tell the user.`
 
+A follower with a label has `("{label}")` after its ID.
+
 | Condition | Text |
 | --- | --- |
 | Two reviews in a row failed | `keeps failing its reviews ({class})` |
@@ -1367,8 +1378,10 @@ Only the first four end with "Tell the user.". The others are not sent with
 `quiet` delivery. The three before the last also name the tuning table in
 `seguimi://skills/patterns`.
 
-Status lines come with a user prompt, never after a tool call, at most one per
-prompt and four an hour for the followers of a session. Each condition is
+The first four come with a user prompt or after a tool call, because a long turn has
+no prompt that could bring them. The others come only with a user prompt. No status
+line blocks Stop. There is at most one per hook and four an hour for the followers
+of a session. Each condition is
 reported once until it clears. One that returns within an hour of clearing
 is reported when that hour is over, if it still holds. A paused follower is
 not reported for failed reviews or coverage.
@@ -1624,7 +1637,7 @@ left out of the guides, as its row says. Each returns by its own decision.
 | Parked | State | Reason |
 | --- | --- | --- |
 | Stop block | Built in round A4. `stop_block` defaults to off. | The plugin never blocks. It is the one place where seguimi forces a turn. |
-| Rechecks and `disputed` | Built in round A4. `rechecks` defaults to off. `resolve` then creates no pending recheck. A point raised again after `resolved` reopens its item, at most `max_reopens` times (default 2). A later repeat is dropped and recorded. A stored `disputed` item counts as closed and is not pushed. | A recheck is a review of the fix, and the design avoids the review, fix, review loop. |
+| Rechecks and `disputed` | Built in round A4. `rechecks` defaults to off. `resolve` then creates no pending recheck. A point raised again after `resolved` reopens its item, at most `max_reopens` times (default 2). At the limit the item stays resolved, and the session is told once to ask the user. Later repeats are dropped and recorded. A stored `disputed` item counts as closed and is not pushed. | A recheck is a review of the fix, and the design avoids the review, fix, review loop. |
 | `offer` delivery | Still accepted. Not in the guides. | The waiting line does the same job. |
 | Following a session other than the caller's | Still works. Not in the guides. Status lines and back-off apply only to a follower owned by the session it follows. | Not what the baseline is tested for. |
 | Resources | They answer reads, and the URI in a line is the id that `item` accepts. List-change and update notifications are still sent. Not in the guides. | Listing and reads are verified in both hosts. Subscriptions and list changes are not (issue 7). Tools and hook lines are the interface. |
@@ -1686,7 +1699,7 @@ ones from measured cost and outcomes.
 
 **Back-off.** A follower slows down when its reviews are rejected. A review
 is rejected when every item it produced was dismissed, was dropped as a
-repeat, or was a finding that was pushed and left untouched through two
+repeat (except at the reopen limit), or was a finding that was pushed and left untouched through two
 later user prompts. A note needs no action, so an untouched note does not
 count. Let `n` be the number of rejected reviews in a row, up to 7. For `n`
 up to 2 nothing changes. From 3, the follower skips `2^(n-3)` triggers
@@ -1730,8 +1743,9 @@ from the follower's items. The reason of a closing action is stored on the item.
 An item line stays a headline with the detail on request. An item with no
 severity is treated as `medium` for `min_severity` and for the push order.
 A status line has fixed text only, with no reviewer or provider prose.
-Status lines arrive with a user prompt, never after a tool call, at most
-one per prompt and four an hour for all of a session's followers. A
+Status lines arrive with a user prompt, at most one per hook and four an hour
+for all of a session's followers. One that says that a reviewer stopped working can
+also come after a tool call (decided after the trial started, issue 125). A
 condition that returns within an hour of clearing is announced after that
 hour, if it still holds.
 Status lines and waiting lines do not count toward the item line limits.
@@ -1806,8 +1820,8 @@ treats a missing kind as `finding`, records a missing coverage as `unknown`
 and accepts `low` and `rechecks`. The follower keeps the first `max_items`
 items and records how many it dropped. A new item whose fingerprint matches
 a resolved item reopens it, up to `max_reopens` times. One that matches a
-dismissed item, or a resolved item at the limit, is dropped, and the drop
-is recorded. The reopen and the record of drops are built.
+dismissed item is dropped, and the drop is recorded. One that matches a resolved
+item at the limit is reported once and then dropped (section 8). The reopen and the record of drops are built.
 
 Names. A generic envelope under the name "finding" would mislead, and the
 kind `note` collides with names that mean other things today. The renames
