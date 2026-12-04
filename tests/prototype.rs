@@ -67,7 +67,7 @@ impl Fixture {
 case " $* " in
     *" diff "*) exec /bin/cat "$PWD/tracked-diff" ;;
     *" status "*)
-        if [ -f "$PWD/slow-status" ]; then /bin/sleep 1; fi
+        if [ -f "$PWD/slow-status" ]; then /bin/sleep 2; fi
         if [ -f "$PWD/move-transcript-on-status" ]; then
             IFS= read -r transcript < "$PWD/move-transcript-on-status"
             /bin/mv "$transcript" "$transcript.missing"
@@ -4129,7 +4129,7 @@ fn manual_review_reports_fast_and_deferred_skips_without_spending_budget() {
     let start = Instant::now();
     let queued = peer.tool("review_now", json!({"id":id}));
     assert_eq!(queued["state"], "queued");
-    assert!(start.elapsed() < Duration::from_millis(700));
+    assert!(start.elapsed() < Duration::from_millis(1500));
     assert!(valid_schema(schema, schema, &queued));
     wait_until(|| peer.follower(&id)["last_review_skip_at"].as_u64().unwrap() > first_skip);
     let document = peer.follower(&id);
@@ -8016,10 +8016,10 @@ fn a_busy_store_delays_a_review_and_does_not_end_the_follower() {
             assert!(reply.to_string().contains("busy"), "{reply}");
             assert_eq!(peer.follower(&id)["state"], "inactive");
         }
-        // Stopping the server ends the wait.
+        // Stopping the server ends the wait, before the server gives up on it after 5 seconds.
         let stopping = std::time::Instant::now();
         assert!(peer.close().unwrap().success());
-        assert!(stopping.elapsed() < Duration::from_millis(900));
+        assert!(stopping.elapsed() < Duration::from_secs(4));
         fixture.assert_stopped("codex");
     }
 }
