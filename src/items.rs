@@ -536,10 +536,11 @@ pub fn reply_schema() -> serde_json::Value {
             "coverage": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["level", "reason"],
+                "required": ["level", "reason", "commands"],
                 "properties": {
                     "level": {"type": "string", "enum": ["full", "partial", "none"]},
-                    "reason": {"type": ["string", "null"]}
+                    "reason": {"type": ["string", "null"]},
+                    "commands": {"type": "string", "enum": ["none_tried", "ran", "none_could_run"]}
                 }
             }
         }

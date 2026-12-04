@@ -353,10 +353,12 @@ optional ones can be null.
 | `title`, `detail` | one sentence, and Markdown |
 | `evidence` | text, a list of paths and lines, or null |
 | `fingerprint` | a short stable name for the point, or null |
-| `coverage` | `level` (`full`, `partial` or `none`) and a `reason` |
+| `coverage` | `level` (`full`, `partial` or `none`), a `reason`, and in `commands` whether the reviewer's commands ran |
 
 The first three items are kept, and the rest are counted. seguimi changes the coverage only
-downwards, when it knows that the reviewer saw less than it said.
+downwards, when it knows that the reviewer saw less than it said. If no command could run, `full`
+becomes `partial`. The reviewer reports that itself, because Claude Code's result does not have the
+results of commands.
 
 A reply that does not follow the schema is read as far as possible. If nothing in it can be read,
 the reviewer is asked once more in the same conversation. `warnings` on the review says what was
@@ -411,7 +413,8 @@ and `followers` shows the reason.
 The kind comes from the error text of the CLI, which can change. Unrecognized text is transient,
 so a wrong guess costs a delay and does not stop the follower.
 
-The session is told after two failures in a row. Each condition is reported once until it clears.
+The session is told after two failures in a row, or after one that a missing sandbox caused. Each
+condition is reported once until it clears.
 
 ## Saved state
 
@@ -477,6 +480,9 @@ All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 
 | The session edits a repository only by path, without entering it. | Its reviews get no diff. |
 | Work inside subagents is not in the activity. | Only their file changes are reviewed. |
 | The session moves to another directory. | Changes left in the earlier one are no longer shown. |
+| The session visits another repository only while a review runs. | If it is then put back outside Git, reviews stay in the earlier repository, or have no diff. |
+| A server restarts after the session was put back outside Git, and before the next review. | A repository that was not reviewed yet is forgotten. The same happens when `follow` runs after the session was put back. |
+| The session is compacted or resumed in a repository, and `follow` runs after that. | The repository counts as its first directory. When the session is put back outside Git, reviews follow it and have no diff. |
 | Two sessions share a worktree. | A review can include the other session's commits. |
 | More than 512 KiB of transcript while no server ran. | The oldest part is skipped, and the review says so. |
 | The first review of a compressed Codex transcript fails. | After a restart, its activity is skipped. |

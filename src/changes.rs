@@ -33,6 +33,15 @@ async fn working_tree(cwd: &Path, deadline: Instant) -> Option<PathBuf> {
         .filter(|root| root.is_absolute())
 }
 
+/// The real path of a directory. A network drive that does not answer must not hold
+/// up the server.
+async fn directory_at(path: &Path, deadline: Instant) -> Option<PathBuf> {
+    let path = path.to_owned();
+    let lookup = move || path.canonicalize().ok().filter(|path| path.is_dir());
+    let lookup = tokio::task::spawn_blocking(lookup);
+    tokio::time::timeout_at(deadline, lookup).await.ok()?.ok()?
+}
+
 /// The directory to review for a session that is in `named`. Subdirectories of
 /// a working tree are reviewed with it. `None` leaves things as they are.
 ///
@@ -45,21 +54,24 @@ pub async fn review_directory(
     latest: &Path,
     named: &Path,
 ) -> Option<(PathBuf, bool)> {
-    let to = named.canonicalize().ok().filter(|to| to.is_dir())?;
     let deadline = Instant::now() + Duration::from_secs(2);
+    let to = directory_at(named, deadline).await?;
     let tree = working_tree(&to, deadline).await;
     let went_back = tree.is_none()
-        && started_in
-            .canonicalize()
-            .is_ok_and(|from| to.starts_with(from));
+        && directory_at(started_in, deadline)
+            .await
+            .is_some_and(|from| to.starts_with(from));
     let mut directory = named;
-    if went_back && working_tree(latest, deadline).await.is_some() {
+    if went_back
+        && directory_at(latest, deadline).await.is_some()
+        && working_tree(latest, deadline).await.is_some()
+    {
         return Some((latest.to_owned(), true));
     }
     for (candidate, plain) in [(current, false), (started_in, true)] {
         // Without Git, only the first directory keeps its subdirectories.
         if (plain || tree.is_some())
-            && let Ok(from) = candidate.canonicalize()
+            && let Some(from) = directory_at(candidate, deadline).await
             && to.starts_with(&from)
             && (to == from || working_tree(&from, deadline).await == tree)
         {

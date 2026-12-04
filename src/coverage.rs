@@ -22,15 +22,21 @@ impl Coverage {
         reason: None,
     };
 
-    /// Reads what the reviewer said.
+    /// Reads what the reviewer said. One whose commands could not run checked only
+    /// a part, also when it read every file.
     pub fn parse(value: &Value) -> Option<Self> {
         let level = value["level"].as_str().or(value.as_str())?;
-        let level = serde_json::from_value(level.trim().to_ascii_lowercase().into()).ok()?;
+        let mut level = serde_json::from_value(level.trim().to_ascii_lowercase().into()).ok()?;
+        let no_commands = value["commands"] == "none_could_run";
+        if no_commands && matches!(level, Level::Full | Level::Unknown) {
+            level = Level::Partial;
+        }
         let reason = value["reason"]
             .as_str()
             .map(|reason| reason.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|reason| !reason.is_empty())
-            .map(|reason| shortened(&reason, 300));
+            .map(|reason| shortened(&reason, 300))
+            .or_else(|| no_commands.then(|| "The reviewer's commands could not run.".into()));
         Some(Self { level, reason })
     }
 
@@ -154,6 +160,21 @@ mod tests {
             let path = [path.into()];
             let needed = needed(&path, dir.path(), focus, &[&diff]);
             assert_eq!(needed.is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn a_review_without_working_commands_is_partial() {
+        for (level, commands, expected) in [
+            ("full", "ran", Level::Full),
+            ("full", "none_tried", Level::Full),
+            ("full", "none_could_run", Level::Partial),
+            ("none", "none_could_run", Level::None),
+        ] {
+            let value = serde_json::json!({"level":level, "reason":null, "commands":commands});
+            let coverage = Coverage::parse(&value).unwrap();
+            assert_eq!(coverage.level, expected);
+            assert_eq!(coverage.reason.is_some(), commands == "none_could_run");
         }
     }
 

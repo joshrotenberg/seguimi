@@ -736,11 +736,14 @@ impl Task {
 
     /// Names the repository, when the session is not in it any more.
     fn repository_note(&self, control: &Control) -> Option<String> {
+        // A lookup that failed leaves what the one before it found.
         let directory = self.turns.directory.lock().unwrap();
-        (control.settings.capture_diff && directory.session.is_some()).then(|| {
+        let left =
+            directory.session.is_some() && directory.session.as_deref() == self.history.cwd();
+        (control.settings.capture_diff && left).then(|| {
             format!(
-                "The diff is from {}, the last repository that the session was in.",
-                directory.reviewed.display()
+                "The diff is from {}, which the session has left.",
+                control.cwd.display()
             )
         })
     }
