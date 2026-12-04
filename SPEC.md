@@ -113,20 +113,23 @@ location does not depend on the environment, because a host can start hooks with
 
 ## Suggesting a reviewer
 
-Nothing follows a session on its own. Its agent suggests a reviewer, and calls `follow` only after the
+Nothing follows a session on its own. Its agent offers a reviewer, and calls `follow` only after the
 user agrees or when the project's instructions file says so.
 
 Before it reads anything, an agent knows seguimi only from two texts: the `description` in
-`skills/seguimi.md` and the server instructions in `src/mcp.rs`. A host can leave one out or cut it
-short, so each has the whole rule, with the trigger first. A test checks that the rule is the same in
-both.
+`skills/seguimi.md` and the server instructions in `src/mcp.rs`. They say when to offer a reviewer,
+and send the agent to the skill or the `setup` guide for the steps. In live tests, an agent that had
+the whole rule in the `description` did not load the skill and made no offer. So the two texts have
+no steps.
 
-- Work in scope changes code over more than a few steps. Questions, small edits, reading and planning
-  are out of scope.
-- The agent suggests one reviewer once in a session, and does not wait for the answer.
+- Work in scope changes code over more than a few steps. Questions, small edits and planning are out of
+  scope.
+- The offer comes once in a session, at the end of the reply that reports the work. It never delays the
+  work.
 - The user hears that reviews use their account. The `setup` guide has the longer answers, such as
   which provider gets the session's content.
 - The agent passes `reviewer` only if the user names a provider, so that their settings file decides.
+- A reviewer that is added after the work starts no review of it by itself. The agent calls `review_now`.
 
 `dev/suggest.py` measures this with real sessions.
 
@@ -475,7 +478,7 @@ whose file was overwritten in place.
 
 ### Verified
 
-All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 0.173.0:
+All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0.173.0:
 
 - Reviews with both providers in both hosts, and resumed reviewer conversations.
 - Followers that come back after the session is reloaded.
@@ -484,6 +487,9 @@ All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 
 - Back-off with both reviewers.
 - An upgrade from the build before, and a rollback to it.
 - Item lines that reach the agent in Claude Code, and once in the Codex desktop app.
+- Offers of a reviewer. With Claude Code 2.1.337, 8 of 8 sessions in scope had one, and none of 9
+  others: questions, small edits, planning, after a no, and projects with a recorded choice. With
+  codex-cli 0.173.0, 2 of 3 sessions in scope had one.
 
 `dev/` has the scripts for live tests. The automated tests use fake CLIs and need no account.
 

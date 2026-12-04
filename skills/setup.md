@@ -1,17 +1,24 @@
 ---
 name: setup
-description: Add reviewers to this session, answer the user's questions about them, and record the project's choice.
+description: Offer and add a reviewer, answer the user's questions about it, and record the project's choice.
 ---
 
 # Set up seguimi for a project
 
-1. If the project's `AGENTS.md` or `CLAUDE.md` has a line about seguimi, do what it says and do not ask.
-2. Check `followers`. Each `follow` adds another reviewer. Leave `automatic` off where it is off.
-3. If the user has not agreed yet, recommend one reviewer that fits the task. Say that reviews use the user's account.
-4. When they have agreed, call `follow {"focus":"Tests and error handling"}`. Pass `reviewer` only if they name a provider.
-5. Offer once to record the choice in that instructions file, so that later sessions do not ask:
-   - `At the start of a session, call seguimi's followers tool. If no active reviewer covers tests and error handling, call follow with {"focus":"Tests and error handling"}.`
-   - `Do not suggest seguimi reviewers in this project.`
+The `seguimi` skill has the same steps. Do not repeat what you did there, and never offer a reviewer twice in a session. If the user asked for one, start at step 5.
+
+1. If the project's `AGENTS.md` or `CLAUDE.md` has a line about seguimi, do what it says and skip the rest.
+2. Call `followers`. If a reviewer is active, skip the rest. Leave its `automatic` as it is.
+3. Do the user's task. Do not wait for an answer, and do not call `follow` yet.
+4. End the reply that reports the work with the offer, in one or two sentences. Recommend one focus that fits the task, and say that reviews use the user's account.
+5. If the user agrees, call `follow {"focus":"Tests and error handling"}`, and then `review_now` with its `id`, to review the uncommitted changes. Pass `reviewer` only if they name a provider.
+
+## Record the choice
+
+If the user wants a reviewer in every session of this project, or does not want to be asked, offer to add a line to its `AGENTS.md` or `CLAUDE.md`:
+
+- `At the start of a session, call seguimi's followers tool. If no active reviewer covers tests and error handling, call follow with {"focus":"Tests and error handling"}.`
+- `Do not suggest seguimi reviewers in this project.`
 
 ## What the user may ask
 

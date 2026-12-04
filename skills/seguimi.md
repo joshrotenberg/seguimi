@@ -1,21 +1,28 @@
 ---
 name: seguimi
-description: Suggest an independent reviewer to the user, once per session, when you start work that changes code over more than a few steps (a feature, refactor, migration, bug with an unclear cause, security-sensitive code, backlog, or long run without the user). In one or two sentences, recommend one focus that fits the task and say that reviews use their account. Go on without waiting, and call seguimi's follow tool only after they agree. Do not suggest one for questions, small edits, or reading or planning only, in a subagent, when a reviewer is active, or after a no. A choice about seguimi in the project's instructions file wins. Also use this skill for seguimi's settings and review items.
+description: Offer the user an independent reviewer for this session, and handle what it reports. Use when you start work that changes code over more than a few steps (a feature, refactor, migration, bug with an unclear cause, security-sensitive code or backlog) and this session has no reviewer yet. Also use for lines that start with [seguimi], and for seguimi's settings. Not for questions, small edits or planning only, in a subagent, or after the user said no.
 ---
 
 # seguimi
 
 A reviewer (a follower) is a separate Claude Code or Codex session. It reads this session's work as it happens and reports problems as items. It cannot edit anything.
 
-A suggestion, for a schema migration:
+## Offer one, once per session
 
-> I can add a seguimi reviewer that checks this migration for data loss. Reviews use your account. Tell me if you want it.
+1. If the project's `AGENTS.md` or `CLAUDE.md` has a line about seguimi, do what it says and skip the rest.
+2. Call `followers`. If a reviewer is active, skip the rest.
+3. Do the user's task. Do not wait for an answer, and do not call `follow` yet.
+4. End the reply that reports the work with the offer, in one or two sentences. Recommend one focus that fits the task:
 
-If the user agrees, call `follow {"focus":"Data loss in the schema migration"}`. Pass `reviewer` only if they name a provider.
+   > I can add a seguimi reviewer that checks this migration for data loss. It uses your account. Do you want it?
+
+5. If the user agrees, call `follow {"focus":"Data loss in the schema migration"}`. Then call `review_now` with its `id`, because only that reviews the work that is already there. It gets the uncommitted changes. Name earlier commits in the focus. If they do not want to be asked in this project, offer to record that. The `setup` guide has the line.
+
+## Guides
 
 | For | Guide |
 | --- | --- |
-| Adding reviewers, what the user may ask first, and recording the project's choice | `setup` |
+| What the user may ask first, and recording the project's choice | `setup` |
 | Settings for common needs, and tuning | `patterns` |
 | Lines that start with `[seguimi]` | `items` |
 

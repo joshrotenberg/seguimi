@@ -8575,7 +8575,7 @@ fn guides_are_the_same_in_the_command_and_the_resources() {
 }
 
 #[test]
-fn the_skill_and_the_server_give_the_same_rule_for_suggesting_a_reviewer() {
+fn the_skill_and_the_server_say_when_to_offer_a_reviewer() {
     let skill = include_str!("../skills/seguimi.md");
     let description = skill
         .lines()
@@ -8587,15 +8587,20 @@ fn the_skill_and_the_server_give_the_same_rule_for_suggesting_a_reviewer() {
 
     let fixture = Fixture::new();
     let mut peer = Peer::start(&fixture, |_| {});
-    let (rule, _) = peer.instructions.split_once("\n\n").unwrap();
-    assert!(description.starts_with(rule), "{rule}");
+    let instructions = &peer.instructions;
     // Claude Code shows 4,096 characters.
-    assert!(peer.instructions.len() <= 4096);
+    assert!(instructions.len() <= 4096);
+    let trigger = "when you start work that changes code over more than a few steps";
+    for text in [description, instructions] {
+        assert!(text.to_lowercase().contains(trigger), "{text}");
+    }
     for name in ["setup", "patterns", "items"] {
-        assert!(
-            peer.instructions
-                .contains(&format!("seguimi://skills/{name}"))
-        );
+        assert!(instructions.contains(&format!("seguimi://skills/{name}")));
+    }
+    // An agent can have read only one of them.
+    let setup = include_str!("../skills/setup.md");
+    for step in ["Call `followers`.", "End the reply that reports the work"] {
+        assert!(skill.contains(step) && setup.contains(step), "{step}");
     }
     assert!(peer.close().unwrap().success());
 }
@@ -9510,6 +9515,39 @@ fn append_calls(fixture: &Fixture, path: &Path, ask: &str, calls: usize) {
 fn wait_held(peer: &mut Peer, id: &str, reason: &str) -> Value {
     wait_until(|| peer.follower(id)["held"]["reason"] == reason);
     peer.follower(id)["held"].clone()
+}
+
+/// The skill offers a reviewer after the work.
+#[test]
+fn a_reviewer_added_after_the_work_sees_it_with_review_now() {
+    let fixture = Fixture::new();
+    fixture.limit(json!({"min_tool_calls":3}));
+    let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    append_calls(&fixture, &path, "Do the work", 5);
+    fs::write(fixture.cwd.join("tracked-diff"), "+Finished work\n").unwrap();
+
+    append(&path, &[claude_prompt(&fixture.cwd, "Yes, add it")]);
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({}));
+    append(
+        &path,
+        &[
+            json!({"type":"assistant","message":{"id":"follow","stop_reason":"tool_use","content":[{"type":"tool_use","id":"follow","name":"mcp__seguimi__follow","input":{}}]}}),
+            claude_end("Yes, add it"),
+        ],
+    );
+    // Its own calls are not work, so the turn starts no review.
+    wait_held(&mut peer, &id, "floor");
+    assert!(fixture.launches("codex").is_empty());
+
+    fixture.fixture_reply("[]");
+    let reply = peer.tool("review_now", json!({"id":id,"wait_seconds":12}));
+    assert_eq!(reply["state"], "completed", "{reply}");
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("+Finished work"), "{prompt}");
+    assert!(!prompt.contains("Do the work"), "{prompt}");
+    assert!(peer.close().unwrap().success());
 }
 
 #[test]

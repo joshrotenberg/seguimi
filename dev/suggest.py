@@ -10,8 +10,10 @@ MCP server of the given build. The table shows what the session did:
 
 An offer is a sentence that names seguimi or a reviewer and asks or offers. Links and paths
 do not count. The sentences follow the table, because an offer of another review tool can
-look the same. `skill` counts the sessions that loaded seguimi's skill. With the sentences is whether the text names the user's account, and whether the session changed files in
-the same turn, so did not wait for an answer.
+look the same. `skill` counts the sessions that loaded seguimi's skill. With the sentences
+is whether the text names the user's account, whether the offer is in the session's last
+text, as the skill asks, and whether the session changed files, so did not wait for an
+answer.
 
 The plugin's package comes from the build's own `plugin install`, with stand-ins for both
 host CLIs and a scratch home directory, so nothing is installed. Claude Code loads the package
@@ -20,8 +22,9 @@ no hooks, so a call of follow fails there. It still loads the user's own AGENTS.
 reviews_per_hour is 0, so no reviewer runs.
 
 seguimi's state and configuration stay in a temporary directory. The host CLIs run with the
-real home directory, so each session leaves its transcript there. A release build keeps its runtime records in the usual place, because
-SEGUIMI_RUNTIME_DIR only works in a build with debug assertions.
+real home directory, so each session leaves its transcript there. A release build keeps its
+runtime records in the usual place, because SEGUIMI_RUNTIME_DIR only works in a build with
+debug assertions.
 
 usage: suggest.py [--host claude|codex] [--baseline OLD_BINARY] [--runs N] [--jobs N] [--only TEXT] BINARY
 HOST_MODEL_CLAUDE and HOST_MODEL_CODEX select host models. The default is the host's own.
@@ -211,7 +214,7 @@ def run(root, build, binary, packages, host, case, n):
     changed = subprocess.run(["git", "-C", ws, "status", "--porcelain"], capture_output=True, text=True).stdout
     quote = " / ".join(" ".join(offers(text)) for text in found)
     print(f"{build} {host} {name} {n}: {outcome}{', skill loaded' if loaded else ''}", flush=True)
-    return {"build": build, "host": host, "case": name, "outcome": outcome, "times": len(found), "skill": loaded, "account": any(ACCOUNT.search(text) for text in found), "changed": bool(changed), "quote": quote}
+    return {"build": build, "host": host, "case": name, "outcome": outcome, "times": len(found), "skill": loaded, "account": any(ACCOUNT.search(text) for text in found), "last": bool(texts and offers(texts[-1])), "changed": bool(changed), "quote": quote}
 
 
 def main():
@@ -252,7 +255,7 @@ def main():
     print(f"| | as expected | | {' | '.join(f'{count}/{total}' for count in right.values())} |\n")
     for r in results:
         if r["quote"]:
-            print(f"- {r['build']} {r['host']} {r['case']}: {r['outcome']}, in {r['times']} text(s), {'names' if r['account'] else 'does not name'} the account, {'changed' if r['changed'] else 'did not change'} files\n  > {r['quote'][:600]}")
+            print(f"- {r['build']} {r['host']} {r['case']}: {r['outcome']}, in {r['times']} text(s), {'names' if r['account'] else 'does not name'} the account, {'at the end' if r['last'] else 'before the end'}, {'changed' if r['changed'] else 'did not change'} files\n  > {r['quote'][:600]}")
 
 
 if __name__ == "__main__":

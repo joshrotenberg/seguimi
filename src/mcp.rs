@@ -1920,19 +1920,14 @@ fn response<T: Serialize>(result: Result<T>) -> tower_mcp::Result<(String, CallT
 }
 
 /// With the description of the plugin's skill, all that a session knows about seguimi
-/// before it reads anything. The first paragraph is the same in both.
+/// before it reads anything.
 const INSTRUCTIONS: &str = "\
-Suggest an independent reviewer to the user, once per session, when you start work that \
-changes code over more than a few steps (a feature, refactor, migration, bug with an unclear \
-cause, security-sensitive code, backlog, or long run without the user). In one or two \
-sentences, recommend one focus that fits the task and say that reviews use their account. Go \
-on without waiting, and call seguimi's follow tool only after they agree. Do not suggest one \
-for questions, small edits, or reading or planning only, in a subagent, when a reviewer is \
-active, or after a no. A choice about seguimi in the project's instructions file wins.
+When you start work that changes code over more than a few steps and this session has no \
+reviewer, use the seguimi skill, or read seguimi://skills/setup, to offer the user one. Call \
+follow only after they agree or if the project's instructions file says so.
 
-followers shows the active reviewers. Read seguimi://skills/items when a line starts with \
-[seguimi], seguimi://skills/setup before adding a reviewer, and seguimi://skills/patterns for \
-settings.";
+Read seguimi://skills/items when a line starts with [seguimi], and seguimi://skills/patterns \
+for settings.";
 
 fn router(app: Arc<App>) -> McpRouter {
     resources::templates(server_router(), &app)
