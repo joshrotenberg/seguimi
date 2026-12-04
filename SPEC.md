@@ -199,7 +199,7 @@ The table has the purpose of each part. The exact values follow.
 | No MCP servers, plugins, hooks or agents. | Each runs outside the sandbox or starts more processes. |
 | No approval prompts. | Nobody is there to answer. A call that needs approval is refused. |
 | User and project settings are not loaded, except Claude deny rules. | They could allow more. |
-| Credentials, key files, histories and transcripts are unreadable. | They are never needed for a review. |
+| Common credential files, key files, histories and transcripts are unreadable. | They are never needed for a review. |
 | The environment is an allowlist. | It often holds secrets. |
 | A Claude reviewer does not start without its sandbox. | The rules for commands would not hold. |
 
@@ -212,7 +212,9 @@ The table has the purpose of each part. The exact values follow.
   Linux it also asks to be stopped when its parent ends. Output is limited to 4 MiB.
 - The process starts through `seguimi --seguimi-review-exec`. This records its PID and start time
   and then becomes the provider's process. A later server can so stop a reviewer that a crash left
-  behind. If the running binary was replaced on Linux, reviews run without this record.
+  behind. If the running binary was replaced on Linux, reviews run without this record. On macOS,
+  an older server then starts the new binary. So the argument and the JSON after it must stay
+  readable for the servers of earlier builds.
 
 **Private paths.** Both providers deny reading these, in the form given and with links resolved:
 
@@ -431,7 +433,7 @@ only forward. A released migration must never change. Add a new one after it.
 | A server finds an older schema | It migrates it. |
 | A server finds a newer schema | It does not write, and its tools say so. |
 | A hook finds another schema, or a busy journal | It prints no items. They wait. |
-| A session still runs an older server | A prompt brings one line that asks to reload it, at most once an hour. |
+| A session still runs a server with an older schema | A prompt brings one line that asks to reload it, at most once an hour. |
 | A server finds follower files of a build without the journal | It imports them and keeps the originals in `followers/imported/`. |
 
 Retired settings are ignored with a warning. `follow` and `configure` reject `profile` and
@@ -463,6 +465,7 @@ All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 
 | Gap | Effect |
 | --- | --- |
 | A Claude reviewer on macOS can reach the keychain service. | A test read an item's metadata. It is not known whether a secret can be read. |
+| The reviewer's environment has the sign-in variables of its own provider. | It is not known whether the commands that it runs can see them. They have no network. |
 | A directory whose path has special characters. | Reviews by Claude fail there, and name the character. |
 | The session is not in a Git directory. | A review can miss changes to code. |
 | Work inside subagents is not in the activity. | Only their file changes are reviewed. |
