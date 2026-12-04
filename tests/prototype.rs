@@ -9455,59 +9455,119 @@ fn triggers_inside_the_gap_start_one_review_later_even_after_a_restart() {
     }
 }
 
+/// Answers the next reviews with an item of its own each.
+fn reply_with_point(fixture: &Fixture, point: usize) {
+    fixture.fixture_reply(&format!(
+        r#"[{{"severity":"high","title":"Point {point}","detail":"Why","fingerprint":"point-{point}"}}]"#
+    ));
+}
+
+/// Lets a follower back off, and returns the trigger that it holds. The session has
+/// no activity after that.
+fn back_off(fixture: &Fixture, peer: &mut Peer, id: &str, points: std::ops::Range<usize>) -> Value {
+    let path = fixture.transcript("claude");
+    for point in points.clone() {
+        reply_with_point(fixture, point);
+        append_calls(fixture, &path, &format!("Ask {point}"), 1);
+        peer.wait_reviews(id, point);
+        let item = format!("{id}-{point}");
+        peer.tool("item", json!({"id":item,"action":"dismiss"}));
+    }
+    reply_with_point(fixture, points.end);
+    append_calls(fixture, &path, &format!("Held {}", points.end), 1);
+    wait_held(peer, id, "back_off")
+}
+
 #[test]
 fn a_follower_backs_off_when_its_reviews_are_rejected() {
     let fixture = Fixture::new();
-    let path = fixture.transcript("claude");
     assert!(fixture.hook("claude", "SessionStart").is_none());
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(json!({"capture_diff":false}));
-    let reply = |point: usize| {
-        fixture.fixture_reply(&format!(
-            r#"[{{"severity":"high","title":"Point {point}","detail":"Why","fingerprint":"point-{point}"}}]"#
-        ));
-    };
-    for point in 1..=2 {
-        reply(point);
-        append_calls(&fixture, &path, &format!("Ask {point}"), 1);
-        peer.wait_reviews(&id, point);
-        peer.tool(
-            "item",
-            json!({"id":format!("{id}-{point}"),"action":"dismiss"}),
-        );
-    }
-    append_calls(&fixture, &path, "Held ask", 1);
-    wait_held(&mut peer, &id, "back_off");
+    let held = back_off(&fixture, &mut peer, &id, 1..3);
+    assert_eq!(held["trigger"], "turn_end");
+    let starts = fixture.state(&id)["review_starts"].clone();
+    let until = starts[1].as_u64().unwrap() + 30 * 60 * 1000;
+    assert_eq!(held["until"], until);
     let told = status_lines(fixture.hook("claude", "UserPromptSubmit"));
     assert!(told[0].contains("reviews less often"), "{told:?}");
     assert_eq!(fixture.launches("codex").len(), 2);
 
-    // Half an hour after the last review, the next one also covers the held turn.
-    let earlier = "UPDATE reviews SET doc = json_set(doc, '$.started_at', json_extract(doc, '$.started_at') - 1800000) WHERE doc IS NOT NULL";
-    assert!(fixture.journal().execute(earlier, []).unwrap() > 0);
-    reply(3);
-    append_calls(&fixture, &path, "Next ask", 1);
+    // The held trigger starts one review when the 30 minutes end.
+    fixture.limit(json!({"back_off_seconds":0}));
     peer.wait_reviews(&id, 3);
-    let prompt = fixture.last_launch("codex").prompt;
-    assert!(prompt.contains("Held ask") && prompt.contains("Next ask"));
-    append_calls(&fixture, &path, "Held again", 1);
+    assert!(fixture.last_launch("codex").prompt.contains("Held 3"));
+    fixture.limit(json!({"back_off_seconds":1800}));
+    append_calls(&fixture, &fixture.transcript("claude"), "Held again", 1);
     wait_held(&mut peer, &id, "back_off");
-    reply(4);
+    reply_with_point(&fixture, 4);
     peer.tool("review_now", json!({"id":id}));
     peer.wait_reviews(&id, 4);
-    append_calls(&fixture, &path, "Held once more", 1);
-    wait_held(&mut peer, &id, "back_off");
-    reply(5);
-    peer.tool("configure", json!({"id":id,"automatic":true}));
-    peer.wait_reviews(&id, 5);
-    let held = serde_json::from_str::<Value>(&report(&fixture, &["--json"])).unwrap();
-    assert_eq!(held["total"]["held"]["back_off"], 3);
-    assert!(held["total"]["rejected"].as_u64().unwrap() >= 2, "{held}");
     assert!(peer.close().unwrap().success());
+    let events = fixture.follower_events();
     assert_eq!(
-        fixture.follower_events(),
-        ["created", "backing_off", "back_off_ended"]
+        events,
+        [
+            "created",
+            "backing_off",
+            "held turn_end: back_off",
+            "held turn_end: back_off"
+        ]
     );
+    let held = serde_json::from_str::<Value>(&report(&fixture, &["--json"])).unwrap();
+    assert_eq!(held["total"]["held"], json!({"back_off":1}));
+    assert!(held["total"]["rejected"].as_u64().unwrap() >= 2, "{held}");
+}
+
+#[test]
+fn a_held_review_starts_as_soon_as_back_off_ends() {
+    let fixture = Fixture::new();
+    assert!(fixture.hook("claude", "SessionStart").is_none());
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"capture_diff":false}));
+    let item = format!("{id}-1");
+    for (round, (tool, change)) in [
+        ("item", json!({"id":item,"action":"resolve"})),
+        ("configure", json!({"id":id,"focus":"Another focus"})),
+        ("configure", json!({"id":id,"automatic":true})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let first = round * 3 + 1;
+        back_off(&fixture, &mut peer, &id, first..first + 2);
+        peer.tool(tool, change);
+        peer.wait_reviews(&id, first + 2);
+        wait_until(|| peer.follower(&id)["held"].is_null());
+        // The next round starts with this item used.
+        let item = format!("{id}-{}", first + 2);
+        peer.tool("item", json!({"id":item,"action":"ack"}));
+    }
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn a_failed_review_does_not_restart_the_pause_of_back_off() {
+    let fixture = Fixture::new();
+    assert!(fixture.hook("claude", "SessionStart").is_none());
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"capture_diff":false}));
+    let until = back_off(&fixture, &mut peer, &id, 1..3)["until"].clone();
+    let failure = fixture.root().join("codex/fail-review");
+    fs::write(&failure, "").unwrap();
+    fixture.limit(json!({"back_off_seconds":0}));
+    wait_until(|| peer.follower(&id)["failures"]["count"] == 1);
+    append_calls(&fixture, &fixture.transcript("claude"), "After it", 1);
+    wait_held(&mut peer, &id, "failures");
+
+    // `configure` clears the failure, and back-off stays.
+    fixture.limit(json!({"back_off_seconds":1800}));
+    fs::remove_file(failure).unwrap();
+    peer.tool("configure", json!({"id":id,"min_severity":"high"}));
+    assert_eq!(wait_held(&mut peer, &id, "back_off")["until"], until);
+    fixture.limit(json!({"back_off_seconds":0}));
+    wait_until(|| peer.follower(&id)["items"]["total"] == 3);
+    assert!(peer.close().unwrap().success());
 }
 
 #[test]

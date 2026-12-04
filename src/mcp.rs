@@ -1084,6 +1084,11 @@ impl App {
             });
             Ok(Some(()))
         })?;
+        if matches!(action, ItemAction::Ack | ItemAction::Resolve)
+            && let Some(follower) = live.followers.get(&id.follower)
+        {
+            follower.stop_backing_off();
+        }
         confirmation.ok_or_else(|| "unknown item ID".into())
     }
 
@@ -1216,7 +1221,10 @@ impl App {
                 Ok(confirmation(id, "idle"))
             })?;
             let follower = live.followers.get(&id);
-            let stopped = follower.map(|follower| follower.configure(changed, backs_off));
+            if !backs_off && let Some(follower) = follower {
+                follower.stop_backing_off();
+            }
+            let stopped = follower.map(|follower| follower.configure(changed));
             if follower.is_some_and(Live::requested) {
                 response["state"] = json!("queued");
             }

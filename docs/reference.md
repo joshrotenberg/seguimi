@@ -204,7 +204,7 @@ the reason, when it happened (`since`) and, if it is known, when the wait ends
 | `gap` | The last review ended less than five minutes ago. | One review starts when the gap ends. |
 | `budget` | `reviews_per_hour` reviews ran in the last hour. | One review starts when the next is possible. |
 | `failures` | The last review failed. | One review starts after the delay, or after `configure` if the follower stopped. |
-| `back_off` | Earlier reviews were rejected. | A later trigger reviews the work too. |
+| `back_off` | Earlier reviews were rejected. | One review starts when the 30 minutes end, or as soon as back-off does. |
 
 seguimi's own tool calls do not count, and a turn with no other calls does not
 start a review. `review_now` waits only for the budget. A restart does not reset the
@@ -213,7 +213,8 @@ follower one. A review can take 120 seconds and keeps at most three items.
 
 A review is rejected when all its items were dismissed, were repeats of closed
 items, or were findings that nobody touched through two later user prompts. After
-two rejected reviews in a row, at most one automatic review starts every 30 minutes.
+two rejected reviews in a row, at most one automatic review starts every 30 minutes,
+counted from the last review that worked.
 An item that is acknowledged or resolved, a new focus and `configure` with
 `automatic` end this.
 

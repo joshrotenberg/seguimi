@@ -6,21 +6,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::items::{Record, Status};
 
-/// Rejected reviews in a row that slow a follower down.
-const ROW: u32 = 2;
-/// The least time between the starts of two reviews from then on.
-const PAUSE_MS: u64 = 30 * 60 * 1000;
+/// What is saved once two reviews in a row were rejected. Older builds slow down
+/// from this count on, and save 2 for a follower that they do not slow down.
+const ACTIVE: u32 = 3;
 /// How many reviews can wait for a decision about their items.
-const UNDECIDED: usize = 10;
+const UNDECIDED: usize = 7;
 /// The transcript has the prompt that carried an item around the time of its push.
 const SAME_PROMPT_MS: u64 = 5000;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Rejections {
-    /// Rejected reviews in a row. Older builds save up to 7, and cannot read more.
+    /// Rejected reviews in a row, or `ACTIVE`. Older builds save up to 7.
     count: u32,
-    /// The items of the last reviews that may still be rejected.
+    /// The items of the last reviews that may still be rejected. An empty list is
+    /// a review without items, which breaks the row.
     undecided: VecDeque<Vec<usize>>,
     /// Rejected reviews that are not in the review log yet.
     pub unlogged: usize,
@@ -35,20 +35,27 @@ impl Rejections {
         if returned == 0 {
             if !self.is_active() {
                 self.count = 0;
+                if self.undecided.back().is_some_and(|last| !last.is_empty()) {
+                    self.wait(Vec::new());
+                }
             }
         } else if !items.is_empty() {
-            self.undecided.push_back(items.to_vec());
-            if self.undecided.len() > UNDECIDED {
-                self.undecided.pop_front();
-            }
+            self.wait(items.to_vec());
         } else if repeats == returned {
+            self.unlogged += 1;
             self.reject();
         }
     }
 
+    fn wait(&mut self, items: Vec<usize>) {
+        self.undecided.push_back(items);
+        if self.undecided.len() > UNDECIDED {
+            self.undecided.pop_front();
+        }
+    }
+
     fn reject(&mut self) {
-        self.count = (self.count + 1).min(ROW);
-        self.unlogged += 1;
+        self.count = if self.count == 0 { 1 } else { ACTIVE };
     }
 
     /// The session used an item, or the follower got a new task.
@@ -61,15 +68,7 @@ impl Rejections {
     }
 
     pub fn is_active(&self) -> bool {
-        self.count >= ROW
-    }
-
-    /// Whether an automatic review has to wait, when the last review started at `last`.
-    pub fn holds(&self, last: Option<u64>, now: u64) -> bool {
-        self.is_active()
-            && last
-                .and_then(|last| now.checked_sub(last))
-                .is_some_and(|passed| passed < PAUSE_MS)
+        self.count >= ACTIVE
     }
 
     /// Decides which reviews were rejected. Returns whether anything changed.
@@ -77,7 +76,16 @@ impl Rejections {
         let before = (self.unlogged, self.undecided.len(), self.prompts);
         self.prompts = prompts;
         let reviews = std::mem::take(&mut self.undecided);
+        let mut breaks = reviews.iter().filter(|items| items.is_empty()).count();
         for items in reviews {
+            if items.is_empty() {
+                breaks -= 1;
+                // It only matters to the reviews before it.
+                if !self.undecided.is_empty() {
+                    self.undecided.push_back(items);
+                }
+                continue;
+            }
             let verdicts = items
                 .iter()
                 .filter_map(|index| records.get(index))
@@ -93,7 +101,12 @@ impl Rejections {
                     _ => Verdict::Open,
                 });
             match verdicts.max() {
-                Some(Verdict::Rejected) => self.reject(),
+                Some(Verdict::Rejected) => {
+                    self.unlogged += 1;
+                    if breaks == 0 {
+                        self.reject();
+                    }
+                }
                 Some(Verdict::Open) => self.undecided.push_back(items),
                 Some(Verdict::Used) | None => {}
             }
@@ -131,10 +144,9 @@ mod tests {
     }
 
     #[test]
-    fn two_rejected_reviews_in_a_row_hold_the_next_one_for_half_an_hour() {
+    fn two_rejected_reviews_in_a_row_slow_it_down_until_the_session_ends_it() {
         let records = records("dismissed", "finding");
         let mut rejections = Rejections::default();
-        let last = Some(PUSHED);
         rejections.reviewed(1, &[0], 0);
         assert!(rejections.decide(&records, [0; 2]));
         assert!(!rejections.decide(&records, [0; 2]));
@@ -142,30 +154,49 @@ mod tests {
         rejections.reviewed(0, &[], 0);
         rejections.reviewed(1, &[1], 0);
         rejections.decide(&records, [0; 2]);
-        assert!(!rejections.holds(last, PUSHED));
+        assert!(!rejections.is_active());
         // One that only repeats closed points is.
         rejections.reviewed(2, &[], 2);
-        assert!(rejections.holds(last, PUSHED + PAUSE_MS - 1));
-        assert!(!rejections.holds(last, PUSHED + PAUSE_MS));
-        assert!(!rejections.holds(None, PUSHED));
+        assert!(rejections.is_active());
 
-        // Only the session ends it.
         rejections.reviewed(0, &[], 0);
         assert!(rejections.is_active());
         rejections.clear();
-        assert!(!rejections.holds(last, PUSHED));
+        assert!(!rejections.is_active());
         assert_eq!(rejections.unlogged, 3);
     }
 
     #[test]
-    fn older_builds_and_this_one_read_the_same_state() {
-        let saved =
-            json!({"count":7, "skipped":3, "undecided":[[1]], "unlogged":1, "prompts":[2, 1]});
-        let mut rejections: Rejections = serde_json::from_value(saved).unwrap();
+    fn a_review_without_items_breaks_the_row_before_the_others_are_decided() {
+        let dismissed = records("dismissed", "finding");
+        let mut rejections = Rejections::default();
+        rejections.reviewed(1, &[0], 0);
+        rejections.reviewed(0, &[], 0);
+        rejections.reviewed(1, &[1], 0);
+        // The first one is still open when the last one is rejected.
+        let mut mixed = records("dismissed", "finding");
+        mixed.extend(records("new", "finding").remove_entry(&0));
+        rejections.decide(&mixed, [0; 2]);
+        rejections.decide(&dismissed, [0; 2]);
+        assert_eq!((rejections.unlogged, rejections.is_active()), (2, false));
+        assert!(rejections.undecided.is_empty());
+        rejections.reviewed(1, &[2], 0);
+        rejections.decide(&dismissed, [0; 2]);
         assert!(rejections.is_active());
-        rejections.reviewed(1, &[], 1);
-        // An older build doubles its pause with each count above 3.
-        assert_eq!(json!(rejections)["count"], ROW);
+    }
+
+    #[test]
+    fn older_builds_and_this_one_read_the_same_state() {
+        for count in 0..=7 {
+            let saved = json!({
+                "count":count, "skipped":3, "undecided":[[1]], "unlogged":1, "prompts":[2, 1],
+            });
+            let mut rejections: Rejections = serde_json::from_value(saved).unwrap();
+            assert_eq!(rejections.is_active(), count >= 3, "{count}");
+            rejections.reviewed(1, &[], 1);
+            // An older build doubles its pause with each count above 3.
+            assert_eq!(json!(rejections)["count"], if count == 0 { 1 } else { 3 });
+        }
     }
 
     #[test]

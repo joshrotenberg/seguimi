@@ -513,6 +513,17 @@ impl Definition {
         self.check_back_off(now);
     }
 
+    /// Whether the session that it follows also owns it.
+    pub fn is_own(&self) -> bool {
+        matches!(&self.owner, Some(Owner::Session(owner)) if *owner == self.target.key)
+    }
+
+    /// When the last review that worked started, while rejected reviews slow it down.
+    pub fn backs_off(&self) -> Option<u64> {
+        let active = self.is_own() && self.rejections.is_active();
+        self.review_starts.back().copied().filter(|_| active)
+    }
+
     /// Records whether rejected reviews now slow it down.
     pub fn check_back_off(&mut self, now: u64) {
         let active = self.settings.automatic && self.rejections.is_active();

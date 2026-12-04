@@ -43,8 +43,8 @@ These are not:
 - There are no tests yet, and the turn is still running.
 
 A focus, when present, decides what you look for and how much a point has to
-matter. If it asks for something that is ruled out above, report that and rate
-it "medium" or higher. A point outside the focus has to be "high" or
+matter. Report what only the focus asks for, also when it is ruled out above,
+and rate it "medium" or higher. A point outside the focus has to be "high" or
 "critical", and is no item if the focus says to report nothing else.
 
 The body names the trigger. In a running turn, judge what is written or
