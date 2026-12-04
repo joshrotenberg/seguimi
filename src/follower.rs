@@ -2,18 +2,10 @@ use std::{
     borrow::Cow,
     collections::{BTreeSet, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::Arc,
 };
 
-use tokio::{
-    sync::{Mutex as AsyncMutex, Notify, watch},
-    task::JoinError,
-    time::{Instant, MissedTickBehavior},
-};
+use tokio::{task::JoinError, time::Instant};
 use uuid::Uuid;
 
 use crate::{
@@ -25,21 +17,20 @@ use crate::{
     health::{ErrorClass, Outcome},
     log,
     prompt::{self, Context, Known},
-    reviewer::{self, Launcher, Turn},
+    reviewer::{self, Launcher},
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
         self, Checkpoint, Definition, FileIdentity, Lease, PendingRecheck, Raised, Review,
         SessionKey, Store,
     },
-    storage::{ReviewerStart, RotationReason, SavedReviewer},
+    storage::{CommitMark, ReviewerStart, RotationReason, SavedReviewer},
     text::{self, bounded_redaction},
     turns::{
-        ConsumedTrigger, Control, Live, Schedule, TurnWork, is_own_call, log_entry, retry_deadline,
-        rotation_reason, without_hook_lines,
+        ConsumedTrigger, Control, Live, POLL, Progress, Record, Request, Response, Turns,
+        log_entry, rotation_reason, without_hook_lines,
     },
 };
 
-const POLL: Duration = Duration::from_millis(200);
 const ACTIVITY_LIMIT: usize = 24 * 1024;
 /// Starts the task of a follower.
 pub fn start(
@@ -51,55 +42,37 @@ pub fn start(
     lease: Lease,
     restored_at: Option<u64>,
 ) -> Live {
-    let (control, settings) = watch::channel(Control {
+    let control = Control {
         generation: definition.review_generation,
         ..control
-    });
-    let (stop, stopped) = watch::channel(false);
-    let reviewing_process = Arc::new(AsyncMutex::new(()));
-    let schedule = Arc::new(Mutex::new(Schedule {
-        failures: definition.health.failures,
-        ..Schedule::default()
-    }));
-    let manual_requested = Arc::new(Notify::new());
-    let reviewing = Arc::new(AtomicBool::new(false));
-    let last_position = history.start;
-    let task = Task {
-        launcher,
-        store,
-        id: definition.id,
-        depth: definition.depth,
-        stopped,
-        reviewing_process: reviewing_process.clone(),
-        history,
-        settings,
-        schedule: schedule.clone(),
-        manual_requested: manual_requested.clone(),
-        reviewing: reviewing.clone(),
-        attempted_rechecks: definition.attempted_rechecks.clone(),
-        read_at: (Instant::now(), state::now_ms()),
-        last_check: Instant::now(),
-        last_diff: None,
-        started_in: definition
-            .started_in
-            .clone()
-            .unwrap_or_else(|| control.borrow().cwd.clone()),
-        cwd: control.borrow().cwd.clone(),
-        reviewed: definition.last_review.is_some(),
-        restarting: restored_at.is_some(),
-        last_position,
     };
-    let join = tokio::spawn(task.run(lease));
-    Live {
+    let cwd = control.cwd.clone();
+    let (id, depth, failures) = (definition.id, definition.depth, definition.health.failures);
+    Live::start(
+        launcher,
+        id,
+        depth,
         control,
-        schedule,
-        manual_requested,
-        reviewing,
-        stop,
-        reviewing_process,
-        join,
+        failures,
         restored_at,
-    }
+        |turns| {
+            let last_position = history.start;
+            let task = Task {
+                turns,
+                store,
+                id,
+                depth,
+                history,
+                attempted_rechecks: definition.attempted_rechecks.clone(),
+                last_diff: None,
+                started_in: definition.started_in.clone().unwrap_or_else(|| cwd.clone()),
+                cwd,
+                reviewed: definition.last_review.is_some(),
+                last_position,
+            };
+            task.run(lease)
+        },
+    )
 }
 
 pub struct History {
@@ -113,13 +86,7 @@ pub struct History {
     dropped: usize,
     pending_tools: VecDeque<(String, String)>,
     bytes: usize,
-    dirty: bool,
-    ended: bool,
-    /// Whether the session is in a turn.
-    running: bool,
-    tools: u32,
-    turn: TurnWork,
-    last_activity: Option<Instant>,
+    progress: Progress,
     archive_position: Option<u64>,
     start: u64,
     transcript_note: Option<TranscriptNote>,
@@ -239,16 +206,7 @@ impl History {
             dropped: 0,
             pending_tools: VecDeque::new(),
             bytes: 0,
-            dirty: false,
-            ended: false,
-            running: false,
-            tools: 0,
-            // The start of the first turn may not be in what is read.
-            turn: TurnWork {
-                worked: true,
-                ..TurnWork::default()
-            },
-            last_activity: None,
+            progress: Progress::new(),
             archive_position: None,
             start: 0,
             transcript_note: transcript_note.map(TranscriptNote::Recovery),
@@ -338,10 +296,10 @@ impl History {
             self.record(event);
         }
         if self.baseline {
-            self.dirty = false;
-            self.turn.dirty = false;
-            self.ended = false;
-            self.tools = 0;
+            self.progress.dirty = false;
+            self.progress.turn.dirty = false;
+            self.progress.ended = false;
+            self.progress.tools = 0;
             if self.transcript_note.is_some() {
                 self.start = self.position().unwrap_or(self.start);
                 self.latest_ask.clear();
@@ -350,9 +308,9 @@ impl History {
             }
         }
         if between_turns {
-            self.turn.worked = false;
+            self.progress.turn.worked = false;
         }
-        self.last_activity = (open || self.dirty).then(Instant::now);
+        self.progress.last_activity = (open || self.progress.dirty).then(Instant::now);
         Ok(())
     }
 
@@ -372,7 +330,7 @@ impl History {
             else {
                 return Ok(true);
             };
-            self.last_activity = Some(Instant::now());
+            self.progress.last_activity = Some(Instant::now());
             self.record(event);
         }
         Ok(false)
@@ -398,14 +356,7 @@ impl History {
     fn record(&mut self, event: Event) {
         let mut call_id = None;
         let mut waiting = false;
-        let mut turn_ended = false;
-        match event {
-            Event::Prompt { tag: None, .. } | Event::Tool { .. } | Event::Note { .. } => {
-                self.running = true;
-            }
-            Event::Ended { .. } | Event::Interrupted { .. } => self.running = false,
-            _ => {}
-        }
+        self.progress.observe(&event);
         let (label, (text, cut)) = match event {
             Event::Prompt {
                 text, tag: None, ..
@@ -415,19 +366,11 @@ impl History {
                     return;
                 }
                 (self.latest_ask, self.ask_cut) = shorten(&text, 8192);
-                self.dirty = true;
                 return;
             }
             Event::Tool {
                 name, input, id, ..
             } => {
-                if is_own_call(&name, input.as_deref()) {
-                    self.turn.handled = true;
-                } else if name != "ToolSearch" {
-                    // Claude Code searches for a tool before its first use.
-                    self.turn.worked = true;
-                    self.tools = self.tools.saturating_add(1);
-                }
                 let args = input.as_deref().map(shorten_tool).unwrap_or_default();
                 let name = bounded_redaction(&name, 128);
                 if let Some(id) = &id {
@@ -470,17 +413,13 @@ impl History {
                 ("Assistant".to_owned(), shorten(&text, 4096))
             }
             Event::Ended { text, .. } => {
-                turn_ended = true;
                 let text = without_hook_lines(text.as_deref().unwrap_or_default());
                 ("Turn ended".to_owned(), shorten(&text, 4096))
             }
-            Event::Interrupted { reason, .. } => {
-                turn_ended = true;
-                (
-                    "Turn interrupted".to_owned(),
-                    shorten(&without_hook_lines(&reason), 256),
-                )
-            }
+            Event::Interrupted { reason, .. } => (
+                "Turn interrupted".to_owned(),
+                shorten(&without_hook_lines(&reason), 256),
+            ),
             _ => return,
         };
         let entry = Activity {
@@ -489,17 +428,6 @@ impl History {
             call_id,
             waiting,
         };
-        self.dirty = true;
-        if turn_ended {
-            let turn = std::mem::take(&mut self.turn);
-            if turn.handled && !turn.worked {
-                // Its activity goes with the next review.
-                self.dirty = turn.dirty;
-            } else {
-                self.ended = true;
-            }
-            self.turn.dirty = self.dirty;
-        }
         self.bytes += entry.bytes();
         self.activity.push_back(entry);
         while self.bytes > ACTIVITY_LIMIT {
@@ -545,36 +473,24 @@ fn shorten_tool(text: &str) -> (String, bool) {
 }
 
 struct Task {
-    launcher: Arc<Launcher>,
+    turns: Turns,
     store: Store,
     id: Uuid,
     depth: u64,
-    stopped: watch::Receiver<bool>,
-    reviewing_process: Arc<AsyncMutex<()>>,
     history: History,
-    settings: watch::Receiver<Control>,
-    schedule: Arc<Mutex<Schedule>>,
-    manual_requested: Arc<Notify>,
-    reviewing: Arc<AtomicBool>,
     attempted_rechecks: HashSet<Uuid>,
-    /// When the activity in memory was read.
-    read_at: (Instant, u64),
-    last_check: Instant,
     last_diff: Option<String>,
     /// The directory under review. It replaces the one in the settings.
     cwd: PathBuf,
     started_in: PathBuf,
     reviewed: bool,
-    restarting: bool,
     last_position: u64,
 }
 
 impl Task {
     async fn run(mut self, _lease: Lease) -> Result<()> {
         let (store, id) = (self.store.clone(), self.id);
-        let reviewing = self.reviewing.clone();
         let ended = tokio::spawn(async move { self.poll().await }).await;
-        reviewing.store(false, Ordering::Relaxed);
         let Some(error) = end_error(ended) else {
             return Ok(());
         };
@@ -595,34 +511,27 @@ impl Task {
     }
 
     async fn poll(&mut self) -> Result<()> {
-        let mut timer = tokio::time::interval(POLL);
-        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
-                _ = timer.tick() => {}
-                _ = self.manual_requested.notified() => {}
-                changed = self.settings.changed() => { if changed.is_err() { return Ok(()) } }
-            }
-            let mut control = self.settings.borrow_and_update().clone();
+        while let Some(mut control) = self.turns.next().await {
             let now = (Instant::now(), state::now_ms());
             match self.history.poll() {
-                Ok(true) => self.read_at = now,
+                Ok(true) => self.turns.read_at = now,
                 // A requested review includes the latest work.
-                Ok(false) if self.schedule.lock().unwrap().manual.is_some() => continue,
+                Ok(false) if self.turns.requested() => continue,
                 Ok(false) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.read_at = now,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.turns.read_at = now;
+                }
                 Err(error) => return Err(error.into()),
             }
             if let Some(position) = self.history.position()
-                && let Some(reason) = self.trigger(&control)
+                && let Some(reason) = self.turns.trigger(&control, &self.history.progress)
             {
                 self.follow_directory().await?;
                 control.cwd.clone_from(&self.cwd);
                 self.check(&control, reason, position).await?;
             }
         }
+        Ok(())
     }
 
     /// Reviews cover the directory that the session is working in.
@@ -630,10 +539,9 @@ impl Task {
         let Some(named) = self.history.cwd().filter(|named| *named != self.cwd) else {
             return Ok(());
         };
-        let directory = tokio::select! {
-            biased;
-            _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
-            directory = review_directory(&self.started_in, &self.cwd, named) => directory,
+        let found = review_directory(&self.started_in, &self.cwd, named);
+        let Some(directory) = self.turns.unless_stopped(found).await else {
+            return Ok(());
         };
         if let Some(directory) = directory.filter(|directory| *directory != self.cwd) {
             self.cwd = directory;
@@ -645,40 +553,6 @@ impl Task {
             })?;
         }
         Ok(())
-    }
-
-    fn trigger(&mut self, control: &Control) -> Option<&'static str> {
-        let settings = &control.settings;
-        let mut schedule = self.schedule.lock().unwrap();
-        if control.paused || !schedule.available(settings.reviews_per_hour) {
-            return None;
-        }
-        if schedule.manual.is_some() {
-            return Some("manual");
-        }
-        if schedule
-            .failures
-            .is_some_and(|failures| failures.held(state::now_ms()))
-        {
-            return None;
-        }
-        let now = Instant::now();
-        if settings.turn_end && self.history.ended {
-            return Some("turn_end");
-        }
-        if settings.tool_calls > 0 && self.history.tools >= settings.tool_calls {
-            return Some("tool_calls");
-        }
-        if settings.interval_seconds > 0
-            && now.duration_since(self.last_check)
-                >= Duration::from_secs(u64::from(settings.interval_seconds))
-            && self.history.last_activity.is_some_and(|last| {
-                now.duration_since(last) <= Duration::from_secs(u64::from(settings.idle_seconds))
-            })
-        {
-            return Some("interval");
-        }
-        None
     }
 
     async fn check(
@@ -695,17 +569,124 @@ impl Task {
             return Ok(());
         }
         let last_review = definition.last_review.as_ref();
+        let rotate = last_review.and_then(|last| {
+            let threshold = control.settings.rotate_after_input_tokens;
+            rotation_reason(last.timed_out, last.input_tokens, threshold)
+        });
+        self.turns.last_check = Instant::now();
+        let Some(subject) = self.subject(control, reason, &definition).await? else {
+            return Ok(());
+        };
+        let (body, cuts) = self.prompt(control, reason, &subject)?;
+        let range = Range {
+            start_byte: self.last_position.max(self.history.start),
+            end_byte: position,
+        };
+        let (checkpoint, transcript_note) = self.checkpoint(position).await?;
+        let launcher = self.turns.launcher.clone();
+        let Some(_admission) = self.turns.admit(&launcher, control).await? else {
+            return Ok(());
+        };
+        let progress = &mut self.history.progress;
+        let (trigger, reviewing) = self.turns.begin(reason, progress);
+        let mut entry = log_entry(control, reason, &trigger);
+        let input = Input {
+            body,
+            cuts,
+            // A diff that is now empty is something to look at.
+            empty: self.history.activity.is_empty()
+                && subject.diffs().is_empty()
+                && !subject.diff_changed
+                && subject.rechecks.is_empty(),
+            diffs: subject.diffs(),
+        };
+        let result = self
+            .review(control, reason, input, transcript_note, &definition, rotate)
+            .await;
+        drop(reviewing);
+        let completed = result?;
+        entry.duration_ms = state::now_ms().saturating_sub(entry.started_at);
+        let Some(completed) = completed else {
+            self.turns
+                .restore_trigger(control, trigger, &mut self.history.progress);
+            self.record_cancelled(entry);
+            return Ok(());
+        };
+        entry.error = completed.failure;
+        entry.input_tokens = completed.review.input_tokens;
+        entry.output_tokens = completed.review.output_tokens;
+        entry.prompt_bytes = completed.review.prompt_bytes;
+        entry.coverage = completed.review.coverage.as_ref().map(|seen| seen.level);
+        entry.dropped = completed.review.dropped;
+        let succeeded = completed.failure.is_none();
+        // With nothing saved yet, a restart repeats the activity of a failed
+        // review. An archive can only be resumed at its end.
+        let checkpoint = if succeeded || self.history.file.compressed {
+            checkpoint
+        } else {
+            Checkpoint::read(&self.history.file, range.start_byte)
+        };
+        let mut failures = None;
+        let finished = Finished {
+            completed,
+            rechecks: &subject.rechecks,
+            attempted_rechecks: &self.attempted_rechecks,
+            range,
+            known_at,
+            next_mark: subject.next_mark,
+            checkpoint,
+        };
+        let committed = self.store.update(self.id, true, |definition| {
+            if definition.review_generation != control.generation {
+                return Ok(None);
+            }
+            finished.apply(definition, &mut entry);
+            failures = definition.health.failures;
+            Ok(Some(()))
+        })?;
+        if committed.is_none() {
+            self.turns
+                .restore_trigger(control, trigger, &mut self.history.progress);
+            self.record_cancelled(entry);
+            return Ok(());
+        }
+        self.log(entry);
+        self.turns.finish(control, failures, succeeded);
+        if !succeeded {
+            return Ok(());
+        }
+        self.attempted_rechecks
+            .extend(subject.rechecks.iter().map(|recheck| recheck.token));
+        if let Some((diff, _)) = subject.diff {
+            self.last_diff = Some(diff);
+        }
+        self.reviewed = true;
+        self.last_position = position;
+        self.history.clear_activity();
+        self.history.transcript_note = None;
+        self.history.progress.dirty = false;
+        self.history.progress.turn.dirty = false;
+        Ok(())
+    }
+
+    /// What there is to review. With nothing, the trigger is used up and the
+    /// review is recorded as skipped.
+    async fn subject(
+        &mut self,
+        control: &Control,
+        reason: &str,
+        definition: &Definition,
+    ) -> Result<Option<Subject>> {
+        let last_review = definition.last_review.as_ref();
         let last_review_failed = last_review.is_some_and(|review| review.error.is_some());
-        let rotate = rotation_reason(last_review, control.settings.rotate_after_input_tokens);
-        self.last_check = Instant::now();
         let denied =
             reviewer::denied_files(control.reviewer.provider, &control.cwd, &self.started_in);
         let diff = if control.settings.capture_diff {
-            tokio::select! {
-                biased;
-                _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
-                captured = capture_diff(&control.cwd, &denied) => captured,
-            }
+            let capture = capture_diff(&control.cwd, &denied);
+            let Some(captured) = self.turns.unless_stopped(capture).await else {
+                return Ok(None);
+            };
+            captured
         } else {
             None
         };
@@ -728,36 +709,44 @@ impl Task {
         let fresh_recheck = pending
             .iter()
             .any(|token| !self.attempted_rechecks.contains(token));
-        // A turn that has only handled findings so far can wait.
-        let dirty = self.history.dirty
-            && (reason != "interval" || self.history.turn.dirty || self.history.turn.worked);
+        let dirty = self.history.progress.is_due(reason);
         if !dirty && !diff_changed && !first_manual && !fresh_recheck && !retry_failed {
-            if !self.settings.has_changed().unwrap_or(true) {
-                let trigger = self.consume_trigger(reason, true);
+            if !self.turns.reconfigured() {
+                let progress = &mut self.history.progress;
+                let trigger = self.turns.consume_trigger(reason, true, progress);
                 self.record_skipped(control, reason, &trigger);
             }
-            return Ok(());
+            return Ok(None);
         }
         rechecks.sort_by_key(|recheck| self.attempted_rechecks.contains(&recheck.token));
         rechecks.truncate(32);
-        let changed = diff.as_ref().filter(|_| diff_changed || last_review_failed);
-        let (next_mark, committed) = if control.settings.capture_diff
+        let mut subject = Subject {
+            send_diff: diff_changed || last_review_failed,
+            diff,
+            diff_changed,
+            committed: None,
+            next_mark: None,
+            rechecks,
+        };
+        if control.settings.capture_diff
             && let Some(mark) = &definition.commit_mark
         {
-            let limit = DIFF_LIMIT.saturating_sub(changed.map_or(0, |(diff, _)| diff.len()));
-            tokio::select! {
-                biased;
-                _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
-                captured = capture_commits(&control.cwd, mark, limit, &denied) => captured,
-            }
-        } else {
-            (None, None)
-        };
-        let (body, cuts) = self.prompt(control, reason, changed, committed.as_ref(), &rechecks)?;
-        let range = Range {
-            start_byte: self.last_position.max(self.history.start),
-            end_byte: position,
-        };
+            let limit =
+                DIFF_LIMIT.saturating_sub(subject.changed().map_or(0, |(diff, _)| diff.len()));
+            let capture = capture_commits(&control.cwd, mark, limit, &denied);
+            let Some(captured) = self.turns.unless_stopped(capture).await else {
+                return Ok(None);
+            };
+            (subject.next_mark, subject.committed) = captured;
+        }
+        Ok(Some(subject))
+    }
+
+    /// The transcript position to save, and what to note about it.
+    async fn checkpoint(
+        &self,
+        position: u64,
+    ) -> Result<(std::io::Result<Checkpoint>, Option<String>)> {
         let file = self.history.file.clone();
         let checkpoint = if file.compressed {
             tokio::task::spawn_blocking(move || Checkpoint::read(&file, position)).await?
@@ -778,203 +767,7 @@ impl Task {
                 None => note,
             });
         }
-        // A queued review does not spend its timeout or budget before admission.
-        let launcher = self.launcher.clone();
-        let mut updates = self.settings.clone();
-        let admission = async {
-            let _ = updates
-                .wait_for(|latest| latest.paused || latest.generation != control.generation)
-                .await;
-        };
-        #[cfg(debug_assertions)]
-        if launcher.slots.available_permits() == 0
-            && std::env::var_os("SEGUIMI_TEST_LOG_REVIEW_QUEUE").is_some()
-        {
-            eprintln!("seguimi test: waiting for a review slot: {}", self.id);
-        }
-        let _slot = tokio::select! {
-            biased;
-            _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
-            () = admission => return Ok(()),
-            permit = launcher.slots.acquire() => permit?,
-        };
-        let _process = self.reviewing_process.clone().lock_owned().await;
-        if *self.stopped.borrow() || self.settings.has_changed().unwrap_or(true) {
-            return Ok(());
-        }
-        let trigger = self.consume_trigger(reason, false);
-        self.schedule.lock().unwrap().record_review();
-        self.reviewing.store(true, Ordering::Relaxed);
-        let mut entry = log_entry(control, reason, &trigger);
-        let diffs: Vec<_> = changed
-            .into_iter()
-            .chain(&committed)
-            .map(|(diff, _)| diff.as_str())
-            .filter(|diff| !diff.is_empty())
-            .collect();
-        let input = Input {
-            body,
-            cuts,
-            // A diff that is now empty is something to look at.
-            empty: self.history.activity.is_empty()
-                && diffs.is_empty()
-                && !diff_changed
-                && rechecks.is_empty(),
-            diffs,
-        };
-        let result = self
-            .review(control, reason, input, transcript_note, &definition, rotate)
-            .await;
-        self.reviewing.store(false, Ordering::Relaxed);
-        let completed = result?;
-        entry.duration_ms = state::now_ms().saturating_sub(entry.started_at);
-        let Some(completed) = completed else {
-            self.restore_trigger(control, trigger);
-            self.record_cancelled(entry);
-            return Ok(());
-        };
-        entry.error = completed.failure;
-        entry.input_tokens = completed.review.input_tokens;
-        entry.output_tokens = completed.review.output_tokens;
-        entry.prompt_bytes = completed.review.prompt_bytes;
-        entry.coverage = completed.review.coverage.as_ref().map(|seen| seen.level);
-        entry.dropped = completed.review.dropped;
-        let succeeded = completed.failure.is_none();
-        // The conversation holds these items, and nothing else does.
-        let lost = completed.reply.skipped > 0
-            || completed.review.dropped > 0
-            || !completed.reply.warnings.is_empty();
-        // With nothing saved yet, a restart repeats the activity of a failed
-        // review. An archive can only be resumed at its end.
-        let checkpoint = if succeeded || self.history.file.compressed {
-            checkpoint
-        } else {
-            Checkpoint::read(&self.history.file, range.start_byte)
-        };
-        let mut failures = None;
-        let read_at = completed.review.read_at.unwrap_or_default();
-        let committed = self.store.update(self.id, true, |definition| {
-            if definition.review_generation != control.generation {
-                return Ok(None);
-            }
-            let updates = definition.update_count();
-            entry.repeats = definition.apply_review(
-                &rechecks,
-                completed.reply,
-                &completed.attribution,
-                range,
-                read_at,
-            );
-            let at = completed.attribution.completed_at;
-            entry.findings = definition
-                .updates_after(updates)
-                .map(|(_, index)| index)
-                .collect();
-            if let Some(class) = completed.failure {
-                definition.health.failed(class, at);
-                entry.outcome = Outcome::Failed;
-            } else {
-                definition.health.clear_failures(at);
-                if let Some(coverage) = &completed.review.coverage {
-                    definition.health.covered(coverage.level, at);
-                }
-                let outcome = if definition.update_count() > updates {
-                    Outcome::Items
-                } else {
-                    Outcome::Nothing
-                };
-                definition.health.record(outcome, at);
-                entry.outcome = outcome;
-            }
-            definition.tell_later(entry.clone());
-            failures = definition.health.failures;
-            if completed.review.reviewer_session.is_some() {
-                let fresh = matches!(
-                    completed.review.reviewer_start,
-                    Some(
-                        ReviewerStart::Fresh
-                            | ReviewerStart::FreshAfterRestart
-                            | ReviewerStart::Rotated
-                    )
-                );
-                if !fresh || succeeded || definition.saved_session.is_none() {
-                    definition.reviewer_reviews = if fresh {
-                        1
-                    } else {
-                        definition.reviewer_reviews.saturating_add(1)
-                    };
-                }
-            }
-            definition.raised =
-                completed
-                    .saved
-                    .as_ref()
-                    .filter(|_| succeeded && !lost)
-                    .map(|saved| Raised {
-                        conversation: saved.native_id.clone(),
-                        at: known_at,
-                    });
-            if succeeded {
-                definition.saved_session = completed.saved;
-                if next_mark.is_some() {
-                    definition.commit_mark = next_mark;
-                }
-            }
-            if (succeeded || definition.transcript.is_none())
-                && let Ok(checkpoint) = checkpoint
-            {
-                definition.transcript = Some(checkpoint);
-            }
-            definition
-                .attempted_rechecks
-                .clone_from(&self.attempted_rechecks);
-            if succeeded {
-                definition
-                    .attempted_rechecks
-                    .extend(rechecks.iter().map(|recheck| recheck.token));
-            }
-            let mut review = completed.review;
-            review.repeats = entry.repeats;
-            for index in entry.findings.iter().collect::<BTreeSet<_>>() {
-                if let Some(record) = definition.findings.get(index) {
-                    let severity = record.finding.rating();
-                    let name = severity.map_or(&*record.finding.kind, |severity| severity.label());
-                    *review.findings.entry(name.to_owned()).or_default() += 1;
-                }
-            }
-            definition.last_review = Some(review);
-            Ok(Some(()))
-        })?;
-        if committed.is_none() {
-            self.restore_trigger(control, trigger);
-            self.record_cancelled(entry);
-            return Ok(());
-        }
-        self.log(entry);
-        let mut schedule = self.schedule.lock().unwrap();
-        schedule.failures = failures;
-        if !succeeded {
-            // The next review covers the same activity, so this one is free.
-            schedule.reviews.pop_back();
-            return Ok(());
-        }
-        if !schedule.available(control.settings.reviews_per_hour) {
-            schedule.manual = None;
-        }
-        drop(schedule);
-        self.attempted_rechecks
-            .extend(rechecks.iter().map(|recheck| recheck.token));
-        if let Some((diff, _)) = diff {
-            self.last_diff = Some(diff);
-        }
-        self.reviewed = true;
-        self.last_position = position;
-        self.history.clear_activity();
-        self.restarting = false;
-        self.history.transcript_note = None;
-        self.history.dirty = false;
-        self.history.turn.dirty = false;
-        Ok(())
+        Ok((checkpoint, transcript_note))
     }
 
     fn log(&self, entry: log::Review) {
@@ -1022,52 +815,13 @@ impl Task {
         }
     }
 
-    fn consume_trigger(&mut self, reason: &str, skipped: bool) -> ConsumedTrigger {
-        let manual = if reason == "manual" {
-            let mut schedule = self.schedule.lock().unwrap();
-            // A later request stays, because this check did not read the work before it.
-            let read = schedule.manual_at.is_none_or(|at| at <= self.read_at.0);
-            let manual = schedule.manual.take_if(|_| read);
-            if skipped && let Some(outcome) = &manual {
-                outcome.send_replace(true);
-                schedule.last_review_skip_at = Some(state::now_ms());
-            }
-            manual.is_some()
-        } else {
-            false
-        };
-        ConsumedTrigger {
-            manual,
-            ended: std::mem::take(&mut self.history.ended),
-            tools: std::mem::take(&mut self.history.tools),
-        }
-    }
-
-    fn restore_trigger(&mut self, control: &Control, trigger: ConsumedTrigger) {
-        let latest = self.settings.borrow();
-        if *self.stopped.borrow() || latest.pause_epoch != control.pause_epoch {
-            return;
-        }
-        let mut schedule = self.schedule.lock().unwrap();
-        // The review runs again, so the cancelled launch does not count.
-        schedule.reviews.pop_back();
-        if trigger.manual && schedule.available(latest.settings.reviews_per_hour) {
-            schedule
-                .manual
-                .get_or_insert_with(|| watch::Sender::new(false));
-        }
-        self.history.ended = trigger.ended;
-        self.history.tools = trigger.tools;
-    }
-
     fn prompt(
         &self,
         control: &Control,
         reason: &str,
-        diff: Option<&Captured>,
-        committed: Option<&Captured>,
-        rechecks: &[PendingRecheck],
+        subject: &Subject,
     ) -> Result<(String, Option<String>)> {
+        let (diff, committed) = (subject.changed(), subject.committed.as_ref());
         let focus = bounded_redaction(&control.settings.focus, 4096);
         let ask = &self.history.latest_ask;
         let dropped = self.history.dropped;
@@ -1085,7 +839,7 @@ impl Task {
             .join("\n");
         let body = Context {
             trigger: reason,
-            running: self.history.running,
+            running: self.history.progress.running,
             focus: &focus,
             ask,
             activity: &activity,
@@ -1096,7 +850,7 @@ impl Task {
             },
             committed: committed.map(|(diff, _)| diff.as_str()),
             shell: reviewer::shell_note(control.reviewer.provider),
-            rechecks: control.settings.rechecks.then_some(rechecks),
+            rechecks: control.settings.rechecks.then_some(&subject.rechecks),
         }
         .body()?;
         Ok((body, self.cuts(diff, committed)))
@@ -1136,64 +890,88 @@ impl Task {
         definition: &Definition,
         rotate: Option<RotationReason>,
     ) -> Result<Option<CompletedReview>> {
-        let id = Uuid::new_v4();
-        let started = Instant::now();
+        let record = Record::start();
+        let response = match self.others(control, definition, rotate.is_some()) {
+            Ok(Some(others)) => {
+                let Some(response) = self
+                    .take(
+                        control,
+                        record,
+                        &input,
+                        definition,
+                        &others,
+                        rotate.is_some(),
+                    )
+                    .await
+                else {
+                    return Ok(None);
+                };
+                response
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => record.failed(&error),
+        };
+        let record = response.record;
         let mut review = Review {
             start: state::ReviewStartTime {
-                started_at: state::now_ms(),
+                started_at: record.started_at,
             },
-            read_at: Some(self.read_at.1),
-            id: Some(id),
-            completed_at: None,
+            read_at: Some(self.turns.read_at.1),
+            id: Some(Uuid::new_v4()),
+            completed_at: Some(record.completed_at),
             reason: reason.to_owned(),
-            reviewer_session: None,
+            reviewer_session: record.session_id,
             reviewer_provider: Some(control.reviewer.provider),
             reviewer_selection: Some(control.reviewer.selection),
-            reviewer_start: None,
-            resume_error: None,
+            reviewer_start: record.start,
+            resume_error: record.resume_error,
             transcript_note,
-            provenance: None,
-            duration_ms: None,
-            retried: false,
-            input_tokens: None,
-            output_tokens: None,
-            prompt_bytes: None,
+            provenance: record.provenance,
+            duration_ms: Some(record.duration_ms),
+            retried: record.retried,
+            input_tokens: record.input_tokens,
+            output_tokens: record.output_tokens,
+            prompt_bytes: record.prompt_bytes,
             coverage: None,
             repeats: 0,
             dropped: 0,
             findings: Default::default(),
-            timed_out: false,
+            timed_out: record.timed_out,
             rotation_reason: rotate,
             error: None,
-            warnings: input.cuts.iter().cloned().collect(),
+            warnings: input.cuts.into_iter().chain(record.warnings).collect(),
             unknown: Default::default(),
         };
         let mut failure = None;
-        let performed = self.perform(control, &mut review, &input, definition).await;
-        let (reply, saved) = match performed {
-            Ok(Some(result)) => result,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                let error = error.to_string();
-                failure = Some(if review.timed_out {
-                    ErrorClass::Timeout
-                } else {
-                    ErrorClass::of(&error)
-                });
-                review.error = Some(bounded_redaction(&error, 1024));
-                (ReviewReply::default(), None)
+        let reply = match response.reply {
+            Ok(mut reply) => {
+                review.dropped = reply.keep(control.settings.max_items);
+                if reply.skipped > 0 {
+                    review
+                        .warnings
+                        .push(format!("Skipped {} unreadable item(s).", reply.skipped));
+                }
+                review.warnings.extend(reply.warnings.iter().cloned());
+                let path = coverage::needed(
+                    &record.denied,
+                    &control.cwd,
+                    &control.settings.focus,
+                    &input.diffs,
+                )
+                .map(|path| path.to_string_lossy());
+                let said = reply.coverage.take().unwrap_or(Coverage::UNKNOWN);
+                review.coverage = Some(said.checked(input.empty, path.as_deref()));
+                reply
+            }
+            Err(failed) => {
+                failure = Some(failed.class);
+                review.error = Some(failed.error);
+                ReviewReply::default()
             }
         };
-        // The text of an unreadable reply says nothing about the reviewer CLI.
-        if review.error.is_some() {
-            failure = failure.or(Some(ErrorClass::Other));
-        }
-        review.duration_ms = Some(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
-        let completed_at = state::now_ms();
-        review.completed_at = Some(completed_at);
         let attribution = Attribution {
-            id,
-            completed_at,
+            id: review.id.unwrap_or_default(),
+            completed_at: record.completed_at,
             reviewer_provider: review.reviewer_provider,
             reviewer_selection: review.reviewer_selection,
             provenance: review.provenance.clone(),
@@ -1206,20 +984,19 @@ impl Task {
             review,
             reply,
             attribution,
-            saved,
+            saved: response.conversation,
             failure,
         }))
     }
 
-    async fn perform(
+    /// The session's other followers, for the prompt. `None` when the settings
+    /// have changed.
+    fn others(
         &self,
         control: &Control,
-        review: &mut Review,
-        input: &Input<'_>,
         definition: &Definition,
-    ) -> Result<Option<(ReviewReply, Option<SavedReviewer>)>> {
-        let mut deadline = Instant::now() + control.timeout;
-        let rotated = review.rotation_reason.is_some();
+        rotated: bool,
+    ) -> Result<Option<Vec<Definition>>> {
         if rotated {
             // Discard the old conversation even if this launch fails.
             let cleared = self.store.update(self.id, true, |definition| {
@@ -1234,197 +1011,91 @@ impl Task {
                 return Ok(None);
             }
         }
-        let saved = definition.saved_session.as_ref().filter(|saved| {
-            !rotated && saved.provider == control.reviewer.provider && saved.cwd == control.cwd
-        });
-        let others: Vec<_> = self
+        let others = self
             .store
             .session_followers(&definition.target.key)?
             .into_iter()
             .filter(|id| *id != self.id)
             .filter_map(|id| self.store.get_readable(id))
             .collect();
-        let prompt = |known| {
-            let raised = prompt::already_raised(definition, &others, known);
-            prompt::review(control.settings.max_items, raised.as_deref(), &input.body)
-        };
-        let mut result = None;
-        if let Some(saved) = saved {
-            let raised = definition.raised.as_ref();
-            let told = raised.filter(|raised| raised.conversation == saved.native_id);
-            let prompt = prompt(told.map_or(Known::Unsure, |raised| Known::Until(raised.at)));
-            review.reviewer_start = Some(ReviewerStart::Resumed);
-            review.prompt_bytes = Some(prompt.len());
-            match self
-                .assignment(control, Some(&saved.native_id), &prompt, deadline)
-                .await
-            {
-                Ok(None) => return Ok(None),
-                Ok(Some(native)) if native.error.is_none() || native.timed_out => {
-                    result = Some(native)
-                }
-                Ok(Some(native)) => {
-                    review.output_tokens = native.output_tokens;
-                    review.resume_error = native.error.map(|error| bounded_redaction(&error, 1024));
-                }
-                Err(error) => {
-                    review.resume_error = Some(bounded_redaction(&error.to_string(), 1024));
-                }
-            }
-        }
-        let mut native = if let Some(native) = result {
-            native
-        } else {
-            review.reviewer_start = Some(if rotated {
-                ReviewerStart::Rotated
-            } else if self.restarting || saved.is_some() {
-                ReviewerStart::FreshAfterRestart
-            } else {
-                ReviewerStart::Fresh
-            });
-            let prompt = prompt(Known::Nothing);
-            review.prompt_bytes = Some(prompt.len());
-            // A resume that failed late must leave time for a useful attempt.
-            deadline = deadline.max(Instant::now() + control.timeout / 2);
-            let Some(native) = self.assignment(control, None, &prompt, deadline).await? else {
-                return Ok(None);
-            };
-            native
-        };
-        let mut denied = Vec::new();
-        loop {
-            denied.append(&mut native.denied);
-            review.reviewer_session.clone_from(&native.session_id);
-            review.provenance = Some(native.provenance(&control.reviewer));
-            for warning in native.warnings {
-                if !review.warnings.contains(&warning) {
-                    review.warnings.push(warning);
-                }
-            }
-            review.input_tokens = native.input_tokens.or(review.input_tokens);
-            if let Some(output) = native.output_tokens {
-                review.output_tokens =
-                    Some(review.output_tokens.unwrap_or(0).saturating_add(output));
-            }
-            review.timed_out = native.timed_out;
-            if let Some(error) = native.error {
-                return Err(error.into());
-            }
-            let parsed = if let Some(structured) = &native.structured {
-                findings::parse_structured(structured)
-            } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&native.text)
-                && findings::is_reply(&value)
-            {
-                findings::parse_structured(&value)
-            } else {
-                findings::parse(&native.text)
-            };
-            match parsed {
-                Ok(mut reply) => {
-                    review.dropped = reply.keep(control.settings.max_items);
-                    if reply.skipped > 0 {
-                        review
-                            .warnings
-                            .push(format!("Skipped {} unreadable item(s).", reply.skipped));
-                    }
-                    review.warnings.extend(reply.warnings.iter().cloned());
-                    let path = coverage::needed(
-                        &denied,
-                        &control.cwd,
-                        &control.settings.focus,
-                        &input.diffs,
-                    )
-                    .map(|path| path.to_string_lossy());
-                    let said = reply.coverage.take().unwrap_or(Coverage::UNKNOWN);
-                    review.coverage = Some(said.checked(input.empty, path.as_deref()));
-                    let saved = native.session_id.map(|native_id| SavedReviewer {
-                        native_id,
-                        provider: control.reviewer.provider,
-                        cwd: control.cwd.clone(),
-                    });
-                    return Ok(Some((reply, saved)));
-                }
-                Err(error)
-                    if review.retried
-                        || self.settings.borrow().pause_epoch != control.pause_epoch
-                        || self.settings.borrow().paused =>
-                {
-                    review.error = Some(bounded_redaction(&error, 1024));
-                    return Ok(Some((ReviewReply::default(), None)));
-                }
-                Err(error) => {
-                    let reason = bounded_redaction(&error, 1024);
-                    let retry = prompt::retry(&reason);
-                    review.retried = true;
-                    let Some(next) = self
-                        .assignment(
-                            control,
-                            native.session_id.as_deref(),
-                            &retry,
-                            retry_deadline(deadline, Instant::now()),
-                        )
-                        .await?
-                    else {
-                        return Ok(None);
-                    };
-                    native = next;
-                }
-            }
-        }
+        Ok(Some(others))
     }
 
-    async fn assignment(
+    async fn take(
         &self,
         control: &Control,
-        resume: Option<&str>,
-        prompt: &str,
-        deadline: Instant,
-    ) -> Result<Option<crate::reviewer::Reply>> {
-        let mut stopped = self.stopped.clone();
-        let mut updates = self.settings.clone();
-        let cancelled =
-            || *self.stopped.borrow() || self.settings.borrow().generation != control.generation;
-        if cancelled() {
-            return Ok(None);
-        }
-        let stop = async {
-            tokio::select! {
-                _ = stopped.wait_for(|stopped| *stopped) => {}
-                _ = updates.wait_for(|latest| latest.generation != control.generation) => {}
-            }
+        record: Record,
+        input: &Input<'_>,
+        definition: &Definition,
+        others: &[Definition],
+        rotated: bool,
+    ) -> Option<Response<ReviewReply>> {
+        let prompt = |resumed: Option<&SavedReviewer>| {
+            let known = resumed.map_or(Known::Nothing, |saved| {
+                let raised = definition.raised.as_ref();
+                raised
+                    .filter(|raised| raised.conversation == saved.native_id)
+                    .map_or(Known::Unsure, |raised| Known::Until(raised.at))
+            });
+            let raised = prompt::already_raised(definition, others, known);
+            prompt::review(control.settings.max_items, raised.as_deref(), &input.body)
         };
-        let schema = findings::reply_schema(control.settings.rechecks).to_string();
-        let depth = self.depth.saturating_add(1);
-        let result = self
-            .launcher
-            .review(
-                &control.reviewer,
-                &control.cwd,
-                depth,
-                Turn {
-                    follower: self.id,
-                    prompt,
-                    started_in: &self.started_in,
-                    resume,
-                    schema: &schema,
-                    deadline,
-                },
-                stop,
-            )
-            .await;
-        if let Ok(result) = &result
-            && let Some(id) = &result.session_id
-        {
+        let seen = |id: &str| {
             let key = SessionKey {
                 provider: control.reviewer.provider,
-                id: id.clone(),
+                id: id.to_owned(),
             };
-            self.store.record_reviewer_logged(self.id, &key, depth);
-        }
-        if cancelled() {
-            return Ok(None);
-        }
-        result.map(Some)
+            self.store
+                .record_reviewer_logged(self.id, &key, self.depth.saturating_add(1));
+        };
+        let request = Request {
+            saved: definition.saved_session.as_ref(),
+            rotated,
+            prompt: &prompt,
+            retry: prompt::retry,
+            schema: &findings::reply_schema(control.settings.rechecks).to_string(),
+            started_in: &self.started_in,
+            seen: &seen,
+        };
+        self.turns.take(control, record, &request, read_reply).await
+    }
+}
+
+fn read_reply(native: &reviewer::Reply) -> std::result::Result<ReviewReply, String> {
+    if let Some(structured) = &native.structured {
+        findings::parse_structured(structured)
+    } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&native.text)
+        && findings::is_reply(&value)
+    {
+        findings::parse_structured(&value)
+    } else {
+        findings::parse(&native.text)
+    }
+}
+
+/// What there is to review besides the session's activity.
+struct Subject {
+    diff: Option<Captured>,
+    diff_changed: bool,
+    /// Whether the diff goes into the prompt.
+    send_diff: bool,
+    committed: Option<Captured>,
+    next_mark: Option<CommitMark>,
+    rechecks: Vec<PendingRecheck>,
+}
+
+impl Subject {
+    fn changed(&self) -> Option<&Captured> {
+        self.diff.as_ref().filter(|_| self.send_diff)
+    }
+
+    fn diffs(&self) -> Vec<&str> {
+        self.changed()
+            .into_iter()
+            .chain(&self.committed)
+            .map(|(diff, _)| diff.as_str())
+            .filter(|diff| !diff.is_empty())
+            .collect()
     }
 }
 
@@ -1444,6 +1115,115 @@ struct CompletedReview {
     attribution: Attribution,
     saved: Option<SavedReviewer>,
     failure: Option<ErrorClass>,
+}
+
+/// A review that ended, and what it looked at.
+struct Finished<'a> {
+    completed: CompletedReview,
+    rechecks: &'a [PendingRecheck],
+    attempted_rechecks: &'a HashSet<Uuid>,
+    range: Range,
+    /// When the follower's items were read for the prompt.
+    known_at: u64,
+    next_mark: Option<CommitMark>,
+    checkpoint: std::io::Result<Checkpoint>,
+}
+
+impl Finished<'_> {
+    /// Applies the reply to the follower, and completes the log entry.
+    fn apply(self, definition: &mut Definition, entry: &mut log::Review) {
+        let completed = self.completed;
+        let succeeded = completed.failure.is_none();
+        // The conversation holds these items, and nothing else does.
+        let lost = completed.reply.skipped > 0
+            || completed.review.dropped > 0
+            || !completed.reply.warnings.is_empty();
+        let read_at = completed.review.read_at.unwrap_or_default();
+        let updates = definition.update_count();
+        entry.repeats = definition.apply_review(
+            self.rechecks,
+            completed.reply,
+            &completed.attribution,
+            self.range,
+            read_at,
+        );
+        let at = completed.attribution.completed_at;
+        entry.findings = definition
+            .updates_after(updates)
+            .map(|(_, index)| index)
+            .collect();
+        if let Some(class) = completed.failure {
+            definition.health.failed(class, at);
+            entry.outcome = Outcome::Failed;
+        } else {
+            definition.health.clear_failures(at);
+            if let Some(coverage) = &completed.review.coverage {
+                definition.health.covered(coverage.level, at);
+            }
+            let outcome = if definition.update_count() > updates {
+                Outcome::Items
+            } else {
+                Outcome::Nothing
+            };
+            definition.health.record(outcome, at);
+            entry.outcome = outcome;
+        }
+        definition.tell_later(entry.clone());
+        if completed.review.reviewer_session.is_some() {
+            let fresh = matches!(
+                completed.review.reviewer_start,
+                Some(
+                    ReviewerStart::Fresh
+                        | ReviewerStart::FreshAfterRestart
+                        | ReviewerStart::Rotated
+                )
+            );
+            if !fresh || succeeded || definition.saved_session.is_none() {
+                definition.reviewer_reviews = if fresh {
+                    1
+                } else {
+                    definition.reviewer_reviews.saturating_add(1)
+                };
+            }
+        }
+        definition.raised = completed
+            .saved
+            .as_ref()
+            .filter(|_| succeeded && !lost)
+            .map(|saved| Raised {
+                conversation: saved.native_id.clone(),
+                at: self.known_at,
+            });
+        if succeeded {
+            definition.saved_session = completed.saved;
+            if self.next_mark.is_some() {
+                definition.commit_mark = self.next_mark;
+            }
+        }
+        if (succeeded || definition.transcript.is_none())
+            && let Ok(checkpoint) = self.checkpoint
+        {
+            definition.transcript = Some(checkpoint);
+        }
+        definition
+            .attempted_rechecks
+            .clone_from(self.attempted_rechecks);
+        if succeeded {
+            definition
+                .attempted_rechecks
+                .extend(self.rechecks.iter().map(|recheck| recheck.token));
+        }
+        let mut review = completed.review;
+        review.repeats = entry.repeats;
+        for index in entry.findings.iter().collect::<BTreeSet<_>>() {
+            if let Some(record) = definition.findings.get(index) {
+                let severity = record.finding.rating();
+                let name = severity.map_or(&*record.finding.kind, |severity| severity.label());
+                *review.findings.entry(name.to_owned()).or_default() += 1;
+            }
+        }
+        definition.last_review = Some(review);
+    }
 }
 
 /// Why a follower's task ended, unless it was asked to stop.
