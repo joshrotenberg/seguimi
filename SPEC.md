@@ -774,8 +774,9 @@ reviewer selection and provenance, settings, warnings, build identity,
 number of reviews handled by the current reviewer conversation. The detailed
 last review includes the largest reported input and output token counts for its turns.
 
-`follow` and `configure` reject an unknown key and name it. An invalid value is
-rejected with the name of the setting, the value and the accepted range.
+`follow` and `configure` reject an unknown key and name it. A value out
+of range is rejected with the name of the setting, the value and the accepted
+range. A value of the wrong type can be rejected without the name.
 
 Changes return `id`, `state` or `status`, and `updated_at` in Unix
 milliseconds. Updates report `new`, `reopened`, `recheck_confirmed` or
@@ -1482,7 +1483,8 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `reviewers.claude`, `reviewers.codex` | unset | Provider tables for `model`, `effort` and `timeout_seconds`. |
 | `defaults.model`, `effort`, `focus`, `timeout_seconds` | unset (timeout 120 s) | Reviewer settings. |
 
-`label` names one follower, on one line of at most 40 characters. Only `follow` and
+`label` names one follower, on one line of at most 40 characters, without double
+quotes or control characters, which are also removed where it is shown. Only `follow` and
 `configure` set it, because an older build would refuse a configuration file with
 it. It is redacted where it is shown, and stored in the follower's settings only
 when there is one.

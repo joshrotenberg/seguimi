@@ -292,9 +292,9 @@ rotate_after_input_tokens = 200000
   caps a follower's lines in an hour, with those of a Stop block. One line then
   says how many items are waiting and how severe they are. Items that the session
   read with `updates` are not pushed. Inactive and foreign-owned followers can still push items.
-- `label` is a short name for one follower, on one line of up to 40 characters.
-  Set it with `follow` or `configure`. An empty one removes it. It is not a
-  setting for the configuration file.
+- `label` is a short name for one follower, on one line of up to 40 characters,
+  without double quotes. Set it with `follow` or `configure`. An empty one removes
+  it. It is not a setting for the configuration file.
 - `stop_block` lets Stop block on up to `lines_per_hook` new or delivered items
   at or above `block_severity` when a server holds the lease for an unpaused
   follower owned by the target session. Each item blocks once, and once more

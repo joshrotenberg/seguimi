@@ -17,6 +17,11 @@ pub const HISTORY_LIMIT: usize = 512 * 1024;
 /// The length of a follower's label, in characters.
 const MAX_LABEL: usize = 40;
 
+/// Whether a character could end the quoted label in a pushed line early.
+fn ends_label(character: char) -> bool {
+    character == '"' || character.is_control()
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Delivery {
@@ -428,10 +433,8 @@ impl Settings {
         );
         if let Some(label) = patch.label {
             let label = label.trim();
-            if label.lines().count() > 1 || label.chars().count() > MAX_LABEL {
-                return Err(
-                    format!("label must be one line of at most {MAX_LABEL} characters").into(),
-                );
+            if label.contains(ends_label) || label.chars().count() > MAX_LABEL {
+                return Err(format!("label must be one line of at most {MAX_LABEL} characters, without double quotes or control characters").into());
             }
             self.label = label.to_owned();
         }
@@ -441,7 +444,8 @@ impl Settings {
 
     /// The label as hooks and tools show it.
     pub fn shown_label(&self) -> Option<String> {
-        Some(line(&self.label, MAX_LABEL)).filter(|label| !label.is_empty())
+        let label = line(&self.label, MAX_LABEL).replace(ends_label, "");
+        Some(label.trim().to_owned()).filter(|label| !label.is_empty())
     }
 
     pub fn tool_patched(mut self, mut patch: Patch) -> Result<Self> {
