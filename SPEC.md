@@ -324,8 +324,8 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
   each build and both reviewers, gave the same tool schemas, prompts, launch
   arguments, stored state and review log, apart from values that differ on every
   run, such as times and random names, and the build's version.
-- `dev/migrate.py journal` passed on macOS with `5d406f6`, which keeps followers
-  in files, and the journal branch. It covers the upgrade table of section 12, a
+- `dev/migrate.py journal` passed on macOS with `5d406f6` and `074fe63`, which
+  keep followers in files, and the journal branch. It covers the upgrade table of section 12, a
   rollback and a second upgrade.
 - Pacing tests cover the floor, a trigger that waits for the gap over a restart
   and then starts one review, a used-up budget, back-off and its end, and the
