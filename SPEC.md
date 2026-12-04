@@ -371,6 +371,36 @@ wrapper sources that were then released.
 - Not covered: the item flow in live sessions, and pushed lines in Codex, because its
   runs had hooks switched off.
 
+### Live observations for build `02051e3`
+
+Reported on 2026-12-04 from use on macOS in Codex desktop, with a Claude reviewer
+attached during the chat.
+
+- `seguimi plugin status` reported the Codex plugin as installed and current, while
+  an implicit `follow` found no registered session. `follow` with the session ID
+  worked, and so did a manual review.
+- After the user trusted the hooks in the same open chat, a registration for it was
+  present. A status line about the first review and a later `medium` item arrived
+  through the hooks, without a restart of the chat.
+- Listing resources later in the same chat returned the schemas, the new follower and
+  its items index. Reading a delivered item through its URI with `fields` and
+  `max_chars` worked. `item` with `get` accepted the pushed URI.
+- Not covered: whether an update of the package revokes hook trust (issue 77),
+  resource subscriptions, and Claude Code as the host (issue 7).
+
+### Live results for follower labels
+
+On 2026-12-04 on macOS, with scratch state and the real CLIs, on `a435921`. Later
+commits changed only which characters a label can have, its tests and the guides.
+
+- A Claude and a Codex reviewer followed one Claude Code session, each with a label.
+  The session got the Codex reviewer's two `high` items in lines with
+  `reviewer finding from "{label}"`. `updates` and `followers` showed the labels.
+- After the host was stopped and the session resumed in a new process, both followers
+  were restored. Both reviewers continued their conversations and reviewed the next turn.
+- `dev/migrate.py items` passed with `5debe7c` as the old build.
+- Not covered: pushed lines in Codex, and a rollback after a label was set.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -394,6 +424,9 @@ wrapper sources that were then released.
   keep followers in files, and the journal branch. It covers the upgrade table of section 12, a
   rollback and a second upgrade. `dev/migrate.py items` now needs two builds with
   the journal. It passes with the build of the branch as both.
+- A build of `5debe7c` and the build with follower labels opened the same journal in
+  turn. The older one restored the follower, changed a setting, reviewed and pushed
+  an item without the label, and kept the label for the newer one. Not checked live.
 - Pacing tests cover the floor, a trigger that waits for the gap over a restart
   and then starts one review, a used-up budget, back-off and its end, and the
   limits and order of item lines. `dev/migrate.py items` passes between `5d406f6`
@@ -512,6 +545,7 @@ refused 88 ms.
 | Deny rules | Whether the shell of a reviewer in an unmoved session is denied a directory named by a bare name, in subdirectories (issue 101). Files are confirmed. |
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
 | Messages to the user | In Codex, whether a hook's `systemMessage` is shown and stays out of the agent's context (`tell_user = "verbose"`). Confirmed for Claude Code in print mode. |
+| Follower labels | A labeled line in Codex, and a rollback to `5debe7c` after a label was set. |
 | Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
 | Session turns | A tool result with `toolEndsTurn`: no local transcript has one, so the fixture follows the code of CLI 2.1.336. |
 | Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
@@ -727,15 +761,15 @@ at depth 0 until the record or the reviewer prompt in the first user message is 
 | --- | --- | --- |
 | `follow` | Optional `session`, `provider`, `adopt` follower id and settings (section 10). | Short confirmation. Implicit follow can include a `hint` with inactive followers in the same working directory: the latest three, and how many `more` there are. |
 | `followers` | Optional `all` and `detail`, both false by default. | Live followers, the session's own inactive ones, and inactive followers in its working directory. `all` includes other directories. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest. |
-| `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | A page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `detail` includes evidence and explanation. |
+| `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | The follower's `label` and a page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `status` is the one after the read, which can mark a new item `delivered` (section 8). `detail` includes evidence and explanation. |
 | `item` | `id` (an ID or URI), or `ids` with up to 50 of them for `ack`, `dismiss` and `resolve`; `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `comment`); `text` for `comment`, and optionally as the reason for `ack`, `dismiss` and `resolve`; optional `fields`, `max_chars`, `comments_limit` and `rechecks_limit` for `get`. | A document for `get`, a short confirmation for changes. With `ids`, the `status` or `error` of each item. Each item changes on its own. |
-| `review_now` | `id`; optional `wait_seconds`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. With `wait_seconds`, `completed` and the review's reason, time, failure flag and item counts if it ends in time. An exhausted budget reports the next available time, or says the budget is disabled. |
+| `review_now` | `id`; optional `wait_seconds`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. With `wait_seconds`, `completed` and the review's reason, time, failure flag, coverage and item counts if it ends in time. `input_shortened` is present if seguimi shortened the prompt, and points to the review's warnings. An exhausted budget reports the next available time, or says the budget is disabled. |
 | `pause`, `resume` | `id`. | Suspends or resumes triggers. A running review finishes. |
 | `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
 | `unfollow` | `id`. | Stops the follower, cancels its active review and hides it and its items from every read. They stay in `journal.db` until a server start deletes them after `retention_days`. An inactive follower is removed if its lease is free, whichever session owns it. |
 
-Compact follower rows include id, state (`idle`, `reviewing`, `paused`,
-`error`, `inactive`, `waiting_for_store`), target provider, id and working directory, focus
+Compact follower rows include id, label, state (`idle`, `reviewing`, `paused`,
+`error`, `inactive`, `waiting_for_store`), reviewer provider, delivery mode, target provider, id and working directory, focus
 limited to 120 characters, counts, budget and the last review's reason,
 completion time and failure flag. `last_outcome` is how the last review ended
 and when: `items` (it added something to `updates`), `nothing`, `failed` or
@@ -753,7 +787,9 @@ reviewer selection and provenance, settings, warnings, build identity,
 number of reviews handled by the current reviewer conversation. The detailed
 last review includes the largest reported input and output token counts for its turns.
 
-`follow` and `configure` reject an unknown key and name it.
+`follow` and `configure` reject an unknown key and name it. A value out
+of range is rejected with the name of the setting, the value and the accepted
+range. A value of the wrong type can be rejected without the name.
 
 Changes return `id`, `state` or `status`, and `updated_at` in Unix
 milliseconds. Updates report `new`, `reopened`, `recheck_confirmed` or
@@ -1282,7 +1318,7 @@ Hook events and their behavior, identical for both hosts:
 
 | Mode | Hook output |
 | --- | --- |
-| `push` | Up to `lines_per_delivery` lines per follower: `[seguimi]`, "reviewer {kind}, verify before acting", severity if there is one, title (at most 200 characters) and URI. The most severe of all followers are chosen first, then the oldest. Each follower's lines stay together. Items below `min_severity` are skipped. |
+| `push` | Up to `lines_per_delivery` lines per follower: `[seguimi]`, "reviewer {kind}, verify before acting", with `from "{label}"` after the kind if the follower has a label, severity if there is one, title (at most 200 characters) and URI. The most severe of all followers are chosen first, then the oldest. Each follower's lines stay together. Items below `min_severity` are skipped. |
 | `offer` | One line announcing new items and pointing to `updates`. |
 | `quiet` | Status lines only. |
 
@@ -1459,6 +1495,12 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `defaults.rotate_after_input_tokens` | `200000` | Start a fresh reviewer when the last model call exceeds this context size, including cached tokens. Zero disables token-based rotation. |
 | `reviewers.claude`, `reviewers.codex` | unset | Provider tables for `model`, `effort` and `timeout_seconds`. |
 | `defaults.model`, `effort`, `focus`, `timeout_seconds` | unset (timeout 120 s) | Reviewer settings. |
+
+`label` names one follower, on one line of at most 40 characters, without double
+quotes or control characters, which are also removed where it is shown. Only `follow` and
+`configure` set it, because an older build would refuse a configuration file with
+it. It is redacted where it is shown, and stored in the follower's settings only
+when there is one.
 
 The retired `profile`, `[profiles]` and `native_args` TOML entries are
 ignored. `followers` shows one warning per retired key. Other unknown

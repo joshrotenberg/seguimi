@@ -3,11 +3,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    config::Severity,
+    config::{Settings, Severity},
     coverage::Coverage,
     journal,
     storage::{ReviewerStart, SessionKey, Unknown},
-    text::{CUT, bounded_redaction, head, shortened},
+    text::{CUT, bounded_redaction, head, line, shortened},
 };
 
 const FINDING: &str = "finding";
@@ -527,22 +527,19 @@ impl Record {
     }
 
     /// The line for the agent. `version` is the one of the saved follower.
-    pub fn push_line(&self, id: Id, version: u64) -> String {
-        let title = bounded_redaction(&self.finding.title, 4096);
-        let title: String = title
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(200)
-            .collect();
+    pub fn push_line(&self, id: Id, version: u64, settings: &Settings) -> String {
+        let title = line(&self.finding.title, 200);
+        let from = settings
+            .shown_label()
+            .map(|label| format!(" from \"{label}\""))
+            .unwrap_or_default();
         let severity = self
             .finding
             .rating()
             .map(|severity| format!("{}: ", severity.label()))
             .unwrap_or_default();
         let mut line = format!(
-            "[seguimi] reviewer {}, verify before acting. {severity}{title} ({})",
+            "[seguimi] reviewer {}{from}, verify before acting. {severity}{title} ({})",
             self.finding.kind,
             if version == 0 {
                 format!("{OLD_ITEMS}{id}")
