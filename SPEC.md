@@ -325,6 +325,33 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
 - The Codex runs had hooks switched off, so pushed lines in Codex are still not
   covered.
 
+### Live results for build `09a90eb`
+
+On 2026-12-03 on macOS, with scratch state and the real CLIs.
+
+- `dev/migrate.py items` passed with `074fe63` as the old build.
+- `dev/host-smoke.py` passed in all four host and reviewer pairs.
+- A message sent during a Claude Code turn reached the reviewer as the latest ask.
+- In earlier runs of the same build, Codex turns stalled, both as a host and as a
+  reviewer. Plain `codex exec` sessions, without seguimi, did the same: 2 of 12
+  small turns had no answer after 200 seconds.
+
+### Live results for build `f1221a3` (journal)
+
+On 2026-12-03 on macOS, with scratch state and the real CLIs. The live runs used
+`2b4a8d7`, which has the same files.
+
+- `dev/migrate.py journal` passed with `09a90eb` as the old build.
+- `dev/host-smoke.py` passed in all four host and reviewer pairs, with followers
+  restored from the journal after a reload.
+- With a focus on a file with two defects, three pairs each stored two `high`
+  items: both reviewers of a Claude Code session, and a Claude reviewer of a Codex
+  session. The Claude Code sessions got them with the next prompt. One `item` call
+  closed both, and the journal had an event for each step.
+- The journal passed SQLite's integrity check, and its files had mode 0600.
+- The Codex runs had hooks switched off, so pushed lines in Codex are still not
+  covered.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -442,6 +469,8 @@ refused 88 ms.
 | A Claude reviewer's successful commands can report exit 1 on macOS. After each command that succeeds, Claude Code writes the working directory to a file under `/tmp/claude-UID`, and the reviewer's sandbox denies the write. | The prompt tells the reviewer to ignore the error. The sandbox stays as it is, because allowing the write would weaken the reviewer policy. |
 | When a session moves to another directory, changes it left in the earlier one are no longer shown, including commits made there since the last review. | Known limit |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
+| A message queued during a Claude Code turn without an `origin` is ignored. Programs that send messages through the SDK can leave it out. | Most such records are written by automation, so they do not count as the latest ask. |
+| After the upgrade to the journal, a new server can clear the reload mark of another session on a shared Codex process, also if that session still has an old server. It is then not asked to reload. | Reload every open session after the upgrade. |
 | Configuration is unversioned. | Known limit |
 | Findings are scoped to one session. | After the first release (section 12). |
 | Only the review assignment exists. | After the first release (section 12). |
@@ -459,7 +488,7 @@ refused 88 ms.
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
 | Messages to the user | In Codex, whether a hook's `systemMessage` is shown and stays out of the agent's context (`tell_user = "verbose"`). Confirmed for Claude Code in print mode. |
 | Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
-| Session turns | A message sent during a Claude Code turn (issue 111). A tool result with `toolEndsTurn`: no local transcript has one, so the fixture follows the code of CLI 2.1.336. |
+| Session turns | A tool result with `toolEndsTurn`: no local transcript has one, so the fixture follows the code of CLI 2.1.336. |
 | Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
 
 ## 1. Purpose
