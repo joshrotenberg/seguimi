@@ -7,7 +7,8 @@ migrate.py items OLD NEW
     builds change its items in turn: a session that has not reloaded, the new
     build, the old build after a rollback, and the new build again. Every item,
     status and comment must still be there, and automatic reviews must stay on
-    or off.
+    or off. If the old build can move the follower to another session, the new
+    one must restore it there.
 
 migrate.py journal OLD NEW
     Runs without a reviewer, in a temporary directory. OLD keeps followers in
@@ -18,7 +19,7 @@ migrate.py phase1|phase2 BINARY CWD SESSION PROVIDER REVIEWER LABEL [SECOND_TURN
     Runs real reviews. Set SMOKE_DIR (scratch directory with config.toml) and
     TRANSCRIPT (the target transcript path). phase1: the old build follows the
     session, runs one review, and exits without unfollowing. phase2: the new
-    build should restore the follower on its own (it adopts it if not), runs a
+    build should restore the follower on its own (it uses configure if not), runs a
     review after the second-turn script, and reports whether the reviewer
     resumed the old conversation.
 
@@ -27,7 +28,7 @@ them. A release build ignores the limits that these modes set.
 
 Each server runs for a session that was registered through `seguimi hook`, as
 a host would at SessionStart."""
-import json, os, pathlib, queue, sqlite3, subprocess, sys, tempfile, threading, time
+import json, os, pathlib, queue, re, sqlite3, subprocess, sys, tempfile, threading, time
 
 
 def hook(binary, cwd, env, provider, session, transcript, event, **more):
@@ -70,11 +71,14 @@ class Server:
         try: return json.loads(res["content"][0]["text"])
         except Exception: return res
 
+    def takes(self, name):
+        """Whether follow has this argument."""
+        tools = self.rpc("tools/list", {})["result"]["tools"]
+        return name in next(tool for tool in tools if tool["name"] == "follow")["inputSchema"]["properties"]
+
     def off(self):
         """Arguments of follow that turn automatic reviews off, for any build."""
-        tools = self.rpc("tools/list", {})["result"]["tools"]
-        follow = next(tool for tool in tools if tool["name"] == "follow")
-        if "automatic" in follow["inputSchema"]["properties"]: return {"automatic": False}
+        if self.takes("automatic"): return {"automatic": False}
         return {"turn_end": False, "interval_seconds": 0, "tool_calls": 0}
 
     def follower(self, fid, all_=False):
@@ -240,6 +244,24 @@ def items(old, new):
             check("automatic reviews are off in both builds", (automatic(without), automatic(with_switch, True)), (False, False))
             check("they are on in both after they were turned on", (automatic(without), automatic(with_switch, False)), (True, True))
             check("and off in both after they were turned off", (automatic(without), automatic(with_switch)), (False, False))
+        server = start(old, fid)
+        movable = server.takes("adopt")
+        server.close()
+        if movable:
+            expected = stored()
+            hook(old, cwd, env, "claude", session, transcript, "SessionEnd", reason="other")
+            session = SESSION.replace("dead", "cafe")
+            transcript = transcript.with_name(f"{session}.jsonl")
+            transcript.write_text("")
+            server = start(old)
+            server.tool("follow", {"adopt": fid, "session": session, "provider": "claude"})
+            check("the old build moved the follower", server.follower(fid)["target"]["id"], session)
+            server.close()
+            for binary in (new, old, new):
+                server = start(binary, fid)
+                check("a moved follower returns with its items", stored(), expected)
+                check("they keep their session", change(1, "get")["session"]["id"], SESSION)
+                server.close()
         check("no reviewer was started", (root / "started").exists(), False)
         print("all checks passed", flush=True)
 
@@ -269,7 +291,8 @@ def journal(old, new):
             while not all(server.follower(fid).get("active") for fid in restored):
                 if time.time() > end: raise SystemExit(f"not restored: {server.tool('followers', {'all': True})}\n{(root / 'stderr').read_text()}")
                 time.sleep(0.2)
-            while "auto-follow complete" not in (root / "stderr").read_text():
+            # Older builds say "restore and auto-follow complete".
+            while not re.search("restore (and auto-follow )?complete", (root / "stderr").read_text()):
                 if time.time() > end: raise SystemExit(f"not started: {(root / 'stderr').read_text()}")
                 time.sleep(0.05)
             return server
@@ -385,13 +408,12 @@ def phase(phase, binary, cwd, session, provider, reviewer, label, second=None):
         print("after review:", json.dumps(pick(wait(fid, None)), indent=1), flush=True)
     else:
         fid = open(idfile).read().strip()
-        print("stored before adopt:", json.dumps(pick(get(fid, True)), indent=1)[:900], flush=True)
+        print("stored:", json.dumps(pick(get(fid, True)), indent=1)[:900], flush=True)
         time.sleep(8)
         now = get(fid, True)
         print("after startup:", json.dumps({k: now.get(k) for k in ("state", "active", "restored", "restored_at", "error")}), flush=True)
         if not now.get("active"):
-            a = tool("follow", {"adopt": fid})
-            print("adopt", json.dumps(a)[:400], flush=True)
+            print("configure", json.dumps(tool("configure", {"id": fid, **server.off()}))[:400], flush=True)
         before = (get(fid).get("last_review") or {}).get("id")
         if second:
             subprocess.run(["bash", second], cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300); time.sleep(2)

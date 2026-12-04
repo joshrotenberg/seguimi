@@ -502,6 +502,25 @@ On 2026-12-04 on macOS, with scratch state and the real CLIs, from `99c595c` to
 - With a Claude Code host and a reviewer of each provider, a reviewer that was not
   paused resumed its conversation after the upgrade and reviewed as before.
 
+### Results for the last removals
+
+The third round of `docs/release-scope.md` removed `adopt`, `auto_follow`, resource
+subscriptions, the lists of followers and items as resources, and the environment
+variable of each setting. Results above for them are from earlier builds.
+
+Checked on 2026-12-04 on macOS with fake providers and builds with debug assertions:
+
+- `dev/migrate.py items` between this build and each of `full-scope` and `73348a8`, in
+  both directions and with rollbacks. A follower that the old build had moved to another
+  session came back there with its items, in both builds.
+- `dev/migrate.py journal` from the last build before the journal to this one.
+- `dev/host-smoke.py` with a stand-in for the Claude Code host, and `dev/live-smoke.py`,
+  on this build and on `73348a8`.
+- Detailed `followers` for 16 followers with a focus of 4,000 bytes take 82 KB, and 5 KB
+  for one of them.
+
+Not covered: the real CLIs, and the Codex host in `dev/host-smoke.py`.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
