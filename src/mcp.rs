@@ -60,6 +60,8 @@ struct App {
     /// The Codex session that last named itself in a tool call.
     caller: Mutex<Option<SessionKey>>,
     startup_lock: tokio::sync::Mutex<StartupAttempts>,
+    /// The last one that was logged, until a pass succeeds.
+    startup_error: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -1540,13 +1542,28 @@ impl App {
         Ok(())
     }
 
+    /// Logs an error once, because the pass runs every few seconds.
     async fn startup_step(&self) -> Result<StartupProgress> {
+        let result = self.try_startup_step().await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        let mut logged = self.startup_error.lock().unwrap();
+        if let Err(error) = &result
+            && logged.as_deref() != Some(&*error.to_string())
+        {
+            log_startup_error(error);
+        }
+        *logged = error;
+        drop(logged);
+        result
+    }
+
+    async fn try_startup_step(&self) -> Result<StartupProgress> {
         let mut attempts = self.startup_lock.lock().await;
         if !self.live.lock().unwrap().provisional.is_empty() {
             self.claim_process_followers(&self.ordinary_registrations()?)?;
         }
-        // The session of a process can change after the startup is complete.
-        if let [registration] = &*self.registrations()? {
+        // The sessions of a process can change after the startup is complete.
+        for registration in self.registrations()? {
             self.store.session_reloaded(&registration.target.key)?;
         }
         if attempts.complete
@@ -1587,10 +1604,7 @@ impl App {
                     "waiting for the nearest host's session registration"
                 }
                 Ok(Ok(StartupProgress::WaitingForFollowers)) => "waiting for pending followers",
-                Ok(Err(error)) => {
-                    log_startup_error(&error);
-                    "waiting to retry the startup pass"
-                }
+                Ok(Err(_)) => "waiting to retry the startup pass",
                 Err(_) => "waiting for the startup pass",
             };
             if Instant::now() >= deadline {
@@ -1613,9 +1627,7 @@ impl App {
     }
 
     async fn restore_pending(&self) {
-        if let Err(error) = self.startup_step().await {
-            log_startup_error(&error);
-        }
+        let _ = self.startup_step().await;
     }
 
     async fn startup_pass(&self, current: &Target, attempts: &mut StartupAttempts) -> Result<bool> {
@@ -2185,7 +2197,7 @@ fn router(app: Arc<App>) -> McpRouter {
                 let result = app.configure(input).await;
                 app.respond("configure", follower, result)
             }).build())
-        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and remove its saved items. Also removes an inactive follower.")
+        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and hide it with its items. They are deleted after retention_days. Also removes an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app, |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
                 let follower = input.id.parse().ok();
@@ -2270,6 +2282,7 @@ pub async fn serve() -> Result<()> {
         resources: resources::Subscriptions::default(),
         caller: Mutex::default(),
         startup_lock: tokio::sync::Mutex::default(),
+        startup_error: Mutex::default(),
     });
     let resource_app = app.clone();
     let mut transport = StdioTransport::new(router(app.clone()))

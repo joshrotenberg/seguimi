@@ -847,6 +847,10 @@ impl Store {
         Ok(store)
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn log(&self) -> Log {
         Log::new(&self.root)
     }
@@ -1121,7 +1125,8 @@ impl Store {
         Ok(registrations)
     }
 
-    pub fn registered_cwd(&self, key: &SessionKey) -> Result<Option<PathBuf>> {
+    /// The registrations of a session with hosts that still run.
+    fn live_registrations(&self, key: &SessionKey) -> Result<Vec<Registration>> {
         Ok(dir_entries(&self.hosts())?
             .into_iter()
             .filter_map(|entry| {
@@ -1129,13 +1134,25 @@ impl Store {
                 if !process::live(host) {
                     return None;
                 }
-                let registration = read_logged::<Registration>(&entry.path())?;
-                let cwd = registration.target.cwd?;
-                (registration.target.key == *key && cwd.is_absolute())
-                    .then_some((registration.started_at, cwd))
+                read_logged::<Registration>(&entry.path())
             })
+            .filter(|registration| registration.target.key == *key)
+            .collect())
+    }
+
+    pub fn registered_cwd(&self, key: &SessionKey) -> Result<Option<PathBuf>> {
+        let registrations = self.live_registrations(key)?.into_iter();
+        Ok(registrations
+            .filter_map(|it| Some((it.started_at, it.target.cwd?)))
+            .filter(|(_, cwd)| cwd.is_absolute())
             .max()
             .map(|(_, cwd)| cwd))
+    }
+
+    /// When the session last started or was resumed, in Unix milliseconds.
+    fn registered_at(&self, key: &SessionKey) -> Result<Option<u64>> {
+        let registrations = self.live_registrations(key)?;
+        Ok(registrations.iter().map(|it| it.started_at).max())
     }
 
     pub fn unregister(&self, identity: Identity, key: &SessionKey) -> Result<()> {

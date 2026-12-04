@@ -169,3 +169,13 @@ fn a_damaged_journal_is_kept_and_the_message_says_what_to_do() {
     );
     assert_eq!(fs::read(&path).unwrap(), damaged);
 }
+
+#[test]
+fn a_server_empties_the_drive_cache_when_it_moves_the_log_into_the_database() {
+    let (_root, _path, journal, _id) = journal();
+    let query = "PRAGMA checkpoint_fullfsync";
+    let full: i64 = journal
+        .read(|transaction| Ok(transaction.query_row(query, [], |row| row.get(0))?))
+        .unwrap();
+    assert_eq!(full, 1);
+}

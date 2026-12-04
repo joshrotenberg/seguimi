@@ -96,7 +96,7 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-pub async fn capture_diff(cwd: &Path, denied: &DeniedFiles) -> Option<Captured> {
+pub async fn capture_diff(cwd: &Path, denied: &DeniedFiles, state: &Path) -> Option<Captured> {
     const UNTRACKED_LIMIT: usize = 8 * 1024;
     let deadline = Instant::now() + Duration::from_secs(2);
     let status = git_output(
@@ -149,9 +149,18 @@ pub async fn capture_diff(cwd: &Path, denied: &DeniedFiles) -> Option<Captured> 
     }
     if untracked {
         let root = working_tree(cwd, deadline).await;
+        let state = state.canonicalize().ok();
         let untracked = tokio::task::spawn_blocking(move || {
             let root = root.as_deref();
-            describe_untracked(root, &paths, UNTRACKED_LIMIT, status_truncated, &withheld)
+            let state = state.as_deref();
+            describe_untracked(
+                root,
+                state,
+                &paths,
+                UNTRACKED_LIMIT,
+                status_truncated,
+                &withheld,
+            )
         })
         .await
         .ok()?;
@@ -516,6 +525,7 @@ fn untracked_paths(status: &[u8]) -> Vec<Vec<u8>> {
 
 fn describe_untracked(
     root: Option<&Path>,
+    state: Option<&Path>,
     paths: &[Vec<u8>],
     limit: usize,
     truncated: bool,
@@ -551,7 +561,8 @@ fn describe_untracked(
         output.push_str(&label);
         output.push('\n');
         if contents.len() < limit
-            && let Some(text) = file.and_then(|(root, path)| untracked_file(root, Path::new(path)))
+            && let Some(text) =
+                file.and_then(|(root, path)| untracked_file(root, state, Path::new(path)))
         {
             contents.push_str(&format!("\nUntracked file {label}\n{text}\n"));
         }
@@ -629,7 +640,9 @@ pub fn private_name(name: &str) -> bool {
     })
 }
 
-fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
+/// Files in the state directory are never opened. Closing the journal's files
+/// drops the locks that this process has on them.
+fn untracked_file(root: &Path, state: Option<&Path>, relative: &Path) -> Option<String> {
     if !relative
         .components()
         .all(|component| matches!(component, Component::Normal(_)))
@@ -638,10 +651,11 @@ fn untracked_file(root: &Path, relative: &Path) -> Option<String> {
     }
     let path = root.join(relative);
     let metadata = path.symlink_metadata().ok()?;
-    if !metadata.is_file()
-        || metadata.len() > MAX_UNTRACKED_FILE
-        || !path.canonicalize().ok()?.starts_with(root)
-    {
+    if !metadata.is_file() || metadata.len() > MAX_UNTRACKED_FILE {
+        return None;
+    }
+    let actual = path.canonicalize().ok()?;
+    if !actual.starts_with(root) || state.is_some_and(|state| actual.starts_with(state)) {
         return None;
     }
     let mut options = OpenOptions::new();
@@ -734,6 +748,22 @@ mod tests {
         assert!(captured.ends_with("visible end"));
         assert!(!captured.contains("SYNTHETIC"));
         assert!(captured.len() <= DIFF_LIMIT);
+    }
+
+    #[test]
+    fn untracked_files_of_the_state_directory_are_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = root.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let mut paths = vec!["notes".to_owned()];
+        paths.extend(["", "-wal", "-shm"].map(|end| format!("state/journal.db{end}")));
+        for path in &paths {
+            std::fs::write(root.join(path), "readable").unwrap();
+        }
+        let read = |path: &String| untracked_file(&root, Some(&state), Path::new(path));
+        let text: Vec<_> = paths.iter().map(read).collect();
+        assert_eq!(text, [Some("readable".to_owned()), None, None, None]);
     }
 
     #[test]

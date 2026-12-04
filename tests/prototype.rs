@@ -441,6 +441,19 @@ esac
             .collect()
     }
 
+    /// Makes the sessions look like they started long ago.
+    fn age_registrations(&self) {
+        for entry in fs::read_dir(self.root().join("state/hosts")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|it| it == "json") {
+                let mut registration: Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                registration["started_at"] = json!(1);
+                fs::write(path, registration.to_string()).unwrap();
+            }
+        }
+    }
+
     fn launches(&self, provider: &str) -> Vec<Launch> {
         launches(&self.root().join(provider))
     }
@@ -8491,10 +8504,22 @@ fn a_damaged_journal_is_reported_by_the_tools_and_left_in_place() {
     let file = fixture.root().join("state/journal.db");
     let content = "not a database ".repeat(100);
     fs::write(&file, &content).unwrap();
-    let mut peer = Peer::start(&fixture, |_| {});
-    let reply = peer.tool_reply("followers", json!({}));
-    assert!(reply.to_string().contains("is damaged"), "{reply}");
+    let log = fixture.root().join("damaged.log");
+    let mut peer = Peer::start(&fixture, |command| {
+        command
+            .env("SEGUIMI_TEST_STARTUP_MS", "100")
+            .env("SEGUIMI_TEST_LATE_RESTORE_MS", "20")
+            .stderr(fs::File::create(&log).unwrap());
+    });
+    for _ in 0..3 {
+        let reply = peer.tool_reply("followers", json!({}));
+        assert!(reply.to_string().contains("is damaged"), "{reply}");
+    }
+    thread::sleep(Duration::from_millis(500));
     peer.close().unwrap();
+    let log = fs::read_to_string(log).unwrap();
+    let logged = log.matches("seguimi startup: The journal").count();
+    assert_eq!(logged, 1, "{log}");
     assert_eq!(fs::read_to_string(&file).unwrap(), content);
 }
 
@@ -8547,17 +8572,24 @@ fn follower_files_are_imported_when_their_server_is_gone() {
 #[test]
 fn another_sessions_imported_follower_asks_for_a_reload() {
     let fixture = Fixture::new();
-    fixture.seed("push", 1);
+    fixture.seed("push", 2);
     fixture.set_owner(ID, ID);
     fixture.save_as_file(ID);
     // No session is registered, so this server belongs to none.
     assert!(Peer::start(&fixture, |_| {}).close().unwrap().success());
     assert!(!fixture.state_file(ID).exists());
     let hook = || fixture.hook("claude", "UserPromptSubmit");
+    // The server of a session that just started or was resumed may not have
+    // marked it yet.
+    fixture.hook("claude", "SessionStart");
+    let first = hook().unwrap();
+    assert!(added_context(&first).contains("Marker 01"));
+    assert!(!added_context(&first).contains("Reload"));
+    fixture.age_registrations();
     // A line that cannot be recorded does not hold back the items.
     let told = fixture.root().join("state/reload-told");
     fs::write(&told, "").unwrap();
-    assert!(added_context(&hook().unwrap()).contains("Marker 01"));
+    assert!(added_context(&hook().unwrap()).contains("Marker 02"));
     fs::remove_file(&told).unwrap();
     assert!(added_context(&hook().unwrap()).contains("Reload the session"));
     assert!(hook().is_none());
@@ -8566,7 +8598,11 @@ fn another_sessions_imported_follower_asks_for_a_reload() {
         command.env("SEGUIMI_TEST_LATE_RESTORE_MS", "50");
     });
     wait_until(|| peer.follower(ID)["restored"] == true);
-    // The process can go on to a session that still has the mark.
+    // The process can go on to a session that still has the mark, and a shared
+    // Codex process has several sessions.
+    let other = fixture.payload("codex", "SessionStart");
+    fixture.hook_input(&other.to_string(), |_| {});
+    assert_eq!(fixture.registered().len(), 2);
     let journal = fixture.journal();
     let mark = "UPDATE followers SET schema_seen = 0";
     journal.execute(mark, []).unwrap();
@@ -8574,6 +8610,7 @@ fn another_sessions_imported_follower_asks_for_a_reload() {
     wait_until(|| journal.query_row(seen, [], |row| row.get(0)) == Ok(1));
     let told = format!("state/reload-told/claude-{ID}");
     fs::remove_file(fixture.root().join(told)).unwrap();
+    fixture.age_registrations();
     assert!(hook().is_none());
     assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();

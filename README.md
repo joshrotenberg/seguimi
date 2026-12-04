@@ -149,7 +149,7 @@ These are MCP tools. Ask the session's agent to use them.
 | `review_now` | Request a review now, and optionally wait for it. |
 | `pause`, `resume` | Stop and restart automatic reviews. |
 | `configure` | Change the settings of one reviewer. |
-| `unfollow` | Remove a reviewer and its items. |
+| `unfollow` | Stop a reviewer and hide it with its items. They are deleted after `retention_days`. |
 
 | Command | Purpose |
 | --- | --- |

@@ -748,7 +748,7 @@ impl Task {
         let denied =
             reviewer::denied_files(control.reviewer.provider, &control.cwd, &self.started_in);
         let diff = if control.settings.capture_diff {
-            let capture = capture_diff(&control.cwd, &denied);
+            let capture = capture_diff(&control.cwd, &denied, self.store.root());
             let Some(captured) = self.turns.unless_stopped(capture).await else {
                 return Ok(None);
             };

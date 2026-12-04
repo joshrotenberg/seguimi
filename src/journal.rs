@@ -563,6 +563,9 @@ fn connect(path: &Path) -> Result<Connection> {
         )
         .into());
     }
+    // On macOS a plain sync can leave pages in the drive's cache. A power failure
+    // while the log moves into the database would then damage it.
+    connection.pragma_update(None, "checkpoint_fullfsync", true)?;
     migrate(&mut connection)?;
     Ok(connection)
 }

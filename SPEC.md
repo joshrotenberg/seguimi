@@ -678,7 +678,7 @@ at depth 0 until the record or the reviewer prompt in the first user message is 
 | `review_now` | `id`; optional `wait_seconds`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. With `wait_seconds`, `completed` and the review's reason, time, failure flag and item counts if it ends in time. An exhausted budget reports the next available time, or says the budget is disabled. |
 | `pause`, `resume` | `id`. | Suspends or resumes triggers. A running review finishes. |
 | `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
-| `unfollow` | `id`. | Stops the follower, cancels its active review and removes it from every read. Its items and history are deleted after `retention_days`. An inactive follower is removed if its lease is free, whichever session owns it. |
+| `unfollow` | `id`. | Stops the follower, cancels its active review and hides it and its items from every read. They stay in `journal.db` until a server start deletes them after `retention_days`. An inactive follower is removed if its lease is free, whichever session owns it. |
 
 Compact follower rows include id, state (`idle`, `reviewing`, `paused`,
 `error`, `inactive`, `waiting_for_store`), target provider, id and working directory, focus
@@ -1840,7 +1840,13 @@ documents. Followers and items have generated columns for what is queried.
   Hook time under a held write lock is measured and recorded under Status.
 - **Files.** `journal.db` and its `-wal` and `-shm` files have mode 0600, like
   the other state files. A damaged journal is left in place, and the error says
-  how to move it aside and how to bring back imported followers.
+  how to move it aside and how to bring back imported followers. The server
+  starts anyway, its tools return that error, and the startup pass logs it once.
+  Servers use `checkpoint_fullfsync`, because a plain sync on macOS does not empty
+  the drive's cache. A commit between checkpoints uses a plain sync, so a power
+  failure can lose the latest changes but not damage the file. A server never
+  opens untracked files in the state directory for a review, because closing the
+  journal's files would drop its locks on them.
 - **Upgrade.** A server started by a build with the journal imports every
   follower file, one follower per transaction, holding that follower's lease.
   It then moves the file to `followers/imported/`. A file that is still in
@@ -1854,6 +1860,10 @@ documents. Followers and items have generated columns for what is queried.
   lease on the file, a change imports it first. An imported
   follower is marked until a server with the journal takes it, or until the
   owning session has such a server, whether it restores the follower or not.
+  A server clears the mark of every session of its host process within seconds,
+  because a shared Codex process has several. A hook does not ask for a reload
+  because of the mark in the first 30 seconds after the session started or was
+  resumed.
   Known limit: `unfollow` in an older server removes the records that tell the
   reviewer sessions of imported followers from ordinary ones. The next review
   of each follower writes its record again. Until then the reviewer prompt at

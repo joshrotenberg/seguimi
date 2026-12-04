@@ -50,7 +50,7 @@ reviews began stay in force.
 | `review_now` | Pass `id` to request a review outside the automatic schedule. Add `wait_seconds` (1 to 300, below the host's limit for a tool call) to wait for a review that includes the work up to the request. If it ends in time, the state is `completed` and `review` has its `reason`, `completed_at`, `failed`, `coverage` and item counts by severity, or by kind for items without one. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. With `rechecks`, a resolution qualifies as a change until its first recheck. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
 | `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
-| `unfollow` | Pass `id` to stop the follower, cancel any running review and remove it with its items. Their history is deleted after `retention_days`. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
+| `unfollow` | Pass `id` to stop the follower, cancel any running review and hide it with its items. They stay in `journal.db` until a server start deletes them after `retention_days`. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
 
 State-changing calls return the id, resulting status or state, and
 `updated_at`. `follow` and `configure` also return the `reviewer` with its
@@ -487,8 +487,8 @@ file is over 8 MiB, the next server that starts renames it to
 `seguimi report [--days N] [--json]` counts all of them, for 7 days by default.
 It lists the ten busiest followers and sessions, with totals for the rest.
 Averages are per finished review. An hour counts when the session has an entry
-in it. Items come from the followers that still exist, so `unfollow` removes
-theirs.
+in it. Items come from the followers that still exist, so `unfollow` leaves
+out theirs.
 
 ## Restart and adoption
 

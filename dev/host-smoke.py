@@ -93,7 +93,8 @@ class Claude:
             if m.get("type") == "system" and m.get("subtype") == "init":
                 self.session = m["session_id"]
                 say("mcp servers", m.get("mcp_servers"))
-            content = (m.get("message") or {}).get("content")
+            message = m.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
             for block in content if isinstance(content, list) else []:
                 if block.get("type") == "tool_use": names[block["id"]] = block["name"]
                 if block.get("type") == "tool_result":

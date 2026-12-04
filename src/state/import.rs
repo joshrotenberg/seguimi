@@ -2,6 +2,8 @@
 
 use super::*;
 
+const SERVER_START_MS: u64 = 30_000;
+
 impl Store {
     /// Imports every follower file that no server uses, until the store is
     /// busy. The rest stay readable as files until a later server start or a
@@ -66,7 +68,8 @@ impl Store {
     }
 
     /// Whether an older server still runs followers of this session, at most
-    /// once an hour.
+    /// once an hour. A server marks the sessions of its host within seconds, so a
+    /// session that just started or was resumed is not asked yet.
     pub fn should_reload(&self, key: &SessionKey) -> Result<bool> {
         let dir = self.root.join("reload-told");
         let told = dir.join(format!("{}-{}", key.provider, key.id));
@@ -86,7 +89,12 @@ impl Store {
         });
         let outdated = runs_file
             || match self.journal() {
-                Ok(journal) => !journal.is_session_seen(key.provider.name(), &key.id)?,
+                Ok(journal) => {
+                    !journal.is_session_seen(key.provider.name(), &key.id)?
+                        && self
+                            .registered_at(key)?
+                            .is_none_or(|at| now_ms().saturating_sub(at) >= SERVER_START_MS)
+                }
                 Err(_) => false,
             };
         if outdated {
