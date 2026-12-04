@@ -4572,7 +4572,6 @@ fn followers_count_the_items_by_status_and_give_the_build() {
         .unwrap_or("unknown");
     assert_eq!(version, env!("CARGO_PKG_VERSION"));
     assert_eq!(commit, expected_commit);
-    assert_eq!(follower["build"], build);
     assert_eq!(peer.server_info["version"], format!("{version}+{commit}"));
     assert!(
         peer.server_info["description"]
@@ -7217,6 +7216,22 @@ fn default_visibility_is_project_scoped_but_specific_documents_remain_readable()
         2
     );
 
+    // An ID selects one follower, also in another project.
+    for id in [ID, OTHER] {
+        let page = peer.tool("followers", json!({"id":id,"detail":true}));
+        assert_eq!(page["followers"].as_array().unwrap().len(), 1);
+        assert_eq!(page["followers"][0]["id"], id);
+    }
+    for (id, error) in [
+        ("x", "invalid follower ID"),
+        (
+            "00000000-0000-4000-8000-000000000000",
+            "unknown follower ID",
+        ),
+    ] {
+        let reply = peer.tool_reply("followers", json!({"id":id}));
+        assert_eq!(reply["structuredContent"]["error"], error);
+    }
     assert_eq!(
         peer.tool(
             "item",
@@ -7621,7 +7636,7 @@ fn followers_redacts_the_focus_and_configure_rejects_a_blank_model() {
     let short = peer.tool("followers", json!({}));
     assert_eq!(short["followers"][0]["focus"], shown);
     let full = peer.follower(ID);
-    assert_eq!(full["focus"], shown);
+    assert!(full.get("focus").is_none());
     assert_eq!(full["settings"]["focus"], shown);
 
     for model in ["", "  ", " -x"] {

@@ -221,6 +221,8 @@ struct ReviewNowInput {
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 struct FollowersInput {
+    /// Only this follower, from any working directory.
+    id: Option<String>,
     /// Include stored followers outside the current working directory.
     all: bool,
     /// Include configuration, provenance and the full review record.
@@ -709,17 +711,23 @@ impl App {
     }
 
     fn followers(&self, input: FollowersInput) -> Result<Value> {
+        let only = match input.id.as_deref() {
+            Some(id) => Some(Uuid::parse_str(id).map_err(|_| "invalid follower ID")?),
+            None => None,
+        };
         let registrations = self.registrations()?;
         let current = Self::current(&registrations).ok().flatten();
         let live = self.live.lock().unwrap();
         let mut followers = Vec::new();
         let mut inactive = Vec::new();
-        for id in self.store.ids()? {
+        let ids = self.store.ids()?.into_iter();
+        for id in ids.filter(|id| only.is_none_or(|only| only == *id)) {
             let Some(definition) = self.store.get_readable(id) else {
                 continue;
             };
             let worker = live.followers.get(&id);
-            if !self.visible(input.all, current, &definition, worker) {
+            let all = input.all || only.is_some();
+            if !self.visible(all, current, &definition, worker) {
                 continue;
             }
             if worker.is_some() || self.store.is_leased(id)? {
@@ -734,6 +742,9 @@ impl App {
         inactive.sort_unstable_by_key(|(rank, _)| *rank);
         for (_, definition) in inactive.iter().take(INACTIVE_FOLLOWERS) {
             followers.push(self.describe_follower(definition, None, input.detail)?);
+        }
+        if only.is_some() && followers.is_empty() {
+            return Err("unknown follower ID".into());
         }
         // Always present and short, so a caller can tell which build answered.
         let mut output = json!({"version": build_label(), "followers": followers});
@@ -1575,11 +1586,7 @@ fn follower_document(
         leased_elsewhere: (detail || leased_elsewhere).then_some(leased_elsewhere),
         reviewer_provider: definition.reviewer.provider,
         target,
-        focus: if detail {
-            focus.into_owned()
-        } else {
-            focus.chars().take(120).collect()
-        },
+        focus: (!detail).then(|| focus.chars().take(120).collect()),
         last_review: if detail {
             LastReview::Detail(last_review.map(PublicReview))
         } else {
@@ -1616,7 +1623,6 @@ fn follower_document(
             error: definition.error.clone(),
             reviewer: json!(definition.reviewer),
             settings: effective_settings(definition),
-            build: build_info(),
         }),
     })
     .expect("follower document is serializable")

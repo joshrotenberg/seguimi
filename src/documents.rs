@@ -304,8 +304,10 @@ pub struct FollowerDocument<'a> {
     pub reviewer_provider: Provider,
     /// Target provider, session ID and working directory.
     pub target: FollowerTarget<'a>,
-    /// Review focus limited to 120 characters in compact output.
-    pub focus: String,
+    /// The first 120 characters of the review focus. A detailed view has all of it
+    /// in settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
     /// Counts grouped by status and cursor.
     pub items: Counts,
     /// Review limit, usage and next available time.
@@ -378,8 +380,6 @@ pub struct FollowerDetail {
     /// The settings in force, with the effective model and effort. A null
     /// model or effort is left to the reviewer CLI.
     pub settings: Value,
-    /// Server version and build commit.
-    pub build: Value,
 }
 
 #[derive(Serialize, JsonSchema)]
