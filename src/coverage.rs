@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{changes::private_name, health::Level, text::shortened};
+use crate::{changes::private_name, health::Level, text::shortened, trees::Missing};
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct Coverage {
@@ -50,6 +50,19 @@ impl Coverage {
             },
             _ => self,
         }
+    }
+
+    /// Adds why the prompt did not have all changes.
+    pub fn without(mut self, missing: &Missing) -> Self {
+        if missing.changes && matches!(self.level, Level::Full | Level::Unknown) {
+            self.level = Level::Partial;
+        }
+        let reason = match self.reason {
+            Some(reason) => format!("{} {reason}", missing.reason),
+            None => missing.reason.clone(),
+        };
+        self.reason = Some(shortened(&reason, 300));
+        self
     }
 }
 

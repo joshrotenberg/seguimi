@@ -120,6 +120,8 @@ pub struct Context<'a> {
     pub diff: Option<&'a str>,
     pub catch_up: Option<&'a str>,
     pub committed: Option<&'a str>,
+    /// Why there are no changes, or not all of them.
+    pub missing: Option<&'a str>,
     /// What the reviewer has to know about its own shell.
     pub shell: &'a str,
 }
@@ -150,6 +152,7 @@ impl Context<'_> {
         for (title, text) in [
             ("Transcript catch-up", self.catch_up),
             ("Committed since the last review", self.committed),
+            ("Changes that are not shown", self.missing),
         ] {
             if let Some(text) = text {
                 body.push_str(&format!("\n\n{title}\n{text}"));

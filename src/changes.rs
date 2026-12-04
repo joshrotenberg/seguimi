@@ -96,13 +96,18 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-pub async fn capture_diff(cwd: &Path, denied: &DeniedFiles, state: &Path) -> Option<Captured> {
-    const UNTRACKED_LIMIT: usize = 8 * 1024;
+pub async fn capture_diff(
+    cwd: &Path,
+    denied: &DeniedFiles,
+    state: &Path,
+    limit: usize,
+) -> Option<Captured> {
+    let untracked_limit = limit / 4;
     let deadline = Instant::now() + Duration::from_secs(2);
     let status = git_output(
         cwd,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        UNTRACKED_LIMIT,
+        untracked_limit,
         deadline,
     )
     .await;
@@ -113,9 +118,9 @@ pub async fn capture_diff(cwd: &Path, denied: &DeniedFiles, state: &Path) -> Opt
     let status_truncated = status.as_ref().is_some_and(|(_, truncated)| *truncated);
     let untracked = !paths.is_empty() || status_truncated;
     let tracked_limit = if !untracked {
-        DIFF_LIMIT
+        limit
     } else {
-        DIFF_LIMIT - UNTRACKED_LIMIT
+        limit - untracked_limit
     };
     let tracked = git_output(
         cwd,
@@ -157,7 +162,7 @@ pub async fn capture_diff(cwd: &Path, denied: &DeniedFiles, state: &Path) -> Opt
                 root,
                 state,
                 &paths,
-                UNTRACKED_LIMIT,
+                untracked_limit,
                 status_truncated,
                 &withheld,
             )

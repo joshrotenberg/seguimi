@@ -30,7 +30,22 @@ the name of the transcript file. A unique prefix works too.
 When the session moves to another directory or worktree, its next review uses that
 one, in a fresh reviewer conversation. Moving into a subdirectory of the same
 working tree changes nothing. Claude deny rules of the directory where reviews began
-stay in force.
+stay in force. `followers` shows the new directory before that review.
+
+### Sessions outside Git
+
+When the session's directory is not in a Git working tree, its reviewers get the
+changes from the working trees that the session edited files in since the last review:
+
+- A review covers the uncommitted changes and new commits of at most three of these
+  trees, the last edited ones. The size limit of a diff is for all of them together.
+- Only successful calls of the edit tools count. A file that was read, or changed by a
+  shell command or a subagent, does not add a tree.
+- Private files and deny rules are handled as in other reviews, with the deny rules of
+  each tree added. A tree that contains the home directory, or a directory such as
+  `~/.claude` or `~/.config`, is left out.
+
+The prompt and `coverage` say which trees were left out or could not be read, and why.
 
 ## MCP tools
 
@@ -119,7 +134,7 @@ changed files and what the focus names.
 | `level` | Meaning |
 | --- | --- |
 | `full` | It saw all it needed. |
-| `partial` | Something it needed stayed unseen. seguimi also records this when a Claude reviewer's read of a changed file, or of a path named in the focus, was denied. |
+| `partial` | Something it needed stayed unseen. seguimi also records this when a Claude reviewer's read of a changed file, or of a path named in the focus, was denied, and when changes outside the session's directory were left out. |
 | `none` | It could not see what the review is about. seguimi also records this when a review had no activity and no diff. |
 | `unknown` | The reply did not say. |
 
