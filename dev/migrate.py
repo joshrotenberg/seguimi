@@ -284,7 +284,7 @@ def journal(old, new):
         check("the files moved", (sorted(path.stem for path in (followers / "imported").iterdir()), list(followers.glob("*.json"))), (sorted([first, second]), []))
         check("the moved file is unchanged", (followers / f"imported/{first}.json").read_bytes() == content, True)
         line = run(new, "UserPromptSubmit")
-        check("a hook delivers an item that was new and asks nothing", ("Item 3" in line, "Reload" in line), (True, False))
+        check("a hook delivers the next new item and asks nothing", ("Item 5" in line, "Reload" in line), (True, False))
         server.tool("item", {"id": f"{first}-6", "action": "ack"})
         server.close()
 
