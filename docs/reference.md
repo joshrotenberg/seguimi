@@ -254,7 +254,7 @@ hooks.
 
 seguimi never follows a reviewer, because that would not end. A server inside a
 reviewer has no tools and no resources, and hooks do nothing there. seguimi recognizes
-a reviewer by the server that started it, by `SEGUIMI_REVIEWER_DEPTH` or
+a reviewer by the server that started it, by `SEGUIMI_REVIEWER_DEPTH` or its old name
 `DUE_WORKER_DEPTH` above zero, by its saved records, and by the fixed start of a
 reviewer prompt. `follow` refuses such a session.
 

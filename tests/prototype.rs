@@ -9172,7 +9172,7 @@ fn settings_show_the_effective_model_and_effort() {
     assert_eq!(settings["model"], "fixture-model");
     assert_eq!(settings["effort"], "low");
     assert!(settings.get("tool_reviewer").is_none(), "{settings}");
-    // The installed build reads the stored form.
+    // Older builds read the stored form.
     let stored = fixture.state(&id)["settings"].clone();
     assert_eq!(stored["tool_reviewer"]["model"], "fixture-model");
     assert_eq!(stored["model"], Value::Null);

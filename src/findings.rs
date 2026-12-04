@@ -142,7 +142,7 @@ impl std::str::FromStr for Id {
     }
 }
 
-/// Where the URI of an item starts, and the form before round A4.
+/// Where the URI of an item starts, and the form in older builds.
 pub const ITEMS: &str = "seguimi://items/";
 pub const OLD_ITEMS: &str = "seguimi://findings/";
 
@@ -220,7 +220,7 @@ pub struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<Status>,
     /// It waits for `updates`, because it is from a time when hooks did not push the
-    /// follower's items. Build 188d07d cannot read an item without this field.
+    /// follower's items. Older builds cannot read an item without this field.
     #[serde(rename = "offered")]
     pub held_back: bool,
     #[serde(default)]
@@ -560,7 +560,7 @@ pub fn parse_structured(value: &serde_json::Value) -> Result<ReviewReply, String
     Err("Structured review did not contain a readable items array.".into())
 }
 
-/// The second one is the name before round A5.
+/// The second one is the name in older builds.
 const ITEM_KEYS: [&str; 2] = ["items", "findings"];
 
 const CORE_FIELDS: [&str; 4] = ["severity", "detail", "evidence", "fingerprint"];
@@ -1602,11 +1602,11 @@ mod tests {
 
     #[test]
     fn keeps_findings_whose_fields_have_other_shapes() {
-        // The shape a live reviewer returned: locations and a text note in one list.
-        let mixed = r#"[{"severity":"low","title":"Empty input","detail":"D",
-            "evidence":[{"path":"src/a.clj","line":171},{"path":"test/a.clj","line":"97"},
-                "Reproduced: (decompress (byte-array 0)) => empty"],
-            "fingerprint":"empty-input"}]"#;
+        // Locations and a text note in one list.
+        let mixed = r#"[{"severity":"low","title":"No rows","detail":"D",
+            "evidence":[{"path":"src/table.rs","line":40},{"path":"tests/table.rs","line":"12"},
+                "Reproduced: (render (rows 0)) => panic"],
+            "fingerprint":"no-rows"}]"#;
         let findings = parse(mixed).unwrap().findings;
         assert_eq!(findings.len(), 1);
         let Evidence::Text(text) = &findings[0].evidence else {
@@ -1614,7 +1614,7 @@ mod tests {
         };
         assert_eq!(
             text,
-            "src/a.clj:171\ntest/a.clj:97\nReproduced: (decompress (byte-array 0)) => empty"
+            "src/table.rs:40\ntests/table.rs:12\nReproduced: (render (rows 0)) => panic"
         );
 
         let locations = r#"[{"severity":"high","title":"T","detail":"D",

@@ -66,7 +66,7 @@ fn cut(value: &mut Value, limit: usize) -> Option<usize> {
     Some(length)
 }
 
-/// The names before round A4 still select their field.
+/// The names in older builds still select their field.
 fn field_name(field: &str) -> &str {
     match field {
         "notes" => "comments",

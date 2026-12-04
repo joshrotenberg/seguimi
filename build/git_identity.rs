@@ -1,9 +1,7 @@
 //! Compile-time source identity probe.
 //!
-//! Shared by `build.rs` and `tests/build_info.rs`; it uses only `std`. The
-//! runtime binary never runs this code: it reports the values the build script
-//! recorded, so inspecting some checkout at runtime cannot masquerade as the
-//! identity of the executable.
+//! Only `build.rs` runs this code. The binary reports the values that the build
+//! script recorded, so it cannot take some checkout at runtime for its own.
 
 use std::ffi::OsStr;
 use std::fs;

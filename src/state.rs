@@ -150,8 +150,8 @@ pub struct Definition {
     pub update_log: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub update_events: BTreeMap<usize, UpdateEvent>,
-    /// Resolved items that were raised again at the reopen limit. Build 4279f24
-    /// keeps it as a field that it does not know.
+    /// Resolved items that were raised again at the reopen limit. Older
+    /// builds keep it as a field that they do not know.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub raised_again: BTreeMap<usize, RaisedAgain>,
     /// The updates that say so. They stay when the item reopens or is raised again in

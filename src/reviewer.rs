@@ -71,8 +71,7 @@ pub struct Launcher {
 /// What a reviewer has to know about its own shell to read command results.
 pub fn shell_note(provider: Provider) -> &'static str {
     match provider {
-        // Claude Code runs `COMMAND && pwd -P >| MARKER`, and the sandbox denies
-        // the write. A command that fails never gets that far.
+        // Command results of real reviewers end like this, except for failed commands.
         Provider::Claude => concat!(
             " Your shell is read-only. After a command that succeeded, its result can end with ",
             "`operation not permitted: /tmp/claude-.../cwd-...` and exit code 1. ",
