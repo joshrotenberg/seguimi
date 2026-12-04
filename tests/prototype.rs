@@ -8556,6 +8556,8 @@ fn verbose_shows_the_user_each_review_and_the_report_counts_them() {
     assert_eq!(follower["severities"], json!({"high":1}));
     assert_eq!(follower["statuses"], json!({"acked":1}));
     assert_eq!(follower["pushed"], json!({"PostToolUse":1}));
+    assert!(follower["push_seconds_by_severity"]["high"].is_u64());
+    assert!(follower["push_seconds_by_trigger"]["manual"].is_u64());
     assert_eq!(json["sessions"][0]["id"], format!("claude:{ID}"));
     assert_eq!(json["total"]["outcomes"], follower["outcomes"]);
     let text = report(&fixture, &["--days", "1"]);
@@ -8967,4 +8969,201 @@ fn the_session_can_tell_nothing_wrong_from_nothing_seen() {
     )));
     assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
     assert!(peer.close().unwrap().success());
+}
+
+fn append_calls(fixture: &Fixture, path: &Path, ask: &str, calls: usize) {
+    let calls: Vec<_> = (0..calls)
+        .map(|call| json!({"type":"tool_use","id":format!("{ask}-{call}"),"name":"Read","input":{"path":"a.rs"}}))
+        .collect();
+    let mut records = vec![claude_prompt(&fixture.cwd, ask)];
+    if !calls.is_empty() {
+        records.push(json!({"type":"assistant","message":{"id":format!("{ask}-calls"),"stop_reason":"tool_use","content":calls}}));
+    }
+    let mut end = claude_end(ask);
+    end["message"]["content"][0]["text"] = json!(format!("Answer to {ask}"));
+    records.push(end);
+    append(path, &records);
+}
+
+fn wait_held(peer: &mut Peer, id: &str, reason: &str) -> Value {
+    wait_until(|| peer.follower(id)["held"]["reason"] == reason);
+    peer.follower(id)["held"].clone()
+}
+
+#[test]
+fn a_turn_below_the_floor_is_reviewed_with_the_next_one() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    assert!(fixture.hook("claude", "SessionStart").is_none());
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"capture_diff":false, "min_tool_calls":3}));
+    append_calls(&fixture, &path, "A question", 0);
+    assert_eq!(wait_held(&mut peer, &id, "floor")["trigger"], "turn_end");
+    append_calls(&fixture, &path, "A small change", 2);
+    thread::sleep(Duration::from_secs(1));
+    assert!(fixture.launches("codex").is_empty());
+
+    append_calls(&fixture, &path, "One more call", 1);
+    peer.wait_reviews(&id, 1);
+    let prompt = fixture.last_launch("codex").prompt;
+    for ask in ["A question", "A small change", "One more call"] {
+        assert!(prompt.contains(ask), "{prompt}");
+    }
+    assert!(peer.follower(&id)["held"].is_null());
+
+    // `review_now` does not wait for the floor, and the floor can change.
+    new_finding_reply(&fixture);
+    append_calls(&fixture, &path, "Ask for a review", 0);
+    wait_held(&mut peer, &id, "floor");
+    peer.tool("review_now", json!({"id":id}));
+    peer.wait_reviews(&id, 2);
+    append_calls(&fixture, &path, "A last question", 0);
+    wait_held(&mut peer, &id, "floor");
+    peer.tool("configure", json!({"id":id, "min_tool_calls":0}));
+    wait_until(|| fixture.launches("codex").len() == 3);
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn triggers_inside_the_gap_start_one_review_later_even_after_a_restart() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    assert!(fixture.hook("claude", "SessionStart").is_none());
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({
+        "capture_diff":false, "min_gap_seconds":600, "reviews_per_hour":2, "delivery":"offer"
+    }));
+    append_calls(&fixture, &path, "First ask", 1);
+    peer.wait_reviews(&id, 1);
+    let ended = peer.follower(&id)["last_review"]["completed_at"].clone();
+    append_calls(&fixture, &path, "Second ask", 1);
+    append_calls(&fixture, &path, "Third ask", 1);
+    let held = wait_held(&mut peer, &id, "gap");
+    let until = held["until"].as_u64().unwrap();
+    assert!(
+        until.abs_diff(ended.as_u64().unwrap() + 600_000) < 2000,
+        "{held}"
+    );
+    assert!(peer.close().unwrap().success());
+
+    let mut peer = Peer::start(&fixture, |_| {});
+    wait_until(|| peer.follower(&id)["restored"] == true);
+    let held = wait_held(&mut peer, &id, "gap");
+    assert_eq!(peer.follower(&id)["budget"]["used"], 1);
+    assert!(held["until"].as_u64().unwrap().abs_diff(until) < 2000);
+    new_finding_reply(&fixture);
+    peer.tool("configure", json!({"id":id, "min_gap_seconds":0}));
+    peer.wait_reviews(&id, 2);
+    assert_eq!(fixture.launches("codex").len(), 2);
+    let reviews = log_events(&fixture, "review");
+    assert_eq!(reviews[1]["held"], "gap");
+
+    append_calls(&fixture, &path, "Fourth ask", 1);
+    assert!(wait_held(&mut peer, &id, "budget")["until"].is_u64());
+    let told = status_lines(fixture.hook("claude", "UserPromptSubmit"));
+    assert!(told[0].contains("has no review left for "), "{told:?}");
+    let held = serde_json::from_str::<Value>(&report(&fixture, &["--json"])).unwrap();
+    assert_eq!(held["total"]["held"], json!({"gap":1}));
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn a_follower_backs_off_when_its_reviews_are_rejected() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    assert!(fixture.hook("claude", "SessionStart").is_none());
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"capture_diff":false}));
+    let reply = |point: usize| {
+        fixture.fixture_reply(&format!(
+            r#"[{{"severity":"high","title":"Point {point}","detail":"Why","fingerprint":"point-{point}"}}]"#
+        ));
+    };
+    for point in 1..=3 {
+        reply(point);
+        append_calls(&fixture, &path, &format!("Ask {point}"), 1);
+        peer.wait_reviews(&id, point);
+        peer.tool(
+            "item",
+            json!({"id":format!("{id}-{point}"),"action":"dismiss"}),
+        );
+    }
+    append_calls(&fixture, &path, "Skipped ask", 1);
+    wait_held(&mut peer, &id, "back_off");
+    let told = status_lines(fixture.hook("claude", "UserPromptSubmit"));
+    assert!(told[0].contains("reviews less often"), "{told:?}");
+    assert_eq!(fixture.launches("codex").len(), 3);
+
+    // The next trigger starts a review that also covers the skipped turn.
+    reply(4);
+    append_calls(&fixture, &path, "Next ask", 1);
+    peer.wait_reviews(&id, 4);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("Skipped ask") && prompt.contains("Next ask"));
+    peer.tool("item", json!({"id":format!("{id}-4"),"action":"dismiss"}));
+    append_calls(&fixture, &path, "Skipped again", 1);
+    wait_held(&mut peer, &id, "back_off");
+    reply(5);
+    peer.tool("resume", json!({"id":id}));
+    peer.wait_reviews(&id, 5);
+    let held = serde_json::from_str::<Value>(&report(&fixture, &["--json"])).unwrap();
+    assert_eq!(held["total"]["held"]["back_off"], 2);
+    assert!(held["total"]["rejected"].as_u64().unwrap() >= 3, "{held}");
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn items_arrive_by_severity_within_the_line_limits() {
+    let fixture = Fixture::new();
+    fixture.seed("push", 4);
+    fixture.seed_follower(OTHER, "push", 4);
+    for id in [ID, OTHER] {
+        fixture.edit_state(id, |state| {
+            state["settings"]["notes_per_delivery"] = json!(3);
+            state["settings"]["lines_per_hook"] = json!(5);
+            state["settings"]["lines_per_hour"] = json!(3);
+            let severities = ["low", "medium", "critical", "high"];
+            for (finding, severity) in state["findings"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(severities)
+            {
+                finding["severity"] = json!(severity);
+            }
+            state["settings"]["min_severity"] = json!("medium");
+        });
+    }
+    let told = fixture.hook("claude", "PostToolUse").unwrap();
+    let lines: Vec<_> = added_context(&told).lines().collect();
+    let items: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("Marker"))
+        .collect();
+    assert_eq!(items.len(), 5, "{lines:?}");
+    for (line, severity) in items
+        .iter()
+        .zip(["critical", "high", "medium", "critical", "high"])
+    {
+        assert!(line.contains(severity), "{lines:?}");
+    }
+    assert_eq!(
+        lines.last().unwrap(),
+        &"[seguimi] status, not a review item. 1 item(s) waiting. Call updates."
+    );
+
+    // The rest of OTHER arrives with the next hook, and then both are at their limits.
+    let told = fixture.hook("claude", "PostToolUse").unwrap();
+    assert!(added_context(&told).contains("medium: Marker 02"));
+    assert!(!added_context(&told).contains("waiting"));
+    fixture.edit_state(ID, |state| {
+        state["findings"]["0"]["severity"] = json!("critical");
+    });
+    let told = fixture.hook("claude", "PostToolUse").unwrap();
+    assert_eq!(
+        added_context(&told),
+        "[seguimi] status, not a review item. 1 item(s) waiting. Call updates."
+    );
+    assert!(fixture.hook("claude", "PostToolUse").is_none());
+    fixture.assert_no_provider();
 }

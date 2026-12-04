@@ -105,3 +105,92 @@ enum Verdict {
     Open,
     Used,
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const PUSHED: u64 = 1_000_000;
+
+    fn records(status: &str, kind: &str) -> BTreeMap<usize, Record> {
+        (0..20)
+            .map(|index| {
+                let record = json!({
+                    "kind":kind, "severity":"high", "title":"A title", "detail":"", "evidence":"",
+                    "fingerprint":format!("point-{index}"), "offered":false, "status":status,
+                    "pushed_at":PUSHED, "updated_at":PUSHED,
+                });
+                (index, serde_json::from_value(record).unwrap())
+            })
+            .collect()
+    }
+
+    /// How many triggers are skipped before the next review.
+    fn skipped(rejections: &mut Rejections, records: &BTreeMap<usize, Record>) -> usize {
+        std::iter::from_fn(|| {
+            let skip = rejections.skip(records, rejections.prompts);
+            skip.filter(|skip| *skip)
+        })
+        .count()
+    }
+
+    #[test]
+    fn rejected_reviews_skip_more_triggers_each_time_and_recover() {
+        let records = records("dismissed", "finding");
+        let mut rejections = Rejections::default();
+        let skips: Vec<_> = (0..9)
+            .map(|index| {
+                rejections.reviewed(1, &[index], 0);
+                skipped(&mut rejections, &records)
+            })
+            .collect();
+        assert_eq!(skips, [0, 0, 1, 2, 4, 8, 16, 16, 16]);
+        rejections.reviewed(0, &[], 0);
+        assert_eq!(skipped(&mut rejections, &records), 8);
+        // A review that only repeats closed points is rejected at once.
+        rejections.reviewed(2, &[], 2);
+        assert_eq!(skipped(&mut rejections, &records), 16);
+        rejections.clear();
+        assert_eq!(skipped(&mut rejections, &records), 0);
+        assert_eq!(rejections.unlogged, 10);
+    }
+
+    #[test]
+    fn only_a_finding_left_through_two_prompts_counts_as_rejected() {
+        let later = PUSHED + SAME_PROMPT_MS;
+        for (status, kind, prompts, rejected) in [
+            ("delivered", "finding", [later + 2, later + 1], true),
+            // The prompt that carried the item does not count.
+            ("delivered", "finding", [later + 2, later], false),
+            ("delivered", "note", [later + 2, later + 1], false),
+            ("new", "finding", [later + 2, later + 1], false),
+            ("acked", "finding", [later + 2, later + 1], false),
+            ("resolved", "finding", [later + 2, later + 1], false),
+        ] {
+            let mut rejections = Rejections::default();
+            for index in 0..3 {
+                rejections.reviewed(1, &[index], 0);
+            }
+            rejections.skip(&records(status, kind), prompts);
+            assert_eq!(rejections.is_active(), rejected, "{status} {kind}");
+        }
+    }
+
+    #[test]
+    fn one_used_item_keeps_a_review_from_being_rejected() {
+        let mut records = records("dismissed", "finding");
+        records.extend(records_of_one(5, "resolved"));
+        let mut rejections = Rejections::default();
+        for _ in 0..3 {
+            rejections.reviewed(2, &[4, 5], 0);
+        }
+        rejections.skip(&records, [0; 2]);
+        assert!(!rejections.is_active());
+    }
+
+    fn records_of_one(index: usize, status: &str) -> Option<(usize, Record)> {
+        records(status, "finding").remove_entry(&index)
+    }
+}

@@ -994,7 +994,8 @@ pub fn log_entry(control: &Control, reason: &str, trigger: &ConsumedTrigger) -> 
         tool_calls: trigger.tools,
         held: trigger
             .held
-            .filter(|_| !trigger.manual)
+            // A trigger that back-off skipped has its own entry.
+            .filter(|held| !trigger.manual && held.reason != Hold::BackOff)
             .map(|held| held.reason),
         directory: control.cwd.clone(),
         started_at: storage::now_ms(),

@@ -293,6 +293,18 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
 - A Claude Code turn ended with two `high` items open. The Codex run had hooks
   switched off, so pushed lines and the Stop hook in Codex are still not covered.
 
+### Live results for build `5d406f6`
+
+On 2026-12-03 on macOS, with scratch state and the real CLIs.
+
+- `dev/migrate.py items` passed with `eb2909e` as the old build.
+- `dev/host-smoke.py` gave the same results as for `eb2909e` in all four host and
+  reviewer pairs: three turn-end reviews each, resumed conversations, restored
+  after a reload, no errors, and no items for small, correct changes.
+- With a focus on a file with two defects, a Claude reviewer of a Claude Code
+  session and a Codex reviewer of a Codex session each gave two `high` items. One
+  `item` call closed both.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -312,6 +324,10 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
   each build and both reviewers, gave the same tool schemas, prompts, launch
   arguments, stored state and review log, apart from values that differ on every
   run, such as times and random names, and the build's version.
+- Pacing tests cover the floor, a trigger that waits for the gap over a restart
+  and then starts one review, a used-up budget, back-off and its end, and the
+  limits and order of item lines. `dev/migrate.py items` passes between `5d406f6`
+  and the build of round A6, and the new build keeps every stored setting.
 - Tests cover cached context size and missing usage for both reviewers,
   per-review Codex output usage, the deadline after a late resume failure,
   bounded prefix diagnostics, and Codex steer replay.
@@ -468,9 +484,9 @@ One binary, `seguimi`, with two entry points that share a state directory.
 Source layout (`src`): `main.rs` (CLI), `mcp.rs` (server, current-session
 resolution, restore, auto-follow), `follower.rs` (what a follower's reviews
 look at and what their replies change), `turns.rs` (triggers, budget, and
-taking a turn), `delivery.rs` (limits on hook output), `changes.rs` (diffs),
-`health.rs` (failures and status lines), `prompt.rs` (what a reviewer is
-told), `coverage.rs` (what it saw), `reviewer.rs` (one-shot launcher),
+taking a turn), `delivery.rs` (what hooks send, and its limits),
+`backoff.rs` (rejected reviews), `changes.rs` (diffs), `health.rs` (failures
+and status lines), `prompt.rs` (what a reviewer is told), `coverage.rs` (what it saw), `reviewer.rs` (one-shot launcher),
 `deny.rs` (what it may not read), `session/` (transcript reading),
 `findings.rs` (model and reply parsing), `resources.rs` (resources and
 subscriptions), `hook.rs` (hook adapter), `plugin.rs` (installation),
@@ -728,11 +744,11 @@ supplies it for a build without Git metadata; with neither, the build reports
 Checked in this order every 200 ms. All respect `paused` and the hourly
 budget (`reviews_per_hour`). Automatic triggers require fresh transcript
 activity, a changed working-tree snapshot or a recheck that has not been
-attempted, and wait after a failed review (see Failed reviews):
+attempted, and are subject to the pace below:
 
 1. `review_now`: a manual request.
 2. `turn_end`: the target's turn completed or was interrupted.
-3. `tool_calls`: this many tool calls since the last review, not counting
+3. `tool_calls`: this many tool calls since the last trigger, not counting
    seguimi's own.
 4. `interval`: every `interval_seconds`, only within `idle_seconds` of
    activity.
@@ -742,6 +758,21 @@ resources, does not start a review. Its activity goes with the next one.
 Claude Code's `ToolSearch` does not count either way. The interval trigger
 waits until the turn has called another tool or has ended, because a prompt
 alone does not show what the turn will do.
+
+An automatic trigger passes these checks in order:
+
+| Check | Otherwise |
+| --- | --- |
+| No delay after a failed review (Failed reviews) | It waits, and starts one review later. |
+| `min_gap_seconds` since the last review ended, also a failed one | It waits, and starts one review later. |
+| A review left under `reviews_per_hour` | It waits, and starts one review later. |
+| `min_tool_calls` tool calls since the last successful review, not counting seguimi's, or a changed working tree | It is passed over. A later trigger covers its activity. |
+| No back-off (section 12, The default follower) | It is skipped and recorded. A later trigger covers its activity. |
+
+`followers` shows the trigger and the reason under `held` until the next review
+starts. `review_now` is subject only to the budget. The gap and the budget use
+saved times, so a restart does not reset them. `configure` and `resume` look again
+at a trigger that was passed over or skipped.
 
 A follower runs one review at a time. The server admits up to
 `max_concurrent_reviews` reviews at once, two by default. Queued reviews
@@ -1132,14 +1163,24 @@ Hook events and their behavior, identical for both hosts:
 | --- | --- |
 | SessionStart | Register the session (section 4). Every other event except SessionEnd does so too if the registration is missing. |
 | UserPromptSubmit, PostToolUse | Deliver for followers that target this session, by mode. |
-| Stop | Nothing, unless `stop_block` is on. Then, in `push`, consider only leased, unpaused followers owned by the target session. Block once for each item, and once more after each reopen, with up to five `new` or `delivered` items at or above `block_severity`. The message asks the host to use `item` with `ack`, `dismiss` or `resolve`. Hooks skip blocking when `stop_hook_active` is set. |
+| Stop | Nothing, unless `stop_block` is on. Then, in `push`, consider only leased, unpaused followers owned by the target session. Block once for each item, and once more after each reopen, with up to `lines_per_hook` `new` or `delivered` items at or above `block_severity`. The message asks the host to use `item` with `ack`, `dismiss` or `resolve`. Hooks skip blocking when `stop_hook_active` is set. |
 | SessionEnd | Remove the registration. |
 
 | Mode | Hook output |
 | --- | --- |
-| `push` | Up to `lines_per_delivery` lines per follower: `[seguimi]`, "reviewer {kind}, verify before acting", severity if there is one, title (at most 200 characters) and URI. Items below `min_severity` are skipped. |
+| `push` | Up to `lines_per_delivery` lines per follower: `[seguimi]`, "reviewer {kind}, verify before acting", severity if there is one, title (at most 200 characters) and URI. The most severe come first. Items below `min_severity` are skipped. |
 | `offer` | One line announcing new items and pointing to `updates`. |
 | `quiet` | Status lines only. |
+
+`delivery.rs` is the only way into the session. A hook adds an item line only
+while the output has fewer than the follower's `lines_per_hook` item lines, over
+all followers, and the follower has sent fewer than `lines_per_hour` in the last
+hour, Stop blocks included. When items are left over, one line follows:
+
+`[seguimi] status, not a review item. {n} item(s) waiting. Call updates.`
+
+A follower at its hourly limit adds to that line at most once an hour. The
+whole addition to the context is at most 8 KiB.
 
 Item lines come after one fixed line that says what to tell the user. It
 depends on `tell_user` and appears once per hook output, or again when the next
@@ -1152,8 +1193,8 @@ outcome, and each new item in full. The limit is 8 KiB per hook, and the rest
 waits for the next one. A review whose items need more is cut. At most ten
 reviews wait, and those without items are dropped first. It does not enter the agent's context and does not depend on the mode.
 
-A status line tells a session that a follower it owns, and that follows it,
-stopped working:
+A status line tells a session about a follower that it owns and that follows it.
+The first four say that it stopped working:
 
 `[seguimi] status, not a review item. Follower {id} {condition}. Tell the user.`
 
@@ -1163,9 +1204,15 @@ stopped working:
 | Two permanent errors in a row | `stopped after failed reviews ({class})` |
 | The follower task ended | `ended unexpectedly` |
 | Startup gave up restoring the follower | `was not restored after a reload` |
-| One review with coverage `none`, or two with `partial` since the last `full` one | `did not see all of what it reviews` |
+| One review with coverage `none`, or two with `partial` since the last `full` one | `did not see all of what it reviews. Check followers.` |
+| Back-off started | `reviews less often, because its items were not used.` |
+| The hourly budget is spent | `has no review left for {n} min.` |
+| The hourly line limit is spent, with items waiting | `sends no more items for {n} min.` |
+| The first review of a new follower worked | `works. Its first review had {items or no items}.` |
 
-The last one ends with "Check `followers`." and is not sent with `quiet` delivery.
+Only the first four end with "Tell the user.". The others are not sent with
+`quiet` delivery. The three before the last also name the tuning table in
+`seguimi://skills/patterns`.
 
 Status lines come with a user prompt, never after a tool call, at most one per
 prompt and four an hour for the followers of a session. Each condition is
@@ -1220,6 +1267,10 @@ file when it rewrites it: in the definition, its settings, its last review and
 its items, except in a comment. This includes the retired native arguments and profiles from
 0.1.0. `health` holds the last outcome, the failure count and the conditions
 reported in status lines. A file without it starts with no failures.
+`review_starts` holds the start times of the last hour's successful reviews,
+`rejections` the state of back-off, and `sent` the times of the last hour's item
+lines. An item has the time of its last push (`pushed_at`). Without them, a
+follower starts with a full budget and without back-off.
 `version` is 1 since round A4. A server writes it when it starts a follower, and
 hooks keep it. Without it, hook lines use the old item URIs, because the
 session's server may not know the new ones. The same goes after an older build has
@@ -1273,13 +1324,17 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `defaults.interval_seconds` | `300` | Interval trigger; 0 disables. |
 | `defaults.idle_seconds` | `300` | Activity window for the interval trigger. |
 | `defaults.tool_calls` | `15` | Tool-count trigger; 0 disables. |
-| `defaults.reviews_per_hour` | `6` | Budget per follower; 0 disables reviews. |
-| `defaults.min_severity` | `low` | Minimum severity pushed. |
+| `defaults.min_tool_calls` | `3` | Tool calls before an automatic review, unless the working tree changed. |
+| `defaults.min_gap_seconds` | `300` | Time between the end of a review and the next automatic one. |
+| `defaults.reviews_per_hour` | `12` | Budget per follower; 0 disables reviews. |
+| `defaults.min_severity` | `medium` | Minimum severity pushed. |
 | `defaults.max_items` | `3` | Items kept from one review, 1 to 32. |
 | `defaults.stop_block` | `false` | Let open items block Stop. |
 | `defaults.block_severity` | `high` | Minimum severity that can block Stop. |
 | `defaults.rechecks` | `false` | Check resolved items in the next review. |
 | `defaults.lines_per_delivery` | `3` | Push lines per follower per hook. |
+| `defaults.lines_per_hook` | `5` | A follower adds no item line to a hook that has this many, over all followers. |
+| `defaults.lines_per_hour` | `12` | Item lines per follower in an hour. |
 | `defaults.capture_diff` | `true` | Include the working-tree snapshot. |
 | `defaults.initial_context_bytes` | `65536` | Initial transcript tail size in bytes, up to 524288. |
 | `defaults.max_reopens` | `2` | How often an item can reopen by itself. Zero sets no limit. |
@@ -1312,8 +1367,7 @@ at the end of this section are current.
 
 The principles, the baseline, the parked list and the work streams were
 decided on 2026-12-03 and are recorded under Decisions. The design was
-reviewed by four independent readers against the code at `6a5daa7`. Nothing
-in this subsection is built. The first release is the reviewer only: a
+reviewed by four independent readers against the code at `6a5daa7`. The first release is the reviewer only: a
 follower reads and reports, and never acts for the session.
 
 #### Principles
@@ -1466,8 +1520,9 @@ ones from measured cost and outcomes.
 - With every automatic trigger off, a follower runs only on `review_now`.
 - A failed review does not use a budget slot. The retry delay bounds
   failures (Trustworthy silence).
-- A restored follower takes a new default for each setting it still holds at
-  the old default.
+- A follower file holds every setting it had, and does not record which were
+  chosen. So an existing follower keeps its stored `min_severity` and
+  `reviews_per_hour`, and takes the defaults of the settings that are new.
 
 **Back-off.** A follower slows down when its reviews are rejected. A review
 is rejected when every item it produced was dismissed, was dropped as a
@@ -1506,11 +1561,11 @@ a closing action is stored on the item.
 | `min_severity` | `low` | `medium`. Lower items are stored and listed by `updates`, and are not pushed. | 42 of 77 saved items were low, under levels that were not defined. The trial counts how many such points are still reported. |
 | Push order | Oldest first | Highest severity first, then oldest. | None. |
 | After a tool call | Every pushed item can arrive | Unchanged. Holding items below `high` until the next prompt is an option for the trial, judged by the items pushed, by hook event. | 30 of the 35 saved items at `medium` or above were `medium`. |
-| `lines_per_delivery` | 3 per follower per hook | 3 per follower. A server-wide `lines_per_hook` (new, default 5) limits the item lines of one hook across followers. Past either limit, one waiting line follows. | None. |
+| `lines_per_delivery` | 3 per follower per hook | 3 per follower. `lines_per_hook` (new, default 5) limits the item lines of one hook across followers. Each follower has its own value, because hooks read only the follower files. Past either limit, one waiting line follows. | None. |
 | `lines_per_hour` (new) | None | 12 item lines per follower, Stop blocks included. Past it, that follower's item lines stop and one waiting line an hour replaces them. | None. Settled by the bytes seguimi adds per session hour. |
 | Stop block | As designed | Parked: `stop_block` defaults to off. When on, it blocks once per finding and once more after each reopen. Only findings block. | None. 5 of 77 saved items were `high`. |
 | Item line | `[seguimi] reviewer finding, verify before acting. {severity}: {title} ({uri})` | `[seguimi] reviewer {kind}, verify before acting. {severity}: {title} ({uri})`. An item with no severity leaves out `{severity}:`. | |
-| Waiting line | None | `[seguimi] status, not a review item. {n} items waiting. Call updates.` | |
+| Waiting line | None | `[seguimi] status, not a review item. {n} item(s) waiting. Call updates.` | |
 | Status line | None | `[seguimi] status, not a review item. Follower {id} {condition}. {action}` | |
 
 An item line stays a headline with the detail on request. An item with no
@@ -1621,8 +1676,8 @@ tell their format.
 #### Measurement
 
 The review log and its report are built. They are the record for the trial,
-for the first principle and for the release checklist. Held triggers, push times
-and back-off are not recorded yet.
+for the first principle and for the release checklist. A trigger below the floor
+is not recorded, because its activity goes to a later one.
 
 The review log is an append-only file in the state directory, with one JSON
 line per event:
@@ -1643,8 +1698,6 @@ and status; rejected reviews and back-off; the time from the start of a
 review to the push of its items, per severity and per trigger; items
 pushed, by hook event; and the lines and bytes added to the session per
 hour, by hooks and by tool results.
-Coverage, held triggers, kinds, push times and back-off appear as their rounds
-land.
 
 Tool results are bounded per call. `updates` and item reads are paged and
 bounded today. `followers` lists live followers and at most ten inactive
@@ -1818,7 +1871,7 @@ four layers, so that a new feature has an obvious place.
 | Layer | Responsibility | Modules |
 | --- | --- | --- |
 | Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs`, `report.rs` |
-| Advisor | Standing instructions, what context a turn needs, the reply format, and what a reply means | `follower.rs`, `state.rs`, `findings.rs`, `documents.rs`, `prompt.rs`, `coverage.rs`, `changes.rs` |
+| Advisor | Standing instructions, what context a turn needs, the reply format, and what a reply means | `follower.rs`, `state.rs`, `findings.rs`, `documents.rs`, `prompt.rs`, `coverage.rs`, `backoff.rs`, `changes.rs` |
 | Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | `turns.rs`, `delivery.rs`, `health.rs`, `log.rs` |
 | Runner | One agent turn with one provider under a fixed policy | `reviewer.rs`, `deny.rs` |
 
@@ -1857,17 +1910,19 @@ seguimi does not.
 
 The modules follow this, and none uses a layer above its own. `follower.rs`
 drives the loop: `Turns` in `turns.rs` says when a turn is due, takes it, and
-returns a `Response` for a `Request`. Two parts of the design are not built yet:
+returns a `Response` for a `Request`. One part of the design is not built yet:
 
 - **Named pieces of context.** The request carries a finished prompt, which
   includes the event and the standing instructions. `follower.rs` and `prompt.rs`
   cut each piece of context to its limit. Named pieces with their own limits come
   when something else uses the engine.
-- **One way into the session.** `delivery.rs` has the limits of one hook, and
-  `hook.rs` applies them, so nothing enforces them yet. Round A6 makes
-  `delivery.rs` the only way into the session and is not done without it.
 
-1. New code follows the layers. Round A6 builds its pacing on `turns.rs`.
+`delivery.rs` is the only way into the session. `hook.rs` chooses what to say and
+calls it, and it checks the limits and writes the output. Tool results are not
+part of it.
+
+
+1. New code follows the layers.
 2. The engine becomes a workspace crate when there is a second use for it,
    such as outside events (issue 23) or another product. Whether it then
    shares code with Due, which can also run a single agent turn, is decided
