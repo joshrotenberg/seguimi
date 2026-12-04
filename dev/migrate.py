@@ -12,8 +12,8 @@ migrate.py items OLD NEW
 
 migrate.py journal OLD NEW
     Runs without a reviewer, in a temporary directory. OLD keeps followers in
-    files and NEW in the journal. Checks each row of the upgrade table in
-    SPEC.md, then a rollback and a second upgrade.
+    files and NEW in the journal. Checks the upgrade from files, a rollback
+    and a second upgrade.
 
 migrate.py phase1|phase2 BINARY CWD SESSION PROVIDER REVIEWER LABEL [SECOND_TURN_SCRIPT]
     Runs real reviews. Set SMOKE_DIR (scratch directory with config.toml) and
