@@ -114,11 +114,17 @@ pub struct Budget {
 }
 
 impl Budget {
-    pub fn empty(limit: u32) -> Self {
+    /// From the start times of turns. Below the limit, the next slot is the first
+    /// one in use that frees.
+    pub fn new(limit: u32, started: &VecDeque<u64>) -> Self {
+        let now = storage::now_ms();
+        let used = started.iter().filter(|at| within_hour(**at, now)).count();
         Self {
             limit,
-            used: 0,
-            next_available_at: None,
+            used,
+            next_available_at: (limit > 0)
+                .then(|| frees_at(started, (limit as usize).min(used), now))
+                .flatten(),
         }
     }
 }
@@ -128,14 +134,7 @@ impl Schedule {
         let now = storage::now_ms();
         let started = &mut self.past.started;
         started.retain(|at| within_hour(*at, now));
-        Budget {
-            limit,
-            used: started.len(),
-            // Below the limit, it is when the first slot in use frees.
-            next_available_at: (limit > 0)
-                .then(|| frees_at(started, (limit as usize).min(started.len()), now))
-                .flatten(),
-        }
+        Budget::new(limit, started)
     }
 
     fn available(&mut self, hourly: u32) -> bool {
@@ -157,10 +156,11 @@ impl Schedule {
         (budget.used >= budget.limit as usize).then_some((Hold::Budget, budget.next_available_at))
     }
 
-    /// Looks again at a trigger that waits for a later one.
-    fn reconsider(&mut self) {
+    /// Looks again at a trigger that waits for a later one. One that back-off
+    /// skipped stays skipped until back-off ends.
+    fn reconsider(&mut self, backs_off: bool) {
         if let Some(held) = &mut self.held {
-            held.pending = true;
+            held.pending |= !backs_off || held.reason != Hold::BackOff;
         }
     }
 }
@@ -266,7 +266,7 @@ impl Live {
             schedule.manual = None;
         } else {
             schedule.past.failures = None;
-            schedule.reconsider();
+            schedule.reconsider(false);
         }
         drop(schedule);
         self.control.send_modify(|control| {
@@ -280,13 +280,14 @@ impl Live {
     pub fn configure(&self, mut control: Control) -> impl std::future::Future<Output = ()> + use<> {
         let previous = self.control.borrow();
         control.pause_epoch = previous.pause_epoch;
+        let same_task = previous.settings.focus == control.settings.focus;
         drop(previous);
         let mut schedule = self.schedule.lock().unwrap();
         if !schedule.available(control.settings.reviews_per_hour) {
             schedule.manual = None;
         }
         schedule.past.failures = None;
-        schedule.reconsider();
+        schedule.reconsider(same_task);
         drop(schedule);
         self.control.send_replace(control);
         let reviewing_process = self.reviewing_process.clone();
@@ -408,6 +409,7 @@ impl Progress {
 
     /// Adds a user prompt. One that was read before changes nothing.
     pub fn prompted(&mut self, at: u64) {
+        let at = at.min(storage::now_ms());
         if !self.prompts.contains(&at) {
             let mut times = [at, self.prompts[0], self.prompts[1]];
             times.sort_by_key(|at| std::cmp::Reverse(*at));
@@ -637,6 +639,12 @@ impl Turns {
         if schedule.manual.is_some() && schedule.available(settings.reviews_per_hour) {
             return Some("manual");
         }
+        // A trigger can be turned off while one of its kind waits.
+        schedule.held = schedule.held.filter(|held| match held.trigger {
+            "turn_end" => settings.turn_end,
+            "tool_calls" => settings.tool_calls > 0,
+            _ => settings.interval_seconds > 0,
+        });
         let waiting = schedule.held.filter(|held| held.pending);
         let trigger = self
             .automatic(settings, progress)

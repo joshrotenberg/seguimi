@@ -723,8 +723,8 @@ The follower document and `followers` report the same per-status counts.
 ones while `rechecks` is off.
 `unread` counts items after the shared read cursor. `budget` reports
 `limit`, `used` and `next_available_at` in Unix milliseconds when a review
-slot has an expiry. Budget usage is local to the running follower and
-starts at zero on activation. A zero limit disables admission.
+slot has an expiry. Budget usage is saved, so a restart does not reset it. A
+zero limit disables admission.
 
 Every build records its source revision. `seguimi --version` prints the
 version, the first 12 characters of the commit and whether the working tree
@@ -1168,7 +1168,7 @@ Hook events and their behavior, identical for both hosts:
 
 | Mode | Hook output |
 | --- | --- |
-| `push` | Up to `lines_per_delivery` lines per follower: `[seguimi]`, "reviewer {kind}, verify before acting", severity if there is one, title (at most 200 characters) and URI. The most severe come first. Items below `min_severity` are skipped. |
+| `push` | Up to `lines_per_delivery` lines per follower: `[seguimi]`, "reviewer {kind}, verify before acting", severity if there is one, title (at most 200 characters) and URI. The most severe of all followers come first. Items below `min_severity` are skipped. |
 | `offer` | One line announcing new items and pointing to `updates`. |
 | `quiet` | Status lines only. |
 
@@ -1177,9 +1177,10 @@ while the output has fewer than the follower's `lines_per_hook` item lines, over
 all followers, and the follower has sent fewer than `lines_per_hour` in the last
 hour, Stop blocks included. When items are left over, one line follows:
 
-`[seguimi] status, not a review item. {n} item(s) waiting. Call updates.`
+`[seguimi] status, not a review item. {n} item(s) waiting, highest severity {severity}. Call updates.`
 
-A follower at its hourly limit adds to that line at most once an hour. The
+An item that the session has read with `updates` is not pushed. A follower at its
+hourly limit adds to that line at most once an hour. The
 whole addition to the context is at most 8 KiB.
 
 Item lines come after one fixed line that says what to tell the user. It
@@ -1559,13 +1560,13 @@ a closing action is stored on the item.
 | --- | --- | --- | --- |
 | `max_items` | Built in round A5 | 3. The follower keeps the first three and records how many it dropped. | The plugin allows one topic per check. Three is not measured. |
 | `min_severity` | `low` | `medium`. Lower items are stored and listed by `updates`, and are not pushed. | 42 of 77 saved items were low, under levels that were not defined. The trial counts how many such points are still reported. |
-| Push order | Oldest first | Highest severity first, then oldest. | None. |
+| Push order | Oldest first | Highest severity first over all followers of a session, then oldest. | None. |
 | After a tool call | Every pushed item can arrive | Unchanged. Holding items below `high` until the next prompt is an option for the trial, judged by the items pushed, by hook event. | 30 of the 35 saved items at `medium` or above were `medium`. |
 | `lines_per_delivery` | 3 per follower per hook | 3 per follower. `lines_per_hook` (new, default 5) limits the item lines of one hook across followers. Each follower has its own value, because hooks read only the follower files. Past either limit, one waiting line follows. | None. |
 | `lines_per_hour` (new) | None | 12 item lines per follower, Stop blocks included. Past it, that follower's item lines stop and one waiting line an hour replaces them. | None. Settled by the bytes seguimi adds per session hour. |
 | Stop block | As designed | Parked: `stop_block` defaults to off. When on, it blocks once per finding and once more after each reopen. Only findings block. | None. 5 of 77 saved items were `high`. |
 | Item line | `[seguimi] reviewer finding, verify before acting. {severity}: {title} ({uri})` | `[seguimi] reviewer {kind}, verify before acting. {severity}: {title} ({uri})`. An item with no severity leaves out `{severity}:`. | |
-| Waiting line | None | `[seguimi] status, not a review item. {n} item(s) waiting. Call updates.` | |
+| Waiting line | None | `[seguimi] status, not a review item. {n} item(s) waiting, highest severity {severity}. Call updates.` | |
 | Status line | None | `[seguimi] status, not a review item. Follower {id} {condition}. {action}` | |
 
 An item line stays a headline with the detail on request. An item with no

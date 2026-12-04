@@ -36,7 +36,7 @@ use crate::{
     reviewer::Launcher,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target},
     text::bounded_redaction,
-    turns::{Control, Live, ReviewNow},
+    turns::{Budget, Control, Live, ReviewNow},
 };
 
 const STARTUP_WAIT: Duration = Duration::from_secs(30);
@@ -799,10 +799,12 @@ impl App {
             stored.error = None;
             stored.restore_error = None;
             stored.health.task_started(restored_at);
+            stored.rejections.restarted();
             if adopt {
                 stored.health.clear_failures(restored_at);
                 stored.health.forget_reviews();
                 stored.rejections.clear();
+                stored.sent = Default::default();
             }
             Ok(Some(()))
         })?;
@@ -1060,6 +1062,8 @@ impl App {
             .mutation_id(&input.id, AccessFollower::LiveOnly)
             .await?;
         let limit = page_limit(input.limit)?;
+        let registrations = self.registrations().unwrap_or_default();
+        let caller = Self::current(&registrations).ok().flatten();
         let mut response = None;
         self.store.update(id, true, |definition| {
             let previous = definition.cursor;
@@ -1068,11 +1072,13 @@ impl App {
                 return Err("cursor is beyond the end of this follower's items".into());
             }
             let mut entries = definition.updates_after(after).peekable();
+            let mut read = Vec::new();
             let page = entries
                 .by_ref()
                 .take(limit)
                 .map(|(position, index)| {
                     let record = &definition.findings[&index];
+                    read.push(index);
                     Update {
                         summary: Summary::new(definition.finding_id(index), record),
                         event: definition.event_at(position, index),
@@ -1094,7 +1100,16 @@ impl App {
             if after <= previous {
                 definition.cursor = previous.max(cursor);
             }
-            Ok((definition.cursor != previous).then_some(()))
+            // The session has seen these, so hooks do not send them.
+            let mut changed = definition.cursor != previous;
+            if caller.is_some_and(|caller| caller.key == definition.target.key) {
+                for index in read {
+                    if let Some(record) = definition.findings.get_mut(&index) {
+                        changed |= record.listed();
+                    }
+                }
+            }
+            Ok(changed.then_some(()))
         })?;
         response.ok_or_else(|| "unknown follower ID".into())
     }
@@ -1834,7 +1849,12 @@ fn follower_document(
         last_review_skip_at: worker.and_then(Live::last_review_skip_at),
         items: item_counts(definition),
         budget: worker.filter(|worker| worker.active()).map_or_else(
-            || crate::turns::Budget::empty(definition.settings.reviews_per_hour),
+            || {
+                Budget::new(
+                    definition.settings.reviews_per_hour,
+                    &definition.review_starts,
+                )
+            },
             Live::budget,
         ),
         detail: detail.then(|| FollowerDetail {

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    config::Settings,
+    config::{Settings, Severity},
     health::{frees_at, within_hour},
     log::{self, Log, Size},
     storage::{SessionKey, now_ms},
@@ -69,8 +69,8 @@ pub struct Outgoing {
     /// The last line about what the agent tells the user.
     heading: Option<&'static str>,
     has_status: bool,
-    /// Items that did not fit.
-    waiting: usize,
+    /// How many items did not fit, and the highest severity among them.
+    waiting: Option<(usize, Severity)>,
     added: BTreeMap<Option<Uuid>, (usize, Size)>,
 }
 
@@ -82,7 +82,7 @@ impl Outgoing {
             user: String::new(),
             heading: None,
             has_status: false,
-            waiting: 0,
+            waiting: None,
             added: BTreeMap::new(),
         }
     }
@@ -152,18 +152,22 @@ impl Outgoing {
 
     /// Counts items that `item` refused, for the waiting line. A follower that has
     /// spent its hourly limit gets one such line an hour. Returns whether it counts.
-    pub fn wait(&mut self, count: usize, settings: &Settings, sent: &mut Sent) -> bool {
+    pub fn wait(
+        &mut self,
+        count: usize,
+        highest: Severity,
+        settings: &Settings,
+        sent: &mut Sent,
+    ) -> bool {
         let now = now_ms();
-        if count == 0 {
-            return false;
-        }
         if sent.returns_at(settings.lines_per_hour, now).is_some() {
             if sent.waiting_at.is_some_and(|at| within_hour(at, now)) {
                 return false;
             }
             sent.waiting_at = Some(now);
         }
-        self.waiting += count;
+        let (others, severity) = self.waiting.unwrap_or((0, highest));
+        self.waiting = Some((others + count, severity.max(highest)));
         true
     }
 
@@ -195,10 +199,10 @@ impl Outgoing {
     pub fn send(mut self, log: &Log, session: &SessionKey) -> io::Result<()> {
         if self.hook == Hook::Stop && self.items() > 0 {
             self.add(None, 0, CLOSE_ITEMS, usize::MAX);
-        } else if self.hook != Hook::Stop && self.waiting > 0 {
+        } else if let Some((count, severity)) = self.waiting {
             let line = format!(
-                "[seguimi] status, not a review item. {} item(s) waiting. Call updates.",
-                self.waiting
+                "[seguimi] status, not a review item. {count} item(s) waiting, highest severity {}. Call updates.",
+                severity.label()
             );
             self.add(None, 0, &line, MAX_CONTEXT_BYTES);
         }

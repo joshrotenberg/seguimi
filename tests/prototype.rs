@@ -613,7 +613,7 @@ fn hook_push_offer_quiet_and_blocks_unaddressed_findings() {
     assert_eq!(
         added_context(&first),
         format!(
-            "{MENTION}\n{PUSH} high: Marker 01 (seguimi://findings/{ID}-1)\n[seguimi] status, not a review item. 1 item(s) waiting. Call updates."
+            "{MENTION}\n{PUSH} high: Marker 01 (seguimi://findings/{ID}-1)\n[seguimi] status, not a review item. 1 item(s) waiting, highest severity high. Call updates."
         )
     );
     assert_eq!(fixture.state(ID)["findings"]["0"]["status"], "delivered");
@@ -3243,15 +3243,15 @@ fn stdio_adopts_an_inactive_follower_and_retargets_its_transcript() {
     new_finding_reply(&fixture);
     let review = restarted.wait_reviews(&id, 2)["last_review"].clone();
     assert_eq!(review["reviewer_start"], "resumed");
+    payload["hook_event_name"] = json!("PostToolUse");
+    let pushed = fixture.hook_input(&payload.to_string(), |_| {}).unwrap();
+    assert!(added_context(&pushed).contains("Catch-up finding"));
+    assert!(!added_context(&pushed).contains("Finding 1"));
     let added = restarted.tool("updates", json!({"id":id}));
     assert_eq!(
         restarted.resource(added["updates"][0]["uri"].as_str().unwrap())["session"]["id"],
         OTHER
     );
-    payload["hook_event_name"] = json!("PostToolUse");
-    let pushed = fixture.hook_input(&payload.to_string(), |_| {}).unwrap();
-    assert!(added_context(&pushed).contains("Catch-up finding"));
-    assert!(!added_context(&pushed).contains("Finding 1"));
     assert_eq!(
         restarted.tool("item", json!({"id":old_finding, "action":"get"}))["status"],
         "new"
@@ -5568,6 +5568,11 @@ fn stdio_resources_status_actions_and_review_recheck() {
     assert_eq!(inode(&disk), before, "unchanged cursor rewrote the store");
 
     peer.call("resources/unsubscribe", json!({"uri":uri}));
+    // The session has read it with `updates`.
+    assert!(fixture.hook("claude", "PostToolUse").is_none());
+    fixture.edit_state(&follower, |state| {
+        state["findings"]["0"]["listed"] = json!(false);
+    });
     let redelivered = fixture.hook("claude", "PostToolUse").unwrap();
     assert_eq!(added_context(&redelivered), added_context(&pushed));
     assert!(peer.resource_updated(&index_uri, WAIT));
@@ -9064,6 +9069,15 @@ fn triggers_inside_the_gap_start_one_review_later_even_after_a_restart() {
     assert!(told[0].contains("has no review left for "), "{told:?}");
     let held = serde_json::from_str::<Value>(&report(&fixture, &["--json"])).unwrap();
     assert_eq!(held["total"]["held"], json!({"gap":1}));
+
+    // A trigger that is turned off no longer waits.
+    peer.tool(
+        "configure",
+        json!({"id":id, "turn_end":false, "tool_calls":0, "interval_seconds":0, "reviews_per_hour":9}),
+    );
+    wait_until(|| peer.follower(&id)["held"].is_null());
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(fixture.launches("codex").len(), 2);
     assert!(peer.close().unwrap().success());
 }
 
@@ -9143,13 +9157,13 @@ fn items_arrive_by_severity_within_the_line_limits() {
     assert_eq!(items.len(), 5, "{lines:?}");
     for (line, severity) in items
         .iter()
-        .zip(["critical", "high", "medium", "critical", "high"])
+        .zip(["critical", "critical", "high", "high", "medium"])
     {
         assert!(line.contains(severity), "{lines:?}");
     }
     assert_eq!(
         lines.last().unwrap(),
-        &"[seguimi] status, not a review item. 1 item(s) waiting. Call updates."
+        &"[seguimi] status, not a review item. 1 item(s) waiting, highest severity medium. Call updates."
     );
 
     // The rest of OTHER arrives with the next hook, and then both are at their limits.
@@ -9162,7 +9176,7 @@ fn items_arrive_by_severity_within_the_line_limits() {
     let told = fixture.hook("claude", "PostToolUse").unwrap();
     assert_eq!(
         added_context(&told),
-        "[seguimi] status, not a review item. 1 item(s) waiting. Call updates."
+        "[seguimi] status, not a review item. 1 item(s) waiting, highest severity critical. Call updates."
     );
     assert!(fixture.hook("claude", "PostToolUse").is_none());
     fixture.assert_no_provider();

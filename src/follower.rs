@@ -754,8 +754,10 @@ impl Task {
         // After a restart, an unchanged tree cannot be told from a changed one.
         let changed = diff_changed && (self.last_diff.is_some() || unreviewed > 0);
         if reason != "manual" && unreviewed < control.settings.min_tool_calls && !changed {
-            self.turns
-                .pass_over(reason, Hold::Floor, &mut self.history.progress);
+            if !self.turns.reconfigured() {
+                self.turns
+                    .pass_over(reason, Hold::Floor, &mut self.history.progress);
+            }
             return Ok(None);
         }
         rechecks.sort_by_key(|recheck| self.attempted_rechecks.contains(&recheck.token));

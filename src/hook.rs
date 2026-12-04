@@ -1,5 +1,6 @@
 use std::{
-    collections::HashSet,
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
     io::{self, Read},
     path::PathBuf,
 };
@@ -11,9 +12,9 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Config, Delivery, TellUser},
+    config::{self, Config, Delivery, Settings, Severity, TellUser},
     delivery::{Hook, MAX_USER_BYTES, Outgoing},
-    findings::{Id, Status},
+    findings::{Id, Record, Status},
     health::{Returns, frees_at},
     process,
     state::{Definition, Owner, SessionKey, Store, Target},
@@ -212,7 +213,7 @@ fn stop(store: &Store, key: &SessionKey) -> Result<()> {
             }
         }
     }
-    choices.sort_by_key(|(severity, _)| std::cmp::Reverse(*severity));
+    choices.sort_by_key(|(severity, _)| Reverse(*severity));
     let mut full = HashSet::new();
     for (_, id) in choices {
         if full.contains(&id.follower) {
@@ -248,6 +249,7 @@ fn stop(store: &Store, key: &SessionKey) -> Result<()> {
 fn deliver(store: &Store, key: &SessionKey, hook: Hook) -> Result<()> {
     let mut out = Outgoing::new(hook);
     let followers = store.session_followers(key)?;
+    let mut due = Vec::new();
     for &id in &followers {
         store.update(id, false, |definition| {
             if definition.target.key != *key {
@@ -255,15 +257,27 @@ fn deliver(store: &Store, key: &SessionKey, hook: Hook) -> Result<()> {
             }
             let status =
                 hook == Hook::Prompt && status_line(store, definition, key, &followers, &mut out);
-            let items = match definition.settings.delivery {
-                Delivery::Push => push(definition, key, &mut out),
+            let offered = match definition.settings.delivery {
+                Delivery::Push => {
+                    let items = definition.findings.iter();
+                    due.extend(
+                        items
+                            .filter(|(_, record)| is_due(record, &definition.settings, key))
+                            .map(|(&index, record)| {
+                                let follower = definition.id;
+                                (record.finding.severity, Id { follower, index })
+                            }),
+                    );
+                    false
+                }
                 Delivery::Offer => offer(definition, key, &mut out),
                 Delivery::Quiet => false,
             };
             let told = tell(definition, &mut out);
-            Ok((status || items || told).then_some(()))
+            Ok((status || offered || told).then_some(()))
         })?;
     }
+    push(store, key, due, &mut out)?;
     Ok(out.send(&store.log(), key)?)
 }
 
@@ -308,47 +322,71 @@ fn status_line(
         || !paused && !quiet && health.notify(id, now, &returns, &mut allowed).is_some()
 }
 
-/// Adds the lines of new items, the most severe first. Returns whether the
-/// follower changed.
-fn push(definition: &mut Definition, session: &SessionKey, out: &mut Outgoing) -> bool {
-    let (follower, version) = (definition.id, definition.server_version());
-    let settings = &definition.settings;
-    let heading = tell_line(settings.tell_user);
-    let mut due: Vec<_> = definition
-        .findings
-        .iter_mut()
-        .filter(|(_, record)| {
-            record.is_from_current_target(session)
-                && (settings.rechecks && record.pending_dispute()
-                    || record.status() == Status::New
-                        && record.finding.severity >= settings.min_severity)
-        })
-        .collect();
-    due.sort_by_key(|(_, record)| std::cmp::Reverse(record.finding.severity));
-    let total = due.len();
-    let mut pushed = 0;
-    for (&index, record) in due {
-        let line = record.push_line(Id { follower, index }, version);
-        if !out.item(follower, settings, &mut definition.sent, heading, &line) {
-            break;
-        }
-        pushed += 1;
-        let at = crate::state::now_ms();
-        if record.pending_dispute() {
-            record.notify_dispute(at);
+/// Whether `push` delivery sends an item.
+fn is_due(record: &Record, settings: &Settings, session: &SessionKey) -> bool {
+    record.is_from_current_target(session)
+        && (settings.rechecks && record.pending_dispute()
+            || record.status() == Status::New
+                && !record.listed
+                && record.finding.severity >= settings.min_severity)
+}
+
+/// Adds the lines of new items of all followers, the most severe first.
+fn push(
+    store: &Store,
+    session: &SessionKey,
+    mut due: Vec<(Severity, Id)>,
+    out: &mut Outgoing,
+) -> Result<()> {
+    due.sort_by_key(|(severity, _)| Reverse(*severity));
+    let mut left = HashMap::new();
+    for (_, id) in &due {
+        *left.entry(id.follower).or_insert(0) += 1;
+    }
+    for (severity, id) in due {
+        // A follower that reached a limit has no more lines in this hook.
+        let Some(&waiting) = left.get(&id.follower) else {
+            continue;
+        };
+        let mut full = false;
+        store.update(id.follower, false, |definition| {
+            let version = definition.server_version();
+            let settings = &definition.settings;
+            let Some(record) = definition.findings.get_mut(&id.index).filter(|record| {
+                matches!(settings.delivery, Delivery::Push) && is_due(record, settings, session)
+            }) else {
+                return Ok(None);
+            };
+            let now = crate::state::now_ms();
+            let heading = tell_line(settings.tell_user);
+            let line = record.push_line(id, version);
+            let sent = &mut definition.sent;
+            if out.item(id.follower, settings, sent, heading, &line) {
+                if record.pending_dispute() {
+                    record.notify_dispute(now);
+                } else {
+                    record.pushed(now);
+                }
+                if sent.returns_at(settings.lines_per_hour, now).is_none() {
+                    definition.health.lines_spent(false, now);
+                }
+                return Ok(Some(()));
+            }
+            full = true;
+            if !out.wait(waiting, severity, settings, sent) {
+                return Ok(None);
+            }
+            let spent = sent.returns_at(settings.lines_per_hour, now).is_some();
+            definition.health.lines_spent(spent, now);
+            Ok(Some(()))
+        })?;
+        if full {
+            left.remove(&id.follower);
         } else {
-            record.pushed(at);
+            left.insert(id.follower, waiting - 1);
         }
     }
-    let waiting = out.wait(total - pushed, settings, &mut definition.sent);
-    if pushed > 0 || waiting {
-        let now = crate::state::now_ms();
-        let spent = definition.sent.returns_at(settings.lines_per_hour, now);
-        definition
-            .health
-            .lines_spent(waiting && spent.is_some(), now);
-    }
-    pushed > 0 || waiting
+    Ok(())
 }
 
 /// The parked `offer` delivery: one line for all new items.

@@ -278,13 +278,14 @@ rotate_after_input_tokens = 200000
 - `push` adds one `[seguimi]` line per undelivered item at or above
   `min_severity`. Each line tells the host to verify before acting and includes
   the kind, the severity if there is one, a title of up to 200 characters, and the item URI.
-  The most severe items come first. `lines_per_delivery` caps push lines per
+  The most severe items of all followers come first. `lines_per_delivery` caps push lines per
   follower per prompt or post-tool hook. A follower adds none to a hook that
   already has `lines_per_hook` of them, over all followers, so a higher
   `lines_per_delivery` needs a higher `lines_per_hook` too. `lines_per_hour`
   caps a follower's lines in an hour, with those of a Stop block. One line then
-  says how many items are waiting. Inactive and foreign-owned followers can still push items.
-- `stop_block` lets Stop block on up to five new or delivered items
+  says how many items are waiting and how severe they are. Items that the session
+  read with `updates` are not pushed. Inactive and foreign-owned followers can still push items.
+- `stop_block` lets Stop block on up to `lines_per_hook` new or delivered items
   at or above `block_severity` when a server holds the lease for an unpaused
   follower owned by the target session. Each item blocks once, and once more
   after each reopen. The block names the `item` tool and the

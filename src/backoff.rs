@@ -58,6 +58,11 @@ impl Rejections {
         };
     }
 
+    /// After a restart, the trigger that was skipped last comes again.
+    pub fn restarted(&mut self) {
+        self.skipped = self.skipped.saturating_sub(1);
+    }
+
     pub fn is_active(&self) -> bool {
         self.count >= START
     }
@@ -155,6 +160,14 @@ mod tests {
         rejections.clear();
         assert_eq!(skipped(&mut rejections, &records), 0);
         assert_eq!(rejections.unlogged, 10);
+
+        for index in 10..13 {
+            rejections.reviewed(1, &[index], 0);
+        }
+        // The turn that was skipped comes again after a restart.
+        assert_eq!(rejections.skip(&records, [0; 2]), Some(true));
+        rejections.restarted();
+        assert_eq!(skipped(&mut rejections, &records), 1);
     }
 
     #[test]

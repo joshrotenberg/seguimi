@@ -281,7 +281,7 @@ pub struct Patch {
     /// Item lines sent at once, from 1 to 20.
     #[serde(alias = "notes_per_delivery")]
     pub lines_per_delivery: Option<usize>,
-    /// The same for all followers of the session, from 1 to 20.
+    /// No item line in a hook that has this many from all followers, 1 to 20.
     pub lines_per_hook: Option<usize>,
     /// Item lines sent in an hour, from 1 to 1000.
     pub lines_per_hour: Option<usize>,

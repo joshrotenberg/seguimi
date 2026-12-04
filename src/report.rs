@@ -144,7 +144,9 @@ impl Counts {
             Event::Review(review) => {
                 add(&mut self.outcomes, review.outcome, 1);
                 add(&mut self.triggers, &review.trigger, 1);
-                if let Some(reason) = review.held {
+                // The review that runs again after a cancelled one counts.
+                let cancelled = matches!(review.outcome, Outcome::Cancelled);
+                if let Some(reason) = review.held.filter(|_| !cancelled) {
                     add(&mut self.held, reason, 1);
                 }
                 self.rejected += review.rejected;
