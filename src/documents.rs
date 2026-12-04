@@ -9,10 +9,10 @@ use crate::{
     config::{ReviewerSelection, Severity},
     coverage::Coverage,
     findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Status},
-    follower::{Budget, ReviewNow},
     health::{Failures, LastOutcome},
     session::Provider,
     state::{Review, SessionKey, UpdateEvent},
+    turns::{Budget, ReviewNow},
 };
 
 #[derive(Default)]
