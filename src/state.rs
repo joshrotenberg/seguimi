@@ -17,9 +17,9 @@ use uuid::Uuid;
 use crate::{
     Result,
     config::{ReviewerPlan, ReviewerSelection, Settings, TellUser},
-    coverage::{Coverage, Level},
+    coverage::Coverage,
     findings::{Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict},
-    health::{Health, Outcome},
+    health::{Health, Level, Outcome},
     log::{self, Log},
     process::{self, Identity},
     text::bounded_redaction,
@@ -58,7 +58,7 @@ impl Target {
         crate::session::first_prompt(&self.file())
             .ok()
             .flatten()
-            .is_some_and(|prompt| crate::prompt::is_reviewer(&prompt))
+            .is_some_and(|prompt| crate::runtime::is_reviewer(&prompt))
     }
 
     pub fn file(&self) -> crate::session::SessionFile {
@@ -1740,7 +1740,7 @@ mod tests {
         Finding {
             kind: "finding".into(),
             unrated: false,
-            severity: crate::findings::Severity::High,
+            severity: crate::config::Severity::High,
             title: title.into(),
             detail: String::new(),
             evidence: crate::findings::Evidence::Text(String::new()),

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{coverage::Level, state::Unknown};
+use crate::state::Unknown;
 
 const MINUTE: u64 = 60 * 1000;
 pub const HOUR: u64 = 60 * MINUTE;
@@ -204,6 +204,28 @@ pub enum Outcome {
     /// Nothing had changed, so no reviewer ran. Only in the review log.
     #[schemars(skip)]
     Skipped,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Full,
+    Partial,
+    None,
+    /// The reviewer did not say, or another build wrote it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Level {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Partial => "partial",
+            Self::None => "none",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]

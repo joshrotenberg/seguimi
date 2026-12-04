@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    config::ReviewerSelection,
+    config::{ReviewerSelection, Severity},
     coverage::Coverage,
-    findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Severity, Status},
+    findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Status},
     follower::{Budget, ReviewNow},
     health::{Failures, LastOutcome},
     session::Provider,

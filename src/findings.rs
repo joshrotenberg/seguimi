@@ -3,32 +3,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    config::Severity,
     coverage::Coverage,
     state::{ReviewerStart, SessionKey, Unknown},
     text::{CUT, bounded_redaction, head, shortened},
 };
-
-#[derive(
-    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum Severity {
-    Low,
-    Medium,
-    High,
-    Critical,
-}
-
-impl Severity {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Critical => "critical",
-        }
-    }
-}
 
 const FINDING: &str = "finding";
 
@@ -1377,7 +1356,7 @@ fn shortened_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coverage::Level;
+    use crate::health::Level;
 
     const FINDING: &str =
         r#"{"severity":"high","title":"T","detail":"D","evidence":"E","fingerprint":"id"}"#;

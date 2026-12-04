@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    coverage::Level,
-    health::{ErrorClass, Outcome},
+    health::{ErrorClass, Level, Outcome},
     state::{SessionKey, now_ms},
 };
 
