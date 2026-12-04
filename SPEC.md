@@ -424,9 +424,6 @@ All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 
 | Gap | Effect |
 | --- | --- |
 | A Claude reviewer on macOS can reach the keychain service. | A test read an item's metadata. It is not known whether a secret can be read. |
-| The private names of the [prompt](#prompt) are more than the reviewer's read denials. | A reviewer can open a `*.pem` or `*.key` file in the project that the diff withheld. |
-| Codex command network access is off by the CLI's default for a permissions profile. | seguimi does not set it. Another Codex version could differ. |
-| A Codex reviewer can load `AGENTS.md` and skills. | Text there can influence a review. A Claude reviewer does not load `CLAUDE.md` or skills. |
 | A directory whose path has special characters. | Reviews by Claude fail there, and name the character. |
 | The session is not in a Git directory. | A review can miss changes to code. |
 | Work inside subagents is not in the activity. | Only their file changes are reviewed. |
