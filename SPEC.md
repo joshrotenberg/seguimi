@@ -290,6 +290,9 @@ build `fcfe075`, both CLIs gave `full` in that project.
   turn. No item, status or comment was lost between `f96a420` and the build of
   round A4, in both directions. Between `f16ecb2` and the build of round A5, the
   kind, coverage and new settings were kept too.
+- `dev/migrate.py journal` passed on macOS with `eb2909e`, which keeps followers
+  in files, and the journal branch. It covers the upgrade table of section 12, a
+  rollback and a second upgrade.
 - Tests cover cached context size and missing usage for both reviewers,
   per-review Codex output usage, the deadline after a late resume failure,
   bounded prefix diagnostics, and Codex steer replay.
@@ -1710,8 +1713,9 @@ JSON documents with generated columns for what is queried.
   longer wants to see, in one `BEGIN IMMEDIATE` transaction with a 50 ms busy
   timeout. If the journal is absent, older, newer or busy, the hook prints no
   item lines and exits 0. The reload line of the upgrade table is the one
-  exception: the file that records status lines for the session records that
-  it was sent, and it is sent at most once an hour per session. A session
+  exception. A `UserPromptSubmit` hook sends it at most once an hour per
+  session, and `reload-told` in the old index folder of the session records
+  when. A session
   with a reviewer record gets no output when the journal cannot be read. The
   follower's server counts user prompts since an item was pushed, from the
   transcript.
@@ -1727,30 +1731,35 @@ JSON documents with generated columns for what is queried.
   the follower files. A damaged journal is left in place, and the error says
   how to move it aside and how to bring back imported followers.
 - **Upgrade.** A server started by a build with the journal imports every
-  follower file the journal does not know, under an exclusive lock, one
-  follower per transaction, holding that follower's lease. It moves each imported file to
-  `followers/imported/`. The startup pass retries a file whose lease is held.
-  Until it is imported, it counts as a saved follower for auto-follow and
-  `followers` shows it as `leased_elsewhere`. An imported follower is marked
-  as not yet activated since the import. The owning session's next server
-  clears the mark of all its followers, restored or not. Hooks run the installed binary, so they read the journal
+  follower file, one follower per transaction, holding that follower's lease.
+  It then moves the file to `followers/imported/`. A file that is still in
+  `followers/` replaces what the journal has: either an import was
+  interrupted, or an older build continued with the file. A file whose lease
+  is held stays. Whichever server next takes the lease imports it first, so
+  the owning session's startup pass does so when it restores the follower.
+  Until then the follower is read from its file: it counts as a saved follower for auto-follow,
+  `followers` shows it as `leased_elsewhere`, and a change to it is refused
+  with a request to reload its session. An imported follower is marked until
+  a server with the journal takes it, or until the owning session has such a
+  server, whether it restores the follower or not. Hooks run the installed binary, so they read the journal
   from the moment of the install. The intended results:
 
   | Case | Result |
   | --- | --- |
   | A session reloads after the install | Its server imports, restores its followers and clears the mark. |
-  | A session has not reloaded | Its older server keeps its lease and its files. Its reviews are not delivered. A hook that sees a follower file owned by its session that the journal does not know, or an imported follower of that session still marked, prints one status line asking for a reload. This line repeats until the reload, at most once an hour. |
+  | A session has not reloaded | Its older server keeps its lease and its files. Its reviews are not delivered. A hook that sees a follower file of its session, or an imported follower that its session owns and that is still marked, prints one status line asking for a reload. This line repeats until the reload, at most once an hour. |
   | `follow` on an older server after the import | It writes a follower file. The next new server imports it. |
   | A hook runs before any new server has started | The journal is absent. The hook prints the reload line if its session has follower files, and nothing else. |
 
-  `dev/migrate.py` asserts each row with state written by the last build
-  before the journal.
+  `dev/migrate.py journal` asserts each row with state written by the last
+  build before the journal.
 - **Rollback.** An older build does not see imported followers. Close every
   session that uses seguimi, move `journal.db` and its `-wal` and `-shm` files
   to another folder, install the older build, and move the files in
   `followers/imported/` back to `followers/`. A later upgrade then imports
   them again instead of using the old journal. The followers return as they
-  were at the import. Later changes are lost. `dev/migrate.py` tests this once.
+  were at the import. Later changes are lost. `dev/migrate.py journal` tests
+  this once.
 
 #### Trustworthy silence
 
