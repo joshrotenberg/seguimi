@@ -3038,7 +3038,7 @@ fn a_late_resume_failure_leaves_half_the_timeout_for_a_fresh_attempt() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     let mut peer = Peer::start(&fixture, |_| {});
-    fixture.limit(json!({"timeout_seconds":4}));
+    fixture.limit(json!({"timeout_seconds":8}));
     let id = peer.follow(json!({"session":ID, "capture_diff":false}));
     append_claude_turn(&fixture, &path, "Review first", "Save a conversation");
     peer.wait_reviews(&id, 1);
@@ -3049,10 +3049,10 @@ fn a_late_resume_failure_leaves_half_the_timeout_for_a_fresh_attempt() {
     }
     append_claude_turn(&fixture, &path, "Review again", "Reject the resume late");
     wait_until(|| fixture.launches("codex").len() == 2);
-    thread::sleep(Duration::from_millis(2500));
+    thread::sleep(Duration::from_millis(4500));
     fs::remove_file(codex.join("hold-resume")).unwrap();
     wait_until(|| fixture.launches("codex").len() == 3);
-    wait_until_for(Duration::from_millis(3250), || {
+    wait_until_for(Duration::from_secs(7), || {
         peer.follower(&id)["last_review"]["timed_out"] == true
     });
     let follower = peer.follower(&id);
@@ -3936,6 +3936,9 @@ fn a_session_outside_a_git_repository_is_reviewed_from_its_activity() {
     let prompt = fixture.last_launch("codex").prompt;
     assert!(prompt.contains("Notes are written"));
     assert!(!prompt.contains("UNSEEN FILE"));
+    assert!(prompt.contains("No diff was captured"));
+    let coverage = &follower["last_review"]["coverage"];
+    assert_eq!(coverage["level"], "unknown");
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }
@@ -6158,6 +6161,102 @@ fn reviews_follow_a_session_into_another_worktree_and_back() {
         turn(&fixture.cwd, "Back in the main tree");
         let view = peer.wait_reviews(&id, 5);
         assert_eq!(view["target"]["cwd"], json!(fixture.cwd));
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped("codex");
+    }
+}
+
+#[test]
+fn a_session_put_back_outside_git_is_reviewed_in_its_last_repository() {
+    for provider in ["claude", "codex"] {
+        let fixture = Fixture::new();
+        // This test needs a real repository, so drop the stand-in for Git.
+        fs::remove_file(fixture.root().join("bin/git")).unwrap();
+        let tree = fixture.cwd.join("repository");
+        let other = fixture.root().join("other");
+        for directory in [&tree, &other] {
+            fs::create_dir(directory).unwrap();
+        }
+        let git = |args: &[&str]| {
+            snapshot_git(
+                &fixture,
+                &[&["-C", tree.to_str().unwrap()], args].concat(),
+                None,
+            );
+        };
+        git(&["init", "-q"]);
+        fs::write(tree.join("file.txt"), "start\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "start"]);
+        fs::write(tree.join("file.txt"), "FIRST CHANGE\n").unwrap();
+
+        let path = fixture.transcript(provider);
+        fixture.hook(provider, "SessionStart");
+        let turn = |cwd: &Path, ask: &str| {
+            if provider == "claude" {
+                append_claude_turn_in(cwd, &path, ask, "Done");
+            } else {
+                append(
+                    &path,
+                    &[json!({"type":"turn_context","payload":{"cwd":cwd}})],
+                );
+                append_provider_turn(&fixture, &path, provider, ask);
+            }
+        };
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"reviewer":"codex","automatic":false}));
+        // The session is in the repository only between reviews.
+        turn(&tree, "In the repository");
+        wait_until(|| peer.follower(&id)["target"]["cwd"] == json!(tree));
+        turn(&fixture.cwd, "Put back");
+        wait_until(|| peer.follower(&id)["target"]["repository"] == json!(tree));
+        assert!(fixture.launches("codex").is_empty());
+        peer.tool("configure", json!({"id":id,"automatic":true}));
+        let in_repository = |view: &Value| {
+            assert_eq!(view["target"]["cwd"], json!(fixture.cwd));
+            assert_eq!(view["target"]["repository"], json!(tree));
+            let reason = view["last_review"]["coverage"]["reason"].as_str().unwrap();
+            let note = format!("The diff is from {}, ", tree.display());
+            assert!(reason.starts_with(&note), "{reason}");
+        };
+        in_repository(&peer.wait_reviews(&id, 1));
+        let launch = fixture.last_launch("codex");
+        assert_eq!(Path::new(launch.read("native-cwd").trim()), tree);
+        assert!(launch.prompt.contains("+FIRST CHANGE"));
+
+        // Also after a restart, with the new commits and in the same conversation.
+        assert!(peer.close().unwrap().success());
+        thread::sleep(Duration::from_secs(1));
+        git(&["commit", "-q", "-a", "-m", "second"]);
+        let mut peer = Peer::start(&fixture, |_| {});
+        wait_until(|| peer.follower(&id)["restored"] == true);
+        turn(&fixture.cwd, "Still there");
+        let view = peer.wait_reviews(&id, 2);
+        in_repository(&view);
+        assert_eq!(view["last_review"]["reviewer_start"], "resumed");
+        let prompt = fixture.last_launch("codex").prompt;
+        assert!(prompt.contains("Committed since the last review"));
+        assert!(prompt.contains("+FIRST CHANGE"));
+
+        // Any other directory ends it, and so does the end of the repository.
+        let moves = [(&other, false), (&fixture.cwd, false), (&fixture.cwd, true)];
+        for (index, (directory, removed)) in moves.into_iter().enumerate() {
+            if removed {
+                turn(&tree, "Back in the repository");
+                let cwd = json!(tree);
+                wait_until(|| peer.follower(&id)["target"]["cwd"] == cwd);
+                peer.wait_reviews(&id, index + 3);
+                fs::remove_dir_all(&tree).unwrap();
+            }
+            turn(directory, &format!("Moved {index}"));
+            let view = peer.wait_reviews(&id, index + 3 + usize::from(removed));
+            assert_eq!(view["target"]["cwd"], json!(directory));
+            assert!(view["target"].get("repository").is_none());
+            let reason = &view["last_review"]["coverage"]["reason"];
+            assert!(reason.as_str().unwrap().starts_with("No diff was captured"));
+            let prompt = fixture.last_launch("codex").prompt;
+            assert!(prompt.contains("No diff was captured"));
+        }
         assert!(peer.close().unwrap().success());
         fixture.assert_stopped("codex");
     }

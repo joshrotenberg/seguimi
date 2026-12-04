@@ -35,11 +35,27 @@ async fn working_tree(cwd: &Path, deadline: Instant) -> Option<PathBuf> {
 
 /// The directory to review for a session that is in `named`. Subdirectories of
 /// a working tree are reviewed with it. `None` leaves things as they are.
-pub async fn review_directory(started_in: &Path, current: &Path, named: &Path) -> Option<PathBuf> {
+///
+/// A session that goes back from `latest`, a working tree, to where it started
+/// without Git is still reviewed in that tree. Claude Code can put it back there
+/// at any time. The result says whether that is the case.
+pub async fn review_directory(
+    started_in: &Path,
+    current: &Path,
+    latest: &Path,
+    named: &Path,
+) -> Option<(PathBuf, bool)> {
     let to = named.canonicalize().ok().filter(|to| to.is_dir())?;
     let deadline = Instant::now() + Duration::from_secs(2);
     let tree = working_tree(&to, deadline).await;
+    let went_back = tree.is_none()
+        && started_in
+            .canonicalize()
+            .is_ok_and(|from| to.starts_with(from));
     let mut directory = named;
+    if went_back && working_tree(latest, deadline).await.is_some() {
+        return Some((latest.to_owned(), true));
+    }
     for (candidate, plain) in [(current, false), (started_in, true)] {
         // Without Git, only the first directory keeps its subdirectories.
         if (plain || tree.is_some())
@@ -52,7 +68,7 @@ pub async fn review_directory(started_in: &Path, current: &Path, named: &Path) -
         }
     }
     // A lookup that ran out of time looks like a directory without Git.
-    (Instant::now() < deadline).then(|| directory.to_owned())
+    (Instant::now() < deadline).then(|| (directory.to_owned(), false))
 }
 
 /// The files whose contents stay out of the prompt.

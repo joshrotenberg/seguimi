@@ -51,6 +51,13 @@ impl Coverage {
             _ => self,
         }
     }
+
+    /// Adds where the diff is from, or why there is none.
+    pub fn with_diff(mut self, note: &str) -> Self {
+        let said = self.reason.unwrap_or_default();
+        self.reason = Some(shortened(format!("{note} {said}").trim_end(), 300));
+        self
+    }
 }
 
 /// The first denied path that the review needed: a changed file, or one that the
