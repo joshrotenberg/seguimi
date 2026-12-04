@@ -37,7 +37,7 @@ use crate::{
     reviewer::Launcher,
     session::redact::redact_str,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target, UpdateEvent},
-    text::bounded_redaction,
+    text::{bounded_redaction, shortened},
     turns::{Budget, Control, Directory, Live, ReviewNow},
 };
 
@@ -1164,6 +1164,7 @@ impl App {
                         completed_at: review.completed_at,
                         failed: review.error.is_some(),
                         failure: failures.map(|failures| failures.class),
+                        error: review.error.map(|error| shortened(&error, 500)),
                         stopped: failures.is_some_and(|failures| failures.stopped),
                         coverage: review.coverage,
                         input_shortened,

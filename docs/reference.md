@@ -10,6 +10,7 @@ current status.
 - [MCP resources](#mcp-resources)
 - [Items](#items)
 - [Pace](#pace)
+- [Linux](#linux)
 - [Reviews of reviewers](#reviews-of-reviewers)
 - [Reviewer conversations](#reviewer-conversations)
 - [Saved state](#saved-state)
@@ -29,14 +30,14 @@ the name of the transcript file. A unique prefix works too.
 When the session moves to another directory or worktree, its next review uses that
 one, in a fresh reviewer conversation. Moving into a subdirectory of the same
 working tree changes nothing. Claude deny rules of the directory where reviews began
-stay in force. `followers` shows the directory that the session is in, also before the
-next review.
+stay in force. `cwd` in `followers` is the directory that a review now would cover.
 
 Claude Code can put a session back into the directory it started in at any time. If that
-directory is not in Git, reviews stay in the last repository that the session was in,
-until it moves to another directory. `followers` shows it as `repository` under
-`target`, and `coverage` names it. Without a repository, the prompt and `coverage` say why
-there is no diff.
+directory, or the one below it that the session is in, is not in Git, reviews stay in the
+last repository that the session was in. This ends when the session moves anywhere else.
+`followers` then shows the session's directory as `cwd` and the reviewed one as
+`repository`, and `coverage` names the repository. Without a repository, the prompt and
+`coverage` say why there is no diff.
 
 **Known limit:** a session that edits a repository only by path, without entering it,
 gets no diff.
@@ -49,7 +50,7 @@ gets no diff.
 | `followers` | Lists the active followers, and the inactive ones of this session and working directory. `all:true` includes other directories, and `id` selects one follower from any of them. At most ten inactive ones are listed, and `more_inactive` counts the rest. To list the next ones, pass the ID of the last one as `after`, with the same `all`. `detail:true` adds settings, the owner, and the full last review with its warnings. |
 | `updates` | Pass `id` to read the pending changes, up to `limit` (default 10), and move the shared cursor. With `after`, the reply has the changes after that position, without the one at it. A position ahead of the shared cursor leaves the cursor where it is, so the changes in between stay pending and can still be pushed. Events are `new`, `reopened` and `raised_again`. `more` counts what is left, and `detail:true` adds detail and evidence. For an inactive follower the reply has `inactive`, and nothing changes: pass `after:0` for all its changes, and then the `cursor` of each reply. |
 | `item` | Pass `id` (an ID or an item URI) and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `comment`. `text` is the comment, or the reason for `ack`, `dismiss` or `resolve`. For those three, `ids` takes up to 50 items in place of `id`, and the result has an entry with the `status` or an `error` for each. `unchanged` means that the item already had that status. For `get`, `fields` selects fields, `max_chars` caps long text, and `comments_limit` sets how many comments are included (default 5). |
-| `review_now` | Pass `id` to request a review, also when `automatic` is off. An exhausted hourly budget rejects it. `wait_seconds` (1 to 300, below the host's limit for a tool call) waits for a review that includes the work up to the request. The state is `completed` with the `review`, `nothing_new`, `queued` if a review may still run, or `cancelled` if the follower stopped or its budget no longer allows the review. |
+| `review_now` | Pass `id` to request a review, also when `automatic` is off. An exhausted hourly budget rejects it. `wait_seconds` (1 to 300, below the host's limit for a tool call) waits for a review that includes the work up to the request. The state is `completed` with the `review` (for a failed one with the start of its `error`), `nothing_new`, `queued` if a review may still run, or `cancelled` if the follower stopped or its budget no longer allows the review. |
 | `configure` | Pass `id` and settings, for example `{"id":"FOLLOWER_ID","min_severity":"high"}`. A running review is cancelled and starts again under the new settings. The state is `queued` when a review from `review_now` waits or starts again. Changing the provider, model or effort starts a fresh reviewer conversation. |
 | `unfollow` | Pass `id` to stop the follower, cancel its review and hide it with its items, which are deleted after `retention_days`. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
 
@@ -118,8 +119,8 @@ follower and five in total, and a follower sends at most 12 in an hour. One line
 says how many items are waiting.
 
 A prompt or a tool call can also bring a status line, at most four in an hour. It is
-about a follower that keeps failing, has ended or was not restored, the first review
-of a new follower, reviews without coverage, back-off, or a used-up hourly limit.
+about a follower that keeps failing, has no sandbox, has ended or was not restored, the
+first review of a new follower, reviews without coverage, back-off, or a used-up hourly limit.
 
 ### Coverage
 
@@ -129,7 +130,7 @@ changed files and what the focus names.
 | `level` | Meaning |
 | --- | --- |
 | `full` | It saw all it needed. |
-| `partial` | Something it needed stayed unseen. seguimi also records this when a Claude reviewer's read of a changed file, or of a path named in the focus, was denied. |
+| `partial` | Something it needed stayed unseen, or it tried commands and none could run. seguimi also records this when a Claude reviewer's read of a changed file, or of a path named in the focus, was denied. |
 | `none` | It could not see what the review is about. seguimi also records this when a review had no activity and no diff. |
 | `unknown` | The reply did not say. |
 
@@ -169,6 +170,16 @@ budget. Timeouts, rate limits, network errors and unknown errors delay automatic
 reviews by 5, 15 and then 60 minutes. After two errors in a row caused by sign-in, the
 reviewer CLI, a missing sandbox or an unsafe path, the follower stops until
 `configure` or a successful `review_now`.
+
+## Linux
+
+Claude Code's sandbox needs the packages `bubblewrap` and `socat`. Without them, every
+review by Claude fails. The session is told after the first one, and the `review_now`
+reply has the error text.
+
+In some containers the sandbox starts and the reviewer can read files, but none of its
+commands can run, for example because `/proc` cannot be mounted. Such reviews have the
+coverage `partial`.
 
 ## Reviews of reviewers
 

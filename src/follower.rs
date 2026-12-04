@@ -588,6 +588,7 @@ impl Task {
         } else {
             let found = review_directory(&self.started_in, &self.cwd, &latest, &named);
             let Some(found) = self.turns.unless_stopped(found).await? else {
+                self.looked_up = None;
                 self.next_lookup = Instant::now() + Duration::from_secs(30);
                 return None;
             };
@@ -734,15 +735,19 @@ impl Task {
         Ok(())
     }
 
-    /// Names the repository, when the session is not in it any more.
+    /// Names the repository, when the session is not or may not be in it.
     fn repository_note(&self, control: &Control) -> Option<String> {
-        let directory = self.turns.directory.lock().unwrap();
-        (control.settings.capture_diff && directory.session.is_some()).then(|| {
-            format!(
-                "The diff is from {}, the last repository that the session was in.",
-                directory.reviewed.display()
-            )
-        })
+        let named = self.history.cwd()?;
+        let (elsewhere, why) = if self.looked_up.as_deref() == Some(named) {
+            let left = self.turns.directory.lock().unwrap().session.is_some();
+            (left, "which the session has left")
+        } else {
+            // The review stays where the last one was.
+            let why = "because the session's directory could not be checked";
+            (named != control.cwd, why)
+        };
+        (control.settings.capture_diff && elsewhere)
+            .then(|| format!("The diff is from {}, {why}.", control.cwd.display()))
     }
 
     /// Whether this trigger has to wait, because the last reviews were rejected.
@@ -1077,7 +1082,7 @@ impl Task {
                 let said = reply.coverage.take().unwrap_or(Coverage::UNKNOWN);
                 let seen = said.checked(input.empty, path.as_deref());
                 review.coverage = Some(match &input.diff_note {
-                    Some(note) => seen.with_diff(note),
+                    Some(note) => seen.with_note(note),
                     None => seen,
                 });
                 reply
