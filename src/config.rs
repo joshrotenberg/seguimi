@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -7,7 +8,7 @@ use std::{
 };
 
 use regex::Regex;
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -68,13 +69,29 @@ const VERBOSE_WARNING: &str = "tell_user \"verbose\" is retired. It now means \"
 
 /// The input of a tool that takes settings. An agent can have the tool definitions of
 /// an older build, so retired settings are not errors.
-#[derive(JsonSchema)]
-#[schemars(transparent)]
 pub struct WithSettings<T> {
     pub input: T,
     /// What was ignored.
-    #[schemars(skip)]
     pub warnings: Vec<String>,
+}
+
+/// The schema of the input, which has no retired settings.
+impl<T: JsonSchema> JsonSchema for WithSettings<T> {
+    fn inline_schema() -> bool {
+        T::inline_schema()
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        T::schema_name()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        T::schema_id()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        T::json_schema(generator)
+    }
 }
 
 impl<'de, T: DeserializeOwned> Deserialize<'de> for WithSettings<T> {
