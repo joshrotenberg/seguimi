@@ -21,7 +21,7 @@ settings = {"automatic": False, "min_severity": "low"}
 if b"SEGUIMI_TEST_LIMITS" in open(binary, "rb").read():
     env["SEGUIMI_TEST_LIMITS"] = f"{W}/limits-{label}.json"
     json.dump({"timeout_seconds": 240}, open(env["SEGUIMI_TEST_LIMITS"], "w"))
-else:  # Builds up to 99c595c have these settings instead.
+else:  # Older builds have these settings instead.
     del settings["automatic"]
     settings.update(turn_end=False, interval_seconds=0, tool_calls=0, timeout_seconds=240)
 log = open(f"{W}/server-{label}.stderr", "w")

@@ -13,16 +13,14 @@ use crate::{
     changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, review_directory},
     config::HISTORY_LIMIT,
     coverage::{self, Coverage},
-    findings::{self, Attribution, Range, ReviewReply},
-    health::{ErrorClass, Hold, Outcome, frees_at, within_hour},
+    health::{ErrorClass, Outcome, frees_at, within_hour},
+    items::{self, Attribution, Range, ReviewReply},
     limits::limits,
     log,
     prompt::{self, Context, Known},
     reviewer::{self, Launcher},
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
-    state::{
-        self, Checkpoint, Definition, FileIdentity, Lease, Owner, Raised, Review, SessionKey, Store,
-    },
+    state::{self, Checkpoint, Definition, FileIdentity, Lease, Raised, Review, SessionKey, Store},
     storage::{CommitMark, ReviewerStart, RotationReason, SavedReviewer},
     text::{self, bounded_redaction},
     turns::{
@@ -54,6 +52,7 @@ pub fn start(
             .last_review
             .as_ref()
             .and_then(|review| review.completed_at),
+        backs_off: definition.backs_off(),
         failures: definition.health.failures,
     };
     let mut history = history;
@@ -537,21 +536,18 @@ impl Task {
         }
     }
 
-    /// Adds a trigger that has to wait to the history. One that back-off skipped has
-    /// a review of its own there.
+    /// Adds a trigger that has to wait to the history.
     fn record_held(&self) {
         let Some((trigger, reason)) = self.turns.new_hold() else {
             return;
         };
-        if reason != Hold::BackOff {
-            // The record is optional, so it does not wait for the store.
-            let _ = self.store.update(self.id, false, |definition| {
-                let reason = serde_json::to_string(&reason)?;
-                let text = format!("{trigger}: {}", reason.trim_matches('"'));
-                definition.log("held", Some(text));
-                Ok(Some(()))
-            });
-        }
+        // The record is optional, so it does not wait for the store.
+        let _ = self.store.update(self.id, false, |definition| {
+            let reason = serde_json::to_string(&reason)?;
+            let text = format!("{trigger}: {}", reason.trim_matches('"'));
+            definition.log("held", Some(text));
+            Ok(Some(()))
+        });
     }
 
     /// Reviews cover the directory that the session is working in.
@@ -651,7 +647,7 @@ impl Task {
         // Saving corrects it, and can fail.
         entry.outcome = match completed.failure {
             Some(_) => Outcome::Failed,
-            None if completed.reply.findings.is_empty() => Outcome::Nothing,
+            None if completed.reply.items.is_empty() => Outcome::Nothing,
             None => Outcome::Items,
         };
         let succeeded = completed.failure.is_none();
@@ -675,6 +671,7 @@ impl Task {
                 return Ok(None);
             }
             finished.apply(definition, &mut entry);
+            self.turns.back_off(definition.backs_off());
             failures = definition.health.failures;
             Ok(Some(()))
         });
@@ -704,27 +701,21 @@ impl Task {
         Ok(())
     }
 
-    /// Whether this trigger is skipped, because the last reviews were rejected.
-    async fn backs_off(&mut self, control: &Control, reason: &'static str) -> Result<bool> {
+    /// Whether this trigger has to wait, because the last reviews were rejected.
+    async fn backs_off(&self, control: &Control, reason: &'static str) -> Result<bool> {
         let prompts = self.history.progress.prompts;
         let saving = self.save(|definition| {
-            let own = matches!(&definition.owner, Some(Owner::Session(owner)) if *owner == definition.target.key);
-            if !own || definition.review_generation != control.generation {
+            if !definition.is_own() || definition.review_generation != control.generation {
                 return Ok(None);
             }
-            let skip = definition.rejections.skip(&definition.findings, prompts);
+            let changed = definition.rejections.decide(&definition.findings, prompts);
+            let since = definition.backs_off();
             definition.check_back_off(state::now_ms());
-            Ok(skip)
+            self.turns.back_off(since);
+            Ok((changed || since.is_some()).then_some(()))
         });
-        let skip = saving.await?;
-        if skip != Some(true) {
-            return Ok(false);
-        }
-        let progress = &mut self.history.progress;
-        let trigger = self.turns.consume_trigger(reason, true, progress);
-        self.turns.pass_over(reason, Hold::BackOff, progress);
-        self.record_skipped(control, reason, &trigger, Some(Hold::BackOff));
-        Ok(true)
+        saving.await?;
+        Ok(self.turns.wait(reason, control))
     }
 
     /// What there is to review. With nothing, the trigger is used up and the
@@ -765,7 +756,7 @@ impl Task {
             if !self.turns.reconfigured() {
                 let progress = &mut self.history.progress;
                 let trigger = self.turns.consume_trigger(reason, true, progress);
-                self.record_skipped(control, reason, &trigger, None);
+                self.record_skipped(control, reason, &trigger);
             }
             return Ok(None);
         }
@@ -774,8 +765,7 @@ impl Task {
         let changed = diff_changed && (self.last_diff.is_some() || unreviewed > 0);
         if reason != "manual" && unreviewed < limits().min_tool_calls && !changed {
             if !self.turns.reconfigured() {
-                self.turns
-                    .pass_over(reason, Hold::Floor, &mut self.history.progress);
+                self.turns.pass_over(reason, &mut self.history.progress);
             }
             return Ok(None);
         }
@@ -846,15 +836,8 @@ impl Task {
         log::Entry::new(Some(&session), Some(self.id), log::Event::Review(review))
     }
 
-    fn record_skipped(
-        &self,
-        control: &Control,
-        reason: &str,
-        trigger: &ConsumedTrigger,
-        held: Option<Hold>,
-    ) {
+    fn record_skipped(&self, control: &Control, reason: &str, trigger: &ConsumedTrigger) {
         let mut entry = log_entry(control, reason, trigger);
-        entry.held = held.or(entry.held);
         entry.outcome = Outcome::Skipped;
         self.record(entry);
     }
@@ -1145,7 +1128,7 @@ impl Task {
             rotated,
             prompt: &prompt,
             retry: prompt::retry,
-            schema: &findings::reply_schema().to_string(),
+            schema: &items::reply_schema().to_string(),
             started_in: &self.started_in,
             seen: &seen,
         };
@@ -1155,13 +1138,13 @@ impl Task {
 
 fn read_reply(native: &reviewer::Reply) -> std::result::Result<ReviewReply, String> {
     if let Some(structured) = &native.structured {
-        findings::parse_structured(structured)
+        items::parse_structured(structured)
     } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&native.text)
-        && findings::is_reply(&value)
+        && items::is_reply(&value)
     {
-        findings::parse_structured(&value)
+        items::parse_structured(&value)
     } else {
-        findings::parse(&native.text)
+        items::parse(&native.text)
     }
 }
 
@@ -1227,11 +1210,11 @@ impl Finished {
         let lost = completed.reply.skipped > 0
             || completed.review.dropped > 0
             || !completed.reply.warnings.is_empty();
-        let returned = completed.reply.findings.len();
+        let returned = completed.reply.items.len();
         let read_at = completed.review.read_at.unwrap_or_default();
         let updates = definition.update_count();
         let repeats = definition.add(
-            completed.reply.findings,
+            completed.reply.items,
             &completed.attribution,
             self.range,
             read_at,
@@ -1321,8 +1304,8 @@ impl Finished {
             .collect();
         for index in changed {
             if let Some(record) = definition.findings.get(&index) {
-                let severity = record.finding.rating();
-                let name = severity.map_or(&*record.finding.kind, |severity| severity.label());
+                let severity = record.item.rating();
+                let name = severity.map_or(&*record.item.kind, |severity| severity.label());
                 *review.findings.entry(name.to_owned()).or_default() += 1;
             }
         }

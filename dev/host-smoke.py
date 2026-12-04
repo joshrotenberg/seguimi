@@ -37,7 +37,7 @@ LIMITS = {"interval_seconds": 86400, "tool_calls": 1000, "min_tool_calls": 0, "m
 if b"SEGUIMI_TEST_LIMITS" in open(binary, "rb").read():
     json.dump(LIMITS, open(f"{root}/limits.json", "w"))
     seguimi_env["SEGUIMI_TEST_LIMITS"] = env["SEGUIMI_TEST_LIMITS"] = f"{root}/limits.json"
-else:  # Builds up to 99c595c have them as settings.
+else:  # Older builds have them as settings.
     SETTINGS.update(LIMITS, interval_seconds=0, tool_calls=0)
 if os.environ.get("SMOKE_FOCUS"): SETTINGS["focus"] = os.environ["SMOKE_FOCUS"]
 TURNS = [

@@ -78,6 +78,8 @@ pub struct Past {
     pub started: VecDeque<u64>,
     /// When the last turn ended.
     pub ended: Option<u64>,
+    /// When the last turn that worked started, while rejected reviews slow it down.
+    pub backs_off: Option<u64>,
     pub failures: Option<Failures>,
 }
 
@@ -86,7 +88,7 @@ pub struct Past {
 pub struct Held {
     /// What the trigger was.
     trigger: &'static str,
-    /// What it waits for. `floor` and `back_off` end with a later trigger.
+    /// What it waits for. `floor` ends with a later trigger.
     reason: Hold,
     /// When it happened, in Unix milliseconds.
     since: u64,
@@ -152,22 +154,37 @@ impl Schedule {
         if let Some(failures) = self.past.failures.filter(|failures| failures.held(now)) {
             return Some((Hold::Failures, failures.until()));
         }
-        let gap = limits().min_gap_seconds * 1000;
-        if let Some(ended) = self.past.ended
-            && now.checked_sub(ended).is_some_and(|passed| passed < gap)
-        {
-            return Some((Hold::Gap, Some(ended + gap)));
+        let limits = limits();
+        for (reason, from, seconds) in [
+            (Hold::BackOff, self.past.backs_off, limits.back_off_seconds),
+            (Hold::Gap, self.past.ended, limits.min_gap_seconds),
+        ] {
+            let pause = seconds * 1000;
+            if let Some(from) = from
+                && now.checked_sub(from).is_some_and(|passed| passed < pause)
+            {
+                return Some((reason, Some(from + pause)));
+            }
         }
         let budget = self.budget(settings.reviews_per_hour);
         (budget.used >= budget.limit as usize).then_some((Hold::Budget, budget.next_available_at))
     }
 
-    /// Looks again at a trigger that waits for a later one. One that back-off
-    /// skipped stays skipped until back-off ends.
-    fn reconsider(&mut self, backs_off: bool) {
-        if let Some(held) = &mut self.held {
-            held.pending |= !backs_off || held.reason != Hold::BackOff;
-        }
+    /// Keeps a trigger that has to wait, so that it starts a turn later.
+    fn wait(&mut self, trigger: &'static str, settings: &Settings) -> bool {
+        let now = storage::now_ms();
+        let Some((reason, until)) = self.hold(settings, now) else {
+            return false;
+        };
+        let waiting = self.held.filter(|held| held.pending);
+        self.held = Some(Held {
+            trigger,
+            reason,
+            since: waiting.map_or(now, |held| held.since),
+            until,
+            pending: true,
+        });
+        true
     }
 }
 
@@ -281,15 +298,17 @@ impl Live {
             && schedule.budget(0).used.saturating_sub(cancelled) < limit
     }
 
-    /// `backs_off` keeps what rejected reviews made it skip.
-    pub fn configure(
-        &self,
-        control: Control,
-        backs_off: bool,
-    ) -> impl std::future::Future<Output = ()> + use<> {
+    /// Lets a trigger that waits for the end of back-off start a turn.
+    pub fn stop_backing_off(&self) {
+        self.schedule.lock().unwrap().past.backs_off = None;
+    }
+
+    pub fn configure(&self, control: Control) -> impl std::future::Future<Output = ()> + use<> {
         let mut schedule = self.schedule.lock().unwrap();
         schedule.past.failures = None;
-        schedule.reconsider(backs_off);
+        if let Some(held) = &mut schedule.held {
+            held.pending = true;
+        }
         drop(schedule);
         self.control.send_replace(control);
         let reviewing_process = self.reviewing_process.clone();
@@ -335,7 +354,7 @@ pub struct Progress {
     pub last_activity: Option<Instant>,
 }
 
-/// What the current turn did, to tell when it only handled findings.
+/// What the current turn did, to tell when it only handled items.
 #[derive(Default)]
 pub struct TurnWork {
     pub worked: bool,
@@ -428,7 +447,7 @@ impl Progress {
 
     /// Whether there is new activity for a turn with this trigger.
     pub fn is_due(&self, reason: &str) -> bool {
-        // A turn that has only handled findings so far can wait.
+        // A turn that has only handled items so far can wait.
         self.dirty && (reason != "interval" || self.turn.dirty || self.turn.worked)
     }
 }
@@ -675,18 +694,19 @@ impl Turns {
         let trigger = self
             .automatic(progress)
             .or(waiting.map(|held| held.trigger))?;
-        let now = storage::now_ms();
-        let Some((reason, until)) = schedule.hold(settings, now) else {
-            return Some(trigger);
-        };
-        schedule.held = Some(Held {
-            trigger,
-            reason,
-            since: waiting.map_or(now, |held| held.since),
-            until,
-            pending: true,
-        });
-        None
+        (!schedule.wait(trigger, settings)).then_some(trigger)
+    }
+
+    /// Whether this trigger has to wait after all.
+    pub fn wait(&self, trigger: &'static str, control: &Control) -> bool {
+        let mut schedule = self.schedule.lock().unwrap();
+        schedule.wait(trigger, &control.settings)
+    }
+
+    /// Called while the follower is being saved, so that a later end of back-off is
+    /// not lost.
+    pub fn back_off(&self, since: Option<u64>) {
+        self.schedule.lock().unwrap().past.backs_off = since;
     }
 
     /// The trigger that has to wait and the reason, once for each reason.
@@ -717,12 +737,12 @@ impl Turns {
     }
 
     /// Leaves the activity to the turn of a later trigger.
-    pub fn pass_over(&self, trigger: &'static str, reason: Hold, progress: &mut Progress) {
+    pub fn pass_over(&self, trigger: &'static str, progress: &mut Progress) {
         progress.ended = false;
         progress.passed_over = progress.tools;
         self.schedule.lock().unwrap().held = Some(Held {
             trigger,
-            reason,
+            reason: Hold::Floor,
             since: storage::now_ms(),
             until: None,
             pending: false,
@@ -1047,8 +1067,7 @@ pub fn log_entry(control: &Control, reason: &str, trigger: &ConsumedTrigger) -> 
         tool_calls: trigger.tools,
         held: trigger
             .held
-            // A trigger that back-off skipped has its own entry.
-            .filter(|held| !trigger.manual && held.reason != Hold::BackOff)
+            .filter(|_| !trigger.manual)
             .map(|held| held.reason),
         directory: control.cwd.clone(),
         started_at: storage::now_ms(),

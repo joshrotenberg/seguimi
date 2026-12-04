@@ -11,7 +11,9 @@
 //! ends a turn without another message.
 //!
 //! A prompt is a user record. One that the user sends during a turn is an
-//! attachment of type `queued_command` instead.
+//! attachment of type `queued_command` instead. The record after a slash command
+//! shows what the command was: one that asks for work is followed by its
+//! expanded prompt, and one that manages the session by its output, if it has any.
 //!
 //! Codex writes `task_started` when a turn begins and `task_complete`, with
 //! the last message, when it ends. `turn_aborted` ends an interrupted turn.
@@ -37,8 +39,6 @@ pub enum Event {
     Prompt {
         /// Record timestamp, if available.
         at: Option<i64>,
-        /// Short first line for display.
-        head: String,
         /// Turn already open when the prompt arrived.
         during: Option<usize>,
         /// The prompt without the reminders and tags the harness wraps it
@@ -177,38 +177,6 @@ pub(crate) fn instant(text: &str) -> Option<i64> {
     Some(seconds * 1000 + fraction)
 }
 
-/// The first line of a text that has anything on it, cut to 80 characters.
-fn head(text: &str) -> String {
-    let line = text
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("");
-    cut(line, 80)
-}
-
-/// A line cut to `units` UTF-16 code units, with `...` when it was longer.
-/// The scripts count that way, so a character outside the basic plane, as
-/// most emoji are, counts as two. One that the cut would split is shown as
-/// `?`, as the scripts print it.
-pub(crate) fn cut(line: &str, units: usize) -> String {
-    if line.encode_utf16().count() <= units {
-        return line.to_owned();
-    }
-    let mut kept = String::new();
-    let mut used = 0;
-    for c in line.chars() {
-        if used + c.len_utf16() > units {
-            if used < units {
-                kept.push('?');
-            }
-            break;
-        }
-        used += c.len_utf16();
-        kept.push(c);
-    }
-    kept + "..."
-}
-
 /// Strip leading wrapper reminders while leaving markup in the user's own text
 /// and command arguments intact.
 fn without_reminders(said: &str) -> &str {
@@ -230,17 +198,13 @@ fn claude_prompt_source(said: &str) -> (Option<String>, String) {
         return (Some("system-reminder".to_owned()), String::new());
     }
     // A slash command record starts with its command tags in either order.
-    // Built-in session commands such as `/compact` or `/model` are not the
-    // user's task, so they are tagged and leave the latest ask alone.
     if let Some((command, args)) = claude_command(plain) {
-        let builtin = CLAUDE_SESSION_COMMANDS.contains(&command.trim_start_matches('/'));
-        let tag = builtin.then(|| "session-command".to_owned());
         let text = if args.is_empty() {
             command.to_owned()
         } else {
             format!("{command} {args}")
         };
-        return (tag, text);
+        return (None, text);
     }
     let tag = plain
         .strip_prefix('<')
@@ -279,8 +243,8 @@ fn claude_prompt_source(said: &str) -> (Option<String>, String) {
     (Some(tag.to_owned()), text)
 }
 
-/// A text without the white space at its ends, as the scripts trim: a
-/// non-breaking space is not white space and stays.
+/// A text without the white space at its ends. A non-breaking space can be part
+/// of what the user wrote, and stays.
 fn trim(text: &str) -> &str {
     text.trim_matches(|c: char| {
         c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')
@@ -324,6 +288,9 @@ pub(crate) struct Steps {
     /// Claude Code: the prompts since the last assistant record, and whether
     /// each was a queued one.
     unanswered: Vec<(bool, String)>,
+    /// Claude Code: the prompt of a slash command, until the next record shows
+    /// whether it asked for work.
+    command: Option<Event>,
     ending: Option<Ending>,
     /// Codex: the final answer, for a `task_complete` that carries none.
     last: Option<String>,
@@ -345,6 +312,7 @@ impl Steps {
             open: None,
             pending: None,
             unanswered: Vec::new(),
+            command: None,
             ending: None,
             last: None,
             cwd: None,
@@ -487,14 +455,48 @@ impl Steps {
         }
     }
 
+    /// Where the prompt is that waits for a turn.
+    pub(crate) fn pending_offset(&self) -> Option<u64> {
+        let pending = self.pending.as_ref().filter(|pending| !pending.followed);
+        pending
+            .filter(|_| self.open.is_none())
+            .map(|pending| pending.offset)
+    }
+
     pub(crate) fn context_offset(&self) -> Option<u64> {
-        if self.open.is_none()
-            && let Some(pending) = &self.pending
-            && !pending.followed
-        {
-            return Some(pending.offset);
+        self.pending_offset().or(self.started_offset)
+    }
+
+    /// Passes on a slash command, once `entry` after it shows what it was. One that
+    /// manages the session is tagged, so that it leaves the latest ask alone.
+    fn claude_command_done(&mut self, entry: &HistoryEntry, events: &mut Vec<Event>) {
+        let asked = match entry {
+            HistoryEntry::Assistant { .. } => self.open.is_none(),
+            HistoryEntry::User { .. } => {
+                // The note before the output of the next command is no prompt.
+                entry.is_meta() == Some(true)
+                    && entry
+                        .text()
+                        .is_none_or(|text| claude_prompt_source(&text).0.is_none())
+            }
+            // The output of some commands is a system record.
+            HistoryEntry::Other { raw, .. }
+                if raw.get("subtype").and_then(Value::as_str) == Some("local_command") =>
+            {
+                false
+            }
+            _ if entry.queued_mode().is_some() => false,
+            _ => return,
+        };
+        if let Some(mut command) = self.command.take() {
+            if let Event::Prompt { tag, text, .. } = &mut command
+                && !asked
+                && !CLAUDE_ASKS.iter().any(|ask| text.starts_with(ask))
+            {
+                *tag = Some("session-command".to_owned());
+            }
+            events.push(command);
         }
-        self.started_offset
     }
 
     fn claude(&mut self, entry: &HistoryEntry, events: &mut Vec<Event>) {
@@ -509,6 +511,7 @@ impl Steps {
             return;
         }
         self.note_cwd(entry.cwd().map(Path::new));
+        self.claude_command_done(entry, events);
         let at = entry.timestamp().and_then(instant);
         match entry {
             HistoryEntry::Assistant { .. } => {
@@ -579,7 +582,7 @@ impl Steps {
                         }));
                     }
                 }
-                // Claude Code goes on after an error.
+                // The session goes on after an error.
                 if self.open.is_some() && !failed && entry.turn_end() == Some(TurnEnd::ToolResult) {
                     self.ending = Some(Ending {
                         message: None,
@@ -664,14 +667,18 @@ impl Steps {
             self.steers += 1;
         }
         let (tag, text) = claude_prompt_source(said);
-        events.push(Event::Prompt {
+        let prompt = Event::Prompt {
             at,
-            head: head(said),
             during: self.open_turn(),
             text,
             tag,
             entrypoint: entry.entrypoint().map(str::to_owned),
-        });
+        };
+        if claude_command(plain).is_some() {
+            self.command = Some(prompt);
+        } else {
+            events.push(prompt);
+        }
     }
 
     fn codex(&mut self, entry: &SessionEntry, events: &mut Vec<Event>) {
@@ -745,7 +752,6 @@ impl Steps {
                     }
                     events.push(Event::Prompt {
                         at,
-                        head: head(&text),
                         during,
                         text: plain.to_owned(),
                         tag: None,
@@ -825,114 +831,8 @@ fn tool_value(value: &Value) -> Option<String> {
     }
 }
 
-/// Claude Code's built-in commands that manage the session rather than ask
-/// for work, with their aliases, as of Claude Code 2.1.335. Commands that can
-/// carry a request (`/plan`, `/goal`, `/btw`) are left out, and so are names
-/// a project's own command is likely to use.
-const CLAUDE_SESSION_COMMANDS: &[&str] = &[
-    "add-dir",
-    "agents",
-    "allowed-tools",
-    "android",
-    "artifacts",
-    "autocompact",
-    "bashes",
-    "branch",
-    "brief",
-    "bug",
-    "cd",
-    "checkpoint",
-    "chrome",
-    "clear",
-    "color",
-    "compact",
-    "config",
-    "context",
-    "continue",
-    "copy",
-    "cost",
-    "daemon",
-    "desktop",
-    "diff",
-    "doctor",
-    "effort",
-    "exit",
-    "export",
-    "extra-usage",
-    "fast",
-    "feedback",
-    "focus",
-    "heapdump",
-    "help",
-    "hooks",
-    "ide",
-    "install-github-app",
-    "install-slack-app",
-    "ios",
-    "keybindings",
-    "list-agents",
-    "login",
-    "logout",
-    "marketplace",
-    "mcp",
-    "memory",
-    "memory-pause",
-    "mobile",
-    "model",
-    "new",
-    "output-style",
-    "passes",
-    "pause-memory",
-    "peers",
-    "permissions",
-    "plugin",
-    "plugins",
-    "powerup",
-    "privacy-settings",
-    "quit",
-    "rate-limit-options",
-    "rc",
-    "recap",
-    "release-notes",
-    "reload-plugins",
-    "reload-skills",
-    "remote-control",
-    "remote-env",
-    "rename",
-    "reset",
-    "resume",
-    "rewind",
-    "sandbox",
-    "scroll-speed",
-    "session",
-    "settings",
-    "setup-bedrock",
-    "setup-vertex",
-    "skill-doctor",
-    "skills",
-    "stats",
-    "status",
-    "statusline",
-    "stop",
-    "tasks",
-    "teleport",
-    "terminal-setup",
-    "theme",
-    "todos",
-    "toggle-memory",
-    "tp",
-    "tui",
-    "undo",
-    "upgrade",
-    "usage",
-    "usage-credits",
-    "version",
-    "vim",
-    "voice",
-    "web-setup",
-    "wellbeing",
-    "workflows",
-];
+/// Commands that print something and then start work on their arguments.
+const CLAUDE_ASKS: [&str; 2] = ["/goal ", "/plan "];
 
 const CLAUDE_HARNESS: &[&str] = &[
     "task-notification",
@@ -959,24 +859,6 @@ const CODEX_OWN: [&str; 6] = [
 mod tests {
     use super::*;
 
-    include!("event_tests.rs");
-
-    #[test]
-    fn follow_samples_cover_every_event_variant() {
-        macro_rules! check_samples {
-            ($($variant:ident { $($fields:tt)* }),+ $(,)?) => {
-                let kind = |event: &Event| match event {
-                    $(Event::$variant { .. } => stringify!($variant),)+
-                };
-                $(
-                    let event = Event::$variant { $($fields)* };
-                    assert_eq!(kind(&event), stringify!($variant));
-                )+
-            };
-        }
-        follow_event_samples!(check_samples);
-    }
-
     fn run(provider: Provider, lines: &[&str]) -> (Vec<Event>, Counts) {
         let mut steps = Steps::new(provider);
         let mut events = Vec::new();
@@ -991,10 +873,13 @@ mod tests {
         events
             .iter()
             .map(|event| match event {
-                Event::Prompt { head, during, .. } => match during {
-                    Some(n) => format!("prompt during {n}: {head}"),
-                    None => format!("prompt: {head}"),
-                },
+                Event::Prompt { text, during, .. } => {
+                    let head = text.lines().next().unwrap_or_default();
+                    match during {
+                        Some(n) => format!("prompt during {n}: {head}"),
+                        None => format!("prompt: {head}"),
+                    }
+                }
                 Event::Started { n, .. } => format!("start {n}"),
                 Event::Tool { name, .. } => format!("tool {name}"),
                 Event::ToolResult { id, .. } => format!("tool result {id}"),
@@ -1259,6 +1144,51 @@ mod tests {
         assert_eq!((counts.turns, counts.ended), (1, 1));
     }
 
+    #[test]
+    fn claude_the_record_after_a_command_shows_whether_it_asked_for_work() {
+        const COMMAND: &str =
+            r#"{"type":"user","message":{"content":"<command-name>/any</command-name>"}}"#;
+        const OUTPUT: &str = r#"{"type":"user","message":{"content":"<local-command-stdout></local-command-stdout>"}}"#;
+        const CAVEAT: &str = r#"{"type":"user","isMeta":true,"message":{"content":"<local-command-caveat>Not a prompt.</local-command-caveat>"}}"#;
+        const EXPANDED: &str =
+            r#"{"type":"user","isMeta":true,"message":{"content":"Do the work."}}"#;
+        const SYSTEM: &str = r#"{"type":"system","subtype":"x"}"#;
+        const PRINTED: &str = r#"{"type":"system","subtype":"local_command","content":"<local-command-stdout>Done.</local-command-stdout>"}"#;
+        for (before, after, asked) in [
+            (None, vec![EXPANDED], Some(true)),
+            (None, vec![SYSTEM, EXPANDED], Some(true)),
+            (None, vec![END_A], Some(true)),
+            (None, vec![OUTPUT], Some(false)),
+            (None, vec![PRINTED, EXPANDED], Some(false)),
+            // Without output, the next command or prompt follows.
+            (None, vec![CAVEAT, COMMAND], Some(false)),
+            (None, vec![P1], Some(false)),
+            // The answer belongs to the turn that was already running.
+            (Some(TOOL), vec![END_A], Some(false)),
+            // Nothing is passed on while the next record is missing.
+            (None, vec![], None),
+            (None, vec![SYSTEM], None),
+        ] {
+            let lines: Vec<_> = before.into_iter().chain([COMMAND]).chain(after).collect();
+            let found = run(Provider::Claude, &lines)
+                .0
+                .into_iter()
+                .find_map(|event| match event {
+                    Event::Prompt { text, tag, .. } if text == "/any" => Some(tag.is_none()),
+                    _ => None,
+                });
+            assert_eq!(found, asked, "{lines:?}");
+        }
+
+        let goal = COMMAND.replace(
+            "/any</command-name>",
+            "/goal</command-name><command-args>Fix it.</command-args>",
+        );
+        let (events, _) = run(Provider::Claude, &[&goal, OUTPUT]);
+        assert_eq!(names(&events)[0], "prompt: /goal Fix it.");
+        assert!(matches!(&events[0], Event::Prompt { tag: None, .. }));
+    }
+
     const STARTED: &str = r#"{"type":"event_msg","timestamp":"2026-11-28T10:00:00.000Z","payload":{"type":"task_started"}}"#;
     const PROMPT: &str = r#"{"type":"response_item","timestamp":"2026-11-28T10:00:00.100Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Review the diff."}]}}"#;
     const OWN: &str = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"  <environment_context>x"}]}}"#;
@@ -1337,17 +1267,9 @@ mod tests {
     }
 
     #[test]
-    fn a_head_is_the_first_line_with_text_cut_to_eighty_characters() {
-        assert_eq!(head("\n\n  indented\nmore"), "  indented");
-        assert_eq!(head(&"x".repeat(81)), format!("{}...", "x".repeat(80)));
-        assert_eq!(head(""), "");
-    }
-
-    #[test]
     fn a_prompt_says_who_wrote_it() {
         let by = |said: &str| claude_prompt_source(said);
         assert_eq!(by("  Fix it.  "), (None, "Fix it.".to_owned()));
-        // A non-breaking space at the end stays, as in the script.
         assert_eq!(by("Fix it.\u{a0}\n"), (None, "Fix it.\u{a0}".to_owned()));
         assert_eq!(
             by("<system-reminder>be brief</system-reminder>\nFix it."),
@@ -1368,13 +1290,13 @@ mod tests {
         );
         assert_eq!(
             by("<command-name>/model</command-name>\n  <command-args>opus</command-args>"),
-            (Some("session-command".to_owned()), "/model opus".to_owned())
+            (None, "/model opus".to_owned())
         );
         assert_eq!(
             by(
                 "<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>"
             ),
-            (Some("session-command".to_owned()), "/compact".to_owned())
+            (None, "/compact".to_owned())
         );
         assert_eq!(
             by("<command-message>review</command-message>\n<command-name>/review</command-name>"),
@@ -1393,14 +1315,6 @@ mod tests {
             let record = format!("<{tag}>temporary output</{tag}>");
             assert_eq!(by(&record).0.as_deref(), Some(tag));
         }
-        for command in ["copy", "reset", "quit", "settings", "allowed-tools"] {
-            let record = format!("<command-name>/{command}</command-name>");
-            assert_eq!(by(&record).0.as_deref(), Some("session-command"));
-        }
-        for command in ["plan", "goal", "btw", "init"] {
-            let record = format!("<command-name>/{command}</command-name>");
-            assert_eq!(by(&record), (None, format!("/{command}")));
-        }
         let quoted = "<command-message>copy</command-message> is in my log, then <command-name>/copy</command-name>. Why?";
         assert_eq!(by(quoted), (None, quoted.to_owned()));
         let asked = "<command-name>/copy</command-name>\n<command-args></command-args>\nWhy did this break?";
@@ -1417,19 +1331,5 @@ mod tests {
             by("<command-name>/fix-issue</command-name><command-args>123  <item /></command-args>"),
             (None, "/fix-issue 123  <item />".to_owned())
         );
-    }
-
-    #[test]
-    fn a_cut_counts_as_the_scripts_do() {
-        // Each crab is two units: 39 of them and two letters are 80.
-        let crabs = "\u{1f980}".repeat(39);
-        assert_eq!(cut(&format!("{crabs}ab"), 80), format!("{crabs}ab"));
-        assert_eq!(cut(&format!("{crabs}abc"), 80), format!("{crabs}ab..."));
-        // The cut falls inside a crab.
-        assert_eq!(
-            cut(&format!("a{}", "\u{1f980}".repeat(40)), 80),
-            format!("a{crabs}?...")
-        );
-        assert_eq!(cut("short", 80), "short");
     }
 }
