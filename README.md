@@ -47,6 +47,10 @@ files and commands without changing anything.
 
 Run the same two commands again, then restart open sessions.
 
+A resumed Claude Code session uses the new build, but its agent does not see new
+tool options until you run `/compact` or start a new session. Until then, an
+option works if you tell the agent its name.
+
 ### Uninstall
 
 ```sh

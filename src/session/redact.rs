@@ -53,6 +53,11 @@ fn rules() -> &'static [Rule] {
                 0,
             ),
             rule("aws", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", 0),
+            rule(
+                "stripe",
+                r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}",
+                0,
+            ),
             rule("slack", r"\bxox[abposr]-[A-Za-z0-9-]{10,}", 0),
             rule("google", r"\bAIza[0-9A-Za-z_-]{35}", 0),
             rule(
@@ -220,6 +225,14 @@ mod tests {
                 "[redacted:github]",
             ),
             ("AKIAIOSFODNN7EXAMPLE", "[redacted:aws]"),
+            (
+                concat!("sk_", "live_abcdefghijklmnopqrstuvwxy"),
+                "[redacted:stripe]",
+            ),
+            (
+                concat!("rk_", "live_abcdefghijklmnopqrstuvwxy"),
+                "[redacted:stripe]",
+            ),
             ("xoxb-1234567890-abcdefghij", "[redacted:slack]"),
             (
                 "AIzaSyA1234567890abcdefghijklmnopqrstuv",
@@ -340,6 +353,7 @@ mod tests {
             "\"input_tokens\":12345678",
             "the password field is required",
             "sk-short",
+            "fn sk_test_connection()",
         ] {
             assert_eq!(r(s), s);
         }

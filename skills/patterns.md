@@ -5,7 +5,7 @@ description: Follower settings for common needs.
 
 # Reviewer patterns
 
-Each example is the arguments of a `follow` call. Settings combine. `configure` accepts the same settings for an existing follower, with its `id`.
+Each example is the arguments of a `follow` call. Settings combine. `configure` accepts the same settings for an existing follower, with its `id`. If the user asks for a setting that your tool definition does not list, pass it anyway, because the definition can be from an older build. seguimi rejects a name it does not know.
 
 | Need | Arguments |
 | --- | --- |
@@ -21,7 +21,7 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | Lower cost | `{"effort":"low","min_gap_seconds":900}` |
 | Review by the other provider | `{"reviewer":"other"}` |
 
-A change of `delivery` also applies to items that are already waiting. After a change from `quiet` to `push`, items that were not read yet are pushed, within `min_severity` and the line limits. `updates` then lists each of them once more. To avoid the push, read `updates` in the followed session before the change.
+A change of `delivery` also applies to items that are already waiting. After a change from `quiet` to `push`, items that are still `new` are pushed, within `min_severity` and the line limits. `updates` then lists each of them once more. To avoid the push, read `updates` in the followed session before the change. Opening an item with `item get` does not avoid it.
 
 ## Writing a focus
 

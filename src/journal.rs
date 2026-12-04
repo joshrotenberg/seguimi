@@ -18,7 +18,10 @@ use rusqlite::{
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::{Result, storage::busy};
+use crate::{
+    Result,
+    storage::{busy, naming},
+};
 
 /// Each entry moves the schema one version forward. Entries never change after
 /// a release.
@@ -102,9 +105,9 @@ impl Journal {
     /// Opens the journal for a server, creating or migrating it as needed.
     pub fn open(path: PathBuf) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(|error| naming(parent, error))?;
         }
-        create_private(&path)?;
+        create_private(&path).map_err(|error| naming(&path, error))?;
         let deadline = Instant::now() + OPEN_WAIT;
         let connection = loop {
             match connect(&path) {
@@ -629,6 +632,9 @@ fn explain(path: &Path, error: crate::Error) -> crate::Error {
             path = path.display()
         )
         .into(),
+        Some(ErrorCode::CannotOpen | ErrorCode::PermissionDenied | ErrorCode::ReadOnly) => {
+            format!("cannot write {}: {error}", path.display()).into()
+        }
         _ => error,
     }
 }

@@ -416,6 +416,28 @@ On 2026-12-04 on macOS, with scratch state and the real CLIs.
   The stored error named the `model` setting, and `review_now` had `failure` and `stopped`.
 - `dev/migrate.py items` passed on `9f72332` with `4279f24` as the old build.
 
+### Live results for tool definitions after an update
+
+On 2026-12-04 on macOS, with Claude Code in print mode. A session was started with
+`5debe7c`, which has no `label`, and resumed with a later build (issue 140).
+
+- The resumed session used the new build and kept the old definition of `follow`,
+  without `label`. A new session had the new one.
+- `notifications/tools/list_changed` from the server did not change that, although
+  Claude Code asked for the list again. Loading the definition again with ToolSearch
+  did not either.
+- After `/compact` the definition had `label`, also after another resume.
+- `follow` with `label` was accepted in a resumed session whose definition did not list it.
+- Not tested: `/clear`, Codex, and the desktop app.
+
+### Live results for `tower-mcp` 0.30.3
+
+On 2026-12-04 on macOS, with scratch state and the real CLIs, on `b8bba8f`.
+
+- `dev/host-smoke.py` passed in all four host and reviewer pairs, with followers
+  restored after a reload and conversations resumed.
+- `dev/migrate.py items` passed with `ef804fa` as the old build.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -483,6 +505,14 @@ On 2026-12-04 on macOS, with scratch state and the real CLIs.
 - Tests cover the text of timeouts and unknown models, a point that is raised again at
   the reopen limit, the effective settings, the extra fields of a completed
   `review_now`, unknown names in `fields`, and the averages of the report.
+- Tests cover a notice about a point at the reopen limit that another session reads
+  first, labels with format characters, a blank model name, redaction of the focus and
+  of Stripe keys, errors that name a path that cannot be written, and errors about a
+  follower that a host process owns.
+- `tower-mcp` 0.30.3 from crates.io and the Git revision used before gave the same
+  responses to `initialize`, the lists of tools, resources and templates, and a few
+  valid and invalid calls. By its changelog, a request whose handler panics is now
+  answered with an error. Not tested.
 - Failure tests cover error classes, the retry delays, a follower stopped by
   sign-in errors, a replay of a failed first review after a restart, and a
   follower task that ends. Hook tests cover who gets a status line, once per
@@ -811,6 +841,11 @@ last review includes the largest reported input and output token counts for its 
 `follow` and `configure` reject an unknown key and name it. A value out
 of range is rejected with the name of the setting, the value and the accepted
 range. A value of the wrong type can be rejected without the name.
+
+Tool errors are JSON with an `error` text. Arguments that do not fit a tool's schema
+are rejected by the MCP library in plain text. An error about the journal, a
+lock or a lease that cannot be opened for writing names its path. `followers`
+redacts the focus, which is stored as it was given.
 
 Changes return `id`, `state` or `status`, and `updated_at` in Unix
 milliseconds. Updates report `new`, `reopened`, `raised_again`, `recheck_confirmed` or
@@ -1309,7 +1344,8 @@ once until it reopens, or until it is raised again in another session that the f
 moved to. Push or offer delivers one line with the reopen count that
 asks the host to consult the user before another fix, whatever the minimum
 severity. `updates` gives the same text in `hint`, and the line is not sent when the
-followed session has read that. A review with such a repeat does not count as rejected,
+followed session has read that. A read in another session that the follower moved to
+leaves the line for the item's own session. A review with such a repeat does not count as rejected,
 whatever happens to its other items. The follower keeps them in `raised_again` and
 `raised_updates`, which build `4279f24` carries along without reading them. That build shows the event as `reopened`.
 
@@ -1534,7 +1570,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `defaults.model`, `effort`, `focus`, `timeout_seconds` | unset (timeout 120 s) | Reviewer settings. |
 
 `label` names one follower, on one line of at most 40 characters, without double
-quotes, square brackets or control characters, which are also removed where it is shown. Only `follow` and
+quotes, square brackets, control characters or invisible format characters, which are also removed where it is shown. Only `follow` and
 `configure` set it, because an older build would refuse a configuration file with
 it. It is redacted where it is shown, and stored in the follower's settings only
 when there is one.
@@ -2242,8 +2278,7 @@ directory. The report's numbers are recorded under Status and set the final
 defaults.
 
 **Release work.** Recommended models and effort from the measured cost
-(issue 20), a `tower-mcp` release, a list of
-supported CLI versions, and publishing.
+(issue 20), a list of supported CLI versions, and publishing.
 
 Issue 60 maps to this plan as follows.
 
@@ -2257,7 +2292,7 @@ Issue 60 maps to this plan as follows.
 | Cost measured, with recommended models and effort (issue 20) | Round A3 and stream C; the recommendation is release work. |
 | Install and update commands (issue 3) | Done. |
 | A version number in the saved state | Round A4, as a field in the follower files. The journal has its own schema version. |
-| A `tower-mcp` release | Release work. |
+| A `tower-mcp` release | Done. seguimi uses 0.30.3 from crates.io. |
 | A README | Done. |
 | "Not needed for the first release": SQLite storage (issue 21) | Open. Issue 21 is stream B. Whether the release waits for it is decided when the branch is ready to merge. |
 

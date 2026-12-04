@@ -261,6 +261,14 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
+/// Adds the path that could not be written to an error.
+pub(crate) fn naming(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("cannot write {}: {error}", path.display()),
+    )
+}
+
 pub(crate) fn lock(path: &Path, blocking: bool) -> io::Result<Option<File>> {
     // Keep the sidecar inode stable across replacement and deletion.
     let file = OpenOptions::new()
@@ -268,7 +276,8 @@ pub(crate) fn lock(path: &Path, blocking: bool) -> io::Result<Option<File>> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)?;
+        .open(path)
+        .map_err(|error| naming(path, error))?;
     let deadline = Instant::now() + Duration::from_millis(100);
     loop {
         match file.try_lock() {
