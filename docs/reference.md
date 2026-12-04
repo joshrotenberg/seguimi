@@ -235,7 +235,7 @@ hooks.
   approvals set to `never`. It ignores user config and rules, disables plugins,
   apps, hooks and `multi_agent`, and sets `agents.enabled=false`. Web search,
   image generation, browser and computer use, and goal tools are disabled.
-  `AGENTS.md` and skills are not loaded.
+  The project's `AGENTS.md` and skills are not loaded. Your own `~/.codex/AGENTS.md` is.
   The profile denies writes, command network access, and the same fixed
   private paths, `.env` files and key files as Claude Code.
 - Claude Code uses print mode with an empty strict MCP configuration, empty
@@ -244,7 +244,7 @@ hooks.
   imports up to 500 valid deny rules from user and project settings, and up to 500
   more from a directory the session moved to. Skipped rules and unreadable files
   produce a review warning. Fixed rules deny access to credential and history files,
-  `.env`, `.env.*`, `.envrc`, key files (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx` and SSH
+  `.env`, `.env.*`, `.envrc`, key files (`*key*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx` and SSH
   keys), native transcript directories, and seguimi state and
   configuration. Commands starting with `security`, `gh auth` and `git credential`
   are denied too. This is a prefix match, so not a complete barrier.

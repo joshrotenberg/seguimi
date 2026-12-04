@@ -956,9 +956,10 @@ fn claude_settings(
             }
         }
     }
-    for pattern in PRIVATE_PATTERNS {
-        read.push(pattern.to_owned());
+    // With two slashes, a pattern is not limited to the working directory.
+    for pattern in PRIVATE_PATTERNS.map(|pattern| format!("//{pattern}")) {
         fixed_deny.push(format!("Read({pattern})"));
+        read.push(pattern);
     }
     fixed_deny.extend(
         [
@@ -1069,13 +1070,13 @@ pub fn claude_path_pattern(path: &Path) -> Result<String> {
 }
 
 const GLOB_CHARACTERS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
-/// Files that can be anywhere. `.npmrc` and the like are not among them, because
+/// Files that can be anywhere. `.npmrc` and certificates are not among them, because
 /// commands that a review needs read them.
 const PRIVATE_PATTERNS: [&str; 11] = [
     "**/.env",
     "**/.env.*",
     "**/.envrc",
-    "**/*.pem",
+    "**/*key*.pem",
     "**/*.key",
     "**/*.p12",
     "**/*.pfx",
