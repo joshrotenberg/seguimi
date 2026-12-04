@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{self, Read},
     path::PathBuf,
 };
@@ -12,12 +12,13 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Config, Delivery, Settings, TellUser},
+    config::{self, Config, Delivery, Settings, Severity, TellUser},
     delivery::{Hook, MAX_USER_BYTES, Outgoing},
     findings::{Id, Record, Status},
     health::{Returns, frees_at},
+    journal::{Unavailable, Wanted},
     process,
-    state::{Definition, Owner, SessionKey, Store, Target},
+    state::{Batch, Definition, Owner, SessionKey, Store, Target, is_busy},
 };
 
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
@@ -61,11 +62,15 @@ enum Event {
 
 pub fn run(provider: Option<HostProvider>) {
     if let Err(error) = handle(io::stdin().lock(), provider) {
-        eprintln!(
-            "seguimi hook: {}",
-            crate::text::bounded_redaction(&error.to_string(), 256)
-        );
+        log_error(&error);
     }
+}
+
+fn log_error(error: &crate::Error) {
+    eprintln!(
+        "seguimi hook: {}",
+        crate::text::bounded_redaction(&error.to_string(), 256)
+    );
 }
 
 fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<()> {
@@ -103,7 +108,7 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<()> {
             transcript_path: path,
             cwd: Some(payload.cwd),
         });
-    let store = Store::new(config::state_dir()?);
+    let store = Store::for_hook(config::state_dir()?);
     if !matches!(
         payload.hook_event_name,
         Event::SessionStart | Event::SessionEnd
@@ -119,10 +124,7 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<()> {
             || !store.has_registration(host, &key))
         && let Err(error) = store.register(host, target)
     {
-        eprintln!(
-            "seguimi hook: {}",
-            crate::text::bounded_redaction(&error.to_string(), 256)
-        );
+        log_error(&error);
     }
     match payload.hook_event_name {
         Event::SessionStart => Ok(()),
@@ -189,25 +191,100 @@ fn tell(definition: &mut Definition, out: &mut Outgoing) -> bool {
     shown > 0
 }
 
-fn stop(store: &Store, key: &SessionKey) -> Result<()> {
-    let mut choices = Vec::new();
-    let mut out = Outgoing::new(Hook::Stop);
-    let mut result = Ok(());
-    for follower in store.session_followers(key)? {
-        let Some(definition) = store.get_readable(follower) else {
-            continue;
-        };
-        if !definition.untold.is_empty() && definition.target.key == *key {
-            let before = out.clone();
-            let updated = store.update(follower, false, |definition| {
-                Ok(tell(definition, &mut out).then_some(()))
-            });
-            if let Err(error) = updated {
-                out = before;
-                result = Err(error);
-            }
+/// What a hook sends once the followers are saved, and the error of a follower
+/// that could not be changed.
+type Lines = (Outgoing, Result<()>);
+
+/// The items that a hook can print or show the user.
+fn needs(definition: &Definition, session: &SessionKey, hook: Hook) -> Wanted {
+    let mut wanted = Wanted::default();
+    let settings = &definition.settings;
+    let mut add = |status: Status, lowest| {
+        let severities = Severity::ALL.into_iter().filter(|it| *it >= lowest);
+        wanted
+            .kinds
+            .extend(severities.map(|severity| (status.label(), severity.label())));
+    };
+    if hook != Hook::Stop && !matches!(settings.delivery, Delivery::Quiet) {
+        add(Status::New, settings.min_severity);
+        if settings.rechecks {
+            add(Status::Disputed, Severity::Low);
         }
-        if !can_block(&definition, key) || !store.is_leased(follower)? {
+    } else if hook == Hook::Stop && can_block(definition, session) {
+        add(Status::New, settings.block_severity);
+        add(Status::Delivered, settings.block_severity);
+    }
+    if settings.tell_user == TellUser::Verbose {
+        let reviews = definition.untold.iter();
+        wanted.numbers = reviews.flat_map(|review| review.findings.clone()).collect();
+    }
+    wanted
+}
+
+/// Saves what `work` changes, and prints its lines after that.
+fn send(
+    store: &Store,
+    session: &SessionKey,
+    start: Outgoing,
+    work: impl Fn(&[Uuid], &mut Batch, Outgoing) -> Result<Lines>,
+) -> Result<()> {
+    let hook = start.hook;
+    let saved = store.session_followers(session).and_then(|followers| {
+        store.batch(
+            hook.name(),
+            |definition| needs(definition, session, hook),
+            |batch| {
+                let (mut out, result) = work(&followers, batch, start.clone())?;
+                for entry in out.finish(session) {
+                    batch.record(entry);
+                }
+                Ok((out, result))
+            },
+        )
+    });
+    let (out, result) = match saved {
+        Ok(Some(lines)) => lines,
+        saved => {
+            let mut out = start;
+            for entry in out.finish(session) {
+                store.log().write(&entry);
+            }
+            // Without a journal that it can read, no follower has anything to say.
+            let quiet = |error: &crate::Error| error.is::<Unavailable>() || is_busy(error);
+            (
+                out,
+                saved
+                    .map(drop)
+                    .or_else(|error| if quiet(&error) { Ok(()) } else { Err(error) }),
+            )
+        }
+    };
+    out.send()?;
+    result
+}
+
+fn stop(store: &Store, key: &SessionKey) -> Result<()> {
+    let out = Outgoing::new(Hook::Stop);
+    send(store, key, out, |followers, batch, out| {
+        stop_lines(store, key, followers, batch, out)
+    })
+}
+
+fn stop_lines(
+    store: &Store,
+    key: &SessionKey,
+    followers: &[Uuid],
+    batch: &mut Batch,
+    mut out: Outgoing,
+) -> Result<Lines> {
+    let mut choices = Vec::new();
+    let mut untold = Vec::new();
+    let mut result = Ok(());
+    for (&follower, definition) in batch.read(followers) {
+        if !definition.untold.is_empty() && definition.target.key == *key {
+            untold.push(follower);
+        }
+        if !can_block(definition, key) || !store.is_leased(follower)? {
             continue;
         }
         for (&index, record) in &definition.findings {
@@ -219,6 +296,16 @@ fn stop(store: &Store, key: &SessionKey) -> Result<()> {
             }
         }
     }
+    for follower in untold {
+        let before = out.clone();
+        let updated = batch.update(follower, |definition| {
+            Ok(tell(definition, &mut out).then_some(()))
+        });
+        if let Err(error) = updated {
+            out = before;
+            result = Err(error);
+        }
+    }
     choices.sort_by_key(|(severity, _)| Reverse(*severity));
     let mut full = HashSet::new();
     for (_, id) in choices {
@@ -226,7 +313,7 @@ fn stop(store: &Store, key: &SessionKey) -> Result<()> {
             continue;
         }
         let before = out.clone();
-        let updated = store.update(id.follower, false, |definition| {
+        let updated = batch.update(id.follower, |definition| {
             if !can_block(definition, key) || !store.is_leased(id.follower)? {
                 return Ok(None);
             }
@@ -247,8 +334,9 @@ fn stop(store: &Store, key: &SessionKey) -> Result<()> {
                 full.insert(id.follower);
                 return Ok(None);
             }
-            record.stop_blocked = true;
-            record.pushed(crate::state::now_ms());
+            let now = crate::state::now_ms();
+            record.block_stop(now);
+            record.pushed(now);
             Ok(Some(()))
         });
         if let Err(error) = updated {
@@ -256,24 +344,46 @@ fn stop(store: &Store, key: &SessionKey) -> Result<()> {
             result = Err(error);
         }
     }
-    out.send(&store.log(), key)?;
-    result
+    Ok((out, result))
 }
 
 fn deliver(store: &Store, key: &SessionKey, hook: Hook) -> Result<()> {
     let mut out = Outgoing::new(hook);
-    let followers = store.session_followers(key)?;
-    let (order, mut chosen) = choose(store, key, &followers, &mut out);
+    if hook == Hook::Prompt {
+        match store.should_reload(key) {
+            Ok(true) => out.reload(),
+            Ok(false) => {}
+            Err(error) => log_error(&error),
+        }
+    }
+    send(store, key, out, |followers, batch, out| {
+        new_lines(store, key, followers, batch, out)
+    })
+}
+
+fn new_lines(
+    store: &Store,
+    key: &SessionKey,
+    followers: &[Uuid],
+    batch: &mut Batch,
+    mut out: Outgoing,
+) -> Result<Lines> {
+    let definitions = batch.read(followers);
+    let now = crate::state::now_ms();
+    let told = definitions
+        .values()
+        .map(|definition| definition.health.told_within_hour(now))
+        .sum();
+    let (order, mut chosen) = choose(definitions, key, &mut out);
     let mut result = Ok(());
     for id in order {
         let items = chosen.remove(&id).unwrap_or_default();
         let before = out.clone();
-        let updated = store.update(id, false, |definition| {
+        let updated = batch.update(id, |definition| {
             if definition.target.key != *key {
                 return Ok(None);
             }
-            let status =
-                hook == Hook::Prompt && status_line(store, definition, key, &followers, &mut out);
+            let status = status_line(definition, key, told, &mut out);
             let items = match definition.settings.delivery {
                 Delivery::Push => push(store, definition, key, &items, &mut out)?,
                 Delivery::Offer => offer(definition, key, &mut out),
@@ -288,28 +398,20 @@ fn deliver(store: &Store, key: &SessionKey, hook: Hook) -> Result<()> {
             result = Err(error);
         }
     }
-    out.send(&store.log(), key)?;
-    result
+    Ok((out, result))
 }
 
 /// Chooses the items to push, the most severe of all followers first and then the
 /// oldest. Returns the followers too, those with the most severe items first.
 fn choose(
-    store: &Store,
+    definitions: &BTreeMap<Uuid, Definition>,
     session: &SessionKey,
-    followers: &[Uuid],
     out: &mut Outgoing,
 ) -> (Vec<Uuid>, HashMap<Uuid, Vec<usize>>) {
-    let definitions: HashMap<_, _> = followers
-        .iter()
-        .filter_map(|id| Some((*id, store.get_readable(*id)?)))
-        .filter(|(_, definition)| {
-            definition.target.key == *session
-                && matches!(definition.settings.delivery, Delivery::Push)
-        })
-        .collect();
     let mut due = Vec::new();
-    for (&follower, definition) in &definitions {
+    for (&follower, definition) in definitions.iter().filter(|(_, definition)| {
+        definition.target.key == *session && matches!(definition.settings.delivery, Delivery::Push)
+    }) {
         for (&index, record) in &definition.findings {
             if is_due(record, &definition.settings, session) {
                 let severity = Reverse(record.finding.severity);
@@ -329,7 +431,7 @@ fn choose(
             chosen.entry(follower).or_default().push(index);
         }
     }
-    for id in followers {
+    for id in definitions.keys() {
         if !order.contains(id) {
             order.push(*id);
         }
@@ -337,14 +439,14 @@ fn choose(
     (order, chosen)
 }
 
-/// Adds the line about a follower's condition, for the session that owns it.
+/// Adds the line about a follower's condition, for the session that owns it and
+/// was told `told` of them in the last hour.
 /// `quiet` delivery gets it when the follower no longer works, because nothing
 /// else would report that.
 fn status_line(
-    store: &Store,
     definition: &mut Definition,
     session: &SessionKey,
-    followers: &[Uuid],
+    told: usize,
     out: &mut Outgoing,
 ) -> bool {
     if !matches!(&definition.owner, Some(Owner::Session(owner)) if owner == session) {
@@ -362,17 +464,7 @@ fn status_line(
         ),
         lines: definition.sent.returns_at(settings.lines_per_hour, now),
     };
-    let own = definition.health.told_within_hour(now);
-    let mut allowed = |line: &str| {
-        out.status(id, line, || {
-            let others = followers
-                .iter()
-                .filter(|other| **other != id)
-                .filter_map(|other| store.get_readable(*other))
-                .map(|other| other.health.told_within_hour(now));
-            own + others.sum::<usize>()
-        })
-    };
+    let mut allowed = |line: &str| out.status(id, line, told);
     let health = &mut definition.health;
     health.tell(id, paused, now, &mut allowed).is_some()
         || !paused && !quiet && health.notify(id, now, &returns, &mut allowed).is_some()

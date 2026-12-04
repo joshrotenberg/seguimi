@@ -35,6 +35,8 @@ pub enum Severity {
 }
 
 impl Severity {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Critical];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Low => "low",
@@ -111,6 +113,7 @@ pub struct Config {
     pub restore: bool,
     pub max_depth: u64,
     pub max_concurrent_reviews: usize,
+    pub retention_days: u32,
     pub hooks: Hooks,
     #[serde(deserialize_with = "strict_settings")]
     pub defaults: Settings,
@@ -126,6 +129,7 @@ impl Default for Config {
             restore: true,
             max_depth: 0,
             max_concurrent_reviews: 2,
+            retention_days: 30,
             hooks: Hooks::default(),
             defaults: Settings::default(),
             reviewers: ProviderDefaults::default(),
@@ -471,9 +475,13 @@ impl Config {
         if use_env {
             config.max_concurrent_reviews =
                 env_json("MAX_CONCURRENT_REVIEWS")?.unwrap_or(config.max_concurrent_reviews);
+            config.retention_days = env_json("RETENTION_DAYS")?.unwrap_or(config.retention_days);
         }
         if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&config.max_concurrent_reviews) {
             return Err("max_concurrent_reviews must be a positive semaphore capacity".into());
+        }
+        if config.retention_days == 0 {
+            return Err("retention_days must be positive".into());
         }
         if !use_env {
             return Ok(config);

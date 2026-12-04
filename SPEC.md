@@ -344,6 +344,10 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
   each build and both reviewers, gave the same tool schemas, prompts, launch
   arguments, stored state and review log, apart from values that differ on every
   run, such as times and random names, and the build's version.
+- `dev/migrate.py journal` passed on macOS with `5d406f6` and `074fe63`, which
+  keep followers in files, and the journal branch. It covers the upgrade table of section 12, a
+  rollback and a second upgrade. `dev/migrate.py items` now needs two builds with
+  the journal. It passes with the build of the branch as both.
 - Pacing tests cover the floor, a trigger that waits for the gap over a restart
   and then starts one review, a used-up budget, back-off and its end, and the
   limits and order of item lines. `dev/migrate.py items` passes between `5d406f6`
@@ -395,6 +399,25 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
   missing reflogs, suppressed Git signature output, and ID filtering for mixed, unreadable and oversized
   diffs.
 
+### Hook times with the journal
+
+Measured on 2026-12-03 on macOS with an optimized build of the `feat/journal`
+branch, one follower with items of 1,500 bytes, and 40 runs of `seguimi hook` per
+case. Times are medians in milliseconds and include starting the process. The
+slowest run of each case took at most 4 ms more.
+
+| Case | Files, 500 items | Journal, 500 items | Journal, 3,000 items |
+| --- | --- | --- | --- |
+| Nothing to print, closed or delivered items | 9 | 4 | 4 |
+| Nothing to print, items below `min_severity` | 9 | 4 | 4 |
+| Prints 1 line, the other items still wait | 18 | 11 | 38 |
+| Stop with `stop_block`, delivered items | 7 | 5 | 10 |
+
+A hook reads only the items that it can print, so its time grows with those and
+not with the history. With 3 followers of 500 items and the write lock held by
+another process, a hook with nothing to print took 3 ms and one whose lines were
+refused 88 ms.
+
 ### Closed findings
 
 | Finding | Resolution |
@@ -419,7 +442,7 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
 | A Claude reviewer's successful commands can report exit 1 on macOS. After each command that succeeds, Claude Code writes the working directory to a file under `/tmp/claude-UID`, and the reviewer's sandbox denies the write. | The prompt tells the reviewer to ignore the error. The sandbox stays as it is, because allowing the write would weaken the reviewer policy. |
 | When a session moves to another directory, changes it left in the earlier one are no longer shown, including commits made there since the last review. | Known limit |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
-| Configuration is unversioned, and follower files only record a version. | The journal (section 12, Design for the first release). |
+| Configuration is unversioned. | Known limit |
 | Findings are scoped to one session. | After the first release (section 12). |
 | Only the review assignment exists. | After the first release (section 12). |
 | Catch-up skips activity older than the 512 KiB tail and reports the gap. An in-place rewrite that leaves both checkpoint samples unchanged can go undetected. | Known limit |
@@ -516,7 +539,8 @@ and status lines), `prompt.rs` (what a reviewer is told), `coverage.rs` (what it
 `findings.rs` (model and reply parsing), `resources.rs` (resources and
 subscriptions), `hook.rs` (hook adapter), `plugin.rs` (installation),
 `skills.rs` (guides), `log.rs` (review log), `report.rs` (`seguimi report`),
-`state.rs` (followers and their store), `storage.rs` (file primitives and
+`state.rs` (followers and their store), `journal.rs` (SQLite database),
+`storage.rs` (file primitives and
 session keys), `text.rs` (redacted and shortened text), `config.rs`
 (configuration), `process.rs` (process identity), `runtime.rs` (ancestor
 breadcrumbs), `documents.rs` (public views and schemas).
@@ -654,10 +678,10 @@ at depth 0 until the record or the reviewer prompt in the first user message is 
 | `review_now` | `id`; optional `wait_seconds`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. With `wait_seconds`, `completed` and the review's reason, time, failure flag and item counts if it ends in time. An exhausted budget reports the next available time, or says the budget is disabled. |
 | `pause`, `resume` | `id`. | Suspends or resumes triggers. A running review finishes. |
 | `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
-| `unfollow` | `id`. | Stops the follower, cancels its active review and deletes its state. An inactive follower is removed if its lease is free, whichever session owns it. |
+| `unfollow` | `id`. | Stops the follower, cancels its active review and hides it and its items from every read. They stay in `journal.db` until a server start deletes them after `retention_days`. An inactive follower is removed if its lease is free, whichever session owns it. |
 
 Compact follower rows include id, state (`idle`, `reviewing`, `paused`,
-`error`, `inactive`), target provider, id and working directory, focus
+`error`, `inactive`, `waiting_for_store`), target provider, id and working directory, focus
 limited to 120 characters, counts, budget and the last review's reason,
 completion time and failure flag. `last_outcome` is how the last review ended
 and when: `items` (it added something to `updates`), `nothing`, `failed` or
@@ -837,13 +861,15 @@ read does not set the class there. Everything on stderr counts. The count is sav
 Every prompt has the fixed head and the whole instructions (section 12, The
 default follower), also in a resumed conversation. Then come:
 
+- in a fresh conversation, the time, trigger, outcome and coverage of the last
+  ten reviews, when the journal has them;
 - what was already raised, within 8 KiB, with the follower's own items in this
   order: open ones, those already delivered first; 20 dismissed ones with their
   reason; acked ones; delivered notes; 10 resolved ones. The titles of open items
   from the session's other followers follow. A fresh conversation gets all of it.
   A resumed one gets the items that were closed, and the other followers' new
-  items, since it was last told. After a failed or cancelled review, or one with items that
-  were dropped or unreadable, it gets all of it again. A line before the block then
+  items, since it was last told. After a failed or cancelled review, one with items that
+  were dropped or unreadable, or a server start, it gets all of it again. A line before the block then
   says that its last replies may not have been recorded in full;
 - the trigger, and whether the turn is still running;
 - the follower's focus;
@@ -1182,8 +1208,8 @@ explanations by character. The `truncated` map reports the original length
 of each shortened top-level text. Shortened entries carry
 `truncated:true` and `full_length`.
 
-`comment` appends timestamped text without changing status. A follower keeps
-at most 500 items, evicting the oldest dismissed or resolved first.
+`comment` appends timestamped text without changing status. Closed items are
+removed after `retention_days`.
 
 ## 9. Delivery
 
@@ -1279,24 +1305,25 @@ State lives in `SEGUIMI_STATE_DIR`, else `$XDG_STATE_HOME/seguimi`, else
   and process start time;
 - `reviewer-sessions/<provider>/`: native session depths, associated follower
   IDs and a last-seen timestamp, keyed by session ID;
-- `followers/`: follower definitions with their items, cursor and review
-  history, owner, activation time, saved native reviewer ID, provider and
-  working directory, and the transcript checkpoint (byte offset, hash, size,
-  modification time and, on Unix, device and inode).
-- `followers/by-session/<provider>/<session>/`: hook index entries;
+- `journal.db` with its `-wal` and `-shm` files: the SQLite journal (section
+  12, Journal). It has each follower's definition with its owner, activation
+  time, cursor, saved native reviewer ID, provider and working directory, and
+  the transcript checkpoint (byte offset, hash, size, modification time and, on
+  Unix, device and inode). It also has the items, their history and the reviews;
 - `followers/leases/`: exclusive OS locks held for each follower until its
   watcher and any running review have stopped, and sibling records for
-  pending and running reviewer processes. Fixed stripes for those records
-  are separate from the state-update locks used by hooks;
-- a fixed set of reusable state-update lock files.
+  pending and running reviewer processes, with fixed stripes for those records;
+- `followers/`: follower files of builds without the journal, until a server
+  imports them. `followers/imported/` keeps them afterwards;
+- `reload-told/`: when a hook last asked a session to reload;
+- `review-log.jsonl`: what the journal could not take (section 12, Measurement).
 
-A follower keeps at most 500 items (section 8 gives the eviction order).
-Follower files stay until `unfollow`. Registrations of exited hosts are pruned
-when a session registers, and reviewer records after 30 days.
+Old history is removed after `retention_days`. Registrations of exited hosts are
+pruned when a session registers, and reviewer records after 30 days.
 
-Writes are atomic renames of files with mode 0600. Unreadable files are
-logged and skipped. Fields that a build does not know stay in the follower
-file when it rewrites it: in the definition, its settings, its last review and
+Files other than the journal are written by atomic renames with mode 0600.
+Unreadable files and followers are logged and skipped. Fields that a build does
+not know stay in the follower when it writes it: in the definition, its settings, its last review and
 its items, except in a comment. This includes the retired native arguments and profiles from
 0.1.0. `health` holds the last outcome, the failure count and the conditions
 reported in status lines. A file without it starts with no failures.
@@ -1310,8 +1337,7 @@ session's server may not know the new ones. The same goes after an older build h
 started the follower again (`version_at` differs from the activation time). The names inside the file did not
 change. The server increments
 a stored generation when it applies `configure`. Review completion checks
-that generation while holding the state lock, before it writes the saved
-native ID.
+that generation in the transaction that writes the saved native ID.
 
 The startup pass checks for a missing nearest-host registration with
 backoff for the first 30 seconds. A five-second timer continues checking
@@ -1349,6 +1375,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `restore` | `true` | Reactivate saved followers owned by the current session. |
 | `max_depth` | `0` | Maximum server and follower depth. Zero allows only depth 0. |
 | `max_concurrent_reviews` | `2` | Maximum simultaneous review processes per server. |
+| `retention_days` | `30` | Age at which a server start removes closed items, unused followers and their history, and closes open items as `expired`. |
 | `hooks.enabled` | `true` | Hook delivery on or off. |
 | `defaults.reviewer` | `auto` | `auto`, `other`, `claude` or `codex`. |
 | `defaults.delivery` | `push` | `push`, `offer` or `quiet`. |
@@ -1484,7 +1511,7 @@ goes to a feature branch (see Work streams).
 | The fixed instructions: the bar, what to leave out, at most three items, defined severities, the kinds `finding` and `note`. | The default follower |
 | Timing: the mid-turn trigger, a floor, a gap, an hourly budget, and reviews on request. | The default follower |
 | Delivery to the agent with limits per hook and per hour, and status lines with fixed text. | The default follower |
-| Memory of what was raised and how it ended, and back-off when reviews are rejected. Built on the follower files. | The default follower |
+| Memory of what was raised and how it ended, and back-off when reviews are rejected. | The default follower |
 | Recorded outcomes, error classes with retry, marked cuts and coverage. | Trustworthy silence |
 | Every follower of a session returns after a reload. Registration does not depend on one hook. | Sessions and followers |
 | A focus, live tuning with `configure`, two or three followers, both hosts. | Built |
@@ -1583,8 +1610,7 @@ that starts fresh (after a rotation, a change of provider, model or effort,
 a change of directory or a failed resume) gets it whole, and a resumed one
 gets only the changes. It replaces today's seed and is how a follower
 learns what was dismissed and what was fixed. In the baseline it is built
-from the follower files, which keep today's cap of 500 items. The reason of
-a closing action is stored on the item.
+from the follower's items. The reason of a closing action is stored on the item.
 
 **Delivery.**
 
@@ -1594,7 +1620,7 @@ a closing action is stored on the item.
 | `min_severity` | `low` | `medium`. Lower items are stored and listed by `updates`, and are not pushed. | 42 of 77 saved items were low, under levels that were not defined. The trial counts how many such points are still reported. |
 | Push order | Oldest first | Highest severity first over all followers of a session, then oldest. | None. |
 | After a tool call | Every pushed item can arrive | Unchanged. Holding items below `high` until the next prompt is an option for the trial, judged by the items pushed, by hook event. | 30 of the 35 saved items at `medium` or above were `medium`. |
-| `lines_per_delivery` | 3 per follower per hook | 3 per follower. `lines_per_hook` (new, default 5) limits the item lines of one hook across followers. Each follower has its own value, because hooks read only the follower files. Past either limit, one waiting line follows. | None. |
+| `lines_per_delivery` | 3 per follower per hook | 3 per follower. `lines_per_hook` (new, default 5) limits the item lines of one hook across followers. Each follower has its own value, because a hook reads only what is saved. Past either limit, one waiting line follows. | None. |
 | `lines_per_hour` (new) | None | 12 item lines per follower, Stop blocks included. Past it, that follower's item lines stop and one waiting line an hour replaces them. | None. Settled by the bytes seguimi adds per session hour. |
 | Stop block | As designed | Parked: `stop_block` defaults to off. When on, it blocks once per finding and once more after each reopen. Only findings block. | None. 5 of 77 saved items were `high`. |
 | Item line | `[seguimi] reviewer finding, verify before acting. {severity}: {title} ({uri})` | `[seguimi] reviewer {kind}, verify before acting. {severity}: {title} ({uri})`. An item with no severity leaves out `{severity}:`. | |
@@ -1712,15 +1738,15 @@ The review log and its report are built. They are the record for the trial,
 for the first principle and for the release checklist. A trigger below the floor
 is not recorded, because its activity goes to a later one.
 
-The review log is an append-only file in the state directory, with one JSON
-line per event:
+The figures are in the journal. The review log is an append-only file in the
+state directory for what the journal could not take, and for servers without
+it. Both use one JSON line per event:
 
 | Line | Fields |
 | --- | --- |
 | `review` | Time, follower, directory, trigger, tool calls since the last review, whether the trigger was held and why, start and end, outcome, error class, coverage, tokens, prompt size, item count. |
 | `delivery` | Time, follower, hook event, lines, bytes. |
 | `tool` | Time, session, follower when the call names one, tool, lines and bytes of the result. |
-| `configure` | Time, follower, the keys that changed. |
 
 `seguimi report [--days N] [--json]` prints counts only. The default is 7
 days and at most ten followers, the busiest first, with totals for the rest.
@@ -1739,75 +1765,127 @@ outcome and counts.
 
 #### Journal
 
-The journal is not part of the baseline. It is built on a feature branch
-(stream B) and merges when it passes the same tests as the files and its
-upgrade test. It is a SQLite store that replaces the follower files. It
-records what was found, what was done about it, what each review did and
-what seguimi put into the session. Until it merges, the review log of round
-A3 holds the numbers per review, per hook output and per tool result, and
-`seguimi report` reads that log and the follower files.
+The journal is a SQLite store that replaces the follower files. It records
+what was found, what was done about it, what each review did and what seguimi
+put into the session.
+
+`src/journal.rs` has the schema, the version policy and the follower
+operations. It does not use the types of the follower or of the hosts.
+`Store` in `src/state.rs` keeps followers in it and reads the files of older
+builds until they are imported. Followers, items and reviews are stored as JSON
+documents. Followers and items have generated columns for what is queried.
 
 | Table | Rows |
 | --- | --- |
 | `followers` | Definition, owner, target, settings, saved reviewer conversation, transcript checkpoint, commit mark and pause flag. |
 | `items` | The envelope, status, originating review and transcript range. |
-| `item_events` | One row per change to an item: created, delivered (with the hook event), blocked a Stop, acked, dismissed, resolved, reopened, recheck verdict, disputed, expired, comment. Each has a time, an actor (follower, session or hook) and optional text. |
-| `reviews` | One row per attempt: trigger, tool calls since the last review, directory, start and end time, outcome (`items`, `nothing`, `failed`, `cancelled`), coverage and its reason, error and its class, warnings, reviewer provenance, prompt size, token counts and transcript range. |
-| `follower_events` | Created, activated, restored, not restored, adopted, paused, resumed, configured (with the changed settings), stopped, error, budget spent, back-off started or cleared, and held triggers with their reason. |
-| `session_io` | One row per hook output and per seguimi tool result: source, lines, bytes and time. It is the measure for the first principle. |
+| `item_events` | One row per change to an item: created, delivered (with the hook event), read with `updates`, blocked a Stop, acked, dismissed, resolved, reopened, recheck verdict, disputed, expired, comment. Each has a time, an actor (follower, session, hook or server) and optional text: the reason, the comment or the hook event. |
+| `reviews` | One row per attempt. `entry` is what `seguimi report` reads: a line like those of the review log, with the transcript range. `doc` is the review as `followers` shows it, with the coverage reason, error text, warnings and provenance. A `skipped` or `cancelled` attempt has no `doc`. An imported review has no `entry`, because the review log has it. |
+| `follower_events` | Created, restored, not restored (with the reason), adopted, paused, resumed, configured (with the changed settings), error, budget spent, back-off started or ended, and a trigger that has to wait, with its reason. A trigger that back-off skips has a row in `reviews` instead. `followers` has the time of an `unfollow`. |
+| `session_io` | One row per hook output and follower, and per seguimi tool result: time, session, follower, hook event or tool, number of items, lines and bytes, as a line like those of the review log. A hook saves it with the items it prints. A row that finds the journal busy goes to the review log. It is the measure for the first principle. |
 
 - **Pointers, not copies.** An item and a review store the transcript range
   they came from. The journal does not copy the ask or any transcript text.
 - **Version.** The schema version is SQLite's `user_version`. Migrations run
-  forward only. A binary that finds a newer version than it knows does not
-  write and says so in `followers` and on standard error.
-- **Memory and back-off.** They read the journal instead of the follower
-  files. Their content and rules do not change.
+  forward only, and only servers run them. The version is read again in every
+  write transaction, because a newer server can migrate the journal while an
+  older one runs. A server that finds a newer version than it knows does not
+  write and says so in `followers` and on standard error. Version 1 is fixed
+  when the branch merges.
 - **Catch-up.** A fresh reviewer conversation also gets the follower's last
-  ten reviews, one line each: time, trigger, outcome and coverage. The
-  activity itself is read from the transcript, as today.
-- **Retention.** Closed items and their events older than `retention_days`
-  (default 30) are removed at server start. An item that was never pushed,
-  and a finding left `delivered`, become `expired` after `retention_days`. A
-  follower with no activity for `retention_days` is removed with its
-  history. These replace the cap of 500 findings.
-- **Report.** `seguimi report` reads the journal instead of the review log
-  and the follower files. Its figures do not change.
+  ten reviews that were not cancelled, one line each: time, trigger, outcome
+  and coverage. The activity itself is read from the transcript, as today.
+- **Retention.** A server start removes what is older than `retention_days`
+  (default 30), after the import. Closed items go with their events. An open
+  or disputed item becomes `expired`, and is removed after another
+  `retention_days`. A new report of its point reopens it. A follower that was
+  not used for that long is removed with its history, unless a server holds
+  its lease. This applies to imported followers too, whose files stay in
+  `followers/imported/`. `reviews`, `follower_events` and `session_io` rows
+  follow the same limit, except the last ten reviews of each follower. `unfollow` hides the follower from every
+  read, and retention deletes its rows, so the report keeps its figures.
+- **Report.** `seguimi report` reads the journal and does not create it. It also reads the review log, which servers
+  without the journal still write. The log also takes what the journal does
+  not: a review or a row of session input that finds it busy, and a review that
+  ends after `unfollow`. The log is not imported, and an imported review has no
+  `entry`, so each review counts once. The figures from the journal go back no
+  further than `retention_days`.
 - **What stays in files.** Registrations, breadcrumbs, `servers/`,
   `reviewer-sessions/`, review-process records, the auto-follow lock and
   leases. `followers/leases/` and its lock files
   keep their paths, so a lease held by an older server still excludes a new
-  one. The per-session index and the stripe locks go: a query and the
-  store's own locking replace them. The four places that test whether a
-  follower file exists become journal lookups: three for reviewer records,
-  one of them on the hook path, and one in `try_lease`. Session identity is the class of defect that has returned most
-  often, so registrations do not move in the same change.
+  one. The import takes the old stripe lock of each follower, because an older
+  server edits an inactive follower under that lock alone. Session identity is
+  the class of defect that has returned most often, so registrations did not
+  move in the same change.
 - **Hooks.** A hook opens the journal without creating or migrating it. It
-  writes only when it has lines to mark as delivered, in one `BEGIN
-  IMMEDIATE` transaction with a 50 ms busy timeout. If the journal is
-  absent, newer or busy, the hook prints no item lines and exits 0. The
-  reload line of the upgrade table is the one exception: a breadcrumb file
-  records that it was sent, and it is sent at most once an hour per session. A server waits
-  up to 5 seconds for the store and retries a failed commit instead of
-  ending the follower task. The import and the retention pass commit one
-  follower at a time. Hook time under a held write lock is measured and
-  recorded under Status.
+  reads only the items that it can print, through an index, because a follower
+  can have thousands. It writes only when it prints something, or drops reviews
+  that the user no longer wants to see, in one `BEGIN IMMEDIATE` transaction
+  with a 50 ms busy timeout. If the journal is absent, older, newer or busy, the hook prints no
+  item lines and exits 0. The reload line of the upgrade table is the one
+  exception. A `UserPromptSubmit` hook sends it at most once an hour per
+  session, and a file in `reload-told/` records when. A session
+  with a reviewer record gets no output when the journal cannot be read. The
+  follower's server counts user prompts since an item was pushed, from the
+  transcript.
+- **Servers.** A server runs on one thread, so a single attempt waits at most
+  100 ms for the store. The follower task keeps a finished review and tries a
+  busy store again every second, until it is free or the follower is stopped.
+  Meanwhile `followers` shows the state `waiting_for_store`. Known limit: a
+  finished review is lost if its server stops while the store is busy. The
+  next review asks the reviewer to report again what was not recorded.
+  The server does other work in between. A tool call reports that the store
+  is busy. The import and the retention pass commit one follower at a time.
+  Hook time under a held write lock is measured and recorded under Status.
+- **Files.** `journal.db` and its `-wal` and `-shm` files have mode 0600, like
+  the other state files. A damaged journal is left in place, and the error says
+  how to move it aside and how to bring back imported followers. The server
+  starts anyway, its tools return that error, and the startup pass logs it once.
+  Servers use `checkpoint_fullfsync`, because a plain sync on macOS does not empty
+  the drive's cache. A commit between checkpoints uses a plain sync, so a power
+  failure can lose the latest changes but not damage the file. A server never
+  opens untracked files in the state directory for a review, because closing the
+  journal's files would drop its locks on them.
 - **Upgrade.** A server started by a build with the journal imports every
-  follower file the journal does not know, under an exclusive lock, one
-  follower per transaction, holding that follower's lease. It moves each imported file to
-  `followers/imported/`. An imported follower is marked as not yet activated
-  since the import. Hooks run the installed binary, so they read the journal
-  from the moment of the install. The intended results:
+  follower file, one follower per transaction, holding that follower's lease.
+  It then moves the file to `followers/imported/`. A file that is still in
+  `followers/` replaces what the journal has: either an import was
+  interrupted, or an older build continued with the file. A file whose lease
+  is held stays. Whichever server next takes the lease imports it first, so
+  the owning session's startup pass does so when it restores the follower.
+  Until then the follower is read from its file: it counts as a saved
+  follower for auto-follow, `followers` shows it as `leased_elsewhere`, and a
+  change to it is refused with a request to reload its session. Without a
+  lease on the file, a change imports it first. An imported
+  follower is marked until a server with the journal takes it, or until the
+  owning session has such a server, whether it restores the follower or not.
+  A server clears the mark of every session of its host process within seconds,
+  because a shared Codex process has several. A hook does not ask for a reload
+  because of the mark in the first 30 seconds after the session started or was
+  resumed.
+  Known limit: `unfollow` in an older server removes the records that tell the
+  reviewer sessions of imported followers from ordinary ones. The next review
+  of each follower writes its record again. Until then the reviewer prompt at
+  the start of the conversation still counts for the depth limit. Hooks run the installed binary, so
+  they read the journal from the moment of the install. The intended results:
 
   | Case | Result |
   | --- | --- |
   | A session reloads after the install | Its server imports, restores its followers and clears the mark. |
-  | A session has not reloaded | Its older server keeps its lease and its files. Its reviews are not delivered. A hook that sees a follower file for its session that the journal does not know, or an imported follower still marked, prints one status line asking for a reload. This line repeats until the reload, at most once an hour. |
+  | A session has not reloaded | Its older server keeps its lease and its files. Its reviews are not delivered. A hook whose session owns a follower that an older server runs, or an imported follower that is still marked, prints one status line asking for a reload. This line repeats until the reload, at most once an hour. |
   | `follow` on an older server after the import | It writes a follower file. The next new server imports it. |
-  | A hook runs before any new server has started | The journal is absent. The hook prints the reload line if its session has follower files, and nothing else. |
+  | A hook runs before any new server has started | The journal is absent. The hook prints the reload line if an older server runs a follower of its session, and nothing else. |
 
-  `dev/migrate.py` asserts each row with state written by the last build
-  before the journal.
+  `dev/migrate.py journal` asserts each row with state written by the last
+  build before the journal.
+- **Rollback.** An older build does not see imported followers. Close every
+  session that uses seguimi, move `journal.db` and its `-wal` and `-shm` files
+  to another folder, install the older build, and move the files in
+  `followers/imported/` back to `followers/`. A later upgrade then imports
+  them again instead of using the old journal. The followers return as they
+  were at the import, without those that were unfollowed since. Later changes are lost. `dev/migrate.py journal` tests
+  this once.
 
 #### Trustworthy silence
 

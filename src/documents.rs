@@ -274,6 +274,9 @@ pub struct Counts {
     pub resolved: usize,
     /// Items whose fix has repeatedly failed recheck.
     pub disputed: usize,
+    /// Items that nobody dealt with in time, when there are any.
+    #[serde(default, skip_serializing_if = "crate::state::is_zero")]
+    pub expired: usize,
     /// New items, and delivered findings that the session has not closed. With
     /// rechecks on, disputed ones too.
     pub open: usize,

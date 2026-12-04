@@ -51,6 +51,7 @@ pub struct Live {
     schedule: Arc<Mutex<Schedule>>,
     manual_requested: Arc<Notify>,
     reviewing: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
     reviewing_process: Arc<AsyncMutex<()>>,
     join: JoinHandle<Result<()>>,
@@ -64,6 +65,8 @@ struct Schedule {
     last_review_skip_at: Option<u64>,
     past: Past,
     held: Option<Held>,
+    /// The hold that `new_hold` returned last, and since when.
+    noted: Option<(Hold, u64)>,
 }
 
 /// What the pace of the next turns depends on. It is saved, so that a restart
@@ -185,6 +188,7 @@ impl Live {
         }));
         let manual_requested = Arc::new(Notify::new());
         let reviewing = Arc::new(AtomicBool::new(false));
+        let waiting = Arc::new(AtomicBool::new(false));
         let mut timer = tokio::time::interval(POLL);
         timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let join = tokio::spawn(run(Turns {
@@ -197,6 +201,7 @@ impl Live {
             schedule: schedule.clone(),
             manual_requested: manual_requested.clone(),
             reviewing: reviewing.clone(),
+            waiting: waiting.clone(),
             reviewing_process: reviewing_process.clone(),
             read_at: (Instant::now(), storage::now_ms()),
             last_check: Instant::now(),
@@ -207,6 +212,7 @@ impl Live {
             schedule,
             manual_requested,
             reviewing,
+            waiting,
             stop,
             reviewing_process,
             join,
@@ -300,6 +306,10 @@ impl Live {
 
     pub fn reviewing(&self) -> bool {
         self.reviewing.load(Ordering::Relaxed)
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed)
     }
 
     pub fn restored_at(&self) -> Option<u64> {
@@ -586,12 +596,14 @@ pub struct Turns {
     pub launcher: Arc<Launcher>,
     follower: Uuid,
     depth: u64,
-    stopped: watch::Receiver<bool>,
+    pub stopped: watch::Receiver<bool>,
     settings: watch::Receiver<Control>,
     timer: Interval,
     schedule: Arc<Mutex<Schedule>>,
     manual_requested: Arc<Notify>,
     reviewing: Arc<AtomicBool>,
+    /// Set while the caller waits to save what a turn changed.
+    pub waiting: Arc<AtomicBool>,
     reviewing_process: Arc<AsyncMutex<()>>,
     /// When the activity in memory was read.
     pub read_at: (Instant, u64),
@@ -664,6 +676,15 @@ impl Turns {
             pending: true,
         });
         None
+    }
+
+    /// The trigger that has to wait and the reason, once for each reason.
+    pub fn new_hold(&self) -> Option<(&'static str, Hold)> {
+        let mut schedule = self.schedule.lock().unwrap();
+        let held = schedule.held?;
+        let hold = Some((held.reason, held.since));
+        (std::mem::replace(&mut schedule.noted, hold) != hold)
+            .then_some((held.trigger, held.reason))
     }
 
     fn automatic(&self, settings: &Settings, progress: &Progress) -> Option<&'static str> {
@@ -1017,6 +1038,7 @@ pub fn log_entry(control: &Control, reason: &str, trigger: &ConsumedTrigger) -> 
         output_tokens: None,
         prompt_bytes: None,
         coverage: None,
+        range: None,
         dropped: 0,
         repeats: 0,
         rejected: 0,

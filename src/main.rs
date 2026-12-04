@@ -9,6 +9,7 @@ mod findings;
 mod follower;
 mod health;
 mod hook;
+mod journal;
 mod log;
 mod mcp;
 mod plugin;

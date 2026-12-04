@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     config::{Settings, Severity},
     health::{frees_at, within_hour},
-    log::{self, Log, Size},
+    log::{self, Entry, Size},
     storage::{SessionKey, now_ms},
 };
 
@@ -25,6 +25,7 @@ pub const MAX_USER_BYTES: usize = 8 * 1024;
 const STATUS_LINES_PER_HOUR: usize = 4;
 /// Room for the waiting line.
 const RESERVED_BYTES: usize = 100;
+const RELOAD: &str = "[seguimi] status, not a review item. This session runs an older seguimi, so its reviews are not shown. Reload the session to show them. Tell the user.";
 const CLOSE_ITEMS: &str = "[seguimi] Use the `item` tool with each item ID and an action of `ack`, `dismiss` or `resolve` before stopping.";
 
 /// What a follower sent to its session in the last hour, saved with it.
@@ -52,7 +53,7 @@ pub enum Hook {
 }
 
 impl Hook {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Prompt => "UserPromptSubmit",
             Self::Tool => "PostToolUse",
@@ -64,7 +65,7 @@ impl Hook {
 /// What one hook sends.
 #[derive(Clone)]
 pub struct Outgoing {
-    hook: Hook,
+    pub hook: Hook,
     context: String,
     user: String,
     /// The last line about what the agent tells the user.
@@ -198,13 +199,18 @@ impl Outgoing {
 
     /// Adds a status line. They come with a prompt, one at a time. `told` is how many
     /// the session got in the last hour.
-    pub fn status(&mut self, follower: Uuid, line: &str, told: impl FnOnce() -> usize) -> bool {
+    pub fn status(&mut self, follower: Uuid, line: &str, told: usize) -> bool {
         let added = self.hook == Hook::Prompt
             && !self.has_status
-            && told() < STATUS_LINES_PER_HOUR
+            && told < STATUS_LINES_PER_HOUR
             && self.add(Some(follower), 0, line, MAX_CONTEXT_BYTES - RESERVED_BYTES);
         self.has_status |= added;
         added
+    }
+
+    /// Adds the status line of a session that runs an older build.
+    pub fn reload(&mut self) {
+        self.has_status = self.add(None, 0, RELOAD, MAX_CONTEXT_BYTES);
     }
 
     /// Adds the line of a follower with `offer` delivery.
@@ -220,8 +226,8 @@ impl Outgoing {
         append(&mut self.user, note, MAX_USER_BYTES)
     }
 
-    /// Writes the output of the hook, and records its size.
-    pub fn send(mut self, log: &Log, session: &SessionKey) -> io::Result<()> {
+    /// Adds the last line, and returns what to record about the output.
+    pub fn finish(&mut self, session: &SessionKey) -> Vec<Entry> {
         if self.hook == Hook::Stop && self.items() > 0 {
             self.add(None, 0, CLOSE_ITEMS, usize::MAX);
         } else if let Some((count, severity)) = self.waiting {
@@ -231,14 +237,18 @@ impl Outgoing {
             );
             self.add(None, 0, &line, MAX_CONTEXT_BYTES);
         }
-        for (follower, (findings, size)) in &self.added {
+        let entry = |(follower, (findings, size)): (&Option<Uuid>, &(usize, Size))| {
             let event = log::Event::Delivery {
                 hook: self.hook.name().to_owned(),
                 findings: *findings,
                 size: *size,
             };
-            log.write(Some(session), *follower, event);
-        }
+            Entry::new(Some(session), *follower, event)
+        };
+        self.added.iter().map(entry).collect()
+    }
+
+    pub fn send(self) -> io::Result<()> {
         match self.output() {
             Some(output) => writeln!(io::stdout().lock(), "{output}"),
             None => Ok(()),

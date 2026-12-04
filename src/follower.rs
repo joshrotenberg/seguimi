@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     Result,
     changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, review_directory},
-    config::{HISTORY_LIMIT, TellUser},
+    config::HISTORY_LIMIT,
     coverage::{self, Coverage},
     findings::{self, Attribution, Range, ReviewReply},
     health::{ErrorClass, Hold, Outcome, frees_at, within_hour},
@@ -26,7 +26,7 @@ use crate::{
     storage::{CommitMark, ReviewerStart, RotationReason, SavedReviewer},
     text::{self, bounded_redaction},
     turns::{
-        ConsumedTrigger, Control, Live, POLL, Past, Progress, Record, Request, Response, Turns,
+        ConsumedTrigger, Control, Live, Past, Progress, Record, Request, Response, Turns,
         log_entry, rotation_reason, without_hook_lines,
     },
 };
@@ -495,24 +495,22 @@ struct Task {
 impl Task {
     async fn run(mut self, _lease: Lease) -> Result<()> {
         let (store, id) = (self.store.clone(), self.id);
+        let (stopped, waiting) = (self.turns.stopped.clone(), self.turns.waiting.clone());
         let ended = tokio::spawn(async move { self.poll().await }).await;
         let Some(error) = end_error(ended) else {
             return Ok(());
         };
         let error = bounded_redaction(&error, 1024);
-        let mut attempts = 5;
-        loop {
-            let recorded = store.update(id, true, |definition| {
-                definition.error = Some(error.clone());
+        eprintln!("seguimi: follower {id} ended: {error}");
+        store
+            .update_when_free(id, stopped, &waiting, |definition| {
+                definition.log("error", Some(error.clone()));
+                definition.error = Some(error);
                 definition.health.task_ended();
                 Ok(Some(()))
-            });
-            attempts -= 1;
-            if recorded.is_ok() || attempts == 0 {
-                return recorded.map(drop);
-            }
-            tokio::time::sleep(POLL).await;
-        }
+            })
+            .await
+            .map(drop)
     }
 
     async fn poll(&mut self) -> Result<()> {
@@ -528,15 +526,35 @@ impl Task {
                 }
                 Err(error) => return Err(error.into()),
             }
-            if let Some(position) = self.history.position()
-                && let Some(reason) = self.turns.trigger(&control, &self.history.progress)
-            {
+            let Some(position) = self.history.position() else {
+                continue;
+            };
+            let trigger = self.turns.trigger(&control, &self.history.progress);
+            self.record_held();
+            if let Some(reason) = trigger {
                 self.follow_directory().await?;
                 control.cwd.clone_from(&self.cwd);
                 self.check(&control, reason, position).await?;
             }
         }
         Ok(())
+    }
+
+    /// Adds a trigger that has to wait to the history. One that back-off skipped has
+    /// a review of its own there.
+    fn record_held(&self) {
+        let Some((trigger, reason)) = self.turns.new_hold() else {
+            return;
+        };
+        if reason != Hold::BackOff {
+            // The record is optional, so it does not wait for the store.
+            let _ = self.store.update(self.id, false, |definition| {
+                let reason = serde_json::to_string(&reason)?;
+                let text = format!("{trigger}: {}", reason.trim_matches('"'));
+                definition.log("held", Some(text));
+                Ok(Some(()))
+            });
+        }
     }
 
     /// Reviews cover the directory that the session is working in.
@@ -551,11 +569,12 @@ impl Task {
         if let Some(directory) = directory.filter(|directory| *directory != self.cwd) {
             self.cwd = directory;
             self.last_diff = None;
-            self.store.update(self.id, true, |definition| {
+            self.save(|definition| {
                 definition.target.cwd = Some(self.cwd.clone());
                 definition.started_in = Some(self.started_in.clone());
                 Ok(Some(()))
-            })?;
+            })
+            .await?;
         }
         Ok(())
     }
@@ -567,7 +586,11 @@ impl Task {
         position: u64,
     ) -> Result<()> {
         let known_at = state::now_ms();
-        let Some(definition) = self.store.get(self.id)? else {
+        let saved = match self.store.get(self.id) {
+            Err(error) if state::is_busy(&error) => return Ok(()),
+            saved => saved?,
+        };
+        let Some(definition) = saved else {
             return Ok(());
         };
         if definition.review_generation != control.generation {
@@ -582,7 +605,7 @@ impl Task {
         let Some(subject) = self.subject(control, reason, &definition).await? else {
             return Ok(());
         };
-        if reason != "manual" && self.backs_off(control, reason)? {
+        if reason != "manual" && self.backs_off(control, reason).await? {
             return Ok(());
         }
         let (body, cuts) = self.prompt(control, reason, &subject)?;
@@ -592,12 +615,13 @@ impl Task {
         };
         let (checkpoint, transcript_note) = self.checkpoint(position).await?;
         let launcher = self.turns.launcher.clone();
-        let Some(_admission) = self.turns.admit(&launcher, control).await? else {
+        let Some(admission) = self.turns.admit(&launcher, control).await? else {
             return Ok(());
         };
         let progress = &mut self.history.progress;
         let (trigger, reviewing) = self.turns.begin(reason, progress);
         let mut entry = log_entry(control, reason, &trigger);
+        entry.range = Some((range.start_byte, range.end_byte));
         let input = Input {
             body,
             cuts,
@@ -612,12 +636,14 @@ impl Task {
             .review(control, reason, input, transcript_note, &definition, rotate)
             .await;
         drop(reviewing);
+        // Saving can wait for the store, which must not hold up other reviews.
+        drop(admission);
         let completed = result?;
         entry.duration_ms = state::now_ms().saturating_sub(entry.started_at);
         let Some(completed) = completed else {
             self.turns
                 .restore_trigger(control, trigger, &mut self.history.progress);
-            self.record_cancelled(entry);
+            self.record_cancelled(entry).await;
             return Ok(());
         };
         entry.error = completed.failure;
@@ -626,6 +652,12 @@ impl Task {
         entry.prompt_bytes = completed.review.prompt_bytes;
         entry.coverage = completed.review.coverage.as_ref().map(|seen| seen.level);
         entry.dropped = completed.review.dropped;
+        // Saving corrects it, and can fail.
+        entry.outcome = match completed.failure {
+            Some(_) => Outcome::Failed,
+            None if completed.reply.findings.is_empty() => Outcome::Nothing,
+            None => Outcome::Items,
+        };
         let succeeded = completed.failure.is_none();
         // With nothing saved yet, a restart repeats the activity of a failed
         // review. An archive can only be resumed at its end.
@@ -644,21 +676,23 @@ impl Task {
             next_mark: subject.next_mark,
             checkpoint,
         };
-        let committed = self.store.update(self.id, true, |definition| {
+        let saving = self.save(|definition| {
             if definition.review_generation != control.generation {
                 return Ok(None);
             }
             finished.apply(definition, &mut entry);
             failures = definition.health.failures;
             Ok(Some(()))
-        })?;
-        if committed.is_none() {
+        });
+        let committed = saving.await;
+        if let Ok(None) = committed {
             self.turns
                 .restore_trigger(control, trigger, &mut self.history.progress);
-            self.record_cancelled(entry);
+            self.record_cancelled(entry).await;
             return Ok(());
         }
-        self.log(entry);
+        self.record_unsaved(&committed, entry);
+        committed?;
         self.turns.finish(control, failures, succeeded);
         if !succeeded {
             return Ok(());
@@ -679,18 +713,18 @@ impl Task {
     }
 
     /// Whether this trigger is skipped, because the last reviews were rejected.
-    fn backs_off(&mut self, control: &Control, reason: &'static str) -> Result<bool> {
+    async fn backs_off(&mut self, control: &Control, reason: &'static str) -> Result<bool> {
         let prompts = self.history.progress.prompts;
-        let skip = self.store.update(self.id, true, |definition| {
+        let saving = self.save(|definition| {
             let own = matches!(&definition.owner, Some(Owner::Session(owner)) if *owner == definition.target.key);
             if !own || definition.review_generation != control.generation {
                 return Ok(None);
             }
             let skip = definition.rejections.skip(&definition.findings, prompts);
-            let active = definition.rejections.is_active();
-            definition.health.backed_off(active, state::now_ms());
+            definition.check_back_off(state::now_ms());
             Ok(skip)
-        })?;
+        });
+        let skip = saving.await?;
         if skip != Some(true) {
             return Ok(false);
         }
@@ -714,7 +748,7 @@ impl Task {
         let denied =
             reviewer::denied_files(control.reviewer.provider, &control.cwd, &self.started_in);
         let diff = if control.settings.capture_diff {
-            let capture = capture_diff(&control.cwd, &denied);
+            let capture = capture_diff(&control.cwd, &denied, self.store.root());
             let Some(captured) = self.turns.unless_stopped(capture).await else {
                 return Ok(None);
             };
@@ -812,14 +846,22 @@ impl Task {
         Ok((checkpoint, transcript_note))
     }
 
-    fn log(&self, entry: log::Review) {
+    async fn save<T>(
+        &self,
+        change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let stopped = self.turns.stopped.clone();
+        self.store
+            .update_when_free(self.id, stopped, &self.turns.waiting, change)
+            .await
+    }
+
+    fn entry(&self, review: log::Review) -> log::Entry {
         let session = SessionKey {
             provider: self.history.file.provider,
             id: self.history.file.id.clone(),
         };
-        self.store
-            .log()
-            .write(Some(&session), Some(self.id), log::Event::Review(entry));
+        log::Entry::new(Some(&session), Some(self.id), log::Event::Review(review))
     }
 
     fn record_skipped(
@@ -832,29 +874,37 @@ impl Task {
         let mut entry = log_entry(control, reason, trigger);
         entry.held = held.or(entry.held);
         entry.outcome = Outcome::Skipped;
-        if control.settings.tell_user == TellUser::Verbose {
-            // Showing it is optional, so it does not wait for the state.
-            let _ = self.store.update(self.id, false, |definition| {
-                definition.tell_later(entry.clone());
-                Ok(Some(()))
-            });
-        }
-        self.log(entry);
+        // It does not wait for the store, because the review log can take it.
+        let recorded = self.store.update(self.id, false, |definition| {
+            definition.record_review(entry.clone());
+            Ok(Some(()))
+        });
+        self.record_unsaved(&recorded, entry);
     }
 
-    fn record_cancelled(&self, mut entry: log::Review) {
+    /// The review log takes a review that the history of the follower does not
+    /// have, because the store was busy or the follower was removed.
+    fn record_unsaved(&self, recorded: &Result<Option<()>>, review: log::Review) {
+        if !matches!(recorded, Ok(Some(()))) {
+            self.store.log().write(&self.entry(review));
+        }
+    }
+
+    async fn record_cancelled(&self, mut entry: log::Review) {
         entry.outcome = Outcome::Cancelled;
         entry.findings.clear();
-        let recorded = self.store.update(self.id, true, |definition| {
+        let review = entry.clone();
+        let saving = self.save(|definition| {
             // The conversation can hold a reply that was not recorded.
             definition.raised = None;
             definition
                 .health
                 .record(Outcome::Cancelled, state::now_ms());
-            definition.tell_later(entry.clone());
+            definition.record_review(entry);
             Ok(Some(()))
         });
-        self.log(entry);
+        let recorded = saving.await;
+        self.record_unsaved(&recorded, review);
         if let Err(error) = recorded {
             eprintln!(
                 "seguimi: could not record a cancelled review of {}: {}",
@@ -939,8 +989,9 @@ impl Task {
         definition: &Definition,
         rotate: Option<RotationReason>,
     ) -> Result<Option<CompletedReview>> {
+        let others = self.others(control, definition, rotate.is_some()).await;
         let record = Record::start();
-        let response = match self.others(control, definition, rotate.is_some()) {
+        let response = match others {
             Ok(Some(others)) => {
                 let Some(response) = self
                     .take(
@@ -1040,7 +1091,7 @@ impl Task {
 
     /// The session's other followers, for the prompt. `None` when the settings
     /// have changed.
-    fn others(
+    async fn others(
         &self,
         control: &Control,
         definition: &Definition,
@@ -1048,21 +1099,22 @@ impl Task {
     ) -> Result<Option<Vec<Definition>>> {
         if rotated {
             // Discard the old conversation even if this launch fails.
-            let cleared = self.store.update(self.id, true, |definition| {
+            let saving = self.save(|definition| {
                 if definition.review_generation != control.generation {
                     return Ok(None);
                 }
                 definition.saved_session = None;
                 definition.reviewer_reviews = 0;
                 Ok(Some(()))
-            })?;
-            if cleared.is_none() {
+            });
+            if saving.await?.is_none() || self.turns.reconfigured() {
                 return Ok(None);
             }
         }
-        let others = self
-            .store
-            .session_followers(&definition.target.key)?
+        // A review can do without them when the store is busy.
+        let followers = self.store.session_followers(&definition.target.key);
+        let others = followers
+            .unwrap_or_default()
             .into_iter()
             .filter(|id| *id != self.id)
             .filter_map(|id| self.store.get_readable(id))
@@ -1087,7 +1139,13 @@ impl Task {
                     .map_or(Known::Unsure, |raised| Known::Until(raised.at))
             });
             let raised = prompt::already_raised(definition, others, known);
-            prompt::review(control.settings.max_items, raised.as_deref(), &input.body)
+            let earlier = resumed.is_none().then(|| {
+                let reviews = self.store.recent_reviews(self.id).unwrap_or_default();
+                prompt::earlier_reviews(&reviews, state::now_ms())
+            });
+            let known: Vec<_> = earlier.flatten().into_iter().chain(raised).collect();
+            let known = (!known.is_empty()).then(|| known.join("\n"));
+            prompt::review(control.settings.max_items, known.as_deref(), &input.body)
         };
         let seen = |id: &str| {
             let key = SessionKey {
@@ -1221,16 +1279,18 @@ impl Finished<'_> {
                 .rejections
                 .reviewed(returned, &entry.findings, entry.repeats);
             entry.rejected = std::mem::take(&mut definition.rejections.unlogged);
-            let active = definition.rejections.is_active();
-            definition.health.backed_off(active, at);
+            definition.check_back_off(at);
             let starts = &mut definition.review_starts;
             starts.retain(|start| within_hour(*start, at));
             starts.push_back(entry.started_at);
             let limit = definition.settings.reviews_per_hour as usize;
             let spent = frees_at(starts, limit, at).is_some();
             definition.health.budget_spent(spent, at);
+            if spent {
+                definition.log("budget_spent", None);
+            }
         }
-        definition.tell_later(entry.clone());
+        definition.record_review(entry.clone());
         if completed.review.reviewer_session.is_some() {
             let fresh = matches!(
                 completed.review.reviewer_start,

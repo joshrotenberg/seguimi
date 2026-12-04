@@ -3,14 +3,17 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::session::Provider;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tokio::sync::Notify;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::{
@@ -21,6 +24,7 @@ use crate::{
     delivery::Sent,
     findings::{Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict},
     health::{Health, Hold, Level, Outcome},
+    journal::{self, Journal},
     log::{self, Log},
     process::{self, Identity},
     storage::{
@@ -31,7 +35,7 @@ use crate::{
     text::bounded_redaction,
 };
 
-pub use crate::storage::{SessionKey, now_ms};
+pub use crate::storage::{SessionKey, is_busy, now_ms};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Target {
@@ -65,11 +69,11 @@ pub enum Owner {
     Process(Identity),
 }
 
-fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+pub fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
-/// The version of the follower files that this build writes.
+/// The version of the followers that this build writes.
 pub const VERSION: u64 = 1;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -140,6 +144,9 @@ pub struct Definition {
     pub update_log: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub update_events: BTreeMap<usize, UpdateEvent>,
+    /// What the current change adds to the follower's history.
+    #[serde(skip)]
+    pub added: journal::Added,
     #[serde(flatten)]
     pub unknown: Unknown,
 }
@@ -430,8 +437,7 @@ pub struct PendingRecheck {
     pub token: Uuid,
 }
 
-const MAX_FINDINGS: usize = 500;
-const MAX_UPDATES: usize = 2 * MAX_FINDINGS;
+const MAX_UPDATES: usize = 1000;
 
 fn records<'de, D: serde::Deserializer<'de>>(
     input: D,
@@ -463,7 +469,20 @@ impl Definition {
     /// The session used an item, or wants reviews at the normal pace.
     pub fn stop_backing_off(&mut self, now: u64) {
         self.rejections.clear();
-        self.health.backed_off(false, now);
+        self.check_back_off(now);
+    }
+
+    /// Records whether rejected reviews now slow it down.
+    pub fn check_back_off(&mut self, now: u64) {
+        let active = self.rejections.is_active();
+        if self.health.backed_off(active, now) {
+            let name = if active {
+                "backing_off"
+            } else {
+                "back_off_ended"
+            };
+            self.log(name, None);
+        }
     }
 
     pub fn finding_id(&self, index: usize) -> Id {
@@ -489,9 +508,18 @@ impl Definition {
         }
     }
 
-    /// Keeps a review for the user until the next hook can show it.
-    pub fn tell_later(&mut self, review: log::Review) {
+    pub fn log(&mut self, name: &'static str, text: Option<String>) {
+        let at = now_ms();
+        self.added.events.push(journal::Event { at, name, text });
+    }
+
+    /// Adds an attempted review to the history, and keeps it until the next hook
+    /// can show it to the user.
+    pub fn record_review(&mut self, review: log::Review) {
         const LIMIT: usize = 10;
+        let event = log::Event::Review(review.clone());
+        let entry = log::Entry::new(Some(&self.target.key), Some(self.id), event);
+        self.added.review = Some(json!(entry));
         if self.settings.tell_user == TellUser::Verbose {
             self.untold.push(review);
             if self.untold.len() > LIMIT {
@@ -539,9 +567,12 @@ impl Definition {
     }
 
     pub fn update_count(&self) -> usize {
+        // Without a log, no item was removed. A hook has read only some of them.
+        let last = self.findings.last_key_value();
+        let next = || last.map_or(0, |(last, _)| last + 1);
         self.update_log
             .as_ref()
-            .map_or(self.findings.len(), |log| self.update_base + log.len())
+            .map_or_else(next, |log| self.update_base + log.len())
     }
 
     pub fn updates_after(&self, after: usize) -> impl Iterator<Item = (usize, usize)> {
@@ -590,29 +621,19 @@ impl Definition {
         self.update_events.insert(self.update_count(), event);
     }
 
-    fn cap_history(&mut self) {
-        if self.findings.len() > MAX_FINDINGS {
-            self.next_finding = self.next_finding.max(
-                self.findings
-                    .last_key_value()
-                    .map_or(0, |(last, _)| last + 1),
-            );
-        }
-        while self.findings.len() > MAX_FINDINGS {
-            let expired = self
-                .findings
-                .iter()
-                .min_by_key(|(_, record)| match record.status() {
-                    Status::Dismissed | Status::Resolved => 0,
-                    Status::Acked => 1,
-                    _ => 2,
-                })
-                .map(|(index, _)| *index)
-                .unwrap();
-            self.update_log
-                .get_or_insert_with(|| self.findings.keys().copied().collect());
-            self.findings.remove(&expired);
-        }
+    /// Its number is not used again.
+    fn remove_item(&mut self, index: usize) {
+        self.next_finding = self.next_finding.max(
+            self.findings
+                .last_key_value()
+                .map_or(0, |(last, _)| last + 1),
+        );
+        self.update_log
+            .get_or_insert_with(|| self.findings.keys().copied().collect());
+        self.findings.remove(&index);
+    }
+
+    fn cap_updates(&mut self) {
         if let Some(log) = &mut self.update_log {
             let excess = log.len().saturating_sub(MAX_UPDATES);
             log.drain(..excess);
@@ -723,7 +744,9 @@ impl Definition {
                     continue;
                 }
                 // The review may not have seen a fix that came after it started.
-                if !rechecks && record.can_reopen(limit, read_at) {
+                if record.status() == Status::Expired
+                    || !rechecks && record.can_reopen(limit, read_at)
+                {
                     let detail = bounded_redaction(&finding.detail, 1600);
                     record.reopen_by_itself(review.completed_at);
                     record.take_over(review, range);
@@ -759,6 +782,9 @@ pub struct Store {
     root: PathBuf,
     changed: Arc<Notify>,
     list_changed: Arc<Notify>,
+    journal: Arc<OnceLock<Journal>>,
+    /// A hook does not create or migrate the journal.
+    hook: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -796,7 +822,33 @@ impl Store {
             root,
             changed: Arc::new(Notify::new()),
             list_changed: Arc::new(Notify::new()),
+            journal: Default::default(),
+            hook: false,
         }
+    }
+
+    pub fn for_hook(root: PathBuf) -> Self {
+        Self {
+            hook: true,
+            ..Self::new(root)
+        }
+    }
+
+    /// It reads the journal if there is one, and does not create it.
+    pub fn for_report(root: PathBuf) -> Result<Self> {
+        let store = Self::for_hook(root);
+        let opened = store.journal().map(drop);
+        if opened.is_err_and(|error| error.is::<journal::Unavailable>()) {
+            if store.journal_path().exists() {
+                eprintln!("seguimi: the journal is left out, because it is for another build.");
+            }
+            let _ = store.journal.set(Journal::empty()?);
+        }
+        Ok(store)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn log(&self) -> Log {
@@ -872,7 +924,7 @@ impl Store {
                 record
                     .followers
                     .into_iter()
-                    .filter_map(|(id, depth)| self.path(id).exists().then_some(depth))
+                    .filter_map(|(id, depth)| self.may_exist(id).then_some(depth))
                     .max()
             }
             Some(StoredReviewer::Legacy(depth)) => Some(depth),
@@ -888,7 +940,7 @@ impl Store {
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
         let _lock = lock_briefly(&dir.join("registry.lock"))?;
-        if !self.path(follower).try_exists()? {
+        if !self.exists(follower)? {
             return Ok(());
         }
         let mut record = match read(&path)? {
@@ -965,7 +1017,7 @@ impl Store {
                 match read_logged::<StoredReviewer>(&path) {
                     Some(StoredReviewer::Current(mut record)) if record.seen_at >= cutoff => {
                         let previous = record.followers.len();
-                        record.followers.retain(|id, _| self.path(*id).exists());
+                        record.followers.retain(|id, _| self.may_exist(*id));
                         if record.followers.is_empty() {
                             remove_file(&path)?;
                         } else if record.followers.len() < previous {
@@ -1073,7 +1125,8 @@ impl Store {
         Ok(registrations)
     }
 
-    pub fn registered_cwd(&self, key: &SessionKey) -> Result<Option<PathBuf>> {
+    /// The registrations of a session with hosts that still run.
+    fn live_registrations(&self, key: &SessionKey) -> Result<Vec<Registration>> {
         Ok(dir_entries(&self.hosts())?
             .into_iter()
             .filter_map(|entry| {
@@ -1081,13 +1134,25 @@ impl Store {
                 if !process::live(host) {
                     return None;
                 }
-                let registration = read_logged::<Registration>(&entry.path())?;
-                let cwd = registration.target.cwd?;
-                (registration.target.key == *key && cwd.is_absolute())
-                    .then_some((registration.started_at, cwd))
+                read_logged::<Registration>(&entry.path())
             })
+            .filter(|registration| registration.target.key == *key)
+            .collect())
+    }
+
+    pub fn registered_cwd(&self, key: &SessionKey) -> Result<Option<PathBuf>> {
+        let registrations = self.live_registrations(key)?.into_iter();
+        Ok(registrations
+            .filter_map(|it| Some((it.started_at, it.target.cwd?)))
+            .filter(|(_, cwd)| cwd.is_absolute())
             .max()
             .map(|(_, cwd)| cwd))
+    }
+
+    /// When the session last started or was resumed, in Unix milliseconds.
+    fn registered_at(&self, key: &SessionKey) -> Result<Option<u64>> {
+        let registrations = self.live_registrations(key)?;
+        Ok(registrations.iter().map(|it| it.started_at).max())
     }
 
     pub fn unregister(&self, identity: Identity, key: &SessionKey) -> Result<()> {
@@ -1123,18 +1188,28 @@ impl Store {
         self.followers().join("leases").join(format!("{id}.lock"))
     }
 
+    fn exists(&self, id: Uuid) -> Result<bool> {
+        // An import adds the row before it moves the file.
+        Ok(self.path(id).try_exists()? || self.journal()?.exists(id)?)
+    }
+
+    /// A reviewer session stays one while the journal cannot be read.
+    fn may_exist(&self, id: Uuid) -> bool {
+        self.exists(id).unwrap_or(true)
+    }
+
     pub async fn try_lease(&self, id: Uuid) -> Result<Option<Lease>> {
-        let lease = {
-            let _lock = lock(&self.lock_path(id), true)?;
-            if !self.path(id).try_exists()? {
-                return Ok(None);
-            }
-            self.open_lease(id)?
+        let journal = self.journal()?;
+        let Some(lease) = self.open_lease(id)? else {
+            return Ok(None);
         };
-        if lease.is_some() {
-            self.review_processes().finish_review_process(id).await?;
+        self.import(journal, id)?;
+        if !journal.seen(id)? {
+            remove_file(&self.lease_path(id))?;
+            return Ok(None);
         }
-        Ok(lease)
+        self.review_processes().finish_review_process(id).await?;
+        Ok(Some(lease))
     }
 
     fn review_processes(&self) -> ReviewProcesses {
@@ -1169,60 +1244,17 @@ impl Store {
         lock_briefly(&self.followers().join("auto-follow.lock"))
     }
 
-    fn session_dir(&self, key: &SessionKey) -> PathBuf {
-        self.followers()
-            .join("by-session")
-            .join(key.provider.name())
-            .join(&key.id)
-    }
-
-    fn add_to_index(&self, definition: &Definition) -> Result<()> {
-        if !SessionKey::valid_id(&definition.target.key.id) {
-            return Err("invalid target session ID".into());
-        }
-        let dir = self.session_dir(&definition.target.key);
-        fs::create_dir_all(&dir)?;
-        File::create(dir.join(format!("{}.json", definition.id)))?;
-        Ok(())
-    }
-
-    pub fn index_saved_followers(&self) -> Result<()> {
-        for id in self.ids()? {
-            let Some(_lock) = lock(&self.lock_path(id), false)? else {
-                continue;
-            };
-            if let Some(mut definition) = self.get_readable(id)
-                && SessionKey::valid_id(&definition.target.key.id)
-            {
-                let capped = definition.findings.len() > MAX_FINDINGS
-                    || definition
-                        .update_log
-                        .as_ref()
-                        .is_some_and(|log| log.len() > MAX_UPDATES);
-                if capped {
-                    definition.cap_history();
-                }
-                let migrated = !definition.reviewer_indexed
-                    && definition
-                        .saved_session
-                        .as_ref()
-                        .map(SavedReviewer::session_key)
-                        .is_none_or(|key| {
-                            self.record_reviewer_logged(
-                                id,
-                                &key,
-                                definition.depth.saturating_add(1),
-                            )
-                        });
-                if migrated || capped {
-                    definition.reviewer_indexed |= migrated;
-                    write(&self.path(id), &definition)?;
-                }
-                self.add_to_index(&definition)?;
-            }
-        }
-        self.prune_reviewers_logged();
-        Ok(())
+    /// Records the saved reviewer of a follower from before reviewer records.
+    fn index_reviewer(&self, definition: &Definition) -> bool {
+        !definition.reviewer_indexed
+            && definition
+                .saved_session
+                .as_ref()
+                .map(SavedReviewer::session_key)
+                .is_none_or(|key| {
+                    let depth = definition.depth.saturating_add(1);
+                    self.record_reviewer_logged(definition.id, &key, depth)
+                })
     }
 
     fn prune_reviewers_logged(&self) {
@@ -1234,29 +1266,29 @@ impl Store {
         }
     }
 
-    pub fn create(&self, definition: &Definition) -> Result<Lease> {
-        fs::create_dir_all(self.followers())?;
-        let _lock = lock(&self.lock_path(definition.id), true)?;
-        let lease = self
-            .open_lease(definition.id)?
-            .ok_or("new follower lease is already held")?;
-        let published = self
-            .add_to_index(definition)
-            .and_then(|()| write(&self.path(definition.id), definition));
-        if let Err(error) = published {
-            let _ = self.remove_from_index(definition.id, &definition.target.key);
-            let _ = remove_file(&self.lease_path(definition.id));
-            return Err(error);
-        }
-        Ok(lease)
-    }
-
+    /// A file that is still there is newer than the journal.
     pub fn get(&self, id: Uuid) -> Result<Option<Definition>> {
-        read(&self.path(id))
+        if let Some(definition) = read(&self.path(id))? {
+            return Ok(Some(definition));
+        }
+        let follower = self.journal()?.get(id)?;
+        follower.map(Definition::from_rows).transpose()
     }
 
     pub fn get_readable(&self, id: Uuid) -> Option<Definition> {
-        read_logged(&self.path(id))
+        self.get(id).unwrap_or_else(|error| {
+            log_unreadable(&self.saved_at(id), &error);
+            None
+        })
+    }
+
+    /// Where a message says that a follower is stored.
+    fn saved_at(&self, id: Uuid) -> PathBuf {
+        let file = self.path(id);
+        if file.exists() {
+            return file;
+        }
+        self.journal_path().join(id.to_string())
     }
 
     pub fn last_active(&self, definition: &Definition) -> u64 {
@@ -1271,18 +1303,28 @@ impl Store {
             )
             .max()
             .or_else(|| {
-                let modified = self.path(definition.id).metadata().ok()?.modified().ok()?;
-                Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
+                let saved = self.journal().and_then(|it| it.updated_at(definition.id));
+                saved
+                    .ok()
+                    .flatten()
+                    .or_else(|| modified_ms(&self.path(definition.id)))
             })
             .unwrap_or_default()
     }
 
     pub fn ids(&self) -> Result<Vec<Uuid>> {
-        ids(&self.followers())
+        let mut ids = ids(&self.followers())?;
+        ids.extend(self.journal()?.ids()?);
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
     }
 
     pub fn session_followers(&self, key: &SessionKey) -> Result<Vec<Uuid>> {
-        ids(&self.session_dir(key))
+        let journal = self.journal()?;
+        let mut ids = journal.session_followers(key.provider.name(), &key.id)?;
+        ids.retain(|id| !self.path(*id).exists());
+        Ok(ids)
     }
 
     fn lock_path(&self, id: Uuid) -> PathBuf {
@@ -1291,69 +1333,38 @@ impl Store {
             .join(format!("stripe-{}.lock", id.as_bytes()[0] % 64))
     }
 
-    pub fn update<T>(
+    /// Like `update`, but tries a busy store again until it is free. `None` also
+    /// means that it was still busy after the follower was stopped. Other work of the server goes
+    /// on in between, and `waiting` is set.
+    pub async fn update_when_free<T>(
         &self,
         id: Uuid,
-        blocking: bool,
+        mut stopped: watch::Receiver<bool>,
+        waiting: &AtomicBool,
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        let path = self.path(id);
-        let Some(_lock) = lock(&self.lock_path(id), blocking)? else {
-            return Ok(None);
-        };
-        let mut definition = match read::<Definition>(&path) {
-            Ok(Some(definition)) => definition,
-            Ok(None) => return Ok(None),
-            Err(error) if !blocking => {
-                log_unreadable(&path, &error);
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        let previous_target = definition.target.key.clone();
-        let previous_next_finding = definition.next_finding;
-        let result = change(&mut definition)?;
-        if result.is_some() {
-            definition.cap_history();
-            let retargeted = previous_target != definition.target.key;
-            if retargeted {
-                self.add_to_index(&definition)?;
-            }
-            if let Err(error) = write(&path, &definition) {
-                if retargeted {
-                    let _ = self.remove_from_index(id, &definition.target.key);
+        // An attempt can block the server for 100 ms.
+        const PAUSE: Duration = Duration::from_secs(1);
+        let mut change = Some(change);
+        let mut stopping = false;
+        let result = loop {
+            let result = self.update(id, true, |definition| {
+                change.take().expect("runs once")(definition)
+            });
+            match result {
+                Err(error) if is_busy(&error) && change.is_some() => {
+                    if stopping {
+                        break Ok(None);
+                    }
+                    waiting.store(true, Ordering::Relaxed);
+                    let stop = stopped.wait_for(|stopped| *stopped);
+                    stopping = tokio::time::timeout(PAUSE, stop).await.is_ok();
                 }
-                return Err(error);
+                result => break result,
             }
-            if retargeted && SessionKey::valid_id(&previous_target.id) {
-                // An obsolete entry is harmless because delivery rechecks the target.
-                let _ = self.remove_from_index(id, &previous_target);
-            }
-            self.changed.notify_one();
-            if definition.next_finding > previous_next_finding {
-                self.list_changed.notify_one();
-            }
-        }
-        Ok(result)
-    }
-
-    fn remove_from_index(&self, id: Uuid, key: &SessionKey) -> io::Result<()> {
-        let dir = self.session_dir(key);
-        remove_file(&dir.join(format!("{id}.json")))
-    }
-
-    pub fn remove(&self, id: Uuid) -> Result<()> {
-        let _lock = lock(&self.lock_path(id), true)?;
-        let definition = self.get(id)?.ok_or("unknown follower ID")?;
-        fs::remove_file(self.path(id))?;
-        // Follower IDs are never reused. Contenders must recheck the definition
-        // after acquiring the lease, so the retired lock inode can be unlinked.
-        let _ = remove_file(&self.lease_path(id));
-        if SessionKey::valid_id(&definition.target.key.id) {
-            let _ = self.remove_from_index(id, &definition.target.key);
-        }
-        self.prune_reviewers_logged();
-        Ok(())
+        };
+        waiting.store(false, Ordering::Relaxed);
+        result
     }
 }
 
@@ -1393,6 +1404,18 @@ fn lock_for(path: &Path, timeout: Duration) -> Result<File> {
     }
 }
 
+fn modified_ms(path: &Path) -> Option<u64> {
+    let modified = path.metadata().ok()?.modified().ok()?;
+    Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
+}
+
+mod followers;
+mod import;
+mod retention;
+pub use followers::Batch;
+#[cfg(test)]
+mod store_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,7 +1430,7 @@ mod tests {
                 "trigger":"interval", "tool_calls":number, "directory":"/", "started_at":1,
                 "duration_ms":1, "outcome":"nothing", "findings":if number == 0 { vec![0] } else { vec![] }
             });
-            definition.tell_later(serde_json::from_value(review).unwrap());
+            definition.record_review(serde_json::from_value(review).unwrap());
         }
         let waiting: Vec<_> = definition.untold.iter().map(|old| old.tool_calls).collect();
         assert_eq!(waiting, [0, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
@@ -1465,6 +1488,7 @@ mod tests {
             update_base: 0,
             update_log: None,
             update_events: Default::default(),
+            added: Default::default(),
             unknown: Default::default(),
         }
     }
@@ -1589,6 +1613,21 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_point_reopens_at_any_limit() {
+        let mut definition = definition();
+        let review = attribution();
+        definition.settings.max_reopens = 1;
+        definition.add(vec![finding("point")], &review, RANGE, 1000);
+        for at in [2000, 3000] {
+            let record = definition.findings.get_mut(&0).unwrap();
+            record.set_status(Status::Expired, at);
+            let repeats = definition.add(vec![finding("point")], &review, RANGE, 1000);
+            assert_eq!(repeats, 0);
+            assert_eq!(definition.findings[&0].status(), Status::New);
+        }
+    }
+
+    #[test]
     fn a_resolved_point_reopens_up_to_the_limit_and_later_repeats_are_dropped() {
         let mut definition = definition();
         let review = attribution();
@@ -1687,41 +1726,29 @@ mod tests {
         assert_eq!(definition.findings[&0].status(), Status::Resolved);
         assert!(definition.pending_rechecks().is_empty());
     }
+
     #[test]
-    fn eviction_prefers_closed_findings_and_keeps_stable_ids_and_cursors() {
+    fn removed_items_keep_stable_ids_and_cursors() {
         let mut definition = definition();
-        let review = attribution();
-        let items = (0..=MAX_FINDINGS)
-            .map(|index| {
-                let mut item = finding("item");
-                item.fingerprint = index.to_string();
-                item
-            })
-            .collect();
-        definition.add(items, &review, RANGE, 1000);
-        definition
-            .findings
-            .get_mut(&1)
-            .unwrap()
-            .set_status(Status::Dismissed, 2000);
-        definition
-            .findings
-            .get_mut(&2)
-            .unwrap()
-            .set_status(Status::Resolved, 2000);
-        definition.cap_history();
-        assert_eq!(definition.findings.len(), MAX_FINDINGS);
-        assert!(definition.findings.contains_key(&0));
-        assert!(!definition.findings.contains_key(&1));
-        assert!(definition.findings.contains_key(&2));
+        let add = |definition: &mut Definition, name: &str| {
+            let mut item = finding("item");
+            item.fingerprint = name.into();
+            definition.add(vec![item], &attribution(), RANGE, 1000);
+        };
+        for name in ["a", "b", "c"] {
+            add(&mut definition, name);
+        }
+        definition.remove_item(1);
         assert_eq!(definition.updates_after(1).next(), Some((3, 2)));
-        let retained = definition.finding_id(MAX_FINDINGS);
-        definition.add(vec![finding("new")], &review, RANGE, 1000);
-        definition.cap_history();
-        assert!(definition.findings.contains_key(&retained.index));
-        assert_eq!(
-            definition.updates_after(MAX_FINDINGS + 1).next(),
-            Some((MAX_FINDINGS + 2, MAX_FINDINGS + 1))
-        );
+        definition.remove_item(2);
+        add(&mut definition, "d");
+        assert!(definition.findings.keys().eq(&[0, 3]));
+        assert_eq!(definition.updates_after(1).next(), Some((4, 3)));
+        for _ in 0..MAX_UPDATES {
+            definition.record_reopen(0);
+        }
+        definition.cap_updates();
+        assert_eq!(definition.update_count(), MAX_UPDATES + 4);
+        assert_eq!(definition.updates_after(1).next(), Some((5, 0)));
     }
 }

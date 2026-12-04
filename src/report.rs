@@ -1,4 +1,4 @@
-//! `seguimi report`: counts from the review log, without any text from reviews.
+//! `seguimi report`: counts of reviews, items and session input, without any text.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -182,7 +182,6 @@ impl Counts {
                 self.hooks.size += *size;
             }
             Event::Tool { size, .. } => self.tools.size += *size,
-            Event::Configure { .. } => {}
         }
     }
 
@@ -343,7 +342,7 @@ fn build(store: &Store, days: u64) -> Result<Report> {
     let (mut followers, mut sessions) = (Group::default(), Group::default());
     let mut total = Counts::default();
     let mut reviews: HashMap<_, Vec<(u64, String)>> = HashMap::new();
-    for entry in store.log().read(after)? {
+    for entry in store.entries(after)? {
         let session = session_name(entry.session.as_ref());
         let hour = (session.clone(), entry.at / HOUR);
         if let (Some(id), Event::Review(review)) = (entry.follower, &entry.event) {
@@ -416,7 +415,7 @@ fn build(store: &Store, days: u64) -> Result<Report> {
 }
 
 pub fn run(args: &ReportArgs) -> Result<()> {
-    let report = build(&Store::new(config::state_dir()?), args.days)?;
+    let report = build(&Store::for_report(config::state_dir()?)?, args.days)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());

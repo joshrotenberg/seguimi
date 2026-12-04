@@ -278,14 +278,25 @@ pub(crate) fn lock(path: &Path, blocking: bool) -> io::Result<Option<File>> {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "follower store stayed busy",
-                ));
+                return Err(busy());
             }
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
+}
+
+/// Callers retry on this kind of error.
+pub(crate) fn busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "The follower store is busy. Try again.",
+    )
+}
+
+pub fn is_busy(error: &crate::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock)
 }
 
 pub(crate) fn write(path: &Path, value: &impl Serialize) -> Result<()> {

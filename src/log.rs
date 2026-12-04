@@ -46,9 +46,17 @@ pub enum Event {
         #[serde(flatten)]
         size: Size,
     },
-    Configure {
-        changed: Vec<String>,
-    },
+}
+
+impl Entry {
+    pub fn new(session: Option<&SessionKey>, follower: Option<Uuid>, event: Event) -> Self {
+        Self {
+            at: now_ms(),
+            session: session.cloned(),
+            follower,
+            event,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -95,6 +103,9 @@ pub struct Review {
     pub prompt_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Level>,
+    /// The bytes of the transcript that it covered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<(u64, u64)>,
     /// Items beyond `max_items` that were dropped.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: usize,
@@ -134,15 +145,9 @@ impl Log {
     }
 
     /// The record is for reports only, so a failure is printed and ignored.
-    pub fn write(&self, session: Option<&SessionKey>, follower: Option<Uuid>, event: Event) {
-        let entry = Entry {
-            at: now_ms(),
-            session: session.cloned(),
-            follower,
-            event,
-        };
+    pub fn write(&self, entry: &Entry) {
         // Without a state directory, nothing has been followed yet.
-        if let Err(error) = self.append(&entry)
+        if let Err(error) = self.append(entry)
             && error.kind() != io::ErrorKind::NotFound
         {
             eprintln!("seguimi: could not write the review log: {}", error.kind());
@@ -195,15 +200,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = Log::new(dir.path());
         let write = || {
-            let changed = vec!["focus".to_owned()];
-            log.write(None, None, Event::Configure { changed });
+            let (tool, size) = ("updates".to_owned(), Size::default());
+            log.write(&Entry::new(None, None, Event::Tool { tool, size }));
         };
         assert!(log.read(0).unwrap().is_empty());
         log.rotate().unwrap();
         write();
         fs::write(
             log.earlier(),
-            "{\"at\":5,\"event\":\"later_build\"}\nnot JSON\n{\"at\":5,\"event\":\"configure\",\"changed\":[]}\n",
+            "{\"at\":5,\"event\":\"later_build\"}\nnot JSON\n{\"at\":5,\"event\":\"tool\",\"tool\":\"item\",\"lines\":1,\"bytes\":1}\n",
         )
         .unwrap();
         assert_eq!(log.read(0).unwrap().len(), 2);

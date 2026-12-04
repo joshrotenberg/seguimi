@@ -2,10 +2,16 @@
 """Checks that followers survive a change of seguimi builds.
 
 migrate.py items OLD NEW
-    Runs without a reviewer, in a temporary directory. The old build creates a
-    follower, then both builds change its items in turn: a session that has
-    not reloaded, the new build, the old build after a rollback, and the new
-    build again. Every item, status and comment must still be there.
+    Runs without a reviewer, in a temporary directory. Both builds keep
+    followers in the journal. The old build creates a follower, then both
+    builds change its items in turn: a session that has not reloaded, the new
+    build, the old build after a rollback, and the new build again. Every item,
+    status and comment must still be there.
+
+migrate.py journal OLD NEW
+    Runs without a reviewer, in a temporary directory. OLD keeps followers in
+    files and NEW in the journal. Checks each row of the upgrade table in
+    SPEC.md, then a rollback and a second upgrade.
 
 migrate.py phase1|phase2 BINARY CWD SESSION PROVIDER REVIEWER LABEL [SECOND_TURN_SCRIPT]
     Runs real reviews. Set SMOKE_DIR (scratch directory with config.toml) and
@@ -17,7 +23,7 @@ migrate.py phase1|phase2 BINARY CWD SESSION PROVIDER REVIEWER LABEL [SECOND_TURN
 
 Each server runs for a session that was registered through `seguimi hook`, as
 a host would at SessionStart."""
-import json, os, pathlib, queue, subprocess, sys, tempfile, threading, time
+import json, os, pathlib, queue, sqlite3, subprocess, sys, tempfile, threading, time
 
 
 def hook(binary, cwd, env, provider, session, transcript, event, **more):
@@ -76,22 +82,34 @@ def check(name, got, expected):
     if got != expected: raise SystemExit(f"got      {got}\nexpected {expected}")
 
 
+SESSION = "deadbeef-0000-0000-0000-000000000000"
+
+
+def prepare(root):
+    """A home directory, a working directory and an environment for the builds."""
+    cwd, transcript = root / "work", root / f"home/.claude/projects/test/{SESSION}.jsonl"
+    for path in (cwd, transcript.parent, root / "runtime"): path.mkdir(parents=True)
+    (root / "runtime").chmod(0o700)
+    transcript.write_text("")
+    # These stand-ins keep the real providers out. Nothing should start them.
+    (root / "bin").mkdir()
+    for name in ("claude", "codex"):
+        (root / "bin" / name).write_text(f'#!/bin/sh\necho "$0 $*" >> "{root}/started"\nexit 1\n')
+        (root / "bin" / name).chmod(0o755)
+    (root / "config.toml").write_text("")
+    env = {"HOME": str(root / "home"), "PATH": f"{root}/bin:/usr/bin:/bin", "SEGUIMI_STATE_DIR": str(root / "state"), "SEGUIMI_CONFIG": str(root / "config.toml"), "SEGUIMI_RUNTIME_DIR": str(root / "runtime")}
+    return cwd, transcript, env
+
+
+def item(n):
+    return {"severity": "high", "title": f"Item {n}", "detail": "d", "evidence": "e", "fingerprint": str(n), "disposition": "open", "delivered": False, "offered": False, "blocked": False, "status": "new"}
+
+
 def items(old, new):
     old, new = (str(pathlib.Path(path).resolve()) for path in (old, new))
     with tempfile.TemporaryDirectory() as scratch:
-        root = pathlib.Path(scratch).resolve()
-        session, cwd = "deadbeef-0000-0000-0000-000000000000", root / "work"
-        transcript = root / f"home/.claude/projects/test/{session}.jsonl"
-        for path in (cwd, transcript.parent, root / "runtime"): path.mkdir(parents=True)
-        (root / "runtime").chmod(0o700)
-        transcript.write_text("")
-        # These stand-ins keep the real providers out. Nothing should start them.
-        (root / "bin").mkdir()
-        for name in ("claude", "codex"):
-            (root / "bin" / name).write_text(f'#!/bin/sh\necho "$0 $*" >> "{root}/started"\nexit 1\n')
-            (root / "bin" / name).chmod(0o755)
-        env = {"HOME": str(root / "home"), "PATH": f"{root}/bin:/usr/bin:/bin", "SEGUIMI_STATE_DIR": str(root / "state"), "SEGUIMI_CONFIG": str(root / "config.toml"), "SEGUIMI_RUNTIME_DIR": str(root / "runtime")}
-        (root / "config.toml").write_text("")
+        root, session = pathlib.Path(scratch).resolve(), SESSION
+        cwd, transcript, env = prepare(root)
 
         def start(binary, fid=None):
             hook(binary, cwd, env, "claude", session, transcript, "SessionStart", source="startup")
@@ -107,23 +125,22 @@ def items(old, new):
             return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out.strip() else ""
 
         def stored():
-            """Status, title, kind and comments of every item in the file."""
-            records = json.loads(file.read_text())["findings"]
-            return [(r.get("status", "new"), r["title"], r.get("kind"), [n["text"] for n in r.get("notes", [])]) for _, r in sorted(records.items(), key=lambda entry: int(entry[0]))]
+            """Status, title, kind and comments of every item in the journal."""
+            rows = sql("SELECT doc FROM items WHERE follower = ? ORDER BY idx", fid)
+            return [(r["status"], r["title"], r.get("kind"), [n["text"] for n in r.get("notes", [])]) for r in (json.loads(doc) for doc, in rows)]
 
-        def edit(change):
-            state = json.loads(file.read_text())
-            change(state)
-            file.write_text(json.dumps(state))
+        def sql(query, *values):
+            journal = sqlite3.connect(root / "state/journal.db")
+            with journal: rows = journal.execute(query, values).fetchall()
+            journal.close()
+            return rows
 
         server = start(old)
         print("old build", server.version, flush=True)
         reply = server.tool("follow", {"turn_end": False, "interval_seconds": 0, "tool_calls": 0, "lines_per_delivery": 1})
         fid = reply.get("id") or sys.exit(f"follow: {reply}")
         server.close()
-        file = next((root / "state").rglob(f"{fid}.json"))
-        item = lambda n: {"severity": "high", "title": f"Item {n}", "detail": "d", "evidence": "e", "fingerprint": str(n), "disposition": "open", "delivered": False, "offered": False, "blocked": False}
-        edit(lambda state: state.update(findings=[item(n) for n in range(1, 7)]))
+        for n in range(6): sql("INSERT INTO items (follower, idx, doc) VALUES (?, ?, ?)", fid, n, json.dumps(item(n + 1)))
 
         server = start(old, fid)
         settings = server.follower(fid)["settings"]
@@ -149,11 +166,10 @@ def items(old, new):
         server.close()
         # What a review by the new build adds. No reviewer runs here.
         coverage = {"level": "partial", "reason": "r"}
-        def reviewed(state):
-            state["findings"]["5"].update(kind="note", unrated=True, severity="medium")
-            state["last_review"] = {"started_at": 1, "completed_at": 2, "reason": "manual", "coverage": coverage, "dropped": 1, "findings": {"note": 1}}
-            state["raised"] = {"conversation": "c", "at": 1}
-        edit(reviewed)
+        review = {"started_at": 1, "completed_at": 2, "reason": "manual", "coverage": coverage, "dropped": 1, "findings": {"note": 1}}
+        sql("UPDATE items SET doc = json_set(doc, '$.kind', 'note', '$.unrated', json('true'), '$.severity', 'medium') WHERE follower = ? AND idx = 5", fid)
+        sql("INSERT INTO reviews (follower, at, doc) VALUES (?, 2, ?)", fid, json.dumps(review))
+        sql("UPDATE followers SET doc = json_set(doc, '$.raised', json(?)) WHERE id = ?", '{"conversation": "c", "at": 1}', fid)
         expected[4] = ("delivered", *expected[4][1:])
         expected[5] = ("new", "Item 6", "note", [])
         check("the new build wrote every item", stored(), expected)
@@ -177,6 +193,113 @@ def items(old, new):
         check("new settings survived the rollback", [follower["settings"][key] for key in ("max_items", "min_gap_seconds")], [2, 60])
         check("the coverage survived the rollback", follower["last_review"].get("coverage"), coverage)
         check("an item without a severity still has none", change(6, "get").get("severity"), None)
+        server.close()
+        check("no reviewer was started", (root / "started").exists(), False)
+        print("all checks passed", flush=True)
+
+
+def journal(old, new):
+    old, new = (str(pathlib.Path(path).resolve()) for path in (old, new))
+    with tempfile.TemporaryDirectory() as scratch:
+        root = pathlib.Path(scratch).resolve()
+        cwd, transcript, env = prepare(root)
+        state, other = root / "state", SESSION.replace("dead", "cafe")
+        followers, told = state / "followers", state / f"reload-told/claude-{SESSION}"
+        transcript.with_name(f"{other}.jsonl").write_text("")
+
+        def run(binary, event, session=SESSION):
+            path = transcript.with_name(f"{session}.jsonl")
+            more = {"source": "startup"} if event == "SessionStart" else {}
+            reply = hook(binary, cwd, env, "claude", session, path, event, **more)
+            check_quiet(reply.stderr)
+            return json.loads(reply.stdout)["hookSpecificOutput"]["additionalContext"] if reply.stdout.strip() else ""
+
+        def check_quiet(stderr):
+            if stderr: raise SystemExit(f"hook: {stderr}")
+
+        def start(binary, session=SESSION, restored=()):
+            run(binary, "SessionStart", session)
+            server, end = Server(binary, cwd, env, root / "stderr"), time.time() + 30
+            while not all(server.follower(fid).get("active") for fid in restored):
+                if time.time() > end: raise SystemExit(f"not restored: {server.tool('followers', {'all': True})}\n{(root / 'stderr').read_text()}")
+                time.sleep(0.2)
+            while "auto-follow complete" not in (root / "stderr").read_text():
+                if time.time() > end: raise SystemExit(f"not started: {(root / 'stderr').read_text()}")
+                time.sleep(0.05)
+            return server
+
+        def statuses(server, fid):
+            return [server.tool("item", {"id": f"{fid}-{n}", "action": "get"}).get("status") for n in range(1, 7)]
+
+        def unread(server, fid):
+            return [entry["title"] for entry in server.tool("updates", {"id": fid, "limit": 2})["updates"]]
+
+        def follow(server):
+            reply = server.tool("follow", {"turn_end": False, "interval_seconds": 0, "tool_calls": 0, "lines_per_delivery": 1})
+            return reply.get("id") or sys.exit(f"follow: {reply}")
+
+        server = start(old)
+        print("old build", server.version, flush=True)
+        first = follow(server)
+        server.close()
+        file = followers / f"{first}.json"
+        saved = json.loads(file.read_text())
+        saved["findings"] = [item(n) for n in range(1, 7)]
+        file.write_text(json.dumps(saved))
+        server = start(old, restored=[first])
+        server.tool("item", {"id": f"{first}-1", "action": "ack"})
+        server.tool("item", {"id": f"{first}-2", "action": "dismiss", "text": "why"})
+        check("the old build gives the first page", unread(server, first), ["Item 1", "Item 2"])
+        expected = statuses(server, first)
+        check("the old build has new items", expected[-1], "new")
+
+        # The new build is installed. The session has not reloaded.
+        content = file.read_bytes()
+        check("a hook before any new server asks for a reload", "Reload the session" in run(new, "UserPromptSubmit"), True)
+        check("it asks once an hour", run(new, "UserPromptSubmit"), "")
+        check("a session without followers hears nothing", run(new, "UserPromptSubmit", other), "")
+        check("hooks do not create the journal", list(state.glob("journal.db*")), [])
+        newer = start(new, other)
+        print("new build", newer.version, flush=True)
+        row = newer.follower(first, True)
+        check("a new server sees the follower of the old one", (row.get("id"), row.get("leased_elsewhere")), (first, True))
+        check("and leaves its file alone", file.read_bytes() == content, True)
+        os.utime(told, (time.time() - 4000,) * 2)
+        check("the hook asks again after an hour", "Reload the session" in run(new, "UserPromptSubmit"), True)
+        check("and only then", run(new, "UserPromptSubmit"), "")
+        newer.close()
+
+        second = follow(server)
+        check("the old server still writes files", (followers / f"{second}.json").exists(), True)
+        server.close()
+        content = file.read_bytes()
+
+        os.utime(told, (time.time() - 4000,) * 2)
+        server = start(new, restored=[first, second])
+        rows = [row["id"] for row in server.tool("followers", {"all": True})["followers"]]
+        check("the reloaded session has each follower once", sorted(rows), sorted([first, second]))
+        check("every status survived", statuses(server, first), expected)
+        check("the cursor survived", unread(server, first), ["Item 3", "Item 4"])
+        check("the files moved", (sorted(path.stem for path in (followers / "imported").iterdir()), list(followers.glob("*.json"))), (sorted([first, second]), []))
+        check("the moved file is unchanged", (followers / f"imported/{first}.json").read_bytes() == content, True)
+        line = run(new, "UserPromptSubmit")
+        check("a hook delivers the next new item and asks nothing", ("Item 5" in line, "Reload" in line), (True, False))
+        server.tool("item", {"id": f"{first}-6", "action": "ack"})
+        server.close()
+
+        aside = root / "aside"
+        aside.mkdir()
+        for path in state.glob("journal.db*"): path.rename(aside / path.name)
+        for path in (followers / "imported").iterdir(): path.rename(followers / path.name)
+        server = start(old, restored=[first, second])
+        check("a rollback returns the followers as they were at the import", statuses(server, first), expected)
+        check("the old build delivers again", "Item 3" in run(old, "UserPromptSubmit"), True)
+        server.tool("item", {"id": f"{first}-5", "action": "resolve"})
+        expected = statuses(server, first)
+        server.close()
+
+        server = start(new, restored=[first, second])
+        check("a later upgrade imports them again", statuses(server, first), expected)
         server.close()
         check("no reviewer was started", (root / "started").exists(), False)
         print("all checks passed", flush=True)
@@ -233,5 +356,6 @@ def phase(phase, binary, cwd, session, provider, reviewer, label, second=None):
 
 
 if len(sys.argv) == 4 and sys.argv[1] == "items": items(*sys.argv[2:])
+elif len(sys.argv) == 4 and sys.argv[1] == "journal": journal(*sys.argv[2:])
 elif len(sys.argv) >= 8 and sys.argv[1] in ("phase1", "phase2"): phase(*sys.argv[1:9])
 else: sys.exit(__doc__)

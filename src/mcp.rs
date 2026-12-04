@@ -60,6 +60,8 @@ struct App {
     /// The Codex session that last named itself in a tool call.
     caller: Mutex<Option<SessionKey>>,
     startup_lock: tokio::sync::Mutex<StartupAttempts>,
+    /// The last one that was logged, until a pass succeeds.
+    startup_error: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -637,6 +639,7 @@ impl App {
             update_base: 0,
             update_log: None,
             update_events: Default::default(),
+            added: Default::default(),
             unknown: Default::default(),
         };
         definition.track_commits();
@@ -768,6 +771,7 @@ impl App {
         let restored_at = crate::state::now_ms();
         // Only replace activation fields. Hooks may have delivered items while
         // we read the transcript.
+        let keys = changed_keys(&definition.settings, &control.settings);
         let updated = self.store.update(id, true, |stored| {
             stored.version = crate::state::VERSION;
             stored.version_at = Some(restored_at);
@@ -794,17 +798,21 @@ impl App {
                 stored.saved_session = None;
                 stored.reviewer_reviews = 0;
             }
+            // A server that stopped may not have saved the last review.
+            stored.raised = None;
             stored.activated_at = Some(restored_at);
             stored.reviewer = control.reviewer.clone();
             stored.reviewer_timeout = Some(control.timeout);
             stored.error = None;
             stored.restore_error = None;
+            let keys = (!keys.is_empty()).then(|| keys.join(", "));
+            stored.log(if adopt { "adopted" } else { "restored" }, keys);
             stored.health.task_started(restored_at);
             stored.rejections.restarted();
             if adopt {
                 stored.health.clear_failures(restored_at);
+                stored.stop_backing_off(restored_at);
                 stored.health.forget_reviews();
-                stored.rejections.clear();
             }
             Ok(Some(()))
         })?;
@@ -949,8 +957,15 @@ impl App {
         if inactive.len() > INACTIVE_FOLLOWERS {
             output["more_inactive"] = json!(inactive.len() - INACTIVE_FOLLOWERS);
         }
-        if !self.config.warnings.is_empty() {
-            output["warnings"] = json!(self.config.warnings);
+        let warnings: Vec<_> = self
+            .config
+            .warnings
+            .iter()
+            .cloned()
+            .chain(self.store.warning())
+            .collect();
+        if !warnings.is_empty() {
+            output["warnings"] = json!(warnings);
         }
         if input.detail {
             output["build"] = build_info();
@@ -1364,6 +1379,7 @@ impl App {
             .ok_or("Follower is inactive. Use follow with adopt to start it.")?;
         let response = self.update(id, |definition| {
             definition.paused = paused;
+            definition.log(if paused { "paused" } else { "resumed" }, None);
             if !paused {
                 let now = crate::state::now_ms();
                 definition.health.clear_failures(now);
@@ -1377,17 +1393,20 @@ impl App {
 
     async fn configure(&self, input: Configure) -> Result<Value> {
         let id = self.mutation_id(&input.id, AccessFollower::Restore).await?;
-        let mut keys = Vec::new();
         let (response, stopped) = {
             let live = self.live.lock().unwrap();
-            let mut control = None;
+            // It can search PATH, which must not keep the store busy. Settings
+            // only change under the lock on `live`.
+            let saved = self.store.get(id)?.ok_or("unknown follower ID")?;
+            let mut changed = self.patch_control(&saved, &saved.target, input.patch)?;
+            let keys = changed_keys(&saved.settings, &changed.settings);
             let response = self.update(id, |definition| {
-                let mut changed =
-                    self.patch_control(definition, &definition.target, input.patch)?;
-                keys = changed_keys(&definition.settings, &changed.settings);
                 definition.review_generation = definition.review_generation.wrapping_add(1);
                 changed.generation = definition.review_generation;
                 definition.settings = changed.settings.clone();
+                if !keys.is_empty() {
+                    definition.log("configured", Some(keys.join(", ")));
+                }
                 definition.track_commits();
                 if definition.reviewer.provider != changed.reviewer.provider
                     || definition.reviewer.model != changed.reviewer.model
@@ -1403,7 +1422,6 @@ impl App {
                 if keys.iter().any(|key| key == "focus") {
                     definition.stop_backing_off(now);
                 }
-                control = Some(changed);
                 Ok(confirmation(
                     id,
                     if definition.paused { "paused" } else { "idle" },
@@ -1412,15 +1430,11 @@ impl App {
             let stopped = live
                 .followers
                 .get(&id)
-                .zip(control)
-                .map(|(follower, control)| follower.configure(control));
+                .map(|follower| follower.configure(changed));
             (response, stopped)
         };
         if let Some(stopped) = stopped {
             stopped.await;
-        }
-        if !keys.is_empty() {
-            self.log(Some(id), log::Event::Configure { changed: keys });
         }
         Ok(self.with_reviewer(id, response))
     }
@@ -1428,9 +1442,8 @@ impl App {
     fn log(&self, follower: Option<Uuid>, event: log::Event) {
         let registrations = self.registrations().unwrap_or_default();
         let session = Self::current(&registrations).ok().flatten();
-        self.store
-            .log()
-            .write(session.map(|target| &target.key), follower, event);
+        let session = session.map(|target| &target.key);
+        self.store.record(log::Entry::new(session, follower, event));
     }
 
     /// Turns a result into a tool reply and records its size.
@@ -1461,7 +1474,17 @@ impl App {
         } else {
             Some(self.lease(id).await?)
         };
-        self.store.remove(id)?;
+        if let Err(error) = self.store.remove(id) {
+            let waiting = {
+                let followers = &mut self.live.lock().unwrap().followers;
+                let waits = followers.get(&id).is_some_and(Live::waiting);
+                waits.then(|| followers.remove(&id)).flatten()
+            };
+            if let Some(follower) = waiting {
+                follower.stop().await?;
+            }
+            return Err(error);
+        }
         self.notify_resource_list();
         let follower = {
             let mut live = self.live.lock().unwrap();
@@ -1519,10 +1542,29 @@ impl App {
         Ok(())
     }
 
+    /// Logs an error once, because the pass runs every few seconds.
     async fn startup_step(&self) -> Result<StartupProgress> {
+        let result = self.try_startup_step().await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        let mut logged = self.startup_error.lock().unwrap();
+        if let Err(error) = &result
+            && logged.as_deref() != Some(&*error.to_string())
+        {
+            log_startup_error(error);
+        }
+        *logged = error;
+        drop(logged);
+        result
+    }
+
+    async fn try_startup_step(&self) -> Result<StartupProgress> {
         let mut attempts = self.startup_lock.lock().await;
         if !self.live.lock().unwrap().provisional.is_empty() {
             self.claim_process_followers(&self.ordinary_registrations()?)?;
+        }
+        // The sessions of a process can change after the startup is complete.
+        for registration in self.registrations()? {
+            self.store.session_reloaded(&registration.target.key)?;
         }
         if attempts.complete
             && self
@@ -1562,10 +1604,7 @@ impl App {
                     "waiting for the nearest host's session registration"
                 }
                 Ok(Ok(StartupProgress::WaitingForFollowers)) => "waiting for pending followers",
-                Ok(Err(error)) => {
-                    log_startup_error(&error);
-                    "waiting to retry the startup pass"
-                }
+                Ok(Err(_)) => "waiting to retry the startup pass",
                 Err(_) => "waiting for the startup pass",
             };
             if Instant::now() >= deadline {
@@ -1588,9 +1627,7 @@ impl App {
     }
 
     async fn restore_pending(&self) {
-        if let Err(error) = self.startup_step().await {
-            log_startup_error(&error);
-        }
+        let _ = self.startup_step().await;
     }
 
     async fn startup_pass(&self, current: &Target, attempts: &mut StartupAttempts) -> Result<bool> {
@@ -1671,6 +1708,7 @@ impl App {
                         || !saved.health.is_unrestored())
                 {
                     saved.restore_error = Some(reason.clone());
+                    saved.log("not_restored", Some(reason.clone()));
                     saved.health.not_restored();
                     Ok(Some(()))
                 } else {
@@ -1738,13 +1776,7 @@ impl App {
             Ok(Some(lease)) => lease,
             Ok(None) if self.store.get_readable(id).is_some() => return Ok(RestoreOutcome::Busy),
             Ok(None) => return Ok(RestoreOutcome::Skipped),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
-            {
-                return Ok(RestoreOutcome::Busy);
-            }
+            Err(error) if crate::state::is_busy(&error) => return Ok(RestoreOutcome::Busy),
             Err(error) => return Err(error),
         };
         let Some(definition) = self
@@ -1805,7 +1837,9 @@ fn follower_document(
 ) -> Value {
     let active = worker.is_some_and(Live::active);
     let failures = definition.health.failures;
-    let state = if worker.is_some_and(Live::reviewing) {
+    let state = if worker.is_some_and(Live::waiting) {
+        "waiting_for_store"
+    } else if worker.is_some_and(Live::reviewing) {
         "reviewing"
     } else if worker.is_some() && definition.error.is_some()
         || active && failures.is_some_and(|failures| failures.stopped)
@@ -1888,7 +1922,7 @@ fn log_startup_error(error: &crate::Error) {
 }
 
 fn item_counts(definition: &Definition) -> Counts {
-    let mut counts = [0; 6];
+    let mut counts = [0; 7];
     for record in definition.findings.values() {
         counts[match record.status() {
             Status::New => 0,
@@ -1897,6 +1931,7 @@ fn item_counts(definition: &Definition) -> Counts {
             Status::Dismissed => 3,
             Status::Resolved => 4,
             Status::Disputed => 5,
+            Status::Expired => 6,
         }] += 1;
     }
     // Only a recheck can settle a disputed item.
@@ -1917,6 +1952,7 @@ fn item_counts(definition: &Definition) -> Counts {
         dismissed: counts[3],
         resolved: counts[4],
         disputed: counts[5],
+        expired: counts[6],
         open: open.count() + disputed,
         unread: definition.unread_count(),
     }
@@ -2161,7 +2197,7 @@ fn router(app: Arc<App>) -> McpRouter {
                 let result = app.configure(input).await;
                 app.respond("configure", follower, result)
             }).build())
-        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and remove its saved items. Also removes an inactive follower.")
+        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and hide it with its items. They are deleted after retention_days. Also removes an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app, |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
                 let follower = input.id.parse().ok();
@@ -2223,7 +2259,14 @@ pub async fn serve() -> Result<()> {
         eprintln!("seguimi: server registry unavailable at depth {depth}, using breadcrumb and worker depth: {error}");
         None
     });
-    store.index_saved_followers()?;
+    if let Err(error) = store.import_followers() {
+        // The tools say so too.
+        eprintln!("seguimi: {error}");
+    }
+    // A nested server does not know the user's environment.
+    if ancestor.is_none() {
+        store.remove_old_history(config.retention_days);
+    }
     store.rotate_log();
     let app = Arc::new(App {
         launcher: Arc::new(Launcher::new(
@@ -2239,6 +2282,7 @@ pub async fn serve() -> Result<()> {
         resources: resources::Subscriptions::default(),
         caller: Mutex::default(),
         startup_lock: tokio::sync::Mutex::default(),
+        startup_error: Mutex::default(),
     });
     let resource_app = app.clone();
     let mut transport = StdioTransport::new(router(app.clone()))

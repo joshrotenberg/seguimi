@@ -50,7 +50,7 @@ reviews began stay in force.
 | `review_now` | Pass `id` to request a review outside the automatic schedule. Add `wait_seconds` (1 to 300, below the host's limit for a tool call) to wait for a review that includes the work up to the request. If it ends in time, the state is `completed` and `review` has its `reason`, `completed_at`, `failed`, `coverage` and item counts by severity, or by kind for items without one. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. With `rechecks`, a resolution qualifies as a change until its first recheck. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
 | `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
-| `unfollow` | Pass `id` to stop the follower, cancel any running review and remove its stored definition and items. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
+| `unfollow` | Pass `id` to stop the follower, cancel any running review and hide it with its items. They stay in `journal.db` until a server start deletes them after `retention_days`. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
 
 State-changing calls return the id, resulting status or state, and
 `updated_at`. `follow` and `configure` also return the `reviewer` with its
@@ -153,7 +153,9 @@ New items start as `new`. Push delivery or a Stop block moves them to
 `delivered`, and so does reading it with `updates` in the followed session. An offer leaves the status unchanged. The `ack` and `dismiss`
 actions set `acked` and `dismissed` and suppress hook delivery. `comment`
 appends timestamped text without changing the status. `reopen` returns an
-item to `new` and makes it eligible for delivery again.
+item to `new` and makes it eligible for delivery again. An item that nobody
+dealt with for `retention_days` becomes `expired`. If a later review reports the
+same point again, the item reopens.
 
 `resolve` sets `resolved`. If a later review reports the same point again, the
 item returns to `new` with the new detail as a comment, and emits `reopened`.
@@ -194,6 +196,7 @@ auto_follow = false
 restore = true
 max_depth = 0
 max_concurrent_reviews = 2
+retention_days = 30
 
 [hooks]
 enabled = true
@@ -260,6 +263,10 @@ rotate_after_input_tokens = 200000
 - `max_concurrent_reviews` limits processes across all followers in one
   server. Waiting reviews start their timeout and spend a budget slot when
   admitted. Each follower runs one review at a time.
+- `retention_days` takes effect when a server starts. Items that were closed
+  for that long are removed. Items that were open for that long become
+  `expired`, which closes them. A follower that was not used for that long is
+  removed, unless a server runs it.
 - When the last model call exceeds `rotate_after_input_tokens` or a review
   times out, the next review starts a fresh conversation, which gets the
   whole list of what was already raised. The token threshold defaults to 200,000. Set it to 0 to disable
@@ -460,28 +467,28 @@ A second failure reports whether the reply lacked JSON or had a syntax
 or content error.
 
 Host registrations and follower state live under `SEGUIMI_STATE_DIR` or
-`$XDG_STATE_HOME/seguimi` (default `$HOME/.local/state/seguimi`). Atomic
-replacement and a fixed set of reusable locks protect cursors and delivery
-flags. Hooks read the follower index for the payload's session and skip busy
-or unreadable records. A follower keeps up to 500 items, evicting the
-oldest dismissed or resolved items first. The working-tree and committed
+`$XDG_STATE_HOME/seguimi` (default `$HOME/.local/state/seguimi`). Followers,
+items and reviews are in `journal.db`, a SQLite database that needs a local disk.
+Hooks skip a busy database and unreadable followers. A server start removes
+closed items and unused followers after `retention_days` (default 30). Open
+items then become `expired`, and are removed after the same time again. The working-tree and committed
 diffs share a 32 KiB snapshot budget. Redaction covers common
 secret shapes, including URL passwords, Basic authentication, password and
 token command flags, and PGP private key blocks. Review prompts can still contain private project content.
 
-### Review log and report
+### Report
 
-`review-log.jsonl` in the state directory gets one JSON line for each review,
-hook output, tool result and settings change. It holds times, counts, sizes,
-IDs and the reviewed directory, and no text from sessions or reviews. When
-it is over 8 MiB, the next server that starts renames it to
+The journal records each review, hook output and tool result for the report. It
+holds their times, counts, sizes, IDs and the reviewed directory. When the
+journal is busy, they go to `review-log.jsonl` in the state directory. When that
+file is over 8 MiB, the next server that starts renames it to
 `review-log.old.jsonl` and replaces the previous one.
 
-`seguimi report [--days N] [--json]` counts both files, for 7 days by default.
+`seguimi report [--days N] [--json]` counts all of them, for 7 days by default.
 It lists the ten busiest followers and sessions, with totals for the rest.
 Averages are per finished review. An hour counts when the session has an entry
-in it. Items come from the followers that still exist, so `unfollow` removes
-theirs.
+in it. Items come from the followers that still exist, so `unfollow` leaves
+out theirs.
 
 ## Restart and adoption
 

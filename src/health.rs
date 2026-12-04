@@ -278,12 +278,15 @@ struct Condition {
 }
 
 impl Condition {
-    fn set(&mut self, active: bool, now: u64) {
+    /// Returns whether it changed.
+    fn set(&mut self, active: bool, now: u64) -> bool {
+        let changed = self.active != active;
         if active {
             self.active = true;
         } else {
             self.clear(now);
         }
+        changed
     }
 
     fn clear(&mut self, now: u64) {
@@ -430,8 +433,9 @@ impl Health {
         self.blind = Condition::default();
     }
 
-    pub fn backed_off(&mut self, active: bool, now: u64) {
-        self.backing_off.set(active, now);
+    /// Returns whether it changed.
+    pub fn backed_off(&mut self, active: bool, now: u64) -> bool {
+        self.backing_off.set(active, now)
     }
 
     pub fn budget_spent(&mut self, active: bool, now: u64) {

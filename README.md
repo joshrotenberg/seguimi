@@ -149,7 +149,7 @@ These are MCP tools. Ask the session's agent to use them.
 | `review_now` | Request a review now, and optionally wait for it. |
 | `pause`, `resume` | Stop and restart automatic reviews. |
 | `configure` | Change the settings of one reviewer. |
-| `unfollow` | Remove a reviewer and its items. |
+| `unfollow` | Stop a reviewer and hide it with its items. They are deleted after `retention_days`. |
 
 | Command | Purpose |
 | --- | --- |
@@ -200,6 +200,7 @@ At the top level of the file:
 | `auto_follow` | `false` | Attach a reviewer to every session that has none. |
 | `restore` | `true` | Bring a session's reviewers back when the session resumes. |
 | `max_concurrent_reviews` | `2` | Reviews running at the same time in one session. |
+| `retention_days` | `30` | Days until old items and unused reviewers are removed. |
 
 The [reference](docs/reference.md#configuration) lists the remaining settings and
 the environment variables.
