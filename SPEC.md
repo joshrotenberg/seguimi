@@ -305,6 +305,26 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
   session and a Codex reviewer of a Codex session each gave two `high` items. One
   `item` call closed both.
 
+### Live results for build `074fe63`
+
+On 2026-12-03 on macOS, with scratch state and the real CLIs.
+
+- `dev/migrate.py items` passed with `5d406f6` as the old build.
+- `dev/host-smoke.py` gave the same results as for `5d406f6` in all four host and
+  reviewer pairs.
+- With the default settings and a gap of 60 seconds, a Claude reviewer of a
+  Claude Code session reviewed the first turn. A trigger right after it was held
+  (`gap`) and started a review about a minute after the first one ended, while the
+  session was idle. A turn without work was held (`floor`) and started none. The
+  next prompt after the first review had the first-review status line. A Codex
+  reviewer of a Codex session also started its second review after the gap.
+- In the first run, the first review of all three Codex reviewers of Codex
+  sessions timed out, because the model did not answer. The follower that kept
+  running waited (`failures`) and then reviewed again. A second run of the same
+  load passed, including the pacing check.
+- The Codex runs had hooks switched off, so pushed lines in Codex are still not
+  covered.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
