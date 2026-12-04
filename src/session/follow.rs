@@ -430,6 +430,30 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_claude_prompt_after_the_saved_position_is_a_steer() {
+        const TOOL: &str =
+            r#"{"type":"assistant","message":{"id":"m0","stop_reason":"tool_use","content":[]}}"#;
+        const QUEUED: &str = r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":"And this."}}"#;
+        let dir = TestDir::new();
+        let file = write(&dir, "s.jsonl", &[P1, END, P1, TOOL]);
+        let saved = file.path.metadata().unwrap().len();
+        append(&file, &format!("{QUEUED}\n{TOOL}\n"));
+
+        let (follow, events, _) = Follow::open_tail_after(&file, 8192, saved).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Prompt { during: Some(2), text, .. }] if text == "And this."
+        ));
+        let (_, events, _) =
+            Follow::open_tail_after(&file, 8192, follow.position().unwrap()).unwrap();
+        assert!(events.is_empty());
+
+        // The latest turn starts at its first prompt.
+        let (_, start, _) = replay_turn_tail(&file, 8192).unwrap();
+        assert_eq!(start, (P1.len() + END.len() + 2) as u64);
+    }
+
+    #[test]
     fn position_waits_for_queued_items_and_excludes_partial_lines() {
         let dir = TestDir::new();
         let file = write(&dir, NAME, &[]);

@@ -386,6 +386,9 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
 - Prompt tests cover the marks on shortened text and the warning for them.
   Launch tests cover warnings for denied calls in both result formats.
 - A state test rewrites a follower file that has fields of another build.
+- Transcript tests cover messages queued during a Claude Code turn: their text and
+  origin, a message stored in two records, the start of the latest turn, a restart
+  in the middle of a turn, and a tool result that ends a turn.
 - A test with a real repository moves a session into another worktree,
   reloads it there and moves it back. Reviews follow each time.
 - Commit snapshot tests cover reflog dates, squash merges, stash and rebase,
@@ -404,6 +407,7 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
 | Claude tool output could exhaust the capture limit. | The launch requests compact result JSON and probes the CLI version separately. |
 | Pasting the full reviewer prompt as the first user message silenced ordinary hooks. | The prefix raises follower depth. A reviewer record, ancestry or positive worker depth is required to suppress hooks. |
 | Codex recorded a Stop block as a user message, so the reviewer read it as the latest ask. | Standalone `<hook_prompt>` blocks are skipped. A pasted block with text after it stays in the ask. |
+| Claude Code stores a message sent during a turn as a `queued_command` attachment, so the reviewer had an old latest ask (issue 111). | These records are read as user prompts if their origin is `human`. |
 
 ### Open gaps
 
@@ -432,6 +436,7 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
 | Messages to the user | In Codex, whether a hook's `systemMessage` is shown and stays out of the agent's context (`tell_user = "verbose"`). Confirmed for Claude Code in print mode. |
 | Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
+| Session turns | A message sent during a Claude Code turn (issue 111). A tool result with `toolEndsTurn`: no local transcript has one, so the fixture follows the code of CLI 2.1.336. |
 | Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
 
 ## 1. Purpose
@@ -767,7 +772,8 @@ activity, a changed working-tree snapshot or a recheck that has not been
 attempted, and are subject to the pace below:
 
 1. `review_now`: a manual request.
-2. `turn_end`: the target's turn completed or was interrupted.
+2. `turn_end`: the target's turn completed or was interrupted. A Claude Code
+   turn can also end at a tool result (`toolEndsTurn`), without another message.
 3. `tool_calls`: this many tool calls since the last trigger, not counting
    seguimi's own.
 4. `interval`: every `interval_seconds`, only within `idle_seconds` of
@@ -852,7 +858,10 @@ default follower), also in a resumed conversation. Then come:
   count, and only harness output may follow them. Codex skips `<user_shell_command>`,
   injected context records, and messages whose trimmed text starts with
   `<hook_prompt ` and ends with `</hook_prompt>` (the reason a Stop hook gave).
-  Pasted HTML and XML remain user text.
+  Pasted HTML and XML remain user text. A message that the user sends during a
+  Claude Code turn is an attachment of type `queued_command`. It counts as a user
+  prompt if its `commandMode` is `prompt` and its `origin.kind` is `human`. Task
+  notifications and messages of other agents are queued too and do not count;
 - assistant text and tool activity since the last successful review, bounded to
   24 KiB and redacted for common secret shapes. The buffer drops its oldest
   entries when full, including activity retained after a failure, and the
