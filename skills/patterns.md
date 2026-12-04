@@ -23,7 +23,7 @@ If the user asks for a setting that your tool definition does not list, pass it 
 
 ## Focus
 
-Name what to check and what to leave out, such as "Report only problems in the code under `src/`". Files with secrets, such as `.env`, and saved sessions are blocked. A Claude reviewer can be refused when it searches outside the session's directory.
+Name what to check and what to leave out, such as "Report only problems in the code under `src/`". Common credential files, `.env` files, most private key files and saved sessions are blocked. Other files with secrets can be readable. A Claude reviewer can be refused when it searches outside the session's directory.
 
 ## Several reviewers
 
@@ -49,4 +49,4 @@ A reviewer waits for three tool calls or changed files, and for five minutes aft
 | No more items are sent | Narrow the focus or raise `min_severity`. `updates` has the rest. |
 | Reviews less often (`held` for `back_off`) | Its items were not used. Change the focus, or set `automatic` to `true` again to return to the normal pace. |
 
-You can make these changes without asking. Tell the user when you turn off automatic reviews or remove a reviewer.
+You can make these changes without asking. Tell the user when you turn off automatic reviews or remove a reviewer. Inactive reviewers can belong to other sessions. Remove one only if the user agrees, because its items are hidden too.

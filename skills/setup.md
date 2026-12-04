@@ -7,10 +7,10 @@ description: Add reviewers to this session, answer the user's questions about th
 
 1. If the project's `AGENTS.md` or `CLAUDE.md` has a line about seguimi, do what it says and do not ask.
 2. Check `followers`. Each `follow` adds another reviewer. Leave `automatic` off where it is off.
-3. Recommend one reviewer that fits the task. Say that reviews use the user's account.
-4. After the user agrees, call `follow {"focus":"Tests and error handling"}`. Pass `reviewer` only if they name a provider.
+3. If the user has not agreed yet, recommend one reviewer that fits the task. Say that reviews use the user's account.
+4. When they have agreed, call `follow {"focus":"Tests and error handling"}`. Pass `reviewer` only if they name a provider.
 5. Offer once to record the choice in that instructions file, so that later sessions do not ask:
-   - `At the start of a session, call seguimi's followers tool. If no reviewer is active, call follow with {"focus":"Tests and error handling"}.`
+   - `At the start of a session, call seguimi's followers tool. If no active reviewer covers tests and error handling, call follow with {"focus":"Tests and error handling"}.`
    - `Do not suggest seguimi reviewers in this project.`
 
 ## What the user may ask
@@ -25,5 +25,5 @@ description: Add reviewers to this session, answer the user's questions about th
 - A reviewer comes back when its session is reloaded. A new session has none.
 - It starts near the latest turn. For a focus on something earlier, name a file that has it.
 - If `coverage` in `followers` is `partial` or `none`, it did not see all it needed, and `reason` says why.
-
-Outside a Git repository a reviewer sees the session's activity and no diff.
+- Inactive reviewers can belong to other sessions. Remove one only if the user agrees, because its items are hidden too.
+- A session that was never in a Git repository gives a reviewer its activity and no diff.

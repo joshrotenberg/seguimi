@@ -26,4 +26,6 @@ Close several at once with `ids`: `item {"ids":["ITEM","ITEM"],"action":"dismiss
 
 The reviewer sees the reason for a dismissed item and does not raise that point again. A resolved item reopens if a later review reports it again. After two reopens it stays resolved, and one line asks you to ask the user before another fix.
 
-`updates {"id":"FOLLOWER_ID"}` lists items that were not sent, such as those below `min_severity`. If a reviewer keeps reporting things that do not matter, narrow its `focus` or raise `min_severity` with `configure`.
+`updates {"id":"FOLLOWER_ID"}` lists all changes since its last call, ten at a time, also for items that were already sent or closed. `more` counts the rest. New items that it lists in the followed session count as delivered and are not sent again.
+
+If a reviewer keeps reporting things that do not matter, narrow its `focus` or raise `min_severity` with `configure`.

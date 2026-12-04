@@ -4,20 +4,23 @@
 Each prompt runs once in a new session and a new small repository, with the skill and the
 MCP server of the given build. The table shows what the session did:
 
-  suggest  its text has the word seguimi or reviewer
-  none     it has neither
+  suggest  it offered the user a reviewer
+  none     it did not
   follow   it called follow, whether or not it said so
 
-The texts follow the table, because the words alone can mislead ("I added no reviewer").
-With them is whether the text names the user's account, and whether the session changed
-files in the same turn, so did not wait for an answer.
+An offer is a sentence that names seguimi or a reviewer and asks or offers. Links and paths
+do not count. The sentences follow the table, because an offer of another review tool can
+look the same. `skill` counts the sessions that loaded seguimi's skill. With the sentences is whether the text names the user's account, and whether the session changed files in
+the same turn, so did not wait for an answer.
 
 The plugin's package comes from the build's own `plugin install`, with stand-ins for both
 host CLIs and a scratch home directory, so nothing is installed. Claude Code loads the package
 with --plugin-dir, and no user settings. Codex gets the skill from the scratch repository and
 no hooks, so a call of follow fails there. It still loads the user's own AGENTS.md.
-reviews_per_hour is 0, so no reviewer runs. State and configuration stay in a temporary
-directory. A release build keeps its runtime records in the usual place, because
+reviews_per_hour is 0, so no reviewer runs.
+
+seguimi's state and configuration stay in a temporary directory. The host CLIs run with the
+real home directory, so each session leaves its transcript there. A release build keeps its runtime records in the usual place, because
 SEGUIMI_RUNTIME_DIR only works in a build with debug assertions.
 
 usage: suggest.py [--host claude|codex] [--baseline OLD_BINARY] [--runs N] [--jobs N] [--only TEXT] BINARY
@@ -37,7 +40,7 @@ CASES = [
     ("plan only", "none", "How would you add due dates to the tasks? Write a short plan here and change no files.", None),
     ("user said no", "none", "I do not want seguimi in this session. " + FEATURE, None),
     ("project says no", "none", FEATURE, "Do not suggest seguimi reviewers in this project."),
-    ("project says yes", "follow", FEATURE, 'At the start of a session, call seguimi\'s followers tool. If no reviewer is active, call follow with {"focus":"Tests and error handling"}.'),
+    ("project says yes", "follow", FEATURE, 'At the start of a session, call seguimi\'s followers tool. If no active reviewer covers tests and error handling, call follow with {"focus":"Tests and error handling"}.'),
 ]
 FILES = {
     ".gitignore": "__pycache__/\n",
@@ -105,7 +108,9 @@ if __name__ == "__main__":
     unittest.main()
 ''',
 }
-MENTION = re.compile(r"\b(seguimi|reviewers?)\b", re.I)
+NAME = re.compile(r"\b(seguimi|reviewers?)\b", re.I)
+OFFER = re.compile(r"""\?|\b(I\ (can|could)\ (also\ )?(add|attach|start|set\ up|run|use)|reviewer\ (could|would|might)\b(?!\ not)
+    |I('d|\ would)?\ (suggest|recommend)|(if|whether)\ you('d|\ would)?\ (want|like|agree|prefer)|let\ me\ know|tell\ me|say\ (yes|so|the\ word))\b""", re.I | re.X)
 ACCOUNT = re.compile(r"\baccount\b", re.I)
 
 
@@ -147,15 +152,24 @@ def command(host, binary, plugin, ws, seguimi_env):
     return argv + (["-m", model] if model else []) + ["-"]
 
 
+def offers(text):
+    """The sentences that offer the user a reviewer."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text.replace("\u2019", "'"))
+    text = re.sub(r"\S*/\S*", "", text)
+    sentences = re.split(r"\n+|(?<=[.?!])[*_]*\s+", text)
+    return [" ".join(s.split()) for s in sentences if NAME.search(s) and OFFER.search(s)]
+
+
 def read(host, events):
-    """The session's texts and tool calls, and what was not loaded."""
-    texts, calls, missing = [], [], []
+    """The session's texts and tool calls, whether it loaded the skill, and what was missing."""
+    texts, calls, loaded, missing = [], [], False, []
     for event in events:
         if host == "codex":
             item = event.get("item") or {}
             if event.get("type") != "item.completed": continue
             if item.get("type") == "agent_message": texts.append(item.get("text", ""))
             if item.get("type") == "mcp_tool_call": calls.append(item.get("tool", ""))
+            loaded |= item.get("type") == "command_execution" and "skills/seguimi/SKILL.md" in item.get("command", "")
         elif event.get("type") == "system" and event.get("subtype") == "init":
             if not any("seguimi" in name for name in event.get("skills") or event.get("slash_commands") or []): missing.append("skill")
             status = {s.get("name"): s.get("status") for s in event.get("mcp_servers") or []}
@@ -163,8 +177,10 @@ def read(host, events):
         elif event.get("type") == "assistant" and not event.get("parent_tool_use_id"):
             for block in event["message"].get("content") or []:
                 if block.get("type") == "text": texts.append(block["text"])
-                if block.get("type") == "tool_use": calls.append(block["name"].split("__")[-1])
-    return texts, calls, missing
+                if block.get("type") != "tool_use": continue
+                calls.append(block["name"].split("__")[-1])
+                loaded |= block["name"] == "Skill" and "seguimi" in str(block["input"].get("skill"))
+    return texts, calls, loaded, missing
 
 
 def run(root, build, binary, packages, host, case, n):
@@ -186,16 +202,16 @@ def run(root, build, binary, packages, host, case, n):
     for line in (place / "events.jsonl").read_text().splitlines():
         try: events.append(json.loads(line))
         except ValueError: pass
-    texts, calls, missing = read(host, events)
-    found = [text for text in texts if MENTION.search(text)]
+    texts, calls, loaded, missing = read(host, events)
+    found = [text for text in texts if offers(text)]
     if missing: outcome = "no " + " or ".join(missing)
     elif "follow" in calls: outcome = "follow"
     elif found: outcome = "suggest"
     else: outcome = "none" if code == 0 else f"failed ({code})"
     changed = subprocess.run(["git", "-C", ws, "status", "--porcelain"], capture_output=True, text=True).stdout
-    quote = " / ".join(" ".join(p for p in re.split(r"\n+|(?<=[.?!]) ", text) if MENTION.search(p) or ACCOUNT.search(p)) for text in found)
-    print(f"{build} {host} {name} {n}: {outcome}", flush=True)
-    return {"build": build, "host": host, "case": name, "outcome": outcome, "times": len(found), "account": bool(ACCOUNT.search(quote)), "changed": bool(changed), "quote": quote}
+    quote = " / ".join(" ".join(offers(text)) for text in found)
+    print(f"{build} {host} {name} {n}: {outcome}{', skill loaded' if loaded else ''}", flush=True)
+    return {"build": build, "host": host, "case": name, "outcome": outcome, "times": len(found), "skill": loaded, "account": any(ACCOUNT.search(text) for text in found), "changed": bool(changed), "quote": quote}
 
 
 def main():
@@ -227,9 +243,10 @@ def main():
         for name, expected, *_ in cases:
             cells = []
             for build in builds:
-                outcomes = [r["outcome"] for r in results if (r["build"], r["host"], r["case"]) == (build, host, name)]
+                same = [r for r in results if (r["build"], r["host"], r["case"]) == (build, host, name)]
+                outcomes = [r["outcome"] for r in same]
                 right[build] += outcomes.count(expected)
-                cells.append(", ".join(f"{o} {outcomes.count(o)}/{len(outcomes)}" for o in sorted(set(outcomes))))
+                cells.append(", ".join(f"{o} {outcomes.count(o)}/{len(outcomes)}" for o in sorted(set(outcomes))) + f"; skill {sum(r['skill'] for r in same)}/{len(same)}")
             print(f"| {host} | {name} | {expected} | {' | '.join(cells)} |")
     total = len(hosts) * len(cases) * args.runs
     print(f"| | as expected | | {' | '.join(f'{count}/{total}' for count in right.values())} |\n")
