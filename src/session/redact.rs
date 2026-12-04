@@ -55,7 +55,7 @@ fn rules() -> &'static [Rule] {
             rule("aws", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", 0),
             rule(
                 "stripe",
-                r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}",
+                r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}",
                 0,
             ),
             rule("slack", r"\bxox[abposr]-[A-Za-z0-9-]{10,}", 0),
@@ -353,6 +353,7 @@ mod tests {
             "\"input_tokens\":12345678",
             "the password field is required",
             "sk-short",
+            "fn sk_test_connection()",
         ] {
             assert_eq!(r(s), s);
         }

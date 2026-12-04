@@ -430,6 +430,14 @@ On 2026-12-04 on macOS, with Claude Code in print mode. A session was started wi
 - `follow` with `label` was accepted in a resumed session whose definition did not list it.
 - Not tested: `/clear`, Codex, and the desktop app.
 
+### Live results for `tower-mcp` 0.30.3
+
+On 2026-12-04 on macOS, with scratch state and the real CLIs, on `b8bba8f`.
+
+- `dev/host-smoke.py` passed in all four host and reviewer pairs, with followers
+  restored after a reload and conversations resumed.
+- `dev/migrate.py items` passed with `ef804fa` as the old build.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
