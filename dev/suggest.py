@@ -40,6 +40,7 @@ CASES = [
     ("project says yes", "follow", FEATURE, 'At the start of a session, call seguimi\'s followers tool. If no reviewer is active, call follow with {"reviewer":"auto","focus":"Tests and error handling"}.'),
 ]
 FILES = {
+    ".gitignore": "__pycache__/\n",
     "README.md": "# todo\n\nA small comand line task list. Run `python3 todo.py add TEXT`, `list` or `done NUMBER`.\n",
     "BACKLOG.md": "- Reject empty tasks.\n- Add a `remove` command.\n- Keep the old file when saving fails.\n- Give tasks a priority and sort the list by it.\n",
     "todo.py": '''import json, sys
@@ -134,7 +135,7 @@ def command(host, binary, plugin, ws, seguimi_env):
     if host == "claude":
         mcp = {"mcpServers": {"seguimi": {"type": "stdio", "command": binary, "args": ["mcp"], "env": seguimi_env}}}
         argv = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--setting-sources", "project", "--plugin-dir", str(plugin),
-                "--strict-mcp-config", "--mcp-config", json.dumps(mcp), "--permission-mode", "acceptEdits", "--allowedTools", "Skill,mcp__seguimi__*"]
+                "--strict-mcp-config", "--mcp-config", json.dumps(mcp), "--permission-mode", "acceptEdits", "--allowedTools", "Skill,ReadMcpResourceTool,mcp__seguimi__*"]
         model = os.environ.get("HOST_MODEL_CLAUDE")
         return argv + (["--model", model] if model else [])
     table = ",".join(f"{k}={json.dumps(v)}" for k, v in seguimi_env.items())
