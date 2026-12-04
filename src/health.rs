@@ -117,7 +117,7 @@ impl ErrorClass {
         match self {
             Self::SignIn => "sign-in",
             Self::Cli => "reviewer CLI or its options",
-            Self::Sandbox => "missing sandbox",
+            Self::Sandbox => "missing sandbox, which needs bubblewrap and socat on Linux",
             Self::Path => "unsafe path",
             Self::Timeout => "timeout",
             Self::Limit => "rate or usage limit",
@@ -441,7 +441,8 @@ impl Health {
             at,
             stopped,
         });
-        self.failing.active = count > 1;
+        // Trying again does not add a sandbox.
+        self.failing.active = count > 1 || class == ErrorClass::Sandbox;
         if stopped {
             self.stopped.active = true;
         } else {
@@ -545,6 +546,8 @@ impl Health {
             let failures = self.failures.filter(|_| !paused)?;
             let (state, condition) = if failures.stopped {
                 ("stopped after failed reviews", &mut self.stopped)
+            } else if failures.count == 1 {
+                ("cannot review", &mut self.failing)
             } else {
                 ("keeps failing its reviews", &mut self.failing)
             };
@@ -783,6 +786,17 @@ mod tests {
         assert!(tell(ErrorClass::SignIn).is_none());
         assert!(tell(ErrorClass::SignIn).unwrap().contains("stopped after"));
         assert!(tell(ErrorClass::SignIn).is_none());
+    }
+
+    #[test]
+    fn a_missing_sandbox_is_told_after_one_failure() {
+        let mut health = Health::default();
+        health.failed(ErrorClass::Sandbox, 1);
+        assert_eq!(
+            health.tell("a", false, 2, |_| true).unwrap(),
+            "[seguimi] status, not a review item. Follower a cannot review (missing sandbox, which needs bubblewrap and socat on Linux). Tell the user."
+        );
+        assert!(health.tell("a", false, 3, |_| true).is_none());
     }
 
     #[test]

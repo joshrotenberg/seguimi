@@ -5369,6 +5369,80 @@ fn denied_reviewer_calls_become_a_warning() {
 }
 
 #[test]
+fn a_missing_sandbox_is_reported_with_its_reason() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    let reason = "Error: sandbox required but unavailable: bubblewrap (bwrap) not installed";
+    executable(
+        &fixture.root().join("bin/claude"),
+        &format!("#!/bin/sh\necho '{reason}' >&2\nexit 1\n"),
+    );
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"reviewer":"claude","capture_diff":false,"automatic":false}));
+    append_claude_turn(&fixture, &path, "First ask", "First answer");
+    let reply = peer.tool("review_now", json!({"id":id,"wait_seconds":20}));
+    assert_eq!(reply["review"]["failure"], "sandbox");
+    let error = reply["review"]["error"].as_str().unwrap();
+    assert!(error.contains(reason), "{error}");
+    assert_eq!(
+        status_lines(fixture.hook("claude", "UserPromptSubmit")),
+        [format!(
+            "[seguimi] status, not a review item. Follower {id} cannot review (missing sandbox, which needs bubblewrap and socat on Linux). Tell the user."
+        )]
+    );
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn a_review_whose_commands_could_not_run_is_partial() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let said = json!({"level":"full", "reason":"The shell failed.", "commands":"none_could_run"});
+    fixture.provider_reply("claude", &json!({"items":[], "coverage":said}).to_string());
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID, "reviewer":"claude", "capture_diff":false}));
+    append_claude_turn(&fixture, &path, "First ask", "First answer");
+    wait_until(|| peer.follower(&id)["last_review"].is_object());
+    assert_eq!(
+        peer.follower(&id)["last_review"]["coverage"],
+        json!({"level":"partial", "reason":"The reviewer's commands could not run. The shell failed."})
+    );
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn a_refused_command_does_not_lower_coverage() {
+    for (provider, denied) in [
+        (
+            "claude",
+            r#""permission_denials":[{"tool_name":"Bash","tool_input":{"command":"git log"}}]"#,
+        ),
+        (
+            "codex",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"status\":\"declined\"}}\n",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let path = fixture.transcript("claude");
+        fs::write(fixture.root().join(provider).join("denied-calls"), denied).unwrap();
+        let said = json!({"level":"full", "reason":null, "commands":"none_tried"});
+        fixture.provider_reply(provider, &json!({"items":[], "coverage":said}).to_string());
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID, "reviewer":provider, "capture_diff":false}));
+        append_claude_turn(&fixture, &path, "First ask", "First answer");
+        wait_until(|| peer.follower(&id)["last_review"].is_object());
+        let review = peer.follower(&id)["last_review"].clone();
+        assert_eq!(review["coverage"], json!({"level":"full"}));
+        assert_eq!(review["warnings"].as_array().unwrap().len(), 1);
+        let prompt = fixture.last_launch(provider).prompt;
+        assert!(prompt.contains("policy refused does not count as tried"));
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped(provider);
+    }
+}
+
+#[test]
 fn a_denied_read_of_a_named_file_lowers_coverage() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
@@ -6260,6 +6334,47 @@ fn a_session_put_back_outside_git_is_reviewed_in_its_last_repository() {
         assert!(peer.close().unwrap().success());
         fixture.assert_stopped("codex");
     }
+}
+
+#[test]
+fn coverage_names_the_repository_that_was_reviewed() {
+    let fixture = Fixture::new();
+    let git = fixture.root().join("bin/git");
+    fs::remove_file(&git).unwrap();
+    let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"reviewer":"codex","automatic":false}));
+    let [first, second] = ["first", "second"].map(|name| {
+        let tree = fixture.cwd.join(name);
+        fs::create_dir(&tree).unwrap();
+        snapshot_git(&fixture, &["-C", name, "init", "-q"], None);
+        fs::write(tree.join("new.txt"), name).unwrap();
+        tree
+    });
+    let review = |peer: &mut Peer| {
+        let reply = peer.tool("review_now", json!({"id":id,"wait_seconds":20}));
+        let reason = reply["review"]["coverage"]["reason"].clone();
+        let note = format!("The diff is from {}, ", first.display());
+        assert!(reason.as_str().unwrap().starts_with(&note), "{reply}");
+        let reviewed = fixture.last_launch("codex").read("native-cwd");
+        assert_eq!(Path::new(reviewed.trim()), first);
+    };
+    append_claude_turn_in(&first, &path, "Visit", "Done");
+    wait_until(|| peer.follower(&id)["target"]["cwd"] == json!(first));
+    append_claude_turn_in(&fixture.cwd, &path, "Put back", "Done");
+    review(&mut peer);
+    // Git needs too long to find the second one.
+    executable(
+        &git,
+        "#!/bin/sh\ncase \"$*\" in *--show-toplevel*) exec sleep 3;; esac\nexec /usr/bin/git \"$@\"\n",
+    );
+    for directory in [&second, &fixture.cwd] {
+        append_claude_turn_in(directory, &path, "Visit", "Done");
+        review(&mut peer);
+    }
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
 }
 
 #[test]

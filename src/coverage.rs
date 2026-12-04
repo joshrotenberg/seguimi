@@ -22,16 +22,26 @@ impl Coverage {
         reason: None,
     };
 
-    /// Reads what the reviewer said.
+    /// Reads what the reviewer said. One whose commands could not run checked only
+    /// a part, also when it read every file.
     pub fn parse(value: &Value) -> Option<Self> {
         let level = value["level"].as_str().or(value.as_str())?;
-        let level = serde_json::from_value(level.trim().to_ascii_lowercase().into()).ok()?;
+        let mut level = serde_json::from_value(level.trim().to_ascii_lowercase().into()).ok()?;
+        let no_commands = value["commands"] == "none_could_run";
+        if no_commands && matches!(level, Level::Full | Level::Unknown) {
+            level = Level::Partial;
+        }
         let reason = value["reason"]
             .as_str()
             .map(|reason| reason.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|reason| !reason.is_empty())
             .map(|reason| shortened(&reason, 300));
-        Some(Self { level, reason })
+        let said = Self { level, reason };
+        Some(if no_commands {
+            said.with_note("The reviewer's commands could not run.")
+        } else {
+            said
+        })
     }
 
     /// Lowers it to what seguimi knows. A review that had nothing to look at
@@ -52,8 +62,8 @@ impl Coverage {
         }
     }
 
-    /// Adds where the diff is from, or why there is none.
-    pub fn with_diff(mut self, note: &str) -> Self {
+    /// Puts what seguimi knows before what the reviewer said.
+    pub fn with_note(mut self, note: &str) -> Self {
         let said = self.reason.unwrap_or_default();
         self.reason = Some(shortened(format!("{note} {said}").trim_end(), 300));
         self
@@ -154,6 +164,27 @@ mod tests {
             let path = [path.into()];
             let needed = needed(&path, dir.path(), focus, &[&diff]);
             assert_eq!(needed.is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn a_review_without_working_commands_is_partial() {
+        for (level, commands, expected) in [
+            ("full", "ran", Level::Full),
+            ("full", "none_tried", Level::Full),
+            ("full", "none_could_run", Level::Partial),
+            ("none", "none_could_run", Level::None),
+        ] {
+            let value = serde_json::json!({
+                "level":level, "reason":"Read all files.", "commands":commands
+            });
+            let coverage = Coverage::parse(&value).unwrap();
+            assert_eq!(coverage.level, expected);
+            let reason = match commands {
+                "none_could_run" => "The reviewer's commands could not run. Read all files.",
+                _ => "Read all files.",
+            };
+            assert_eq!(coverage.reason.as_deref(), Some(reason));
         }
     }
 

@@ -276,7 +276,8 @@ pub struct ReviewSummary<'a> {
 pub struct FollowerTarget<'a> {
     #[serde(flatten)]
     pub session: &'a SessionKey,
-    /// The session's working directory.
+    /// The directory that reviews cover, or with `repository` the one that the
+    /// session is in.
     pub cwd: Option<&'a std::path::Path>,
     /// The repository that reviews cover, when the session was put back outside Git.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -466,6 +467,9 @@ pub struct ReviewOutcome {
     /// Why it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<ErrorClass>,
+    /// The start of its error text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Automatic reviews wait for `configure` or `review_now`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
