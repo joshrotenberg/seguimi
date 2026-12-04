@@ -2,8 +2,8 @@
 
 This document describes the design of the current build and the reasons behind it. It is
 written for contributors. The [README](README.md) covers installation and first use. The
-[reference](docs/reference.md) has the tools, settings, limits and statuses, and they are not
-repeated here.
+[reference](docs/reference.md) has the tools, limits and statuses, [settings](docs/settings.md) has
+the settings, and [privacy](docs/privacy.md) says what a review sends. They are not repeated here.
 
 - [Purpose](#purpose)
 - [Parts](#parts)
