@@ -2207,6 +2207,8 @@ fn codex_policy_pins_fresh_and_resumed_arguments_and_environment() {
             "-c",
             "skills.include_instructions=false",
             "-c",
+            r#"shell_environment_policy.exclude=["OPENAI_API_KEY","CODEX_API_KEY","CODEX_ACCESS_TOKEN","OPENAI_BASE_URL"]"#,
+            "-c",
             r#"approval_policy="never""#,
             "-c",
             permissions,
@@ -2486,13 +2488,28 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
         );
         // SAFETY: getuid takes no arguments and cannot fail.
         let uid = unsafe { libc::getuid() };
+        let mut settings: Value = serde_json::from_str(settings).unwrap();
+        // Commands get none of the variables that the CLI signs in with.
+        let hidden = settings["sandbox"]["credentials"].take();
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+        ] {
+            let entry = json!({"name":name, "mode":"deny"});
+            let entries = hidden["envVars"].as_array().unwrap();
+            assert!(entries.contains(&entry), "{name}");
+        }
         assert_eq!(
-            serde_json::from_str::<Value>(settings).unwrap(),
+            settings,
             json!({
                 "permissions":{"deny":deny}, "disableAllHooks":true, "crossSessionInbound":"refuse",
                 "sandbox":{
                     "enabled":true, "failIfUnavailable":true, "allowUnsandboxedCommands":false,
-                    "autoAllowBashIfSandboxed":true,
+                    "autoAllowBashIfSandboxed":true, "credentials":null,
                     "filesystem":{"denyRead":read, "denyWrite":[
                         "//**", format!("/{}/**", fixture.cwd.display()),
                         format!("//tmp/claude-{uid}/-*"), format!("//private/tmp/claude-{uid}/-*")
@@ -6657,6 +6674,66 @@ fn renamed_credential_files_are_withheld_from_committed_changes() {
     assert!(!prompt.contains("merge with changes"), "{prompt}");
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
+}
+
+#[test]
+fn changes_in_a_home_directory_leave_out_private_paths() {
+    for reviewer in ["claude", "codex"] {
+        let fixture = Fixture::new();
+        // This test needs a real repository, so drop the stand-in for Git.
+        fs::remove_file(fixture.root().join("bin/git")).unwrap();
+        let home = fixture.root().join("home");
+        let git = |args: &[&str]| {
+            snapshot_git(
+                &fixture,
+                &[&["-C", home.to_str().unwrap()], args].concat(),
+                None,
+            );
+        };
+        let files = [
+            ".aws/config",
+            ".ssh/config",
+            ".config/gh/hosts.yml",
+            ".docker/config.json",
+            ".claude.json",
+            ".codex/auth.json",
+            ".bash_history",
+        ];
+        let write = |text: &str| {
+            for file in files.into_iter().chain(["notes.txt"]) {
+                let path = home.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let kind = if file == "notes.txt" {
+                    "PUBLIC"
+                } else {
+                    "PRIVATE"
+                };
+                fs::write(path, format!("{kind} {text}\n")).unwrap();
+            }
+        };
+        let path = fixture.transcript("claude");
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+        write("UNTRACKED");
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID, "reviewer":reviewer}));
+        let mut review = |count: usize, text: &str| {
+            append_claude_turn_in(&home, &path, &format!("Turn {count}"), "Done");
+            peer.wait_reviews(&id, count);
+            let prompt = fixture.last_launch(reviewer).prompt;
+            assert!(prompt.contains(&format!("PUBLIC {text}")), "{prompt}");
+            assert!(!prompt.contains("PRIVATE"), "{prompt}");
+        };
+        review(1, "UNTRACKED");
+        write("COMMITTED");
+        git(&[&["add", "-f", "notes.txt"], files.as_slice()].concat());
+        git(&["commit", "-q", "-m", "all"]);
+        review(2, "COMMITTED");
+        write("CHANGED");
+        review(3, "CHANGED");
+        assert!(peer.close().unwrap().success());
+        fixture.assert_stopped(reviewer);
+    }
 }
 
 #[test]

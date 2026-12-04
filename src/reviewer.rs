@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Effort, ReviewerPlan, validate_model},
+    config::{Effort, ReviewerPlan, validate_model},
     deny::{DeniedFiles, ImportedRules},
     session::{self, Provider},
     storage::{ReviewProcesses, SessionKey},
@@ -196,6 +196,34 @@ impl Launcher {
         Ok(result)
     }
 
+    /// The files that the reviewer's rules keep it from reading, except those that
+    /// `changes` knows by name.
+    pub fn denied_files(&self, provider: Provider, cwd: &Path, started_in: &Path) -> DeniedFiles {
+        let read = || -> Result<DeniedFiles> {
+            let private = private_paths(
+                provider.name(),
+                cwd,
+                &self.state_dir,
+                self.config_path.as_deref(),
+                std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+            )?;
+            // Codex reviewers import no rules.
+            let mut denied = DeniedFiles::default();
+            if provider == Provider::Claude {
+                let imported = ImportedRules::read(cwd, started_in, &private.claude_home)?;
+                denied = DeniedFiles::new(&imported.rules, cwd)?;
+            }
+            for (path, _) in private.paths {
+                for path in literal_and_canonical(&path) {
+                    denied.add(&path.to_string_lossy());
+                }
+            }
+            Ok(denied)
+        };
+        // The launch reports what is wrong with the rules.
+        read().unwrap_or_else(|_| DeniedFiles::all())
+    }
+
     async fn codex(
         &self,
         plan: &ReviewerPlan,
@@ -239,6 +267,10 @@ impl Launcher {
             .config("agents.enabled=false")
             .config("project_doc_max_bytes=0")
             .config("skills.include_instructions=false")
+            .config(format!(
+                "shell_environment_policy.exclude={}",
+                json!(sign_in_variables(Provider::Codex))
+            ))
             .config(r#"approval_policy="never""#)
             .config(permissions)
             .config(default_permissions);
@@ -906,19 +938,6 @@ fn codex_permissions(
     Ok((permissions, format!(r#"default_permissions="{profile}""#)))
 }
 
-/// The files that the reviewer's imported rules keep it from reading. Codex
-/// reviewers import none.
-pub fn denied_files(provider: Provider, cwd: &Path, started_in: &Path) -> DeniedFiles {
-    if provider == Provider::Codex {
-        return DeniedFiles::default();
-    }
-    // The launch reports what is wrong with the rules.
-    config::home_dir("CLAUDE_CONFIG_DIR", ".claude")
-        .and_then(|home| ImportedRules::read(cwd, started_in, &cwd.join(home)).ok())
-        .and_then(|imported| DeniedFiles::new(&imported.rules, cwd).ok())
-        .unwrap_or_else(DeniedFiles::all)
-}
-
 fn claude_settings(
     cwd: &Path,
     started_in: &Path,
@@ -989,6 +1008,10 @@ fn claude_settings(
         format!("//private/tmp/claude-{uid}/-*"),
     ]);
 
+    let hidden: Vec<_> = sign_in_variables(Provider::Claude)
+        .into_iter()
+        .map(|name| json!({"name": name, "mode": "deny"}))
+        .collect();
     let settings = json!({
         "permissions": {"deny": deny},
         "disableAllHooks": true,
@@ -998,6 +1021,7 @@ fn claude_settings(
             "failIfUnavailable": true,
             "allowUnsandboxedCommands": false,
             "autoAllowBashIfSandboxed": true,
+            "credentials": {"envVars": hidden},
             "filesystem": {"denyRead": read, "denyWrite": write},
             "network": {"allowedDomains": [], "allowUnixSockets": [], "allowLocalBinding": false}
         }
@@ -1119,6 +1143,21 @@ const PRIVATE_PATHS: &[(&str, bool)] = &[
 
 type Environment = BTreeMap<String, String>;
 
+/// What the CLI signs in with, and its endpoints. The commands of a reviewer get
+/// none of it.
+fn sign_in_variables(provider: Provider) -> Vec<&'static str> {
+    match provider {
+        Provider::Claude => {
+            let cloud = CLOUD_AUTH.iter().flat_map(|(_, names)| names.iter());
+            CLAUDE_AUTH.iter().chain(cloud).copied().collect()
+        }
+        Provider::Codex => {
+            let names = codex_wrapper::auth::AUTH_ENV_VARS.into_iter();
+            names.chain(["OPENAI_BASE_URL"]).collect()
+        }
+    }
+}
+
 fn child_env(provider: Provider, depth: u64) -> Environment {
     let cloud_auth: Vec<_> = CLOUD_AUTH
         .iter()
@@ -1141,10 +1180,7 @@ fn child_env(provider: Provider, depth: u64) -> Environment {
                 Provider::Claude => {
                     CLAUDE_AUTH.contains(&key.as_str()) || cloud_auth.contains(&key.as_str())
                 }
-                Provider::Codex => {
-                    codex_wrapper::auth::AUTH_ENV_VARS.contains(&key.as_str())
-                        || key == "OPENAI_BASE_URL"
-                }
+                Provider::Codex => sign_in_variables(provider).contains(&key.as_str()),
             };
             let allowed = auth
                 || BASELINE.contains(&key.as_str())

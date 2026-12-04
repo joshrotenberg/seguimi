@@ -155,7 +155,7 @@ impl DeniedFiles {
 
     /// Adds an absolute pattern, also with the symbolic links before its first
     /// wildcard resolved, because Git names files by their resolved path.
-    fn add(&mut self, pattern: &str) {
+    pub fn add(&mut self, pattern: &str) {
         for pattern in expand_braces(pattern) {
             self.add_expanded(&pattern);
         }

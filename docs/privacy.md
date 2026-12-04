@@ -22,6 +22,7 @@ recognized. Shortened text is marked, and the review's `warnings` say so.
 | Left out | Still sent |
 | --- | --- |
 | Changes to files with [private names](../SPEC.md#prompt), such as `.env` or keys. Only the file name is sent. | Tool calls of the session that read or write such a file, with their results. A copy under another name, if Git does not report it as a copy. |
+| Changes to the [private paths](../SPEC.md#both-providers) that a reviewer may not read, such as `~/.aws`. Only the file name is sent. | Tool calls of the session that read or write such a file, with their results |
 | Changes to files that your Claude Code deny rules block, for a Claude reviewer | These changes, for a Codex reviewer |
 | All code changes, with [`capture_diff`](settings.md) set to `false` | The text of edits in tool calls, and files that the reviewer opens |
 | Activity inside subagents | Their file changes |

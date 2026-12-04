@@ -772,8 +772,9 @@ impl Task {
     ) -> Result<Option<Subject>> {
         let last_review = definition.last_review.as_ref();
         let last_review_failed = last_review.is_some_and(|review| review.error.is_some());
-        let denied =
-            reviewer::denied_files(control.reviewer.provider, &control.cwd, &self.started_in);
+        let provider = control.reviewer.provider;
+        let launcher = &self.turns.launcher;
+        let denied = launcher.denied_files(provider, &control.cwd, &self.started_in);
         let diff = if control.settings.capture_diff {
             let capture = capture_diff(&control.cwd, &denied, self.store.root());
             let Some(captured) = self.turns.unless_stopped(capture).await else {
