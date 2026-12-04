@@ -454,6 +454,20 @@ turn on the same state:
   the new build had created. Each had its old delivery. The new build then loaded
   them again.
 
+Checked on 2026-12-04 on macOS with the real CLIs in scratch state, from
+`full-scope` to `ef03cbf`, in all four host and reviewer pairs. Each reviewer was
+saved with `quiet` delivery, `verbose`, the Stop block and rechecks on.
+
+- Every reviewer came back after the reload and resumed its conversation.
+- In Claude Code, the two waiting items were not pushed and the next new item was.
+  The same holds for `349e233` with a Claude reviewer.
+- Not covered: pushed lines in Codex, and a rollback with the real CLIs.
+
+Known gaps for a reviewer that was on `quiet`: a waiting notice about a point at the
+reopen limit is never sent, also when a later review reports the point again. A
+status condition that was already active at the upgrade is reported only after it
+clears and returns.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
