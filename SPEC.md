@@ -1114,7 +1114,7 @@ came with a closing action names it in `action`.
 | Status | Set by | Effect |
 | --- | --- | --- |
 | `new` | A review, `reopen`, a repeated report, a still-open recheck. | Eligible for delivery. |
-| `delivered` | Push delivery or a Stop block. | Not pushed again. |
+| `delivered` | Push delivery, a Stop block, or `updates` called by the followed session. | Not pushed again. |
 | `acked`, `dismissed` | `item`. | Never delivered by hooks. A repeated report is dropped. |
 | `resolved` | `item` `resolve`. | Never delivered by hooks. A repeated report can reopen it. With `rechecks`, the next review checks it. An unanswered recheck stays pending without triggering reviews by itself. |
 | `disputed` | Still-open recheck at the reopen limit. | Push or offer delivers one line with the reopen count and asks the host to consult the user before another fix. Disputes bypass the minimum delivery severity and cannot block Stop. While `rechecks` is off, a stored one counts as closed and is not delivered. |
@@ -1168,7 +1168,7 @@ Hook events and their behavior, identical for both hosts:
 
 | Mode | Hook output |
 | --- | --- |
-| `push` | Up to `lines_per_delivery` lines per follower: `[seguimi]`, "reviewer {kind}, verify before acting", severity if there is one, title (at most 200 characters) and URI. The most severe of all followers come first. Items below `min_severity` are skipped. |
+| `push` | Up to `lines_per_delivery` lines per follower: `[seguimi]`, "reviewer {kind}, verify before acting", severity if there is one, title (at most 200 characters) and URI. The most severe of all followers are chosen first, then the oldest. Each follower's lines stay together. Items below `min_severity` are skipped. |
 | `offer` | One line announcing new items and pointing to `updates`. |
 | `quiet` | Status lines only. |
 
@@ -1179,7 +1179,9 @@ hour, Stop blocks included. When items are left over, one line follows:
 
 `[seguimi] status, not a review item. {n} item(s) waiting, highest severity {severity}. Call updates.`
 
-An item that the session has read with `updates` is not pushed. A follower at its
+It counts only the items of followers that the session owns and that are running,
+because only those answer `updates`. The lines are chosen over all followers
+before anything is written, and each follower is then saved once. A follower at its
 hourly limit adds to that line at most once an hour. The
 whole addition to the context is at most 8 KiB.
 

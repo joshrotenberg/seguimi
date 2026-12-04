@@ -210,10 +210,7 @@ pub struct Record {
     recheck_suspended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_at: Option<u64>,
-    /// The session read it with `updates` while it was new.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub listed: bool,
-    /// When a hook last put it into the session, in Unix milliseconds.
+    /// When a hook or `updates` last put it into the session, in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed_at: Option<u64>,
     /// Note creation time in Unix milliseconds.
@@ -247,7 +244,6 @@ impl Record {
             stop_blocked: false,
             recheck_suspended: false,
             resolved_at: None,
-            listed: false,
             pushed_at: None,
             created_at: Some(review.completed_at),
             updated_at: Some(review.completed_at),
@@ -290,19 +286,11 @@ impl Record {
         }
         if status == Status::New {
             self.offered = false;
-            self.listed = false;
             self.stop_blocked = false;
         }
     }
 
-    /// Records that `updates` showed it to the session. Returns whether that is new.
-    pub fn listed(&mut self) -> bool {
-        let new = self.status() == Status::New && !self.listed;
-        self.listed |= new;
-        new
-    }
-
-    /// Records that a hook put it into the session.
+    /// Records that a hook or `updates` put it into the session.
     pub fn pushed(&mut self, at: u64) {
         self.pushed_at = Some(at);
         self.set_status(Status::Delivered, at);

@@ -62,6 +62,7 @@ impl Hook {
 }
 
 /// What one hook sends.
+#[derive(Clone)]
 pub struct Outgoing {
     hook: Hook,
     context: String,
@@ -72,6 +73,8 @@ pub struct Outgoing {
     /// How many items did not fit, and the highest severity among them.
     waiting: Option<(usize, Severity)>,
     added: BTreeMap<Option<Uuid>, (usize, Size)>,
+    /// Item lines that a follower may add.
+    reserved: BTreeMap<Uuid, usize>,
 }
 
 impl Outgoing {
@@ -84,6 +87,7 @@ impl Outgoing {
             has_status: false,
             waiting: None,
             added: BTreeMap::new(),
+            reserved: BTreeMap::new(),
         }
     }
 
@@ -118,11 +122,35 @@ impl Outgoing {
         added
     }
 
+    fn own_items(&self, follower: Uuid) -> usize {
+        self.added
+            .get(&Some(follower))
+            .map_or(0, |(items, _)| *items)
+    }
+
+    /// Reserves the line of an item, if the limits allow one more.
+    pub fn reserve(&mut self, follower: Uuid, settings: &Settings, sent: &Sent) -> bool {
+        let now = now_ms();
+        let all = self.reserved.values().sum::<usize>();
+        let own = self.reserved.get(&follower).copied().unwrap_or_default();
+        // Lines that were added are in `sent` already.
+        let open = own - self.own_items(follower);
+        let recent = sent.lines.iter().filter(|at| within_hour(**at, now));
+        if self.hook != Hook::Stop && own >= settings.lines_per_delivery
+            || all >= settings.lines_per_hook
+            || recent.count() + open >= settings.lines_per_hour
+        {
+            return false;
+        }
+        self.reserved.insert(follower, own + 1);
+        true
+    }
+
     fn items(&self) -> usize {
         self.added.values().map(|(items, _)| items).sum()
     }
 
-    /// Adds the line of an item, if the follower's limits allow one more.
+    /// Adds the line of an item that has a reservation.
     pub fn item(
         &mut self,
         follower: Uuid,
@@ -132,12 +160,9 @@ impl Outgoing {
         line: &str,
     ) -> bool {
         let now = now_ms();
-        let own = self
-            .added
-            .get(&Some(follower))
-            .map_or(0, |(items, _)| *items);
-        if self.hook != Hook::Stop && own >= settings.lines_per_delivery
-            || self.items() >= settings.lines_per_hook
+        let reserved = self.reserved.get(&follower).copied().unwrap_or_default();
+        // Another hook may have used the hour's lines since.
+        if self.own_items(follower) >= reserved
             || sent.returns_at(settings.lines_per_hour, now).is_some()
         {
             return false;

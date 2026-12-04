@@ -3254,7 +3254,7 @@ fn stdio_adopts_an_inactive_follower_and_retargets_its_transcript() {
     );
     assert_eq!(
         restarted.tool("item", json!({"id":old_finding, "action":"get"}))["status"],
-        "new"
+        "delivered"
     );
     assert!(
         review["transcript_note"]
@@ -5567,12 +5567,11 @@ fn stdio_resources_status_actions_and_review_recheck() {
     assert_eq!(page["more"], 1);
     assert_eq!(inode(&disk), before, "unchanged cursor rewrote the store");
 
+    // The session has read it with `updates`, which delivers it.
+    assert!(peer.resource_updated(&uri, WAIT));
     peer.call("resources/unsubscribe", json!({"uri":uri}));
-    // The session has read it with `updates`.
     assert!(fixture.hook("claude", "PostToolUse").is_none());
-    fixture.edit_state(&follower, |state| {
-        state["findings"]["0"]["listed"] = json!(false);
-    });
+    peer.tool("item", json!({"id":finding,"action":"reopen"}));
     let redelivered = fixture.hook("claude", "PostToolUse").unwrap();
     assert_eq!(added_context(&redelivered), added_context(&pushed));
     assert!(peer.resource_updated(&index_uri, WAIT));
@@ -7485,7 +7484,7 @@ fn recheck_events_compact_documents_and_list_refresh_go_over_stdio() {
     let projected = peer.resource(&format!("{uri}?fields=detail,evidence&max_chars=2"));
     assert_eq!(
         projected,
-        json!({"id":finding,"status":"new","detail":"é1","evidence":"Ev","truncated":{"detail":5,"evidence":13}})
+        json!({"id":finding,"status":"delivered","detail":"é1","evidence":"Ev","truncated":{"detail":5,"evidence":13}})
     );
 
     for i in 0..6 {
@@ -9148,6 +9147,10 @@ fn items_arrive_by_severity_within_the_line_limits() {
             state["settings"]["min_severity"] = json!("medium");
         });
     }
+    let _leases = [ID, OTHER].map(|id| {
+        fixture.set_owner(id, ID);
+        fixture.hold_lease(id)
+    });
     let told = fixture.hook("claude", "PostToolUse").unwrap();
     let lines: Vec<_> = added_context(&told).lines().collect();
     let items: Vec<_> = lines
@@ -9155,12 +9158,12 @@ fn items_arrive_by_severity_within_the_line_limits() {
         .filter(|line| line.contains("Marker"))
         .collect();
     assert_eq!(items.len(), 5, "{lines:?}");
-    for (line, severity) in items
-        .iter()
-        .zip(["critical", "critical", "high", "high", "medium"])
-    {
-        assert!(line.contains(severity), "{lines:?}");
+    // The `medium` item of one follower waits for the `high` one of the other.
+    for (severity, count) in [("critical", 2), ("high", 2), ("medium", 1)] {
+        let found = items.iter().filter(|line| line.contains(severity)).count();
+        assert_eq!(found, count, "{lines:?}");
     }
+    assert!(items[0].contains("critical"));
     assert_eq!(
         lines.last().unwrap(),
         &"[seguimi] status, not a review item. 1 item(s) waiting, highest severity medium. Call updates."

@@ -781,6 +781,7 @@ impl App {
                 stored.commit_mark = None;
                 stored.started_in = None;
                 stored.untold.clear();
+                stored.sent = Default::default();
             }
             stored.target = target;
             stored.settings = control.settings.clone();
@@ -804,7 +805,6 @@ impl App {
                 stored.health.clear_failures(restored_at);
                 stored.health.forget_reviews();
                 stored.rejections.clear();
-                stored.sent = Default::default();
             }
             Ok(Some(()))
         })?;
@@ -1101,11 +1101,17 @@ impl App {
                 definition.cursor = previous.max(cursor);
             }
             // The session has seen these, so hooks do not send them.
+            let now = crate::state::now_ms();
             let mut changed = definition.cursor != previous;
             if caller.is_some_and(|caller| caller.key == definition.target.key) {
                 for index in read {
-                    if let Some(record) = definition.findings.get_mut(&index) {
-                        changed |= record.listed();
+                    let record = definition.findings.get_mut(&index);
+                    if let Some(record) = record.filter(|record| {
+                        record.status() == Status::New
+                            && record.is_from_current_target(&definition.target.key)
+                    }) {
+                        record.pushed(now);
+                        changed = true;
                     }
                 }
             }

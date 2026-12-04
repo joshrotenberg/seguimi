@@ -150,7 +150,7 @@ with `none` or two in a row with `partial`, except with `quiet` delivery.
 ### Status and recheck
 
 New items start as `new`. Push delivery or a Stop block moves them to
-`delivered`. An offer leaves the status unchanged. The `ack` and `dismiss`
+`delivered`, and so does reading it with `updates` in the followed session. An offer leaves the status unchanged. The `ack` and `dismiss`
 actions set `acked` and `dismissed` and suppress hook delivery. `comment`
 appends timestamped text without changing the status. `reopen` returns an
 item to `new` and makes it eligible for delivery again.
@@ -278,7 +278,7 @@ rotate_after_input_tokens = 200000
 - `push` adds one `[seguimi]` line per undelivered item at or above
   `min_severity`. Each line tells the host to verify before acting and includes
   the kind, the severity if there is one, a title of up to 200 characters, and the item URI.
-  The most severe items of all followers come first. `lines_per_delivery` caps push lines per
+  The most severe items of all followers are chosen first. `lines_per_delivery` caps push lines per
   follower per prompt or post-tool hook. A follower adds none to a hook that
   already has `lines_per_hook` of them, over all followers, so a higher
   `lines_per_delivery` needs a higher `lines_per_hook` too. `lines_per_hour`
