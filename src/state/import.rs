@@ -6,7 +6,8 @@ impl Store {
     /// Imports every follower file that no server uses, until the store is
     /// busy. The rest stay readable as files until a later server start or a
     /// lease imports them.
-    pub(super) fn import_followers(&self, journal: &Journal) -> Result<()> {
+    pub fn import_followers(&self) -> Result<()> {
+        let journal = self.journal()?;
         for id in ids(&self.followers())? {
             let imported = self.open_lease(id).and_then(|lease| match lease {
                 Some(_lease) => self.import(journal, id),
@@ -22,6 +23,7 @@ impl Store {
                 }
             }
         }
+        self.prune_reviewers_logged();
         Ok(())
     }
 
@@ -48,27 +50,24 @@ impl Store {
         fs::create_dir_all(&imported)?;
         journal.import(id, &definition.to_rows()?, written)?;
         fs::rename(&path, imported.join(format!("{id}.json")))?;
-        if SessionKey::valid_id(&definition.target.key.id) {
+        let target = &definition.target.key;
+        if SessionKey::valid_id(&target.id) {
             // An obsolete entry is harmless because its file is gone.
-            let _ = self.remove_from_index(id, &definition.target.key);
+            let index = self.followers().join("by-session");
+            let session = index.join(target.provider.name()).join(&target.id);
+            let _ = remove_file(&session.join(format!("{id}.json")));
         }
         Ok(())
     }
 
     /// Hooks stop asking a session to reload once its server has the journal.
     pub fn session_reloaded(&self, key: &SessionKey) -> Result<()> {
-        match self.journal()? {
-            Some(journal) => journal.session_seen(key.provider.name(), &key.id),
-            None => Ok(()),
-        }
+        self.journal()?.session_seen(key.provider.name(), &key.id)
     }
 
     /// Whether an older server still runs followers of this session, at most
     /// once an hour.
     pub fn should_reload(&self, key: &SessionKey) -> Result<bool> {
-        if self.journal.is_none() {
-            return Ok(false);
-        }
         let dir = self.root.join("reload-told");
         let told = dir.join(format!("{}-{}", key.provider, key.id));
         let hour = 60 * 60 * 1000;
@@ -87,8 +86,8 @@ impl Store {
         });
         let outdated = runs_file
             || match self.journal() {
-                Ok(Some(journal)) => !journal.is_session_seen(key.provider.name(), &key.id)?,
-                _ => false,
+                Ok(journal) => !journal.is_session_seen(key.provider.name(), &key.id)?,
+                Err(_) => false,
             };
         if outdated {
             fs::create_dir_all(&dir)?;

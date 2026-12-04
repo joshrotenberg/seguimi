@@ -1,4 +1,4 @@
-//! The follower operations of a store that keeps followers in the journal.
+//! Changes to followers, which the journal keeps.
 
 use super::*;
 use crate::journal::{Event, Follower, Rows, Wanted};
@@ -53,20 +53,17 @@ impl Definition {
 impl Store {
     /// Opens the journal on first use, so a process that never reads followers
     /// does not touch it.
-    pub(super) fn journal(&self) -> Result<Option<&Journal>> {
-        let Some(journal) = &self.journal else {
-            return Ok(None);
-        };
-        if journal.get().is_none() {
+    pub(super) fn journal(&self) -> Result<&Journal> {
+        if self.journal.get().is_none() {
             let path = self.journal_path();
             let opened = if self.hook {
                 Journal::open_for_hook(path)?
             } else {
                 Journal::open(path)?
             };
-            let _ = journal.set(opened);
+            let _ = self.journal.set(opened);
         }
-        Ok(journal.get())
+        Ok(self.journal.get().unwrap())
     }
 
     pub(super) fn journal_path(&self) -> PathBuf {
@@ -75,29 +72,23 @@ impl Store {
 
     /// What the user has to know about the journal.
     pub fn warning(&self) -> Option<String> {
-        let checked = self.journal().and_then(|journal| match journal {
-            Some(journal) => journal.check_version(),
-            None => Ok(()),
-        });
+        let checked = self.journal().and_then(Journal::check_version);
         checked.err().map(|error| error.to_string())
     }
 
-    /// Runs a hook's changes. With the journal, followers have only the items that
-    /// `needs` names, because they can have thousands, and `work` first runs on
-    /// what is saved, so that a hook with nothing to say does not write. It runs
-    /// again inside the transaction that saves its changes. `None` means that
-    /// the store was busy.
+    /// Runs a hook's changes. Followers have only the items that `needs` names,
+    /// because they can have thousands. `work` first runs on what is saved, so
+    /// that a hook with nothing to say does not write. It runs again inside the
+    /// transaction that saves its changes. `None` means that the store was busy.
     pub fn batch<T>(
         &self,
         event: &str,
         needs: impl Fn(&Definition) -> Wanted,
         work: impl Fn(&mut Batch) -> Result<T>,
     ) -> Result<Option<T>> {
-        let Some(journal) = self.journal()? else {
-            return work(&mut Batch::new(self, event, &needs, None)).map(Some);
-        };
+        let journal = self.journal()?;
         let run = |rows: &Rows| {
-            let mut batch = Batch::new(self, event, &needs, Some(rows));
+            let mut batch = Batch::new(self, event, &needs, rows);
             let result = work(&mut batch)?;
             Ok((result, batch.changed, batch.entries))
         };
@@ -122,10 +113,10 @@ impl Store {
     pub fn record(&self, entry: Entry) {
         let saved = match self.journal() {
             // The history of the follower has it.
-            Ok(Some(_)) if matches!(entry.event, log::Event::Configure { .. }) => true,
-            Ok(Some(journal)) => serde_json::to_string(&entry)
+            Ok(_) if matches!(entry.event, log::Event::Configure { .. }) => true,
+            Ok(journal) => serde_json::to_string(&entry)
                 .is_ok_and(|text| matches!(journal.add_io(entry.at, &text), Ok(Some(())))),
-            _ => false,
+            Err(_) => false,
         };
         if !saved {
             self.log().write(&entry);
@@ -136,47 +127,27 @@ impl Store {
     /// those that the journal could not take.
     pub fn entries(&self, after: u64) -> Result<Vec<Entry>> {
         let mut entries = self.log().read(after)?;
-        if let Some(journal) = self.journal()? {
-            let recorded = journal.entries(after)?;
-            // Other builds can write entries that this one does not know.
-            entries.extend(
-                recorded
-                    .iter()
-                    .filter_map(|it| serde_json::from_str(it).ok()),
-            );
-            entries.sort_by_key(|entry| entry.at);
-        }
+        let recorded = self.journal()?.entries(after)?;
+        // Other builds can write entries that this one does not know.
+        entries.extend(
+            recorded
+                .iter()
+                .filter_map(|it| serde_json::from_str(it).ok()),
+        );
+        entries.sort_by_key(|entry| entry.at);
         Ok(entries)
     }
 
     /// The last ten reviews that were not cancelled, oldest first.
     pub fn recent_reviews(&self, id: Uuid) -> Result<Vec<Review>> {
-        let Some(journal) = self.journal()? else {
-            return Ok(Vec::new());
-        };
-        let reviews = journal.reviews(id, KEPT_REVIEWS)?.into_iter();
+        let reviews = self.journal()?.reviews(id, KEPT_REVIEWS)?.into_iter();
         Ok(reviews
             .map(serde_json::from_value)
             .collect::<std::result::Result<_, _>>()?)
     }
 
-    pub(super) fn lease_journaled(&self, journal: &Journal, id: Uuid) -> Result<Option<Lease>> {
-        let Some(lease) = self.open_lease(id)? else {
-            return Ok(None);
-        };
-        self.import(journal, id)?;
-        if !journal.seen(id)? {
-            remove_file(&self.lease_path(id))?;
-            return Ok(None);
-        }
-        Ok(Some(lease))
-    }
-
-    pub(super) fn create_journaled(
-        &self,
-        journal: &Journal,
-        definition: &Definition,
-    ) -> Result<Lease> {
+    pub fn create(&self, definition: &Definition) -> Result<Lease> {
+        let journal = self.journal()?;
         check_target(definition)?;
         let mut rows = definition.to_rows()?;
         let (at, name) = (now_ms(), "created");
@@ -195,13 +166,13 @@ impl Store {
         Ok(lease)
     }
 
-    pub(super) fn update_journaled<T>(
+    pub fn update<T>(
         &self,
-        journal: &Journal,
         id: Uuid,
         blocking: bool,
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        let journal = self.journal()?;
         if self.path(id).try_exists()? {
             if !blocking {
                 return Ok(None);
@@ -248,8 +219,8 @@ impl Store {
         }))
     }
 
-    pub(super) fn remove_journaled(&self, journal: &Journal, id: Uuid) -> Result<()> {
-        journal.remove(id)?;
+    pub fn remove(&self, id: Uuid) -> Result<()> {
+        self.journal()?.remove(id)?;
         let _ = remove_file(&self.lease_path(id));
         self.prune_reviewers_logged();
         Ok(())
@@ -262,8 +233,7 @@ pub struct Batch<'a> {
     /// The hook event.
     event: &'a str,
     needs: &'a dyn Fn(&Definition) -> Wanted,
-    /// Set with the journal. The file store saves each change at once.
-    rows: Option<&'a Rows<'a>>,
+    rows: &'a Rows<'a>,
     read: BTreeMap<Uuid, Definition>,
     changed: BTreeMap<Uuid, Follower>,
     entries: Vec<Entry>,
@@ -274,7 +244,7 @@ impl<'a> Batch<'a> {
         store: &'a Store,
         event: &'a str,
         needs: &'a dyn Fn(&Definition) -> Wanted,
-        rows: Option<&'a Rows<'a>>,
+        rows: &'a Rows<'a>,
     ) -> Self {
         Self {
             store,
@@ -289,10 +259,7 @@ impl<'a> Batch<'a> {
 
     /// Records what the hook adds to the session.
     pub fn record(&mut self, entry: Entry) {
-        match self.rows {
-            Some(_) => self.entries.push(entry),
-            None => self.store.record(entry),
-        }
+        self.entries.push(entry);
     }
 
     /// Leaves out followers that are missing or unreadable.
@@ -308,27 +275,24 @@ impl<'a> Batch<'a> {
     }
 
     fn take(&mut self, id: Uuid) -> Option<Definition> {
-        let Some(rows) = self.rows else {
-            return self.store.get_readable(id);
-        };
         let read = self.read.remove(&id);
         read.or_else(|| {
-            self.load(rows, id).unwrap_or_else(|error| {
+            self.load(id).unwrap_or_else(|error| {
                 log_unreadable(&self.store.saved_at(id), &error);
                 None
             })
         })
     }
 
-    fn load(&self, rows: &Rows, id: Uuid) -> Result<Option<Definition>> {
+    fn load(&self, id: Uuid) -> Result<Option<Definition>> {
         if let Some(follower) = self.changed.get(&id) {
             return Definition::from_rows(follower.clone()).map(Some);
         }
-        let Some(follower) = rows.get(id)? else {
+        let Some(follower) = self.rows.get(id)? else {
             return Ok(None);
         };
         let mut definition = Definition::from_rows(follower)?;
-        for (index, item) in rows.items(id, &(self.needs)(&definition))? {
+        for (index, item) in self.rows.items(id, &(self.needs)(&definition))? {
             let record = serde_json::from_str(&item)?;
             definition.findings.insert(index, record);
         }
@@ -341,9 +305,6 @@ impl<'a> Batch<'a> {
         id: Uuid,
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        if self.rows.is_none() {
-            return self.store.update(id, false, change);
-        }
         let Some(mut definition) = self.take(id) else {
             return Ok(None);
         };

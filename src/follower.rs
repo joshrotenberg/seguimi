@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     Result,
     changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, review_directory},
-    config::{HISTORY_LIMIT, TellUser},
+    config::HISTORY_LIMIT,
     coverage::{self, Coverage},
     findings::{self, Attribution, Range, ReviewReply},
     health::{ErrorClass, Hold, Outcome, frees_at, within_hour},
@@ -546,7 +546,7 @@ impl Task {
         let Some((trigger, reason)) = self.turns.new_hold() else {
             return;
         };
-        if self.store.has_history() && reason != Hold::BackOff {
+        if reason != Hold::BackOff {
             // The record is optional, so it does not wait for the store.
             let _ = self.store.update(self.id, false, |definition| {
                 let reason = serde_json::to_string(&reason)?;
@@ -678,14 +678,15 @@ impl Task {
             failures = definition.health.failures;
             Ok(Some(()))
         });
-        let committed = saving.await?;
-        if committed.is_none() {
+        let committed = saving.await;
+        if let Ok(None) = committed {
             self.turns
                 .restore_trigger(control, trigger, &mut self.history.progress);
             self.record_cancelled(entry).await;
             return Ok(());
         }
-        self.record_unsaved(&Ok(committed), entry);
+        self.record_unsaved(&committed, entry);
+        committed?;
         self.turns.finish(control, failures, succeeded);
         if !succeeded {
             return Ok(());
@@ -867,21 +868,18 @@ impl Task {
         let mut entry = log_entry(control, reason, trigger);
         entry.held = held.or(entry.held);
         entry.outcome = Outcome::Skipped;
-        let mut recorded = Ok(None);
-        if self.store.has_history() || control.settings.tell_user == TellUser::Verbose {
-            // It does not wait for the store, because the review log can take it.
-            recorded = self.store.update(self.id, false, |definition| {
-                definition.record_review(entry.clone());
-                Ok(Some(()))
-            });
-        }
+        // It does not wait for the store, because the review log can take it.
+        let recorded = self.store.update(self.id, false, |definition| {
+            definition.record_review(entry.clone());
+            Ok(Some(()))
+        });
         self.record_unsaved(&recorded, entry);
     }
 
     /// The review log takes a review that the history of the follower does not
     /// have, because the store was busy or the follower was removed.
     fn record_unsaved(&self, recorded: &Result<Option<()>>, review: log::Review) {
-        if !self.store.has_history() || !matches!(recorded, Ok(Some(()))) {
+        if !matches!(recorded, Ok(Some(()))) {
             self.store.log().write(&self.entry(review));
         }
     }

@@ -1549,9 +1549,7 @@ impl App {
             self.claim_process_followers(&self.ordinary_registrations()?)?;
         }
         // The session of a process can change after the startup is complete.
-        if self.store.has_history()
-            && let [registration] = &*self.registrations()?
-        {
+        if let [registration] = &*self.registrations()? {
             self.store.session_reloaded(&registration.target.key)?;
         }
         if attempts.complete
@@ -2252,7 +2250,7 @@ pub async fn serve() -> Result<()> {
         eprintln!("seguimi: server registry unavailable at depth {depth}, using breadcrumb and worker depth: {error}");
         None
     });
-    store.index_saved_followers()?;
+    store.import_followers()?;
     // A nested server does not know the user's environment.
     if ancestor.is_none() {
         store.remove_old_history(config.retention_days);

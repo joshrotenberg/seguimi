@@ -134,6 +134,17 @@ impl Journal {
         })
     }
 
+    /// A journal without followers, for a report that has none to read.
+    pub fn empty() -> Result<Self> {
+        let mut connection = Connection::open_in_memory()?;
+        migrate(&mut connection)?;
+        Ok(Self {
+            path: PathBuf::new(),
+            hook: true,
+            idle: Mutex::new(vec![connection]),
+        })
+    }
+
     /// Fails when a newer server has migrated the journal.
     pub fn check_version(&self) -> Result<()> {
         self.read(|transaction| known(version(transaction)?))

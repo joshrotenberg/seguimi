@@ -18,7 +18,7 @@ SEGUIMI_RUNTIME_DIR only works in a build with debug assertions:
 usage: SMOKE_DIR=DIR host-smoke.py <binary> <claude|codex host> <claude|codex reviewer>
 SMOKE_DIR holds config.toml. SMOKE_FOCUS sets the reviewer's focus. HOST_MODEL_CLAUDE and HOST_MODEL_CODEX select host models.
 """
-import glob, json, os, queue, shlex, subprocess, sys, threading, time
+import glob, json, os, queue, shlex, sqlite3, subprocess, sys, threading, time
 
 binary, host, reviewer = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3]
 label = f"{reviewer}-follows-{host}"
@@ -157,13 +157,15 @@ class Codex:
         except Exception: return r
     def stop(self): self.io.stop()
 
-def stored(fid):
-    try: return json.load(open(f"{state}/followers/{fid}.json"))
-    except (OSError, ValueError): return {}
+def last_review(fid):
+    journal = sqlite3.connect(f"{state}/journal.db", timeout=10)
+    row = journal.execute("SELECT doc FROM reviews WHERE follower = ? AND doc IS NOT NULL ORDER BY id DESC LIMIT 1", (fid,)).fetchone()
+    journal.close()
+    return json.loads(row[0]) if row else {}
 def wait_review(fid, before, limit=300):
     end = time.time() + limit
     while time.time() < end:
-        r = stored(fid).get("last_review") or {}
+        r = last_review(fid)
         if r.get("completed_at") and r.get("id") != before: return r.get("id")
         time.sleep(2)
     say("no review completed in time"); return before

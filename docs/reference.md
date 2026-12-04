@@ -467,24 +467,24 @@ A second failure reports whether the reply lacked JSON or had a syntax
 or content error.
 
 Host registrations and follower state live under `SEGUIMI_STATE_DIR` or
-`$XDG_STATE_HOME/seguimi` (default `$HOME/.local/state/seguimi`). Atomic
-replacement and a fixed set of reusable locks protect cursors and delivery
-flags. Hooks read the follower index for the payload's session and skip busy
-or unreadable records. A follower keeps up to 500 items, evicting the
-oldest dismissed or resolved items first. The working-tree and committed
+`$XDG_STATE_HOME/seguimi` (default `$HOME/.local/state/seguimi`). Followers,
+items and reviews are in `journal.db`, a SQLite database that needs a local disk.
+Hooks skip a busy database and unreadable followers. A server start removes
+closed items and unused followers after `retention_days` (default 30). Open
+items then become `expired`, and are removed after the same time again. The working-tree and committed
 diffs share a 32 KiB snapshot budget. Redaction covers common
 secret shapes, including URL passwords, Basic authentication, password and
 token command flags, and PGP private key blocks. Review prompts can still contain private project content.
 
-### Review log and report
+### Report
 
-`review-log.jsonl` in the state directory gets one JSON line for each review,
-hook output, tool result and settings change. It holds times, counts, sizes,
-IDs and the reviewed directory, and no text from sessions or reviews. When
-it is over 8 MiB, the next server that starts renames it to
+The journal records each review, hook output and tool result for the report. It
+holds their times, counts, sizes, IDs and the reviewed directory. When the
+journal is busy, they go to `review-log.jsonl` in the state directory. When that
+file is over 8 MiB, the next server that starts renames it to
 `review-log.old.jsonl` and replaces the previous one.
 
-`seguimi report [--days N] [--json]` counts both files, for 7 days by default.
+`seguimi report [--days N] [--json]` counts all of them, for 7 days by default.
 It lists the ten busiest followers and sessions, with totals for the rest.
 Averages are per finished review. An hour counts when the session has an entry
 in it. Items come from the followers that still exist, so `unfollow` removes

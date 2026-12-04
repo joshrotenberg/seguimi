@@ -41,9 +41,6 @@ const OLD_REVIEWER_PREFIX: &str = concat!(
     "\n\n",
 );
 const WAIT: Duration = Duration::from_secs(12);
-/// `tests/journal.rs` runs these tests with the followers in the journal.
-const STORE: &str = env!("CARGO_CRATE_NAME");
-const JOURNAL: bool = matches!(STORE.as_bytes(), b"journal");
 
 struct Fixture {
     _root: Option<tempfile::TempDir>,
@@ -108,7 +105,6 @@ esac
             .env("SEGUIMI_STATE_DIR", self.root().join("state"))
             .env("SEGUIMI_RUNTIME_DIR", self.root().join("runtime-records"))
             .env("SEGUIMI_CONFIG", self.root().join("seguimi.toml"))
-            .env("SEGUIMI_TEST_STORE", STORE)
             // Most tests tell the reviewer from the session by its provider.
             .env("SEGUIMI_REVIEWER_PROVIDER", "other")
             // Most tests need a review for each turn and each item in a hook.
@@ -214,10 +210,6 @@ esac
     }
 
     fn saved(&self, id: &str) -> Option<Value> {
-        if !JOURNAL {
-            let state = fs::read(self.state_file(id)).ok()?;
-            return Some(serde_json::from_slice(&state).unwrap());
-        }
         assert!(!self.state_file(id).exists());
         let mut journal = self.journal();
         let journal = journal.transaction().unwrap();
@@ -258,12 +250,6 @@ esac
     }
 
     fn save(&self, id: &str, mut state: Value) {
-        if !JOURNAL {
-            let file = self.state_file(id);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, state.to_string()).unwrap();
-            return;
-        }
         let mut journal = self.journal();
         let journal = journal.transaction_with_behavior(Immediate).unwrap();
         let mut take = |field: &str| state.as_object_mut().unwrap().remove(field);
@@ -319,10 +305,6 @@ esac
 
     /// Changes with every write of the follower.
     fn written(&self, id: &str) -> u64 {
-        use std::os::unix::fs::MetadataExt;
-        if !JOURNAL {
-            return fs::metadata(self.state_file(id)).unwrap().ino();
-        }
         self.journal()
             .query_row(
                 "SELECT updated_at FROM followers WHERE id = ?1",
@@ -370,19 +352,6 @@ esac
         fs::write(dir.join(format!("{name}.json")), json!(reply).to_string()).unwrap();
     }
 
-    fn index(&self, provider: &str, session: &str, id: &str) {
-        if JOURNAL {
-            return;
-        }
-        let directory = self
-            .root()
-            .join("state/followers/by-session")
-            .join(provider)
-            .join(session);
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(directory.join(format!("{id}.json")), "").unwrap();
-    }
-
     fn seed(&self, mode: &str, findings: usize) {
         self.seed_follower(ID, mode, findings);
     }
@@ -415,7 +384,6 @@ esac
             "cursor": 0,
             "findings": findings,
         }));
-        self.index("claude", ID, id);
     }
 
     fn set_owner(&self, follower: &str, session: &str) {
@@ -434,18 +402,11 @@ esac
         file
     }
 
-    /// Keeps changes of the follower waiting until the result is dropped.
-    fn hold_store(&self, id: &str) -> Box<dyn std::any::Any> {
-        if JOURNAL {
-            let journal = self.journal();
-            journal.execute_batch("BEGIN IMMEDIATE").unwrap();
-            return Box::new(journal);
-        }
-        let stripe = uuid::Uuid::parse_str(id).unwrap().as_bytes()[0] % 64;
-        let path = format!("state/followers/stripe-{stripe}.lock");
-        let lock = fs::File::create(self.root().join(path)).unwrap();
-        lock.lock().unwrap();
-        Box::new(lock)
+    /// Keeps changes of followers waiting until the result is dropped.
+    fn hold_store(&self) -> rusqlite::Connection {
+        let journal = self.journal();
+        journal.execute_batch("BEGIN IMMEDIATE").unwrap();
+        journal
     }
 
     fn review_process_file(&self, id: &str) -> PathBuf {
@@ -1709,7 +1670,6 @@ fn nested_reviewer_mcp_fixture() {
         |command| {
             command
                 .env_clear()
-                .env("SEGUIMI_TEST_STORE", STORE)
                 .env("PATH", &fixture.path)
                 .env("HOME", root.join("home"))
                 .env("SEGUIMI_RUNTIME_DIR", root.join("runtime-records"))
@@ -1743,7 +1703,6 @@ fn nested_reviewer_mcp_fixture() {
             .hook_input(&reviewer_registration.to_string(), |command| {
                 command
                     .env_clear()
-                    .env("SEGUIMI_TEST_STORE", STORE)
                     .env("HOME", root.join("home"))
                     .env("SEGUIMI_RUNTIME_DIR", root.join("runtime-records"))
                     .env("PATH", &fixture.path);
@@ -2022,7 +1981,6 @@ fn recorded_reviewer_with_a_prompt_prefix_skips_session_start_and_delivery() {
         state["target"] =
             json!({"provider":"codex","id":native,"transcript_path":path,"cwd":fixture.cwd});
     });
-    fixture.index("codex", native, OTHER);
     let _lease = fixture.hold_lease(OTHER);
 
     for event in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"] {
@@ -3437,10 +3395,6 @@ fn stdio_adopts_an_inactive_follower_and_retargets_its_transcript() {
     assert_eq!(finding["session"]["id"], ID);
     let index = fixture.root().join("state/followers/by-session/claude");
     assert!(!index.join(ID).join(format!("{id}.json")).exists());
-    assert_eq!(
-        index.join(OTHER).join(format!("{id}.json")).exists(),
-        !JOURNAL
-    );
     for event in ["UserPromptSubmit", "PostToolUse", "Stop"] {
         payload["hook_event_name"] = json!(event);
         assert!(fixture.hook_input(&payload.to_string(), |_| {}).is_none());
@@ -6229,12 +6183,10 @@ fn hooks_and_followers_skip_unreadable_state_and_accept_unknown_saved_settings()
     fixture.edit_state(ID, |state| {
         state["settings"]["future_setting"] = json!("ignored on read");
     });
-    if JOURNAL {
-        fixture.save(OTHER, json!({"target":{"provider":"claude","id":ID}}));
-    } else {
-        fs::write(fixture.state_file(OTHER), "{").unwrap();
-    }
-    fixture.index("claude", ID, OTHER);
+    fixture.save(OTHER, json!({"target":{"provider":"claude","id":ID}}));
+    let file = fixture.state_file("fabc1234-0000-0000-0000-000000000001");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, "{").unwrap();
     fixture.hook("claude", "SessionStart");
     let mut peer = Peer::start(&fixture, |_| {});
     assert_eq!(
@@ -7439,7 +7391,6 @@ fn a_pasted_reviewer_prompt_keeps_hook_delivery_and_only_raises_depth() {
             state["target"]["provider"] = provider.into();
             state["target"]["transcript_path"] = json!(path);
         });
-        fixture.index(provider, ID, ID);
         fixture.hook(provider, "SessionStart");
         assert_eq!(fixture.registered().len(), 1);
         let delivered = fixture.hook(provider, "PostToolUse").unwrap();
@@ -8455,7 +8406,7 @@ fn a_busy_store_delays_a_review_and_does_not_end_the_follower() {
         let id = peer.follow(json!({"session":ID,"provider":"claude","capture_diff":false}));
         append_claude_turn(&fixture, &transcript, "Review this", "First pass");
         wait_until(|| fixture.launches("codex").len() == 1);
-        let held = fixture.hold_store(&id);
+        let held = fixture.hold_store();
         fs::write(provider.join("release-review"), "").unwrap();
         wait_until(|| peer.follower(&id)["state"] == "waiting_for_store");
         thread::sleep(Duration::from_secs(2));
@@ -8480,10 +8431,28 @@ fn a_busy_store_delays_a_review_and_does_not_end_the_follower() {
 }
 
 #[test]
+fn a_review_that_the_journal_refuses_is_in_the_report() {
+    let fixture = Fixture::new();
+    let transcript = fixture.transcript("claude");
+    let provider = fixture.root().join("codex");
+    fs::write(provider.join("gate-review-reply"), "").unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    peer.follow(json!({"session":ID,"provider":"claude","capture_diff":false}));
+    append_claude_turn(&fixture, &transcript, "Review this", "First pass");
+    wait_until(|| fixture.launches("codex").len() == 1);
+    // A newer server takes over the journal during the review.
+    let journal = fixture.journal();
+    journal.pragma_update(None, "user_version", 2).unwrap();
+    fs::write(provider.join("release-review"), "").unwrap();
+    let log = fixture.root().join("state/review-log.jsonl");
+    wait_until(|| fs::read_to_string(&log).is_ok_and(|log| log.contains("\"review\"")));
+    journal.pragma_update(None, "user_version", 1).unwrap();
+    assert_eq!(log_events(&fixture, "review").len(), 1);
+    peer.close().unwrap();
+}
+
+#[test]
 fn follower_files_are_imported_when_their_server_is_gone() {
-    if !JOURNAL {
-        return;
-    }
     let fixture = Fixture::new();
     fixture.seed("push", 1);
     fixture.set_owner(ID, ID);
@@ -8530,9 +8499,6 @@ fn follower_files_are_imported_when_their_server_is_gone() {
 
 #[test]
 fn another_sessions_imported_follower_asks_for_a_reload() {
-    if !JOURNAL {
-        return;
-    }
     let fixture = Fixture::new();
     fixture.seed("push", 1);
     fixture.set_owner(ID, ID);
@@ -8568,9 +8534,6 @@ fn another_sessions_imported_follower_asks_for_a_reload() {
 
 #[test]
 fn the_journal_keeps_what_happened_and_tells_a_fresh_reviewer() {
-    if !JOURNAL {
-        return;
-    }
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     fixture.hook("claude", "SessionStart");
@@ -8622,9 +8585,6 @@ fn the_journal_keeps_what_happened_and_tells_a_fresh_reviewer() {
 
 #[test]
 fn a_hook_without_a_usable_journal_says_nothing_and_leaves_it_alone() {
-    if !JOURNAL {
-        return;
-    }
     let fixture = Fixture::new();
     let record = fixture.root().join("state/reviewer-sessions/claude");
     fs::create_dir_all(&record).unwrap();
@@ -8662,7 +8622,7 @@ fn a_hook_without_a_usable_journal_says_nothing_and_leaves_it_alone() {
     assert!(warnings.contains("Reload the session"), "{warnings}");
     assert!(peer.close().unwrap().success());
     journal.pragma_update(None, "user_version", 1).unwrap();
-    let held = fixture.hold_store(ID);
+    let held = fixture.hold_store();
     assert!(hook().is_none());
     drop(held);
     drop(journal);
@@ -8904,14 +8864,12 @@ fn plugin_install_refuses_a_setup_made_by_hand() {
 
 fn log_events(fixture: &Fixture, event: &str) -> Vec<Value> {
     let log = fs::read_to_string(fixture.root().join("state/review-log.jsonl"));
-    // With the journal it has only what found the journal busy.
+    // It has only what found the journal busy.
     let log = log.unwrap_or_default();
     let mut lines: Vec<_> = log.lines().map(str::to_owned).collect();
-    if JOURNAL {
-        lines.extend(fixture.rows(
-            "SELECT entry FROM reviews WHERE entry IS NOT NULL UNION ALL SELECT entry FROM session_io",
-        ));
-    }
+    lines.extend(fixture.rows(
+        "SELECT entry FROM reviews WHERE entry IS NOT NULL UNION ALL SELECT entry FROM session_io",
+    ));
     lines
         .iter()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -9000,17 +8958,8 @@ fn verbose_shows_the_user_each_review_and_the_report_counts_them() {
     assert_eq!(deliveries.len(), 2);
     assert_eq!(deliveries[0]["bytes"], added_context(&shown).len());
     assert_eq!(deliveries[0]["lines"], 2);
-    if JOURNAL {
-        let query = "SELECT text FROM follower_events WHERE event = 'configured'";
-        assert_eq!(fixture.rows(query), ["tell_user", "model", "model"]);
-    } else {
-        let configured = log_events(&fixture, "configure");
-        let configured: Vec<_> = configured
-            .iter()
-            .map(|entry| &entry["changed"][0])
-            .collect();
-        assert_eq!(configured, ["tell_user", "model", "model"]);
-    }
+    let query = "SELECT text FROM follower_events WHERE event = 'configured'";
+    assert_eq!(fixture.rows(query), ["tell_user", "model", "model"]);
     let tools = log_events(&fixture, "tool");
     assert_eq!(tools[0]["tool"], "follow");
     assert!(tools.iter().all(|entry| entry["session"]["id"] == ID));
@@ -9045,9 +8994,6 @@ fn verbose_shows_the_user_each_review_and_the_report_counts_them() {
 
 #[test]
 fn the_report_adds_the_reviews_of_servers_without_the_journal() {
-    if !JOURNAL {
-        return;
-    }
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     let state = fixture.root().join("state");
@@ -9587,14 +9533,12 @@ fn triggers_inside_the_gap_start_one_review_later_even_after_a_restart() {
     assert_eq!(fixture.launches("codex").len(), 2);
     peer.tool("updates", json!({"id":id}));
     assert!(peer.close().unwrap().success());
-    if JOURNAL {
-        let read = "SELECT DISTINCT actor FROM item_events WHERE event = 'read'";
-        assert_eq!(fixture.rows(read), ["session"]);
-        let events = fixture.follower_events();
-        assert_eq!(events[..2], ["created", "held turn_end: gap"]);
-        for event in ["budget_spent", "held turn_end: budget"] {
-            assert!(events.iter().any(|seen| seen == event), "{events:?}");
-        }
+    let read = "SELECT DISTINCT actor FROM item_events WHERE event = 'read'";
+    assert_eq!(fixture.rows(read), ["session"]);
+    let events = fixture.follower_events();
+    assert_eq!(events[..2], ["created", "held turn_end: gap"]);
+    for event in ["budget_spent", "held turn_end: budget"] {
+        assert!(events.iter().any(|seen| seen == event), "{events:?}");
     }
 }
 
@@ -9641,12 +9585,10 @@ fn a_follower_backs_off_when_its_reviews_are_rejected() {
     assert_eq!(held["total"]["held"]["back_off"], 2);
     assert!(held["total"]["rejected"].as_u64().unwrap() >= 3, "{held}");
     assert!(peer.close().unwrap().success());
-    if JOURNAL {
-        assert_eq!(
-            fixture.follower_events(),
-            ["created", "backing_off", "resumed", "back_off_ended"]
-        );
-    }
+    assert_eq!(
+        fixture.follower_events(),
+        ["created", "backing_off", "resumed", "back_off_ended"]
+    );
 }
 
 #[test]

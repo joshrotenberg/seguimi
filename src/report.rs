@@ -416,7 +416,7 @@ fn build(store: &Store, days: u64) -> Result<Report> {
 }
 
 pub fn run(args: &ReportArgs) -> Result<()> {
-    let report = build(&Store::for_report(config::state_dir()?), args.days)?;
+    let report = build(&Store::for_report(config::state_dir()?)?, args.days)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());

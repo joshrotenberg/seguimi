@@ -526,7 +526,7 @@ impl Record {
         shortened(&text, limit)
     }
 
-    /// The line for the agent. `version` is the one in the follower file.
+    /// The line for the agent. `version` is the one of the saved follower.
     pub fn push_line(&self, id: Id, version: u64) -> String {
         let title = bounded_redaction(&self.finding.title, 4096);
         let title: String = title

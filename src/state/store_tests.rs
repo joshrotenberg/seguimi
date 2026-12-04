@@ -1,40 +1,18 @@
-//! Runs the same tests against the follower files and the journal.
+//! Tests of the follower store.
 
 use serde_json::{Map, json};
 
 use super::*;
 
-fn open(root: &Path, journal: bool) -> Store {
-    Store::with_journal(root.to_owned(), journal)
+fn open(root: &Path) -> Store {
+    Store::new(root.to_owned())
 }
 
-macro_rules! both_stores {
-    ($($name:ident),+ $(,)?) => {
-        mod files {
-            $(#[test] fn $name() { super::$name(false); })+
-        }
-        mod journal {
-            $(#[test] fn $name() { super::$name(true); })+
-        }
-    };
+/// Saves a follower as a build without the journal does.
+fn save_file(store: &Store, definition: &Definition) {
+    fs::create_dir_all(store.followers()).unwrap();
+    write(&store.path(definition.id), definition).unwrap();
 }
-
-both_stores!(
-    a_follower_reads_back_as_written,
-    fields_of_another_build_survive_a_rewrite,
-    a_change_caps_the_history_and_is_activity,
-    a_change_is_kept_only_when_it_returns_a_value,
-    findings_can_be_added_changed_and_removed,
-    followers_are_listed_by_id_and_by_target_session,
-    a_removed_follower_is_gone_from_every_read,
-    an_invalid_target_session_is_refused,
-    a_store_call_inside_a_change_reads_the_last_commit,
-    an_unreadable_follower_is_skipped_without_blocking,
-    a_lease_needs_a_saved_follower_and_excludes_others,
-    a_changed_finding_list_is_announced,
-    concurrent_changes_are_not_lost,
-    a_batch_keeps_the_changes_that_return_a_value,
-);
 
 fn key(id: &str) -> SessionKey {
     SessionKey {
@@ -96,9 +74,10 @@ fn document(definition: &Definition) -> Value {
     serde_json::to_value(definition).unwrap()
 }
 
-fn a_follower_reads_back_as_written(journal: bool) {
+#[test]
+fn a_follower_reads_back_as_written() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let written = definition("a", &["one", "two"]);
     store.create(&written).unwrap();
     let read = store.get(written.id).unwrap().unwrap();
@@ -106,9 +85,10 @@ fn a_follower_reads_back_as_written(journal: bool) {
     assert!(store.get(Uuid::new_v4()).unwrap().is_none());
 }
 
-fn fields_of_another_build_survive_a_rewrite(journal: bool) {
+#[test]
+fn fields_of_another_build_survive_a_rewrite() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let written = definition("a", &["one"]);
     store.create(&written).unwrap();
     store
@@ -127,22 +107,24 @@ fn fields_of_another_build_survive_a_rewrite(journal: bool) {
     }
 }
 
-fn a_change_caps_the_history_and_is_activity(journal: bool) {
+#[test]
+fn a_change_is_activity_and_keeps_every_item() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
-    let mut written = definition("a", &["one"; MAX_FINDINGS + 1]);
+    let store = open(root.path());
+    let mut written = definition("a", &["one"; 501]);
     written.activated_at = None;
     written.last_review = None;
     store.create(&written).unwrap();
     store.update(written.id, true, |_| Ok(Some(()))).unwrap();
     let read = store.get(written.id).unwrap().unwrap();
-    assert_eq!(read.findings.len(), MAX_FINDINGS + usize::from(journal));
+    assert_eq!(read.findings.len(), 501);
     assert!(now_ms().abs_diff(store.last_active(&read)) < 60_000);
 }
 
-fn a_change_is_kept_only_when_it_returns_a_value(journal: bool) {
+#[test]
+fn a_change_is_kept_only_when_it_returns_a_value() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let written = definition("a", &[]);
     store.create(&written).unwrap();
     let dropped = store.update(written.id, true, |definition| {
@@ -172,9 +154,10 @@ fn a_change_is_kept_only_when_it_returns_a_value(journal: bool) {
     );
 }
 
-fn findings_can_be_added_changed_and_removed(journal: bool) {
+#[test]
+fn findings_can_be_added_changed_and_removed() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let written = definition("a", &["one", "two"]);
     store.create(&written).unwrap();
     let mut expected = written;
@@ -200,9 +183,10 @@ fn findings_can_be_added_changed_and_removed(journal: bool) {
     }
 }
 
-fn followers_are_listed_by_id_and_by_target_session(journal: bool) {
+#[test]
+fn followers_are_listed_by_id_and_by_target_session() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let mut ids: Vec<_> = (0..4)
         .map(|_| {
             let definition = definition("a", &[]);
@@ -227,9 +211,10 @@ fn followers_are_listed_by_id_and_by_target_session(journal: bool) {
     );
 }
 
-fn a_removed_follower_is_gone_from_every_read(journal: bool) {
+#[test]
+fn a_removed_follower_is_gone_from_every_read() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let definition = definition("a", &["one"]);
     store.create(&definition).unwrap();
     store.remove(definition.id).unwrap();
@@ -248,9 +233,10 @@ fn a_removed_follower_is_gone_from_every_read(journal: bool) {
     );
 }
 
-fn an_invalid_target_session_is_refused(journal: bool) {
+#[test]
+fn an_invalid_target_session_is_refused() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let definition = definition("../a", &[]);
     assert_eq!(
         store.create(&definition).unwrap_err().to_string(),
@@ -267,9 +253,10 @@ fn an_invalid_target_session_is_refused(journal: bool) {
     assert_eq!(store.session_followers(&key("a")).unwrap(), [definition.id]);
 }
 
-fn a_store_call_inside_a_change_reads_the_last_commit(journal: bool) {
+#[test]
+fn a_store_call_inside_a_change_reads_the_last_commit() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let written = definition("a", &[]);
     store.create(&written).unwrap();
     let seen = store.update(written.id, true, |definition| {
@@ -291,15 +278,16 @@ fn a_store_call_inside_a_change_reads_the_last_commit(journal: bool) {
     );
 }
 
-fn concurrent_changes_are_not_lost(journal: bool) {
+#[test]
+fn concurrent_changes_are_not_lost() {
     let root = tempfile::tempdir().unwrap();
     let definition = definition("a", &[]);
-    open(root.path(), journal).create(&definition).unwrap();
+    open(root.path()).create(&definition).unwrap();
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 // One handle per thread, as in separate servers.
-                let store = open(root.path(), journal);
+                let store = open(root.path());
                 for _ in 0..10 {
                     while let Err(error) = store.update(definition.id, true, |definition| {
                         definition.cursor += 1;
@@ -312,22 +300,19 @@ fn concurrent_changes_are_not_lost(journal: bool) {
             });
         }
     });
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     assert_eq!(store.get(definition.id).unwrap().unwrap().cursor, 41);
 }
 
-fn an_unreadable_follower_is_skipped_without_blocking(journal: bool) {
+#[test]
+fn an_unreadable_follower_is_skipped_without_blocking() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let definition = definition("a", &[]);
     store.create(&definition).unwrap();
-    if journal {
-        let database = rusqlite::Connection::open(root.path().join("journal.db")).unwrap();
-        let row = "INSERT INTO items (follower, idx, doc) VALUES (?1, 0, '{}')";
-        database.execute(row, [definition.id.to_string()]).unwrap();
-    } else {
-        fs::write(store.path(definition.id), "{}").unwrap();
-    }
+    let database = rusqlite::Connection::open(root.path().join("journal.db")).unwrap();
+    let row = "INSERT INTO items (follower, idx, doc) VALUES (?1, 0, '{}')";
+    database.execute(row, [definition.id.to_string()]).unwrap();
     let change = |_: &mut Definition| Ok(Some(()));
     let skipped = store.update(definition.id, false, change).unwrap();
     assert!(skipped.is_none());
@@ -336,9 +321,10 @@ fn an_unreadable_follower_is_skipped_without_blocking(journal: bool) {
     assert!(store.get_readable(definition.id).is_none());
 }
 
-fn a_batch_keeps_the_changes_that_return_a_value(journal: bool) {
+#[test]
+fn a_batch_keeps_the_changes_that_return_a_value() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let ids = ["a", "b"].map(|session| {
         let definition = definition(session, &["one", "two"]);
         store.create(&definition).unwrap();
@@ -376,7 +362,7 @@ fn a_batch_keeps_the_changes_that_return_a_value(journal: bool) {
 #[test]
 fn a_hook_waits_for_the_journal_only_to_save_a_change() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), true);
+    let store = open(root.path());
     let definition = definition("a", &[]);
     store.create(&definition).unwrap();
     let other = rusqlite::Connection::open(root.path().join("journal.db")).unwrap();
@@ -394,7 +380,7 @@ fn a_hook_waits_for_the_journal_only_to_save_a_change() {
 #[test]
 fn the_review_log_takes_session_input_that_finds_the_journal_busy() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), true);
+    let store = open(root.path());
     store.create(&definition("a", &[])).unwrap();
     let other = rusqlite::Connection::open(root.path().join("journal.db")).unwrap();
     for lock in ["BEGIN IMMEDIATE", "ROLLBACK"] {
@@ -407,9 +393,10 @@ fn the_review_log_takes_session_input_that_finds_the_journal_busy() {
     assert_eq!(store.entries(0).unwrap().len(), 2);
 }
 
-fn a_lease_needs_a_saved_follower_and_excludes_others(journal: bool) {
+#[test]
+fn a_lease_needs_a_saved_follower_and_excludes_others() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -428,9 +415,10 @@ fn a_lease_needs_a_saved_follower_and_excludes_others(journal: bool) {
     }
 }
 
-fn a_changed_finding_list_is_announced(journal: bool) {
+#[test]
+fn a_changed_finding_list_is_announced() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), journal);
+    let store = open(root.path());
     let definition = definition("a", &[]);
     store.create(&definition).unwrap();
     let announced = |notify: &Notify| {
@@ -463,13 +451,14 @@ fn a_changed_finding_list_is_announced(journal: bool) {
 #[test]
 fn follower_files_move_into_the_journal() {
     let root = tempfile::tempdir().unwrap();
-    let files = open(root.path(), false);
+    let store = open(root.path());
     let mut old = definition("a", &["one", "two"]);
     old.activated_at = None;
     old.last_review = None;
     let used = definition("a", &["three"]);
-    drop(files.create(&old).unwrap());
-    let lease = files.create(&used).unwrap();
+    save_file(&store, &old);
+    save_file(&store, &used);
+    let lease = store.open_lease(used.id).unwrap().unwrap();
     // An older format, last written long ago.
     let mut value = document(&old);
     let mut list: Vec<_> = value["findings"]
@@ -481,15 +470,14 @@ fn follower_files_move_into_the_journal() {
     list[0].as_object_mut().unwrap().remove("status");
     list[0]["disposition"] = "dismissed".into();
     value["findings"] = list.into();
-    let path = files.path(old.id);
+    let path = store.path(old.id);
     fs::write(&path, value.to_string()).unwrap();
     let written = UNIX_EPOCH + Duration::from_millis(7000);
     let file = File::options().write(true).open(&path).unwrap();
     file.set_modified(written).unwrap();
 
-    let store = open(root.path(), true);
     let read = |id| store.get(id).unwrap().unwrap();
-    store.index_saved_followers().unwrap();
+    store.import_followers().unwrap();
     assert!(!path.exists());
     let imported = read(old.id);
     assert_eq!(imported.findings[&0].status(), Status::Dismissed);
@@ -502,7 +490,7 @@ fn follower_files_move_into_the_journal() {
     assert!(!store.should_reload(&key).unwrap());
 
     // An older server runs the other one.
-    assert!(files.path(used.id).exists());
+    assert!(store.path(used.id).exists());
     assert_eq!(document(&read(used.id)), document(&used));
     let mut ids = [old.id, used.id];
     ids.sort_unstable();
@@ -512,7 +500,7 @@ fn follower_files_move_into_the_journal() {
     assert!(change(old.id).unwrap().is_some());
     drop(lease);
     assert!(change(used.id).unwrap().is_some());
-    assert!(!files.path(used.id).exists());
+    assert!(!store.path(used.id).exists());
 
     let told = root.path().join("reload-told/claude-a");
     fs::remove_file(&told).unwrap();
@@ -525,14 +513,14 @@ fn follower_files_move_into_the_journal() {
 #[test]
 fn a_follower_file_replaces_the_journals_copy() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), true);
+    let store = open(root.path());
     let mut definition = definition("a", &["one", "two"]);
     drop(store.create(&definition).unwrap());
     store.remove(definition.id).unwrap();
     definition.findings.remove(&0);
     definition.reviewer_indexed = true;
     write(&store.path(definition.id), &definition).unwrap();
-    store.index_saved_followers().unwrap();
+    store.import_followers().unwrap();
     let imported = store.get(definition.id).unwrap().unwrap();
     assert_eq!(document(&imported), document(&definition));
     assert_eq!(store.ids().unwrap(), [definition.id]);
@@ -542,7 +530,7 @@ fn a_follower_file_replaces_the_journals_copy() {
 #[test]
 fn old_history_is_removed_and_old_open_items_expire() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path(), true);
+    let store = open(root.path());
     let used = definition("a", &["open", "closed", "recent"]);
     let lease = store.create(&used).unwrap();
     let [idle, removed] = ["b", "c"].map(|session| definition(session, &["one"]));

@@ -1,6 +1,6 @@
 //! Removes old history from the journal.
 
-use super::{journaled::KEPT_REVIEWS, *};
+use super::{followers::KEPT_REVIEWS, *};
 
 impl Definition {
     /// Closes the items that nobody dealt with since `before`, and removes the
@@ -42,9 +42,7 @@ impl Store {
     }
 
     pub(super) fn remove_before(&self, before: u64) -> Result<()> {
-        let Some(journal) = self.journal()? else {
-            return Ok(());
-        };
+        let journal = self.journal()?;
         journal.remove_io(before)?;
         let mut deleted = false;
         for id in journal.idle(before)? {

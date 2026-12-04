@@ -2,14 +2,15 @@
 """Checks that followers survive a change of seguimi builds.
 
 migrate.py items OLD NEW
-    Runs without a reviewer, in a temporary directory. The old build creates a
-    follower, then both builds change its items in turn: a session that has
-    not reloaded, the new build, the old build after a rollback, and the new
-    build again. Every item, status and comment must still be there.
+    Runs without a reviewer, in a temporary directory. Both builds keep
+    followers in the journal. The old build creates a follower, then both
+    builds change its items in turn: a session that has not reloaded, the new
+    build, the old build after a rollback, and the new build again. Every item,
+    status and comment must still be there.
 
 migrate.py journal OLD NEW
-    Runs without a reviewer, in a temporary directory. Both are debug builds.
-    OLD keeps followers in files and NEW in the journal. Checks each row of the upgrade table in
+    Runs without a reviewer, in a temporary directory. OLD keeps followers in
+    files and NEW in the journal. Checks each row of the upgrade table in
     SPEC.md, then a rollback and a second upgrade.
 
 migrate.py phase1|phase2 BINARY CWD SESSION PROVIDER REVIEWER LABEL [SECOND_TURN_SCRIPT]
@@ -22,7 +23,7 @@ migrate.py phase1|phase2 BINARY CWD SESSION PROVIDER REVIEWER LABEL [SECOND_TURN
 
 Each server runs for a session that was registered through `seguimi hook`, as
 a host would at SessionStart."""
-import json, os, pathlib, queue, subprocess, sys, tempfile, threading, time
+import json, os, pathlib, queue, sqlite3, subprocess, sys, tempfile, threading, time
 
 
 def hook(binary, cwd, env, provider, session, transcript, event, **more):
@@ -101,7 +102,7 @@ def prepare(root):
 
 
 def item(n):
-    return {"severity": "high", "title": f"Item {n}", "detail": "d", "evidence": "e", "fingerprint": str(n), "disposition": "open", "delivered": False, "offered": False, "blocked": False}
+    return {"severity": "high", "title": f"Item {n}", "detail": "d", "evidence": "e", "fingerprint": str(n), "disposition": "open", "delivered": False, "offered": False, "blocked": False, "status": "new"}
 
 
 def items(old, new):
@@ -124,22 +125,22 @@ def items(old, new):
             return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out.strip() else ""
 
         def stored():
-            """Status, title, kind and comments of every item in the file."""
-            records = json.loads(file.read_text())["findings"]
-            return [(r.get("status", "new"), r["title"], r.get("kind"), [n["text"] for n in r.get("notes", [])]) for _, r in sorted(records.items(), key=lambda entry: int(entry[0]))]
+            """Status, title, kind and comments of every item in the journal."""
+            rows = sql("SELECT doc FROM items WHERE follower = ? ORDER BY idx", fid)
+            return [(r["status"], r["title"], r.get("kind"), [n["text"] for n in r.get("notes", [])]) for r in (json.loads(doc) for doc, in rows)]
 
-        def edit(change):
-            state = json.loads(file.read_text())
-            change(state)
-            file.write_text(json.dumps(state))
+        def sql(query, *values):
+            journal = sqlite3.connect(root / "state/journal.db")
+            with journal: rows = journal.execute(query, values).fetchall()
+            journal.close()
+            return rows
 
         server = start(old)
         print("old build", server.version, flush=True)
         reply = server.tool("follow", {"turn_end": False, "interval_seconds": 0, "tool_calls": 0, "lines_per_delivery": 1})
         fid = reply.get("id") or sys.exit(f"follow: {reply}")
         server.close()
-        file = next((root / "state").rglob(f"{fid}.json"))
-        edit(lambda state: state.update(findings=[item(n) for n in range(1, 7)]))
+        for n in range(6): sql("INSERT INTO items (follower, idx, doc) VALUES (?, ?, ?)", fid, n, json.dumps(item(n + 1)))
 
         server = start(old, fid)
         settings = server.follower(fid)["settings"]
@@ -165,11 +166,10 @@ def items(old, new):
         server.close()
         # What a review by the new build adds. No reviewer runs here.
         coverage = {"level": "partial", "reason": "r"}
-        def reviewed(state):
-            state["findings"]["5"].update(kind="note", unrated=True, severity="medium")
-            state["last_review"] = {"started_at": 1, "completed_at": 2, "reason": "manual", "coverage": coverage, "dropped": 1, "findings": {"note": 1}}
-            state["raised"] = {"conversation": "c", "at": 1}
-        edit(reviewed)
+        review = {"started_at": 1, "completed_at": 2, "reason": "manual", "coverage": coverage, "dropped": 1, "findings": {"note": 1}}
+        sql("UPDATE items SET doc = json_set(doc, '$.kind', 'note', '$.unrated', json('true'), '$.severity', 'medium') WHERE follower = ? AND idx = 5", fid)
+        sql("INSERT INTO reviews (follower, at, doc) VALUES (?, 2, ?)", fid, json.dumps(review))
+        sql("UPDATE followers SET doc = json_set(doc, '$.raised', json(?)) WHERE id = ?", '{"conversation": "c", "at": 1}', fid)
         expected[4] = ("delivered", *expected[4][1:])
         expected[5] = ("new", "Item 6", "note", [])
         check("the new build wrote every item", stored(), expected)
@@ -203,7 +203,6 @@ def journal(old, new):
     with tempfile.TemporaryDirectory() as scratch:
         root = pathlib.Path(scratch).resolve()
         cwd, transcript, env = prepare(root)
-        env["SEGUIMI_TEST_STORE"] = "journal"  # Only a debug build reads it.
         state, other = root / "state", SESSION.replace("dead", "cafe")
         followers, told = state / "followers", state / f"reload-told/claude-{SESSION}"
         transcript.with_name(f"{other}.jsonl").write_text("")
