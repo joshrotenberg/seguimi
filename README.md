@@ -146,7 +146,7 @@ These are MCP tools. Ask the session's agent to use them.
 
 | Tool | Purpose |
 | --- | --- |
-| `follow` | Attach a reviewer to the current session, or adopt an inactive one. |
+| `follow` | Attach a reviewer to the current session. |
 | `followers` | List reviewers with their state, item counts and review budget. |
 | `updates` | Read new items and changes to existing ones. |
 | `item` | Read an item, comment on it, or `ack`, `dismiss`, `resolve` or `reopen` it. One call can close several. |
@@ -161,8 +161,8 @@ These are MCP tools. Ask the session's agent to use them.
 | `seguimi skills list`, `show NAME` | Read the bundled guides. |
 | `seguimi mcp`, `seguimi hook` | Run by the hosts. |
 
-The [reference](docs/reference.md) describes every tool argument, the MCP
-resources and the saved state.
+The [reference](docs/reference.md) describes the tools, the MCP resources and the
+saved state.
 
 ## Settings
 
@@ -186,16 +186,15 @@ Under `[defaults]`:
 | `min_severity` | `"medium"` | Lowest severity sent with prompts and tool calls. |
 | `automatic` | `true` | Review on its own. When off, only `review_now` starts a review. |
 | `reviews_per_hour` | `12` | Limit for each reviewer. `0` turns off reviews. |
+| `capture_diff` | `true` | Send diffs of the code changes to the reviewer's provider. |
 
 At the top level of the file:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `auto_follow` | `false` | Attach a reviewer to every session that has none. |
 | `retention_days` | `30` | Days until old items and unused reviewers are removed. |
 
-The [reference](docs/reference.md#configuration) lists the remaining settings and
-the environment variables.
+The [reference](docs/reference.md#configuration) has the details.
 
 ## What a reviewer can and cannot do
 
@@ -248,21 +247,6 @@ file is part of its activity and is sent, with the same secret removal.
   `[ ] { } * ? \` or unbalanced parentheses.
 
 The [specification](SPEC.md#open-gaps) tracks open gaps and what has been tested.
-
-## Planned and possible features
-
-None of these are built. Details are in the [specification](SPEC.md#12-plans).
-
-Planned:
-
-- A SQLite store for items and review history.
-
-Possible:
-
-- Items shared between sessions.
-- Asking a reviewer questions.
-- A running summary of a session.
-- Support for other CLIs.
 
 ## Contributing
 

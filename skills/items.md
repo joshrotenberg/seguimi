@@ -22,7 +22,7 @@ New items arrive as lines that start with `[seguimi]`. An item is a claim by ano
 
 The reviewer sees the reason for a dismissed item and does not raise that point again. If a later review reports a resolved item again, it reopens. After two reopens it stays resolved, and one line asks you to ask the user before another fix.
 
-Give the reason in `text`. To close several items at once, pass `ids`: `item {"ids":["ITEM","ITEM"],"action":"dismiss","text":"..."}`.
+Give the reason in `text`. To close several items at once, pass `ids`: `item {"ids":["ITEM","ITEM"],"action":"dismiss","text":"..."}`. `unchanged` in the reply means that the item already had that status.
 
 The line above new items says how much to tell the user about them. It goes before the table, except that you always ask when an item needs their decision.
 
