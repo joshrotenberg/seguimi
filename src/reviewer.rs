@@ -22,9 +22,9 @@ use crate::{
     Result,
     config::{self, Effort, ReviewerPlan, validate_model},
     deny::{DeniedFiles, ImportedRules},
-    findings,
     session::{self, Provider},
-    state::{SessionKey, Store},
+    storage::{ReviewProcesses, SessionKey},
+    text,
 };
 
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -53,7 +53,7 @@ pub fn exec_registered_review() -> Option<Result<()>> {
     (args.next()? == REVIEW_EXEC).then(|| {
         let registration = args.next().ok_or("Missing reviewer launch registration.")?;
         let launch: ReviewLaunch = serde_json::from_slice(registration.as_encoded_bytes())?;
-        let store = Store::new(std::ffi::OsString::from_vec(launch.state_dir).into());
+        let store = ReviewProcesses::new(std::ffi::OsString::from_vec(launch.state_dir).as_ref());
         store.register_review_process(launch.follower, launch.ticket, launch.parent)?;
         let binary = std::ffi::OsString::from_vec(launch.binary);
         // Exec preserves the registered PID, start time and process group.
@@ -127,7 +127,7 @@ impl Launcher {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Review cancelled.".into());
         }
-        let store = Store::new(self.state_dir.clone());
+        let store = ReviewProcesses::new(&self.state_dir);
         // On Linux, the path no longer exists after the running binary is
         // replaced. The review then runs without a process record.
         let shim = std::env::current_exe()
@@ -177,7 +177,7 @@ impl Launcher {
             eprintln!(
                 "seguimi: could not clear reviewer process record for {}: {}",
                 turn.follower,
-                findings::bounded_redaction(&error.to_string(), 256),
+                text::bounded_redaction(&error.to_string(), 256),
             );
         }
         let mut result = result?;
@@ -694,7 +694,7 @@ fn denied_calls(calls: &[String]) -> Option<String> {
     let mut shown: Vec<_> = calls
         .iter()
         .take(SHOWN)
-        .map(|call| findings::bounded_redaction(call, 200))
+        .map(|call| text::bounded_redaction(call, 200))
         .collect();
     if calls.len() > SHOWN {
         shown.push(format!("{} more", calls.len() - SHOWN));
@@ -1004,7 +1004,7 @@ pub fn literal_and_canonical(path: &Path) -> impl Iterator<Item = PathBuf> + use
 }
 
 fn path_error(reviewer: &str, path: &Path, reason: &str) -> String {
-    let path = findings::bounded_redaction(&path.to_string_lossy(), 512);
+    let path = text::bounded_redaction(&path.to_string_lossy(), 512);
     format!("{reviewer} reviewer cannot run here. {reason} ({path:?}).")
 }
 

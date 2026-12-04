@@ -276,6 +276,23 @@ In the same runs, Codex said `partial` because of an untracked `.env`, which is
 withheld. The instructions now say that such a file does not lower coverage. With
 build `fcfe075`, both CLIs gave `full` in that project.
 
+### Live results for build `eb2909e`
+
+On 2026-12-03 on macOS, with scratch state and the real CLIs.
+
+- `dev/migrate.py items` passed with `f16ecb2` as the old build and
+  `46042841c86c`, which has the same content as `eb2909e`, as the new one.
+- `dev/host-smoke.py` ran all four host and reviewer pairs with the default
+  instructions. Each pair had three turn-end reviews. The second and third
+  resumed the reviewer's conversation, the follower was restored after a reload,
+  and there were no errors. The three small, correct changes produced no items in
+  any pair.
+- With a focus on a file with two defects, a Claude reviewer of a Claude Code
+  session and a Codex reviewer of a Codex session each reported two `high` items.
+  One `item` call with `ids` closed both.
+- A Claude Code turn ended with two `high` items open. The Codex run had hooks
+  switched off, so pushed lines and the Stop hook in Codex are still not covered.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -290,6 +307,11 @@ build `fcfe075`, both CLIs gave `full` in that project.
   turn. No item, status or comment was lost between `f96a420` and the build of
   round A4, in both directions. Between `f16ecb2` and the build of round A5, the
   kind, coverage and new settings were kept too.
+- The separation of the loop from the advisor kept the behaviour of `eb2909e`. The
+  check above passes between both builds. One scenario of 14 reviews, run with
+  each build and both reviewers, gave the same tool schemas, prompts, launch
+  arguments, stored state and review log, apart from values that differ on every
+  run, such as times and random names, and the build's version.
 - Tests cover cached context size and missing usage for both reviewers,
   per-review Codex output usage, the deadline after a late resume failure,
   bounded prefix diagnostics, and Codex steer replay.
@@ -443,15 +465,20 @@ One binary, `seguimi`, with two entry points that share a state directory.
 | State directory | Registrations, follower definitions, findings, cursors, delivery flags, transcript checkpoints and saved reviewer sessions, shared by the server and hooks. |
 | Configuration | Defaults for new followers and global switches. |
 
-Source layout (`src`): `main.rs` (CLI), `mcp.rs` (server,
-current-session resolution, restore, auto-follow), `follower.rs` (triggers,
-diff capture), `prompt.rs` (what a reviewer is told), `coverage.rs` (what it saw), `reviewer.rs` (one-shot launcher),
-`session/` (transcript reading), `findings.rs` (model and reply parsing),
-`resources.rs` (resources and subscriptions), `hook.rs` (hook adapter),
-`plugin.rs` (installation), `skills.rs` (guides), `log.rs` (review log),
-`report.rs` (`seguimi report`),
-`state.rs` (store), `config.rs` (configuration), `process.rs` (process identity),
-`runtime.rs` (ancestor breadcrumbs), `documents.rs` (public views and schemas).
+Source layout (`src`): `main.rs` (CLI), `mcp.rs` (server, current-session
+resolution, restore, auto-follow), `follower.rs` (what a follower's reviews
+look at and what their replies change), `turns.rs` (triggers, budget, and
+taking a turn), `delivery.rs` (limits on hook output), `changes.rs` (diffs),
+`health.rs` (failures and status lines), `prompt.rs` (what a reviewer is
+told), `coverage.rs` (what it saw), `reviewer.rs` (one-shot launcher),
+`deny.rs` (what it may not read), `session/` (transcript reading),
+`findings.rs` (model and reply parsing), `resources.rs` (resources and
+subscriptions), `hook.rs` (hook adapter), `plugin.rs` (installation),
+`skills.rs` (guides), `log.rs` (review log), `report.rs` (`seguimi report`),
+`state.rs` (followers and their store), `storage.rs` (file primitives and
+session keys), `text.rs` (redacted and shortened text), `config.rs`
+(configuration), `process.rs` (process identity), `runtime.rs` (ancestor
+breadcrumbs), `documents.rs` (public views and schemas).
 
 ## 4. Session identity
 
@@ -1788,11 +1815,11 @@ gathered, a reviewer takes a turn on standing instructions, and the result
 is recorded and the session made aware of it. The code is to be organised in
 four layers, so that a new feature has an obvious place.
 
-| Layer | Responsibility | Today |
+| Layer | Responsibility | Modules |
 | --- | --- | --- |
 | Hosts | MCP tools and resources, the hook adapter, installation | `mcp.rs`, `resources.rs`, `hook.rs`, `plugin.rs`, `report.rs` |
-| Advisor | Standing instructions, what context a turn needs, the reply format, and what a reply means | `findings.rs`, `prompt.rs`, `coverage.rs`, `changes.rs`, parts of `follower.rs` and `state.rs` |
-| Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | Parts of `follower.rs`, `hook.rs` and `state.rs` |
+| Advisor | Standing instructions, what context a turn needs, the reply format, and what a reply means | `follower.rs`, `state.rs`, `findings.rs`, `documents.rs`, `prompt.rs`, `coverage.rs`, `changes.rs` |
+| Loop | Events, pacing and budget, starting, cancelling and resuming turns, the record of each turn, and the limits on what reaches the session | `turns.rs`, `delivery.rs`, `health.rs`, `log.rs` |
 | Runner | One agent turn with one provider under a fixed policy | `reviewer.rs`, `deny.rs` |
 
 - A layer may use the layers below it and never one above it. Transcript
@@ -1808,7 +1835,8 @@ four layers, so that a new feature has an obvious place.
   read-only reviewer policy, and no setting loosens it. Imported Claude deny
   rules can only make it stricter.
 
-The interface of the engine is strict about what goes in and what comes out:
+The interface of the engine is designed to be strict about what goes in and what
+comes out. Not all of it is built, as the end of this section says:
 
 | Request | Response |
 | --- | --- |
@@ -1827,15 +1855,20 @@ open. Events that arrive with no session open would need a service or a new
 process for each event. That is a choice for the product that needs them.
 seguimi does not.
 
-The current code does not follow this everywhere. `follower.rs`, `findings.rs`
-and `state.rs` depend on each other in a cycle, `Task::check` mixes pacing
-with diffs, rechecks and items.
+The modules follow this, and none uses a layer above its own. `follower.rs`
+drives the loop: `Turns` in `turns.rs` says when a turn is due, takes it, and
+returns a `Response` for a `Request`. Two parts of the design are not built yet:
 
-1. From now on, new code follows the layers. Existing code moves when a
-   round changes it anyway.
-2. Between rounds A5 and A6, the loop is separated from the advisor inside
-   the crate, with no change in behaviour. Round A6 builds its pacing on it.
-3. The engine becomes a workspace crate when there is a second use for it,
+- **Named pieces of context.** The request carries a finished prompt, which
+  includes the event and the standing instructions. `follower.rs` and `prompt.rs`
+  cut each piece of context to its limit. Named pieces with their own limits come
+  when something else uses the engine.
+- **One way into the session.** `delivery.rs` has the limits of one hook, and
+  `hook.rs` applies them, so nothing enforces them yet. Round A6 makes
+  `delivery.rs` the only way into the session and is not done without it.
+
+1. New code follows the layers. Round A6 builds its pacing on `turns.rs`.
+2. The engine becomes a workspace crate when there is a second use for it,
    such as outside events (issue 23) or another product. Whether it then
    shares code with Due, which can also run a single agent turn, is decided
    at that point.
@@ -1856,7 +1889,7 @@ progress.
 | A4. Names and parking | The rename. The `version` field. `text` and `ids` on closing actions (issue 68). The Stop block and rechecks off by default, with the reopen by fingerprint and its limit. |
 | A5. What a follower says | The fixed head and the guard. The instructions and the `Trigger:` line. The reply schema, changed once after a live probe with both CLIs (issue 64). `max_items`. Coverage. The "Already raised" block and the record of dropped repeats. The `items` guide. |
 | Loop | The loop is separated from the advisor, with no change in behaviour (Layers). |
-| A6. When it runs and what arrives | The floor, the gap, the budget and held triggers. The line limits and the waiting line. The first-review line. Back-off. The tuning table in the guides. |
+| A6. When it runs and what arrives | The floor, the gap, the budget and held triggers. The line limits and the waiting line. `delivery.rs` becomes the only way into the session. The first-review line. Back-off. The tuning table in the guides. |
 
 New stored fields are additions to the follower files: the last outcome,
 the failure count and class, condition flags, the reason of a closing

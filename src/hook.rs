@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::{
     Result,
     config::{self, Config, Delivery, TellUser},
+    delivery::{MAX_CONTEXT_BYTES, MAX_USER_BYTES, STATUS_LINES_PER_HOUR, append_note},
     findings::{Id, Status},
     log::{self, Size},
     process,
@@ -20,8 +21,6 @@ use crate::{
 };
 
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
-const MAX_CONTEXT_BYTES: usize = 8 * 1024;
-const MAX_USER_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum HostProvider {
@@ -67,7 +66,7 @@ pub fn run(provider: Option<HostProvider>) {
         }
         Err(error) => eprintln!(
             "seguimi hook: {}",
-            crate::findings::bounded_redaction(&error.to_string(), 256)
+            crate::text::bounded_redaction(&error.to_string(), 256)
         ),
         Ok(None) => {}
     }
@@ -126,7 +125,7 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Val
     {
         eprintln!(
             "seguimi hook: {}",
-            crate::findings::bounded_redaction(&error.to_string(), 256)
+            crate::text::bounded_redaction(&error.to_string(), 256)
         );
     }
     match payload.hook_event_name {
@@ -368,7 +367,6 @@ fn status_line(
     followers: &[Uuid],
     limit: usize,
 ) -> Option<String> {
-    const PER_HOUR: usize = 4;
     if !matches!(&definition.owner, Some(Owner::Session(owner)) if owner == session) {
         return None;
     }
@@ -382,7 +380,7 @@ fn status_line(
             .filter(|other| **other != id)
             .filter_map(|other| store.get_readable(*other))
             .map(|other| other.health.told_within_hour(now));
-        line.len() <= limit && own + others.sum::<usize>() < PER_HOUR
+        line.len() <= limit && own + others.sum::<usize>() < STATUS_LINES_PER_HOUR
     };
     let health = &mut definition.health;
     health.tell(id, paused, now, allowed).or_else(|| {
@@ -390,17 +388,6 @@ fn status_line(
             .then(|| health.tell_coverage(id, now, allowed))
             .flatten()
     })
-}
-
-fn append_note(notes: &mut String, note: &str, limit: usize) -> bool {
-    if notes.len() + usize::from(!notes.is_empty()) + note.len() > limit {
-        return false;
-    }
-    if !notes.is_empty() {
-        notes.push('\n');
-    }
-    notes.push_str(note);
-    true
 }
 
 /// The text about findings, and how many of them it holds.
