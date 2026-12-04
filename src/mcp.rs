@@ -1098,18 +1098,22 @@ impl App {
             let mut changed = definition.cursor != previous;
             if caller.is_some_and(|caller| caller.key == definition.target.key) {
                 for (position, index) in &read {
+                    // An item from an earlier session waits for that session.
+                    let Some(record) = definition
+                        .findings
+                        .get_mut(index)
+                        .filter(|record| record.is_from_current_target(&definition.target.key))
+                    else {
+                        continue;
+                    };
+                    if record.status() == Status::New {
+                        record.set_status(Status::Delivered, now);
+                        changed = true;
+                    }
                     let raised = definition.raised_again.get_mut(index);
                     if let Some(raised) = raised.filter(|raised| raised.position == *position) {
                         changed |= !raised.told;
                         raised.told = true;
-                    }
-                    let record = definition.findings.get_mut(index);
-                    if let Some(record) = record.filter(|record| {
-                        record.status() == Status::New
-                            && record.is_from_current_target(&definition.target.key)
-                    }) {
-                        record.set_status(Status::Delivered, now);
-                        changed = true;
                     }
                 }
             }

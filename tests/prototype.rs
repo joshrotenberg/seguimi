@@ -9773,6 +9773,48 @@ fn another_session_is_told_about_a_point_raised_again_there() {
 }
 
 #[test]
+fn a_read_in_another_session_keeps_the_notice_about_a_point_at_the_reopen_limit() {
+    let fixture = Fixture::new();
+    let (mut peer, id, path) = start_reviewed_follower(&fixture);
+    peer.tool("configure", json!({"id":id,"turn_end":false}));
+    fixture.hook("claude", "UserPromptSubmit");
+    for _ in 0..3 {
+        raise_again(&fixture, &mut peer, &id, &path);
+    }
+    assert!(peer.close().unwrap().success());
+
+    let other = path.with_file_name(format!("{OTHER}.jsonl"));
+    fs::copy(&path, &other).unwrap();
+    let mut payload = fixture.payload("claude", "SessionStart");
+    payload["session_id"] = json!(OTHER);
+    payload["transcript_path"] = json!(other);
+    fixture.hook_input(&payload.to_string(), |_| {});
+    let mut peer = Peer::start(&fixture, |_| {});
+    peer.tool(
+        "follow",
+        json!({"adopt":id,"session":OTHER,"provider":"claude"}),
+    );
+    let page = peer.tool("updates", json!({"id":id,"after":0}));
+    let updates = page["updates"].as_array().unwrap();
+    assert_eq!(updates.last().unwrap()["event"], "raised_again");
+    assert!(peer.close().unwrap().success());
+
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    peer.tool(
+        "follow",
+        json!({"adopt":id,"session":ID,"provider":"claude"}),
+    );
+    let shown = fixture
+        .hook("claude", "PostToolUse")
+        .expect("a line for the first session");
+    let ask = "reopened 2 times, ask the user before another fix";
+    assert!(added_context(&shown).contains(ask));
+    assert!(fixture.hook("claude", "PostToolUse").is_none());
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
 fn a_review_with_a_point_at_the_reopen_limit_is_not_rejected() {
     let fixture = Fixture::new();
     let (mut peer, id, path) = start_reviewed_follower(&fixture);
