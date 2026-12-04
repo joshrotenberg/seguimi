@@ -22,7 +22,13 @@ with `claude plugin` or `codex plugin`. Each package holds the MCP server entry
 and the five hooks, with the full path of the installing binary, and a short
 skill that points to the guides. Its version
 includes a hash of that content, so a changed package replaces the host's cached
-copy. `plugin uninstall` removes the plugin, the marketplace and the package.
+copy. `plugin uninstall` removes the plugin, the marketplace and the package. It
+leaves a setup made by hand alone and names its files. Both commands print each
+host command that changes something before they run it.
+
+seguimi asks Codex only for the plugins of its own marketplace. The full
+`codex plugin list` also loads the remote catalog, which took 84 seconds on
+2026-12-04 with codex-cli 0.173.0.
 
 `plugin status --json` prints `binary`, `build` and, for each host, `host`,
 `installed`, `enabled`, `version` and `current`, which says whether this binary

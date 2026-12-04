@@ -8730,7 +8730,9 @@ case "$*" in
     "plugin marketplace remove "*)
         [ ! -f "$XDG_DATA_HOME/locked" ] || exit 1
         rm "$state.marketplace" ;;
-    "plugin list --json")
+    "plugin list --json"|"plugin list --json --marketplace seguimi-local")
+        # Codex loads its remote catalog when no marketplace is named.
+        [ "$name $#" != "codex 3" ] || exit 1
         if [ -f "$state" ] && [ ! -d "$XDG_DATA_HOME/seguimi/plugin/$name" ]; then
             echo "marketplace folder is missing" >&2
             exit 1
@@ -8846,6 +8848,10 @@ fn plugin_install_status_and_uninstall_cover_both_hosts() {
     fs::remove_file(data.join("locked")).unwrap();
     let (ok, removed) = plugin(&fixture, &["uninstall", "--host", "codex"]);
     assert!(ok, "{removed}");
+    assert!(
+        removed.contains("run codex plugin marketplace remove seguimi-local"),
+        "{removed}"
+    );
     let (_, status) = plugin(&fixture, &["status"]);
     assert!(status.contains("codex: not installed"), "{status}");
     assert!(status.contains("claude: installed"), "{status}");
@@ -8926,9 +8932,17 @@ fn plugin_install_refuses_a_setup_made_by_hand() {
         fs::read_dir(fixture.root().join("data")).unwrap().count(),
         0
     );
-    fs::remove_file(&hooks).unwrap();
     let config = fixture.root().join("home/.codex/config.toml");
     fs::write(&config, "[mcp_servers.seguimi]\ncommand = \"seguimi\"\n").unwrap();
+
+    // Uninstall leaves both files alone and names them.
+    let (ok, removed) = plugin(&fixture, &["uninstall", "--host", "codex"]);
+    assert!(ok, "{removed}");
+    for path in [&hooks, &config] {
+        assert!(removed.contains(path.to_str().unwrap()), "{removed}");
+        assert!(path.exists());
+    }
+    fs::remove_file(&hooks).unwrap();
     let (ok, refused) = plugin(&fixture, &["install"]);
     assert!(
         !ok && refused.contains(config.to_str().unwrap()),
