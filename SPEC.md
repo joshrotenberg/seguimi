@@ -220,9 +220,10 @@ The list also has the same Claude Code and Codex files under `CLAUDE_CONFIG_DIR`
 seguimi's state directory and its settings file. `.env`, `.env.*` and `.envrc` are denied at any
 depth. A path that leads to `/dev/null` is skipped, because denying that breaks Git.
 
-A review fails when one of these paths cannot be written as a rule. That is so for paths with
-`*`, `?`, `[`, `]`, `{`, `}`, `\` or a control character, and for a Claude reviewer also with
-unbalanced parentheses. A rule with such a path could match nothing.
+A review fails when one of these paths, or the working directory of a Claude reviewer, cannot be
+written as a rule. That is so for paths with `*`, `?`, `[`, `]`, `{`, `}`, `\` or a control
+character, and for a Claude reviewer also with unbalanced parentheses. A rule with such a path
+could match nothing.
 
 **Environment.** A reviewer gets only these variables:
 
