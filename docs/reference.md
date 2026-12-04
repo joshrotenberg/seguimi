@@ -242,8 +242,8 @@ hooks.
   setting sources and `dontAsk` permissions. It requires the sandbox and
   exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The launcher
   imports up to 500 valid deny rules from user and project settings, and up to 500
-  more from a directory the session moved to. Skipped rules and unreadable files
-  produce a review warning. Fixed rules deny access to credential and history files,
+  more from a directory the session moved to. Skipped rules, invalid JSON and files
+  over 1 MiB produce a review warning. A file that cannot be opened does not. Fixed rules deny access to credential and history files,
   `.env`, `.env.*`, `.envrc`, key files (`*key*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx` and SSH
   keys), native transcript directories, and seguimi state and
   configuration. Commands starting with `security`, `gh auth` and `git credential`
