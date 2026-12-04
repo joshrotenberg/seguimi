@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -498,8 +498,11 @@ pub struct ReviewNowConfirmation {
 
 pub const SCHEMAS: [&str; 4] = ["item", "follower", "update", "review"];
 
+/// The schema of what seguimi writes. A field that it can leave out is optional.
 pub fn schema<T: JsonSchema>() -> Value {
-    serde_json::to_value(schemars::schema_for!(T)).expect("schema is JSON")
+    let settings = SchemaSettings::default().for_serialize();
+    let schema = settings.into_generator().into_root_schema_for::<T>();
+    schema.into()
 }
 
 pub fn named_schema(name: &str) -> Value {
@@ -520,4 +523,22 @@ pub fn item_tool_schema() -> Value {
     schema["properties"]["items"] = items["properties"]["items"].take();
     schema["$defs"]["ChangedItem"] = items["$defs"]["ChangedItem"].take();
     schema
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_field_that_can_be_left_out_is_optional() {
+        for (schema, required) in [
+            (
+                schema::<UpdatesPage>(),
+                json!(["id", "cursor", "more", "updates"]),
+            ),
+            (schema::<Confirmation>(), json!(["id", "updated_at"])),
+        ] {
+            assert_eq!(schema["required"], required);
+        }
+    }
 }
