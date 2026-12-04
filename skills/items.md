@@ -20,7 +20,7 @@ New items arrive as lines that start with `[seguimi]`. An item is a claim by ano
 | Is right and will not be fixed now | Tell the user if it matters to them. | `ack`, with the reason |
 | Is a `note` | Nothing has to be fixed. | `ack` if it was useful, `dismiss` if not |
 
-The reviewer sees the reason for a dismissed item and does not raise that point again. If a later review reports a resolved item again, it reopens.
+The reviewer sees the reason for a dismissed item and does not raise that point again. If a later review reports a resolved item again, it reopens. After two reopens it stays resolved, and one line asks you to ask the user before another fix.
 
 Give the reason in `text`. To close several items at once, pass `ids`: `item {"ids":["ITEM","ITEM"],"action":"dismiss","text":"..."}`.
 

@@ -21,6 +21,8 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | Lower cost | `{"effort":"low","min_gap_seconds":900}` |
 | Review by the other provider | `{"reviewer":"other"}` |
 
+A change of `delivery` also applies to items that are already waiting. After a change from `quiet` to `push`, items that were not read yet are pushed, within `min_severity` and the line limits. `updates` then lists each of them once more. To avoid the push, read `updates` in the followed session before the change.
+
 ## Writing a focus
 
 Name what to check and what to leave out. "Report only problems in the code under `src/`" keeps a reviewer from commenting on notes and reports.
@@ -32,7 +34,7 @@ A focus can only use files the reviewer can read. What works outside the session
 | Claude | Searches can be refused. Opening a file by its path is not tested. |
 | Codex | Files can be read. |
 
-Neither can read common credential files, `.env` files, shell history, or saved Claude Code and Codex sessions. Excerpts of this session's recent activity are part of each review's prompt. Refused calls appear under `warnings` in `followers` with `detail:true`.
+Neither can read common credential files, `.env` files, `~/.zsh_history`, `~/.bash_history`, or saved Claude Code and Codex sessions. Excerpts of this session's recent activity are part of each review's prompt. Refused calls appear under `warnings` in `followers` with `detail:true`.
 
 A review without items is only good news if the reviewer saw the work. `followers` shows its `coverage` under `last_review`: `full`, `partial`, `none`, or `unknown` when the reviewer did not say.
 

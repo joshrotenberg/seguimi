@@ -6,7 +6,6 @@ use std::collections::VecDeque;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uuid::Uuid;
 
 use crate::storage::Unknown;
 
@@ -125,6 +124,49 @@ impl ErrorClass {
             Self::Other => "unrecognized error",
         }
     }
+}
+
+/// What to keep of a reviewer's error text.
+pub fn summary(error: &str) -> String {
+    const UNKNOWN_MODEL: &[&str] = &["unrecognized_model", "issue with the selected model"];
+    let mut text = diagnostics(error);
+    if text.lines().count() < 2 {
+        // A result without an error text can still say why it ended.
+        error
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["type"] == "result")
+            .filter_map(|event| {
+                let reason = event["terminal_reason"].as_str();
+                reason.or(event["subtype"].as_str()).map(str::to_owned)
+            })
+            .for_each(|reason| push_line(&reason, &mut text));
+    }
+    if text.trim().is_empty() {
+        text = if is_error_body(error) {
+            error.to_owned()
+        } else {
+            "The reviewer failed without an error message.".to_owned()
+        };
+    }
+    if UNKNOWN_MODEL.iter().any(|sign| text.contains(sign)) {
+        text.insert_str(
+            0,
+            "The reviewer CLI does not know the model in the `model` setting.\n",
+        );
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
+/// Whether an error message is the JSON body of a response, and not an event of the
+/// CLI, which can quote what the reviewer read.
+fn is_error_body(error: &str) -> bool {
+    serde_json::from_str::<Value>(error).is_ok_and(|body| {
+        let kind = &body["type"];
+        body.is_object()
+            && (kind.is_null() || kind.as_str().is_some_and(|kind| kind.ends_with("error")))
+    })
 }
 
 /// Leave out everything but the errors from lines that are JSON events. The
@@ -482,7 +524,7 @@ impl Health {
     }
 
     /// The next status line and the condition it reports. Fixed text only.
-    fn due(&mut self, id: Uuid, paused: bool, now: u64) -> Option<(String, &mut Condition)> {
+    fn due(&mut self, follower: &str, paused: bool, now: u64) -> Option<(String, &mut Condition)> {
         let (text, condition) = if self.unrestored.due(now) {
             (
                 "was not restored after a reload".to_owned(),
@@ -502,27 +544,28 @@ impl Health {
             }
             (format!("{state} ({})", failures.class.label()), condition)
         };
-        let line =
-            format!("[seguimi] status, not a review item. Follower {id} {text}. Tell the user.");
+        let line = format!(
+            "[seguimi] status, not a review item. Follower {follower} {text}. Tell the user."
+        );
         Some((line, condition))
     }
 
     /// Takes the next status line when `allowed` accepts it.
     pub fn tell(
         &mut self,
-        id: Uuid,
+        follower: &str,
         paused: bool,
         now: u64,
         allowed: impl FnOnce(&str) -> bool,
     ) -> Option<String> {
-        let (line, condition) = self.due(id, paused, now)?;
+        let (line, condition) = self.due(follower, paused, now)?;
         allowed(&line).then(|| condition.tell(line, now))
     }
 
     /// The same for a follower that works.
     pub fn notify(
         &mut self,
-        id: Uuid,
+        follower: &str,
         now: u64,
         returns: &Returns,
         allowed: impl FnOnce(&str) -> bool,
@@ -556,7 +599,7 @@ impl Health {
         } else {
             return None;
         };
-        let line = format!("[seguimi] status, not a review item. Follower {id} {text}");
+        let line = format!("[seguimi] status, not a review item. Follower {follower} {text}");
         allowed(&line).then(|| condition.tell(line, now))
     }
 }
@@ -601,6 +644,31 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_review_always_has_an_error_text() {
+        let detail = r#"{"detail":"The 'x' model is not supported"}"#;
+        let typed = r#"{"type":"invalid_request_error","detail":"Bad request"}"#;
+        for message in [detail, typed, "Codex review failed."] {
+            assert_eq!(summary(message), message);
+        }
+        let nested = r#"{"type":"error","error":{"type":"x","message":"Bad request"}}"#;
+        assert_eq!(summary(nested), "Bad request");
+
+        let read = r#"{"type":"item.completed","item":{"aggregated_output":"SECRET"}}"#;
+        let result = r#"{"type":"result","is_error":false,"result":"SECRET"}"#;
+        for events in [
+            read.to_owned(),
+            result.to_owned(),
+            format!("{read}\n{detail}"),
+            format!("[{read}]"),
+            String::new(),
+        ] {
+            let text = summary(&events);
+            assert!(!text.is_empty(), "{events}");
+            assert!(!text.contains("SECRET"), "{text}");
+        }
+    }
+
+    #[test]
     fn text_the_reviewer_read_does_not_set_the_class() {
         let error = concat!(
             "codex exited with code 1\n",
@@ -613,7 +681,7 @@ mod tests {
 
     #[test]
     fn a_follower_that_came_back_can_be_reported_again_after_an_hour() {
-        let id = Uuid::new_v4();
+        let id = "a";
         let mut health = Health::default();
         health.not_restored();
         assert!(health.tell(id, false, HOUR, |_| true).is_some());
@@ -671,9 +739,7 @@ mod tests {
                 budget: None,
                 lines: None,
             };
-            health
-                .notify(Uuid::nil(), now, &returns, |_| true)
-                .is_some()
+            health.notify("a", now, &returns, |_| true).is_some()
         };
         assert!(!tell(Level::Partial, 1));
         assert!(!tell(Level::Unknown, 2));
@@ -690,7 +756,7 @@ mod tests {
         let mut health = Health::default();
         let mut tell = |class| {
             health.failed(class, 1);
-            health.tell(Uuid::nil(), false, 2, |_| true)
+            health.tell("a", false, 2, |_| true)
         };
         assert!(tell(ErrorClass::Network).is_none());
         assert!(tell(ErrorClass::Network).unwrap().contains("keeps failing"));
@@ -702,7 +768,7 @@ mod tests {
     #[test]
     fn a_condition_is_told_once_and_waits_an_hour_when_it_returns() {
         let mut health = Health::default();
-        let id = Uuid::nil();
+        let id = "a";
         health.failed(ErrorClass::SignIn, 1);
         assert!(health.tell(id, false, 2, |_| true).is_none());
         health.failed(ErrorClass::SignIn, 3);
@@ -710,7 +776,7 @@ mod tests {
         assert!(health.tell(id, false, 4, |_| false).is_none());
         assert_eq!(
             health.tell(id, false, 5, |_| true).unwrap(),
-            "[seguimi] status, not a review item. Follower 00000000-0000-0000-0000-000000000000 stopped after failed reviews (sign-in). Tell the user."
+            "[seguimi] status, not a review item. Follower a stopped after failed reviews (sign-in). Tell the user."
         );
         assert!(health.tell(id, false, 6, |_| true).is_none());
         assert_eq!(health.told_within_hour(6), 1);

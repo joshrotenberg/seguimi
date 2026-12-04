@@ -401,6 +401,21 @@ commits changed only which characters a label can have, its tests and the guides
 - `dev/migrate.py items` passed with `5debe7c` as the old build.
 - Not covered: pushed lines in Codex, and a rollback after a label was set.
 
+### Live results for repeats at the reopen limit and stopped reviewers
+
+On 2026-12-04 on macOS, with scratch state and the real CLIs.
+
+- On `9f72332`, a Claude reviewer of a Codex session reported two defects, with
+  `max_reopens = 1`. Both were resolved without a fix. The next review reopened them.
+  After the second resolve they stayed resolved, and the next hook had one line for each
+  with "ask the user before another fix". Two later reviews reported them again without
+  another line. The hook commands were run by hand, because the Codex run had hooks
+  switched off.
+- On `c99b4b7`, a Claude Code session had a reviewer with an unknown model. After the
+  second failed review, the status line came with the next tool call in the same turn.
+  The stored error named the `model` setting, and `review_now` had `failure` and `stopped`.
+- `dev/migrate.py items` passed on `9f72332` with `4279f24` as the old build.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -427,6 +442,9 @@ commits changed only which characters a label can have, its tests and the guides
 - A build of `5debe7c` and the build with follower labels opened the same journal in
   turn. The older one restored the follower, changed a setting, reviewed and pushed
   an item without the label, and kept the label for the newer one. Not checked live.
+- A build of `4279f24` and the build with `raised_again` opened the same journal in
+  turn, in both orders. The older one reviewed and kept the stored notice, and the newer
+  one then sent it. `dev/migrate.py items` passes between them. Not checked live.
 - Pacing tests cover the floor, a trigger that waits for the gap over a restart
   and then starts one review, a used-up budget, back-off and its end, and the
   limits and order of item lines. `dev/migrate.py items` passes between `5d406f6`
@@ -462,6 +480,9 @@ commits changed only which characters a label can have, its tests and the guides
   completed review is saved even if clearing its process record fails.
 - Transcript tests check that there is no position to save while a turn's end
   is held, and that a missing transcript still releases it.
+- Tests cover the text of timeouts and unknown models, a point that is raised again at
+  the reopen limit, the effective settings, the extra fields of a completed
+  `review_now`, unknown names in `fields`, and the averages of the report.
 - Failure tests cover error classes, the retry delays, a follower stopped by
   sign-in errors, a replay of a failed first review after a restart, and a
   follower task that ends. Hook tests cover who gets a status line, once per
@@ -762,8 +783,8 @@ at depth 0 until the record or the reviewer prompt in the first user message is 
 | `follow` | Optional `session`, `provider`, `adopt` follower id and settings (section 10). | Short confirmation. Implicit follow can include a `hint` with inactive followers in the same working directory: the latest three, and how many `more` there are. |
 | `followers` | Optional `all` and `detail`, both false by default. | Live followers, the session's own inactive ones, and inactive followers in its working directory. `all` includes other directories. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest. |
 | `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | The follower's `label` and a page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `status` is the one after the read, which can mark a new item `delivered` (section 8). `detail` includes evidence and explanation. |
-| `item` | `id` (an ID or URI), or `ids` with up to 50 of them for `ack`, `dismiss` and `resolve`; `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `comment`); `text` for `comment`, and optionally as the reason for `ack`, `dismiss` and `resolve`; optional `fields`, `max_chars`, `comments_limit` and `rechecks_limit` for `get`. | A document for `get`, a short confirmation for changes. With `ids`, the `status` or `error` of each item. Each item changes on its own. |
-| `review_now` | `id`; optional `wait_seconds`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. With `wait_seconds`, `completed` and the review's reason, time, failure flag, coverage and item counts if it ends in time. `input_shortened` is present if seguimi shortened the prompt, and points to the review's warnings. An exhausted budget reports the next available time, or says the budget is disabled. |
+| `item` | `id` (an ID or URI), or `ids` with up to 50 of them for `ack`, `dismiss` and `resolve`; `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `comment`); `text` for `comment`, and optionally as the reason for `ack`, `dismiss` and `resolve`; optional `fields`, `max_chars`, `comments_limit` and `rechecks_limit` for `get`. An unknown name in `fields` is an error that lists the accepted ones. | A document for `get`, a short confirmation for changes. With `ids`, the `status` or `error` of each item. Each item changes on its own. |
+| `review_now` | `id`; optional `wait_seconds`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. With `wait_seconds`, `completed` and the review's reason, time, failure flag, coverage and item counts if it ends in time. When they apply, it also has the error class in `failure`, `stopped`, `rechecks_confirmed`, `repeats` and `dropped`. Confirmed rechecks are not in the item counts. `input_shortened` is present if seguimi shortened the prompt, and points to the review's warnings. An exhausted budget reports the next available time, or says the budget is disabled. |
 | `pause`, `resume` | `id`. | Suspends or resumes triggers. A running review finishes. |
 | `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
 | `unfollow` | `id`. | Stops the follower, cancels its active review and hides it and its items from every read. They stay in `journal.db` until a server start deletes them after `retention_days`. An inactive follower is removed if its lease is free, whichever session owns it. |
@@ -792,7 +813,7 @@ of range is rejected with the name of the setting, the value and the accepted
 range. A value of the wrong type can be rejected without the name.
 
 Changes return `id`, `state` or `status`, and `updated_at` in Unix
-milliseconds. Updates report `new`, `reopened`, `recheck_confirmed` or
+milliseconds. Updates report `new`, `reopened`, `raised_again`, `recheck_confirmed` or
 `disputed`. Each event has its own row, so a page can name an item more than
 once. A page starting at or before the shared read cursor advances it when there is progress.
 
@@ -831,7 +852,7 @@ both end up on the same session.
 | URI | Document |
 | --- | --- |
 | `seguimi://items/{id}` | One item (section 8). Accepts the same view options as the tool, for example `?fields=title,detail&max_chars=400`. |
-| `seguimi://followers/{follower_id}` | Detailed follower document. A `fields` projection always includes `id` and `state`. |
+| `seguimi://followers/{follower_id}` | Detailed follower document. A `fields` projection always includes `id` and `state`. `settings` has the effective model, effort and timeout. |
 | `seguimi://followers/{follower_id}/items` | Paged summary index, with `limit` (default 10) and `after` (an item id). `next_after` is null on the final page. |
 | `seguimi://skills/{name}` | The bundled guides as Markdown: `setup`, `patterns` and `items`. `seguimi skills` prints the same text. |
 | `seguimi://schemas/{name}` | Static JSON Schema resources: `item`, `follower`, `items-index`, `update` and `review`. |
@@ -934,7 +955,9 @@ a running review finish and clears any queued manual request.
 ### Failed reviews
 
 A failed review leaves its activity, diff and rechecks for the next one and
-uses no budget slot. Its error has a class:
+uses no budget slot. `last_review` keeps the diagnostics of its error without the
+CLI's result JSON, and is never empty. For a timeout it names the configured limit. When the CLI does not
+know the model, it names the `model` setting. The error has a class:
 
 | Kind | Classes | What happens |
 | --- | --- | --- |
@@ -1280,6 +1303,16 @@ new detail as a comment, and emits `reopened`. This happens at most
 `max_reopens` times, and only if the item was resolved before the review read the
 session. Any other repeat is dropped, and the review counts it in `repeats`.
 
+With rechecks off, a repeat past `max_reopens` is not dropped without a word. The
+item stays `resolved`, gets the new detail as a comment and emits `raised_again`,
+once until it reopens, or until it is raised again in another session that the follower
+moved to. Push or offer delivers one line with the reopen count that
+asks the host to consult the user before another fix, whatever the minimum
+severity. `updates` gives the same text in `hint`, and the line is not sent when the
+followed session has read that. A review with such a repeat does not count as rejected,
+whatever happens to its other items. The follower keeps them in `raised_again` and
+`raised_updates`, which build `4279f24` carries along without reading them. That build shows the event as `reopened`.
+
 With `rechecks`, off by default, every repeat of a closed item is dropped, and
 reviews check resolved items:
 
@@ -1351,6 +1384,8 @@ The first four say that it stopped working:
 
 `[seguimi] status, not a review item. Follower {id} {condition}. Tell the user.`
 
+A follower with a label has `("{label}")` after its ID.
+
 | Condition | Text |
 | --- | --- |
 | Two reviews in a row failed | `keeps failing its reviews ({class})` |
@@ -1367,8 +1402,10 @@ Only the first four end with "Tell the user.". The others are not sent with
 `quiet` delivery. The three before the last also name the tuning table in
 `seguimi://skills/patterns`.
 
-Status lines come with a user prompt, never after a tool call, at most one per
-prompt and four an hour for the followers of a session. Each condition is
+The first four come with a user prompt or after a tool call, because a long turn has
+no prompt that could bring them. The others come only with a user prompt. No status
+line blocks Stop. There is at most one per hook and four an hour for the followers
+of a session. Each condition is
 reported once until it clears. One that returns within an hour of clearing
 is reported when that hour is over, if it still holds. A paused follower is
 not reported for failed reviews or coverage.
@@ -1497,7 +1534,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `defaults.model`, `effort`, `focus`, `timeout_seconds` | unset (timeout 120 s) | Reviewer settings. |
 
 `label` names one follower, on one line of at most 40 characters, without double
-quotes or control characters, which are also removed where it is shown. Only `follow` and
+quotes, square brackets or control characters, which are also removed where it is shown. Only `follow` and
 `configure` set it, because an older build would refuse a configuration file with
 it. It is redacted where it is shown, and stored in the follower's settings only
 when there is one.
@@ -1624,7 +1661,7 @@ left out of the guides, as its row says. Each returns by its own decision.
 | Parked | State | Reason |
 | --- | --- | --- |
 | Stop block | Built in round A4. `stop_block` defaults to off. | The plugin never blocks. It is the one place where seguimi forces a turn. |
-| Rechecks and `disputed` | Built in round A4. `rechecks` defaults to off. `resolve` then creates no pending recheck. A point raised again after `resolved` reopens its item, at most `max_reopens` times (default 2). A later repeat is dropped and recorded. A stored `disputed` item counts as closed and is not pushed. | A recheck is a review of the fix, and the design avoids the review, fix, review loop. |
+| Rechecks and `disputed` | Built in round A4. `rechecks` defaults to off. `resolve` then creates no pending recheck. A point raised again after `resolved` reopens its item, at most `max_reopens` times (default 2). At the limit the item stays resolved, and the session is told once to ask the user. Later repeats are dropped and recorded. A stored `disputed` item counts as closed and is not pushed. | A recheck is a review of the fix, and the design avoids the review, fix, review loop. |
 | `offer` delivery | Still accepted. Not in the guides. | The waiting line does the same job. |
 | Following a session other than the caller's | Still works. Not in the guides. Status lines and back-off apply only to a follower owned by the session it follows. | Not what the baseline is tested for. |
 | Resources | They answer reads, and the URI in a line is the id that `item` accepts. List-change and update notifications are still sent. Not in the guides. | Listing and reads are verified in both hosts. Subscriptions and list changes are not (issue 7). Tools and hook lines are the interface. |
@@ -1687,7 +1724,8 @@ ones from measured cost and outcomes.
 **Back-off.** A follower slows down when its reviews are rejected. A review
 is rejected when every item it produced was dismissed, was dropped as a
 repeat, or was a finding that was pushed and left untouched through two
-later user prompts. A note needs no action, so an untouched note does not
+later user prompts. A repeat at the reopen limit keeps its review from being rejected.
+A note needs no action, so an untouched note does not
 count. Let `n` be the number of rejected reviews in a row, up to 7. For `n`
 up to 2 nothing changes. From 3, the follower skips `2^(n-3)` triggers
 before each review, which is 16 at most. Only triggers that pass the floor
@@ -1730,8 +1768,9 @@ from the follower's items. The reason of a closing action is stored on the item.
 An item line stays a headline with the detail on request. An item with no
 severity is treated as `medium` for `min_severity` and for the push order.
 A status line has fixed text only, with no reviewer or provider prose.
-Status lines arrive with a user prompt, never after a tool call, at most
-one per prompt and four an hour for all of a session's followers. A
+Status lines arrive with a user prompt, at most one per hook and four an hour
+for all of a session's followers. One that says that a reviewer stopped working can
+also come after a tool call (decided after the trial started, issue 125). A
 condition that returns within an hour of clearing is announced after that
 hour, if it still holds.
 Status lines and waiting lines do not count toward the item line limits.
@@ -1806,8 +1845,8 @@ treats a missing kind as `finding`, records a missing coverage as `unknown`
 and accepts `low` and `rechecks`. The follower keeps the first `max_items`
 items and records how many it dropped. A new item whose fingerprint matches
 a resolved item reopens it, up to `max_reopens` times. One that matches a
-dismissed item, or a resolved item at the limit, is dropped, and the drop
-is recorded. The reopen and the record of drops are built.
+dismissed item is dropped, and the drop is recorded. One that matches a resolved
+item at the limit is reported once and then dropped (section 8). The reopen and the record of drops are built.
 
 Names. A generic envelope under the name "finding" would mislead, and the
 kind `note` collides with names that mean other things today. The renames

@@ -34,7 +34,7 @@ use crate::{
     log::{self, Size},
     process,
     reviewer::Launcher,
-    state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target},
+    state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target, UpdateEvent},
     text::bounded_redaction,
     turns::{Budget, Control, Live, ReviewNow},
 };
@@ -638,6 +638,8 @@ impl App {
             next_finding: 0,
             update_base: 0,
             update_log: None,
+            raised_again: Default::default(),
+            raised_updates: Default::default(),
             update_events: Default::default(),
             added: Default::default(),
             unknown: Default::default(),
@@ -852,11 +854,7 @@ impl App {
             settings,
             definition.paused,
             definition.reviewer.clone(),
-            definition.reviewer_timeout.unwrap_or_else(|| {
-                Duration::from_secs(u64::from(
-                    definition.settings.timeout_seconds.unwrap_or(120),
-                ))
-            }),
+            definition.timeout(),
         )
     }
 
@@ -1099,7 +1097,12 @@ impl App {
             let now = crate::state::now_ms();
             let mut changed = definition.cursor != previous;
             if caller.is_some_and(|caller| caller.key == definition.target.key) {
-                for (_, index) in &read {
+                for (position, index) in &read {
+                    let raised = definition.raised_again.get_mut(index);
+                    if let Some(raised) = raised.filter(|raised| raised.position == *position) {
+                        changed |= !raised.told;
+                        raised.told = true;
+                    }
                     let record = definition.findings.get_mut(index);
                     if let Some(record) = record.filter(|record| {
                         record.status() == Status::New
@@ -1114,9 +1117,14 @@ impl App {
                 .into_iter()
                 .map(|(position, index)| {
                     let record = &definition.findings[&index];
+                    let event = definition.event_at(position, index);
                     Update {
                         summary: Summary::new(definition.finding_id(index), record),
-                        event: definition.event_at(position, index),
+                        event,
+                        hint: (event == UpdateEvent::RaisedAgain
+                            && definition.raised_again.contains_key(&index)
+                            && record.status() == Status::Resolved)
+                            .then(|| record.ask_user()),
                         detail: input.detail.then_some(record.finding.detail.as_str()),
                         evidence: input.detail.then_some(&record.finding.evidence),
                     }
@@ -1160,17 +1168,20 @@ impl App {
                 if action != ItemAction::Get {
                     return Ok(serde_json::to_value(self.change_item(id, action, text)?)?);
                 }
+                let mut view = View {
+                    max_chars: input.max_chars,
+                    comments_limit: input.comments_limit,
+                    rechecks_limit: input.rechecks_limit,
+                    ..View::default()
+                };
+                if let Some(fields) = input.fields {
+                    view.select("item", fields)?;
+                }
                 let definition = self.store.get(id.follower)?.ok_or("unknown item ID")?;
                 let record = definition
                     .findings
                     .get(&id.index)
                     .ok_or("unknown item ID")?;
-                let view = View {
-                    fields: input.fields,
-                    max_chars: input.max_chars,
-                    comments_limit: input.comments_limit,
-                    rechecks_limit: input.rechecks_limit,
-                };
                 return Ok(record.document(id, &definition.target.key, &view));
             }
             (None, Some(ids)) => ids,
@@ -1331,6 +1342,7 @@ impl App {
                 break;
             };
             let paused = definition.paused;
+            let failures = definition.health.failures;
             if let Some(review) = definition
                 .last_review
                 .filter(|review| review.read_at >= Some(requested_at))
@@ -1338,15 +1350,21 @@ impl App {
                 let input_shortened = review
                     .input_shortened()
                     .then_some("See warnings in followers with detail:true.");
+                let failures = failures.filter(|_| review.error.is_some());
                 return (
                     ReviewNow::Completed,
                     Some(documents::ReviewOutcome {
                         reason: review.reason,
                         completed_at: review.completed_at,
                         failed: review.error.is_some(),
+                        failure: failures.map(|failures| failures.class),
+                        stopped: failures.is_some_and(|failures| failures.stopped),
                         coverage: review.coverage,
                         input_shortened,
                         items: review.findings,
+                        rechecks_confirmed: review.rechecks_confirmed,
+                        repeats: review.repeats,
+                        dropped: review.dropped,
                     }),
                 );
             }
@@ -1913,11 +1931,24 @@ fn follower_document(
             reviewer_reviews: definition.reviewer_reviews,
             error: definition.error.clone(),
             reviewer: json!(definition.reviewer),
-            settings: definition.settings.public(),
+            settings: effective_settings(definition),
             build: build_info(),
         }),
     })
     .expect("follower document is serializable")
+}
+
+/// `configure` stores the model, effort and timeout apart from those of the
+/// configuration file.
+fn effective_settings(definition: &Definition) -> Value {
+    let mut settings = definition.settings.public();
+    if let Some(settings) = settings.as_object_mut() {
+        settings.remove("tool_reviewer");
+    }
+    settings["model"] = json!(definition.reviewer.model);
+    settings["effort"] = json!(definition.reviewer.effort);
+    settings["timeout_seconds"] = json!(definition.timeout().as_secs());
+    settings
 }
 
 fn log_startup_error(error: &crate::Error) {

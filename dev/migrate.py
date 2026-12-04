@@ -143,7 +143,8 @@ def items(old, new):
         for n in range(6): sql("INSERT INTO items (follower, idx, doc) VALUES (?, ?, ?)", fid, n, json.dumps(item(n + 1)))
 
         server = start(old, fid)
-        settings = server.follower(fid)["settings"]
+        # Newer builds show a value in place of a null.
+        settings = {key: value for key, value in server.follower(fid)["settings"].items() if value is not None}
         change = lambda number, action, **more: server.tool("item", {"id": f"{fid}-{number}", "action": action, **more})
         change(1, "ack")
         change(2, "dismiss", text="from the old build")

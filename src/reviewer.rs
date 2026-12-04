@@ -290,6 +290,11 @@ impl Launcher {
             Ok(output) => output.stdout,
             Err(error) => {
                 reply.timed_out = codex_timed_out(&error);
+                if let codex_wrapper::Error::CleanupFailed { cleanup, .. } = &error {
+                    reply.warnings.push(format!(
+                        "Stopping Codex failed, so it may still be running: {cleanup}"
+                    ));
+                }
                 if let codex_wrapper::Error::CommandFailed {
                     exit_code,
                     stdout,

@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::{
     Result,
     config::{ReviewerPlan, Settings},
-    health::{ErrorClass, Failures, Hold, Outcome, frees_at, within_hour},
+    health::{self, ErrorClass, Failures, Hold, Outcome, frees_at, within_hour},
     log,
     reviewer::{Launcher, Reply, Turn},
     session::Event,
@@ -544,7 +544,7 @@ impl Record {
         } else {
             ErrorClass::of(&error)
         };
-        self.response(Err(Failure::new(class, &error)), None)
+        self.response(Err(Failure::new(class, &health::summary(&error))), None)
     }
 
     fn response<T>(
@@ -874,11 +874,17 @@ impl Turns {
             {
                 Ok(None) => return Ok(None),
                 Ok(Some(native)) if native.error.is_none() || native.timed_out => {
+                    if native.error.is_some() && native.session_id.is_none() {
+                        // It ended before the CLI confirmed the conversation.
+                        record.start = None;
+                    }
                     result = Some(native)
                 }
                 Ok(Some(native)) => {
                     record.output_tokens = native.output_tokens;
-                    record.resume_error = native.error.map(|error| bounded_redaction(&error, 1024));
+                    record.resume_error = native
+                        .error
+                        .map(|error| bounded_redaction(&health::summary(&error), 1024));
                 }
                 Err(error) => {
                     record.resume_error = Some(bounded_redaction(&error.to_string(), 1024));
@@ -922,6 +928,15 @@ impl Turns {
                     Some(record.output_tokens.unwrap_or(0).saturating_add(output));
             }
             record.timed_out = native.timed_out;
+            if native.timed_out {
+                // The CLI wrapper names what was left of the limit at launch.
+                return Err(format!(
+                    "The {} review did not finish within its timeout_seconds ({}).",
+                    control.reviewer.provider,
+                    control.timeout.as_secs()
+                )
+                .into());
+            }
             if let Some(error) = native.error {
                 return Err(error.into());
             }
