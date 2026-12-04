@@ -276,8 +276,11 @@ pub struct ReviewSummary<'a> {
 pub struct FollowerTarget<'a> {
     #[serde(flatten)]
     pub session: &'a SessionKey,
-    /// Working directory at session registration or discovery.
+    /// The session's working directory.
     pub cwd: Option<&'a std::path::Path>,
+    /// The repository that reviews cover, when the session was put back outside Git.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<&'a std::path::Path>,
     /// Transcript path, present in the detailed view.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<&'a std::path::Path>,

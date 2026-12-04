@@ -2,8 +2,8 @@
 
 This document describes the design of the current build and the reasons behind it. It is
 written for contributors. The [README](README.md) covers installation and first use. The
-[reference](docs/reference.md) has the tools, settings, limits and statuses, and they are not
-repeated here.
+[reference](docs/reference.md) has the tools, limits and statuses, [settings](docs/settings.md) has
+the settings, and [privacy](docs/privacy.md) says what a review sends. They are not repeated here.
 
 - [Purpose](#purpose)
 - [Parts](#parts)
@@ -99,6 +99,12 @@ same working tree is not a move. After a move, the reviewer starts a fresh conve
 Claude deny rules of the first directory stay in force, so that a session cannot leave them
 behind.
 
+Claude Code can put a session back into its first directory at any time. If that directory, or the
+one below it that the session is in, is not in Git, reviews stay in the last working tree that the
+session was in. This ends when the session moves anywhere else, or when the working tree is gone.
+`followers` shows the directory of the session and the repository under review. It keeps them in
+memory, so a look at them never ends the reviewer's conversation. `coverage` names the repository.
+
 **Reviewers are not followed.** A reviewer with reviewers of its own would never end. A process
 belongs to a reviewer when a seguimi server is among its ancestors or its environment has a
 reviewer depth above zero. Each server leaves a record of its process for this check, in
@@ -175,7 +181,8 @@ The prompt goes to the process on stdin, in this order:
    8 KiB).
 6. Assistant text and tool calls with their results. One text has at most 4 KiB, one tool input or
    output 2 KiB, and all of it 24 KiB. The oldest is left out first.
-7. The uncommitted changes and the commits since the last review, together at most 32 KiB.
+7. The uncommitted changes and the commits since the last review, together at most 32 KiB. When
+   nothing can be captured, the prompt and `coverage` say why.
 
 Text is redacted before it is cut, so that a cut cannot hide part of a secret from the patterns.
 Cuts are marked, and the reviewer is told not to report something as missing from a cut text.
@@ -487,7 +494,7 @@ All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 
 | A Claude reviewer on macOS can reach the keychain service. | A test read an item's metadata. It is not known whether a secret can be read. |
 | The reviewer's environment has the sign-in variables of its own provider. | It is not known whether the commands that it runs can see them. They have no network. |
 | A directory whose path has special characters. | Reviews by Claude fail there, and name the character. |
-| The session is not in a Git directory. | A review can miss changes to code. |
+| The session edits a repository only by path, without entering it. | Its reviews get no diff. |
 | Work inside subagents is not in the activity. | Only their file changes are reviewed. |
 | The session moves to another directory. | Changes left in the earlier one are no longer shown. |
 | Two sessions share a worktree. | A review can include the other session's commits. |
