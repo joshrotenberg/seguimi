@@ -151,8 +151,7 @@ These are MCP tools. Ask the session's agent to use them.
 | `updates` | Read new items and changes to existing ones. |
 | `item` | Read an item, comment on it, or `ack`, `dismiss`, `resolve` or `reopen` it. One call can close several. |
 | `review_now` | Request a review now, and optionally wait for it. |
-| `pause`, `resume` | Stop and restart automatic reviews. |
-| `configure` | Change the settings of one reviewer. |
+| `configure` | Change the settings of one reviewer. `automatic` turns its automatic reviews off and on. |
 | `unfollow` | Stop a reviewer and hide it with its items. They are deleted after `retention_days`. |
 
 | Command | Purpose |
@@ -185,23 +184,14 @@ Under `[defaults]`:
 | `model`, `effort` | provider's default | Model name, and `low`, `medium` or `high` effort. To set them per provider, use `[reviewers.claude]` and `[reviewers.codex]`. |
 | `tell_user` | `"mention"` | What the agent tells you about items: `never`, `mention` or `detailed`. |
 | `min_severity` | `"medium"` | Lowest severity sent with prompts and tool calls. |
-| `max_items` | `3` | Most items kept from one review. |
-| `turn_end` | `true` | Review when a turn ends. |
-| `tool_calls` | `15` | Review after this many tool calls. `0` turns it off. |
-| `interval_seconds` | `300` | Review at this interval during activity. `0` turns it off. |
-| `min_tool_calls` | `3` | No automatic review before this many tool calls, unless files changed. |
-| `min_gap_seconds` | `300` | No automatic review this soon after the last one. |
+| `automatic` | `true` | Review on its own. When off, only `review_now` starts a review. |
 | `reviews_per_hour` | `12` | Limit for each reviewer. `0` turns off reviews. |
-| `lines_per_hour` | `12` | Most items sent to the agent in an hour, for each reviewer. |
-| `timeout_seconds` | `120` | Time limit for one review. |
 
 At the top level of the file:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `auto_follow` | `false` | Attach a reviewer to every session that has none. |
-| `restore` | `true` | Bring a session's reviewers back when the session resumes. |
-| `max_concurrent_reviews` | `2` | Reviews running at the same time in one session. |
 | `retention_days` | `30` | Days until old items and unused reviewers are removed. |
 
 The [reference](docs/reference.md#configuration) lists the remaining settings and

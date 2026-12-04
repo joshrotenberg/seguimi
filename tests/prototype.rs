@@ -78,11 +78,28 @@ case " $* " in
 esac
 "#,
         );
-        Self {
+        let fixture = Self {
             _root: Some(root),
             cwd,
             path: format!("{}:/usr/bin:/bin", bin.display()),
-        }
+        };
+        // Most tests need a review for each turn.
+        fixture.limit(json!({"min_tool_calls":0, "min_gap_seconds":0}));
+        fixture
+    }
+
+    /// Changes the fixed limits, also for servers that run.
+    fn limit(&self, changes: Value) {
+        let path = self.root().join("limits.json");
+        let saved =
+            fs::read(&path).map_or(json!({}), |text| serde_json::from_slice(&text).unwrap());
+        let Value::Object(mut limits) = saved else {
+            unreachable!()
+        };
+        limits.extend(changes.as_object().unwrap().clone());
+        let new = path.with_extension("new");
+        fs::write(&new, Value::Object(limits).to_string()).unwrap();
+        fs::rename(new, path).unwrap();
     }
 
     fn root(&self) -> &Path {
@@ -107,10 +124,9 @@ esac
             .env("SEGUIMI_CONFIG", self.root().join("seguimi.toml"))
             // Most tests tell the reviewer from the session by its provider.
             .env("SEGUIMI_REVIEWER_PROVIDER", "other")
-            // Most tests need a review for each turn and each item in a hook.
-            .env("SEGUIMI_MIN_TOOL_CALLS", "0")
-            .env("SEGUIMI_MIN_GAP_SECONDS", "0")
+            // Most tests need each item in a hook.
             .env("SEGUIMI_MIN_SEVERITY", "low")
+            .env("SEGUIMI_TEST_LIMITS", self.root().join("limits.json"))
             .env("TMPDIR", self.root())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -357,6 +373,7 @@ esac
     }
 
     fn seed_follower(&self, id: &str, findings: usize) {
+        self.limit(json!({"lines_per_delivery":1, "lines_per_hour":100}));
         let findings: Vec<_> = (1..=findings)
             .map(|i| {
                 json!({
@@ -375,10 +392,7 @@ esac
             "id": id,
             "target": {"id": ID, "provider": "claude", "transcript_path": self.transcript("claude"), "cwd": self.cwd},
             "reviewer": {"provider": "codex", "native_args": [], "ephemeral": true},
-            "settings": {
-                "notes_per_delivery": 1,
-                "min_tool_calls": 0, "min_gap_seconds": 0, "lines_per_hour": 100,
-            },
+            "settings": {},
             "paused": false,
             "cursor": 0,
             "findings": findings,
@@ -489,7 +503,7 @@ impl Drop for Fixture {
         }
         // OwnedChild handles MCP processes. These records cover provider and
         // nested probe processes if a test panics during a launch.
-        for provider in ["claude", "codex", "codex-level-two"] {
+        for provider in ["claude", "codex"] {
             let directory = self.root().join(provider);
             for path in run_directories(&directory)
                 .into_iter()
@@ -1410,9 +1424,7 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
         });
 
         if provider == "claude" {
-            let mut migration = Peer::start(&fixture, |command| {
-                command.env("SEGUIMI_RESTORE", "false");
-            });
+            let mut migration = Peer::start(&fixture, |_| {});
             assert!(migration.close().unwrap().success());
         }
         fs::write(stale, registration.to_string()).unwrap();
@@ -1433,8 +1445,7 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
         ] {
             let failure = second.tool_reply("follow", args);
             assert_eq!(failure["isError"], true);
-            assert!(failure.to_string().contains("Follower depth 1"));
-            assert!(failure.to_string().contains("SEGUIMI_MAX_DEPTH"));
+            assert!(failure.to_string().contains("does not follow reviewers"));
         }
         if provider == "codex" {
             let reply = second.call(
@@ -1451,7 +1462,6 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
         let mut third = Peer::start(&fixture, |command| {
             command
                 .env("SEGUIMI_AUTO_FOLLOW", "true")
-                .env("SEGUIMI_MAX_DEPTH", "1")
                 .stderr(fs::File::create(&wait_log).unwrap());
         });
         wait_until(|| {
@@ -1468,24 +1478,7 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
         );
         let implicit = third.tool_reply("follow", json!({}));
         assert_eq!(implicit["isError"], true);
-        let explicit =
-            third.follow(json!({"session":native,"provider":provider,"reviewer":provider}));
-        assert_eq!(third.follower(&explicit)["depth"], 1);
         assert!(third.close().unwrap().success());
-
-        assert!(fixture.hook(provider, "SessionStart").is_none());
-        let mut adopter = Peer::start(&fixture, |command| {
-            command
-                .env("SEGUIMI_MAX_DEPTH", "1")
-                .env("SEGUIMI_RESTORE", "false");
-        });
-        assert_eq!(
-            adopter.follow(json!({"adopt":id,"session":native,"provider":provider})),
-            id
-        );
-        assert_eq!(adopter.follower(&id)["depth"], 1);
-        assert!(fixture.state(&id)["saved_session"].is_null());
-        assert!(adopter.close().unwrap().success());
     }
 }
 
@@ -1543,97 +1536,42 @@ fn mcp_without_a_recorded_ancestor_uses_the_worker_environment_fallback() {
     assert!(registrations[0].exists());
     let message = fs::read_to_string(log).unwrap();
     assert_eq!(message.lines().count(), 1, "{message}");
-    assert!(message.contains("server depth 42 exceeds max_depth 0"));
+    assert!(message.contains("belongs to a reviewer"));
 }
 
 #[test]
-fn codex_reviewers_cannot_bypass_ancestry_depth_with_a_stripped_environment() {
-    for maximum in [0, 1] {
-        let fixture = Fixture::new();
-        fs::create_dir(fixture.root().join("codex-level-two")).unwrap();
-        fs::write(
-            fixture.root().join("seguimi.toml"),
-            format!("max_depth = {maximum}\n"),
-        )
-        .unwrap();
-        fs::write(
-            fixture.root().join("codex/nested-probe"),
-            format!("{}\n", std::env::current_exe().unwrap().display()),
-        )
-        .unwrap();
-        let path = fixture.transcript("codex");
-        let nested_path = codex_nested_target(&fixture);
-        fs::write(
-            nested_path,
-            json!({"type":"session_meta","payload":{"cwd":fixture.cwd}}).to_string() + "\n",
-        )
-        .unwrap();
-        assert!(fixture.hook("codex", "SessionStart").is_none());
-        let mut peer = Peer::start(&fixture, |_| {});
-        let id = peer.follow(json!({"reviewer":"codex", "capture_diff":false}));
-        let dir = fixture.root().join("state/reviewer-sessions/codex");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("reviewer-probe.json"),
-            json!({"followers":{id.clone():2},"seen_at":u64::MAX}).to_string(),
-        )
-        .unwrap();
-        fs::write(
-            path.with_file_name("rollout-2026-12-02T11-00-00-reviewer-probe.jsonl"),
-            json!({"type":"session_meta","payload":{"cwd":fixture.cwd}}).to_string() + "\n",
-        )
-        .unwrap();
-        append_provider_turn(&fixture, &path, "codex", "Start a same-provider reviewer");
-        let review = peer.wait_reviews(&id, 1);
-        assert_eq!(
-            review["last_review"]["reviewer_session"],
-            "10000000-0000-4000-8000-000000000002"
-        );
-        let first_probe = fs::read_to_string(fixture.root().join("codex/probe.log")).unwrap();
-        assert!(first_probe.contains("test result: ok"), "{first_probe}");
-        assert!(
-            first_probe.contains(if maximum == 0 {
-                "probe empty at depth 1"
-            } else {
-                "probe enabled at depth 1"
-            }),
-            "{first_probe}"
-        );
-        if maximum == 1 {
-            let second_probe =
-                fs::read_to_string(fixture.root().join("codex-level-two/probe.log")).unwrap();
-            assert!(
-                second_probe.contains("probe empty at depth 2"),
-                "{second_probe}"
-            );
-            assert!(second_probe.contains("test result: ok"), "{second_probe}");
-            assert_eq!(
-                fixture.last_launch("codex-level-two").read("depth").trim(),
-                "2"
-            );
-            fixture.assert_stopped("codex-level-two");
-        } else {
-            assert!(fixture.launches("codex-level-two").is_empty());
-        }
-        assert!(peer.close().unwrap().success());
-        fixture.assert_stopped("codex");
-        let left = fs::read_dir(fixture.root().join("state/servers"))
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .any(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "json")
-            });
-        assert!(!left);
-    }
-}
-
-fn codex_nested_target(fixture: &Fixture) -> PathBuf {
-    fixture
-        .transcript("codex")
-        .with_file_name(format!("rollout-2026-12-02T11-00-00-{OTHER}.jsonl"))
+fn codex_reviewers_have_no_tools_with_a_stripped_environment() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.root().join("codex/nested-probe"),
+        format!("{}\n", std::env::current_exe().unwrap().display()),
+    )
+    .unwrap();
+    let path = fixture.transcript("codex");
+    assert!(fixture.hook("codex", "SessionStart").is_none());
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"reviewer":"codex", "capture_diff":false}));
+    append_provider_turn(&fixture, &path, "codex", "Start a same-provider reviewer");
+    let review = peer.wait_reviews(&id, 1);
+    assert_eq!(
+        review["last_review"]["reviewer_session"],
+        "10000000-0000-4000-8000-000000000002"
+    );
+    let first_probe = fs::read_to_string(fixture.root().join("codex/probe.log")).unwrap();
+    assert!(first_probe.contains("test result: ok"), "{first_probe}");
+    assert!(first_probe.contains("probe has no tools"), "{first_probe}");
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+    let left = fs::read_dir(fixture.root().join("state/servers"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "json")
+        });
+    assert!(!left);
 }
 
 #[test]
@@ -1643,25 +1581,12 @@ fn nested_reviewer_mcp_fixture() {
         return;
     };
     let root = PathBuf::from(root).canonicalize().unwrap();
-    let depth: u64 = std::env::var("SEGUIMI_TEST_REVIEW_PROBE_LEVEL")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let maximum = u64::from(
-        fs::read_to_string(root.join("seguimi.toml"))
-            .unwrap()
-            .contains("max_depth = 1"),
-    );
     let fixture = Fixture {
         _root: None,
         cwd: root.join("workspace"),
         path: format!("{}:/usr/bin:/bin", root.join("bin").display()),
     };
-    let log_dir = root.join(if depth == 1 {
-        "codex"
-    } else {
-        "codex-level-two"
-    });
+    let log_dir = root.join("codex");
     let mut peer = Peer::connect(
         &fixture,
         |command| {
@@ -1673,7 +1598,7 @@ fn nested_reviewer_mcp_fixture() {
                 .env("TMPDIR", &root)
                 .stderr(fs::File::create(log_dir.join("nested-server.log")).unwrap());
         },
-        depth <= maximum,
+        false,
     );
     fs::write(
         log_dir.join("nested-server-pid"),
@@ -1681,11 +1606,7 @@ fn nested_reviewer_mcp_fixture() {
     )
     .unwrap();
     assert!(!root.join("home/.local/state/seguimi").exists());
-    let native = if depth == 1 {
-        fixture_native("codex")
-    } else {
-        "10000000-0000-4000-8000-000000000004"
-    };
+    let native = fixture_native("codex");
     let record = root.join(format!("state/reviewer-sessions/codex/{native}.json"));
     assert!(!record.exists());
     let mut reviewer_registration = fixture.payload("codex", "SessionStart");
@@ -1713,52 +1634,10 @@ fn nested_reviewer_mcp_fixture() {
             .iter()
             .any(|entry| entry["id"] == native)
     );
-    if depth > maximum {
-        assert_empty_mcp(&mut peer);
-        let message = fs::read_to_string(log_dir.join("nested-server.log")).unwrap();
-        assert!(
-            message.contains(&format!("server depth {depth} exceeds max_depth {maximum}")),
-            "{message}"
-        );
-        println!("probe empty at depth {depth}");
-    } else {
-        assert_eq!(
-            peer.call("tools/list", json!({}))["tools"]
-                .as_array()
-                .unwrap()
-                .len(),
-            9
-        );
-        let unavailable = peer.tool_reply("follow", json!({}));
-        assert_eq!(unavailable["isError"], true);
-        assert!(unavailable.to_string().contains("No session is registered"));
-        // The server is enabled, so the explicit refusal proves the recorded
-        // reviewer was still found and excluded independently of the MCP cap.
-        let reviewer = peer.tool_reply(
-            "follow",
-            json!({"session":"reviewer-probe","provider":"codex"}),
-        );
-        assert_eq!(reviewer["isError"], true);
-        assert!(
-            reviewer.to_string().contains("Follower depth 2"),
-            "{reviewer}"
-        );
-        let id = peer.follow(
-            json!({"session":OTHER, "provider":"codex","reviewer":"codex","capture_diff":false, "min_tool_calls":0}),
-        );
-        assert_eq!(peer.follower(&id)["depth"], 1);
-        append_provider_turn(
-            &fixture,
-            &codex_nested_target(&fixture),
-            "codex",
-            "Start the next depth",
-        );
-        assert_eq!(
-            peer.wait_reviews(&id, 1)["last_review"]["reviewer_session"],
-            "10000000-0000-4000-8000-000000000004"
-        );
-        println!("probe enabled at depth {depth}");
-    }
+    assert_empty_mcp(&mut peer);
+    let message = fs::read_to_string(log_dir.join("nested-server.log")).unwrap();
+    assert!(message.contains("belongs to a reviewer"), "{message}");
+    println!("probe has no tools");
     assert!(peer.close().unwrap().success());
 }
 
@@ -1781,10 +1660,7 @@ fn busy_server_registry_leaves_the_ordinary_mcp_available() {
             .is_some_and(|tools| !tools.is_empty())
     );
     let log = fs::read_to_string(log).unwrap();
-    assert!(
-        log.contains("server registry unavailable at depth 0"),
-        "{log}"
-    );
+    assert!(log.contains("server registry unavailable: "), "{log}");
     assert!(log.contains("registry stayed busy"), "{log}");
     assert!(peer.close().unwrap().success());
 }
@@ -1921,9 +1797,7 @@ fn reviewer_records_expire_and_interactive_session_start_reclassifies_the_sessio
     )
     .unwrap();
 
-    let mut maintenance = Peer::start(&fixture, |command| {
-        command.env("SEGUIMI_RESTORE", "false");
-    });
+    let mut maintenance = Peer::start(&fixture, |_| {});
     assert!(!expired.exists());
     assert!(!orphan.exists());
     assert!(historical.exists());
@@ -2002,9 +1876,7 @@ fn inactive_followers_are_readable_but_only_adoption_can_make_them_mutable() {
             json!({"at":seconds,"completed_at":seconds * 1000 + 369,"reason":"manual"});
     });
     assert!(fixture.hook("claude", "SessionStart").is_none());
-    let mut peer = Peer::start(&fixture, |command| {
-        command.env("SEGUIMI_RESTORE", "false");
-    });
+    let mut peer = Peer::start(&fixture, |_| {});
     let follower = peer.resource(&format!("seguimi://followers/{ID}"));
     assert_eq!(follower["state"], "inactive");
     assert_eq!(follower["owner"]["session"]["id"], OTHER);
@@ -2027,8 +1899,6 @@ fn inactive_followers_are_readable_but_only_adoption_can_make_them_mutable() {
     for (tool, args) in [
         ("item", json!({"id":finding_id,"action":"ack"})),
         ("updates", json!({"id":ID})),
-        ("pause", json!({"id":ID})),
-        ("resume", json!({"id":ID})),
         ("configure", json!({"id":ID,"focus":"change"})),
         ("review_now", json!({"id":ID})),
     ] {
@@ -2056,7 +1926,10 @@ fn inactive_followers_are_readable_but_only_adoption_can_make_them_mutable() {
         "acked"
     );
     assert_eq!(peer.follower(ID)["state"], "inactive");
-    assert_eq!(peer.tool("resume", json!({"id":ID}))["state"], "idle");
+    assert_eq!(
+        peer.tool("configure", json!({"id":ID,"automatic":true}))["state"],
+        "idle"
+    );
     let noted = peer.tool(
         "item",
         json!({"id":finding_id,"action":"comment","text":"after adoption"}),
@@ -2099,13 +1972,10 @@ fn follow_and_configure_reject_unknown_keys_by_name() {
             "{reply}"
         );
     }
-    let reply = peer.tool_reply(
-        "configure",
-        json!({"id":id,"lines_per_delivery":0,"max_items":100}),
-    );
+    let reply = peer.tool_reply("configure", json!({"id":id,"reviews_per_hour":3601}));
     assert_eq!(
         reply["structuredContent"]["error"],
-        "invalid settings: lines_per_delivery is 0 and must be 1 to 20, max_items is 100 and must be 1 to 32"
+        "invalid settings: reviews_per_hour is 3601 and must be 0 to 3600"
     );
     assert_eq!(
         peer.tool("followers", json!({}))["followers"]
@@ -2137,7 +2007,7 @@ fn stdio_current_session_registration_and_delayed_auto_follow() {
     assert!(missing.to_string().contains("look in /hooks"));
     let tools = peer.call("tools/list", json!({}));
     let tools = tools["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 7);
     assert!(tools.iter().any(|tool| tool["name"] == "item"));
     assert!(
         !tools
@@ -2150,13 +2020,9 @@ fn stdio_current_session_registration_and_delayed_auto_follow() {
     assert_eq!(peer.follower(&id)["reviewer"]["provider"], "codex");
     assert!(peer.close().unwrap().success());
 
-    fs::write(fixture.root().join("seguimi.toml"), "restore = false\n").unwrap();
     let mut restarted = Peer::start(&fixture, |_| {});
-    let inactive = restarted.follower(&id);
-    assert_eq!(inactive["state"], "inactive");
-    assert_eq!(inactive["restored"], false);
-    assert_eq!(inactive["owner"]["session"]["id"], ID);
-    assert_eq!(restarted.follow(json!({"adopt":id})), id);
+    wait_until(|| restarted.follower(&id)["restored"] == true);
+    assert_eq!(restarted.follower(&id)["owner"]["session"]["id"], ID);
     assert!(restarted.tool("unfollow", json!({"id": id}))["state"] == "removed");
     assert!(
         !fixture
@@ -2930,16 +2796,16 @@ fn claude_warns_about_invalid_and_oversized_deny_files_and_accepts_array_results
 fn reviewer_input_usage_rotates_above_threshold_and_zero_disables_it() {
     for (provider, threshold) in ["codex", "claude"]
         .into_iter()
-        .flat_map(|provider| [5, 10, 0].map(|threshold| (provider, threshold)))
+        .flat_map(|provider| [5, 10].map(|threshold| (provider, threshold)))
     {
         let fixture = Fixture::new();
+        fixture.limit(json!({"rotate_after_input_tokens":threshold}));
         let path = fixture.transcript("claude");
         let mut peer = Peer::start(&fixture, |_| {});
         let id = peer.follow(json!({
             "session": ID,
             "reviewer": provider,
-            "capture_diff": false,
-            "rotate_after_input_tokens": threshold
+            "capture_diff": false
         }));
         append_claude_turn(&fixture, &path, "Review first", "First pass");
         let first = peer.wait_reviews(&id, 1);
@@ -2954,7 +2820,7 @@ fn reviewer_input_usage_rotates_above_threshold_and_zero_disables_it() {
         assert_eq!(first["reviewer_reviews"], 1);
         assert_eq!(second["last_review"]["input_tokens"], 10);
         assert_eq!(second["last_review"]["output_tokens"], 2);
-        if threshold >= 10 || threshold == 0 {
+        if threshold == 10 {
             assert_eq!(second["last_review"]["reviewer_start"], "resumed");
             assert!(second["last_review"]["rotation_reason"].is_null());
             assert_eq!(second["reviewer_reviews"], 2);
@@ -3005,10 +2871,9 @@ fn timed_out_reviewer_rotates_and_seeds_a_fresh_conversation() {
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(json!({
         "session": ID,
-        "capture_diff": false,
-        "rotate_after_input_tokens": 0,
-        "timeout_seconds": 2
+        "capture_diff": false
     }));
+    fixture.limit(json!({"timeout_seconds":2}));
     append_claude_turn(&fixture, &path, "Review first", "First pass");
     peer.wait_reviews(&id, 1);
     let checkpoint = fixture.state(&id)["transcript"].clone();
@@ -3050,10 +2915,8 @@ fn a_failed_review_keeps_activity_and_diff_for_manual_retry_without_spending_int
     let failure = fixture.root().join("codex/fail-review");
     fs::write(&failure, "").unwrap();
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({
-        "session":ID, "interval_seconds":1, "idle_seconds":20,
-        "turn_end":false, "tool_calls":0
-    }));
+    fixture.limit(json!({"interval_seconds":1, "turn_end":false}));
+    let id = peer.follow(json!({"session":ID}));
     append_claude_turn(&fixture, &path, "Unavailable model", "Failed activity");
     wait_until(|| peer.follower(&id)["last_review"]["error"].is_string());
     assert_eq!(fixture.state(&id)["transcript"]["position"], 0);
@@ -3100,7 +2963,10 @@ fn stdio_restores_pause_findings_cursor_and_resumes_from_saved_position() {
     let native = checkpoint["saved_session"]["native_id"].as_str().unwrap();
     let offset = &checkpoint["transcript"]["position"];
     assert_eq!(offset, &json!(fs::metadata(&path).unwrap().len()));
-    assert_eq!(peer.tool("pause", json!({"id":id}))["state"], "paused");
+    assert_eq!(
+        peer.tool("configure", json!({"id":id,"automatic":false}))["state"],
+        "idle"
+    );
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 
@@ -3111,15 +2977,12 @@ fn stdio_restores_pause_findings_cursor_and_resumes_from_saved_position() {
         "New assistant marker",
     );
     new_finding_reply(&fixture);
-    fs::write(fixture.root().join("seguimi.toml"), "restore = false\n").unwrap();
     let mut restarted = Peer::start(&fixture, |command| {
-        command
-            .env("SEGUIMI_AUTO_FOLLOW", "true")
-            .env("SEGUIMI_RESTORE", "true");
+        command.env("SEGUIMI_AUTO_FOLLOW", "true");
     });
     wait_until(|| restarted.follower(&id)["restored"] == true);
     let follower = restarted.follower(&id);
-    assert_eq!(follower["state"], "paused");
+    assert_eq!(follower["automatic"], false);
     assert!(follower["restored_at"].as_u64().is_some());
     assert_eq!(follower["owner"]["session"]["id"], ID);
     assert_eq!(follower["items"]["total"], 1);
@@ -3137,7 +3000,7 @@ fn stdio_restores_pause_findings_cursor_and_resumes_from_saved_position() {
     );
     assert_eq!(resumed_launches(&fixture.launches("codex")), 0);
 
-    restarted.tool("resume", json!({"id": id}));
+    restarted.tool("configure", json!({"id":id,"automatic":true}));
     let follower = restarted.wait_reviews(&id, 2);
     assert_eq!(follower["last_review"]["reviewer_start"], "resumed");
     assert_eq!(follower["last_review"]["reviewer_session"], native);
@@ -3231,7 +3094,8 @@ fn a_late_resume_failure_leaves_half_the_timeout_for_a_fresh_attempt() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({"session":ID, "capture_diff":false, "timeout_seconds":4}));
+    fixture.limit(json!({"timeout_seconds":4}));
+    let id = peer.follow(json!({"session":ID, "capture_diff":false}));
     append_claude_turn(&fixture, &path, "Review first", "Save a conversation");
     peer.wait_reviews(&id, 1);
 
@@ -3440,56 +3304,6 @@ fn stdio_adopts_an_inactive_follower_and_retargets_its_transcript() {
 }
 
 #[test]
-fn stdio_auto_follow_leaves_the_saved_target_inactive_with_restore_disabled() {
-    let fixture = Fixture::new();
-    assert!(fixture.hook("claude", "SessionStart").is_none());
-    let mut first = Peer::start(&fixture, |_| {});
-    let id = first.follow(json!({}));
-    assert_eq!(first.tool("pause", json!({"id":id}))["state"], "paused");
-    assert!(first.close().unwrap().success());
-
-    let log = fixture.root().join("restore-disabled.log");
-    let mut restarted = Peer::start(&fixture, |command| {
-        command
-            .env("SEGUIMI_RESTORE", "false")
-            .env("SEGUIMI_AUTO_FOLLOW", "true")
-            .stderr(fs::File::create(&log).unwrap());
-    });
-    wait_until(|| {
-        fs::read_to_string(log.as_path())
-            .unwrap()
-            .contains("restore and auto-follow complete")
-    });
-    assert_eq!(restarted.follower(&id)["state"], "inactive");
-    assert_eq!(
-        restarted.tool("followers", json!({}))["followers"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    for (tool, args) in [
-        ("pause", json!({"id":id})),
-        ("configure", json!({"id":id,"focus":"no activation"})),
-        ("review_now", json!({"id":id})),
-    ] {
-        let reply = restarted.tool_reply(tool, args);
-        assert_eq!(reply["isError"], true, "{reply}");
-        assert!(
-            reply
-                .to_string()
-                .contains("Use resume or follow with adopt"),
-            "{reply}"
-        );
-    }
-    assert_eq!(restarted.follower(&id)["state"], "inactive");
-    assert_eq!(restarted.tool("resume", json!({"id":id}))["state"], "idle");
-    assert_eq!(restarted.follower(&id)["restored"], true);
-    fixture.assert_no_provider();
-    assert!(restarted.close().unwrap().success());
-}
-
-#[test]
 fn stdio_restores_legacy_followers_and_starts_at_the_end() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
@@ -3508,7 +3322,7 @@ fn stdio_restores_legacy_followers_and_starts_at_the_end() {
     for id in [ID, OTHER] {
         wait_until(|| restarted.follower(id)["restored"] == true);
     }
-    restarted.tool("pause", json!({"id":OTHER}));
+    restarted.tool("configure", json!({"id":OTHER,"automatic":false}));
 
     let position = path.metadata().unwrap().len();
     new_finding_reply(&fixture);
@@ -3687,9 +3501,9 @@ native_args = ["--last"]
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(json!({"capture_diff":false}));
     let warnings = json!([
-        "Ignored retired config key profiles.",
+        "Ignored retired config key native_args.",
         "Ignored retired config key profile.",
-        "Ignored retired config key native_args."
+        "Ignored retired config key profiles."
     ]);
     assert_eq!(peer.tool("followers", json!({}))["warnings"], warnings);
     assert_eq!(
@@ -3741,10 +3555,10 @@ tell_user = "verbose"
     assert_eq!(
         peer.tool("followers", json!({}))["warnings"],
         json!([
-            "Ignored retired config key delivery.",
-            "Ignored retired config key stop_block.",
             "Ignored retired config key block_severity.",
+            "Ignored retired config key delivery.",
             "Ignored retired config key rechecks.",
+            "Ignored retired config key stop_block.",
             verbose,
             "Ignored retired environment variable SEGUIMI_DELIVERY.",
             "Ignored retired environment variable SEGUIMI_STOP_BLOCK.",
@@ -3953,7 +3767,7 @@ fn tagged_harness_prompts_do_not_replace_the_latest_user_ask() {
         }
         let mut peer = Peer::start(&fixture, |_| {});
         let id = peer.follow(
-            json!({"session":ID, "provider":provider,"turn_end":false,"capture_diff":false}),
+            json!({"session":ID, "provider":provider,"automatic":false,"capture_diff":false}),
         );
         peer.tool("review_now", json!({"id":id}));
         peer.wait_reviews(&id, 1);
@@ -4180,9 +3994,7 @@ fn old_followers_are_bounded_in_results_and_can_be_removed() {
     // The oldest one belongs to this session and is still listed.
     fixture.set_owner(&uuid(1), ID);
     fixture.hook("claude", "SessionStart");
-    let mut peer = Peer::start(&fixture, |command| {
-        command.env("SEGUIMI_RESTORE", "false");
-    });
+    let mut peer = Peer::start(&fixture, |_| {});
     for args in [json!({}), json!({"all":true})] {
         let page = peer.tool("followers", args);
         let listed: Vec<_> = page["followers"]
@@ -4191,9 +4003,9 @@ fn old_followers_are_bounded_in_results_and_can_be_removed() {
             .iter()
             .map(|follower| follower["id"].as_str().unwrap().to_owned())
             .collect();
-        let expected: Vec<_> = [1].into_iter().chain((4..=12).rev()).map(uuid).collect();
+        let expected: Vec<_> = [1].into_iter().chain((3..=12).rev()).map(uuid).collect();
         assert_eq!(listed, expected);
-        assert_eq!(page["more_inactive"], 2);
+        assert_eq!(page["more_inactive"], 1);
     }
 
     let followed = peer.tool("follow", json!({}));
@@ -4201,7 +4013,7 @@ fn old_followers_are_bounded_in_results_and_can_be_removed() {
     let hinted = hint["followers"].as_array().unwrap();
     assert_eq!(hinted.len(), 3);
     assert_eq!(hinted[0]["id"], uuid(12));
-    assert_eq!(hint["more"], 9);
+    assert_eq!(hint["more"], 8);
 
     // Another server can hold the lease. Without one, any of them can go.
     let lease = fixture.hold_lease(&uuid(12));
@@ -4218,7 +4030,8 @@ fn old_followers_are_bounded_in_results_and_can_be_removed() {
     let page = peer.tool("followers", json!({}));
     assert_eq!(page["followers"].as_array().unwrap().len(), 10);
     assert!(page.get("more_inactive").is_none());
-    assert_eq!(page["followers"][0]["id"], followed["id"]);
+    assert_eq!(page["followers"][0]["id"], uuid(1));
+    assert_eq!(page["followers"][1]["id"], followed["id"]);
     let again = peer.tool_reply("unfollow", json!({"id":uuid(12)}));
     assert!(again.to_string().contains("unknown follower ID"));
     fixture.assert_no_provider();
@@ -4375,7 +4188,7 @@ fn stdio_reviews_resume_one_conversation_and_leave_findings_for_tools() {
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(json!({
         "session": ID, "provider":"claude", "model":"fixture-model",
-        "interval_seconds":0, "tool_calls":0, "focus":"error handling"
+        "focus":"error handling"
     }));
     append(
         &path,
@@ -4395,9 +4208,9 @@ fn stdio_reviews_resume_one_conversation_and_leave_findings_for_tools() {
         "fixture-model"
     );
 
-    let configured = peer.tool("configure", json!({"id":id,"lines_per_delivery":2}));
+    let configured = peer.tool("configure", json!({"id":id,"reviews_per_hour":30}));
     assert!(configured["settings"].is_null());
-    assert_eq!(peer.follower(&id)["settings"]["lines_per_delivery"], 2);
+    assert_eq!(peer.follower(&id)["settings"]["reviews_per_hour"], 30);
     assert!(added_context(&fixture.hook("claude", "PostToolUse").unwrap()).contains("Finding 1"));
 
     append(
@@ -4432,13 +4245,18 @@ fn stdio_reviews_resume_one_conversation_and_leave_findings_for_tools() {
     assert!(turn.contains("[redacted:"));
     assert!(!turn.contains("fixture-secret"));
 
-    assert_eq!(peer.tool("pause", json!({"id":id}))["state"], "paused");
+    assert_eq!(
+        peer.tool("configure", json!({"id":id,"automatic":false}))["state"],
+        "idle"
+    );
     append(&path, &[claude_end("third")]);
-    let paused = peer.tool_reply("review_now", json!({"id":id}));
-    assert_eq!(paused["isError"], true);
-    assert!(paused.to_string().contains("paused"));
-    assert_eq!(peer.follower(&id)["state"], "paused");
-    assert_eq!(peer.tool("resume", json!({"id":id}))["state"], "idle");
+    assert_eq!(peer.follower(&id)["automatic"], false);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(fixture.launches("codex").len(), 3);
+    assert_eq!(
+        peer.tool("configure", json!({"id":id,"automatic":true}))["state"],
+        "idle"
+    );
     assert_eq!(
         peer.wait_reviews(&id, 4)["last_review"]["reason"],
         "turn_end"
@@ -4543,8 +4361,7 @@ fn manual_request_during_a_review_gets_its_own_change_check() {
         fs::write(&hold, "").unwrap();
         let mut peer = Peer::start(&fixture, |_| {});
         let id = peer.follow(json!({
-            "session":ID,"provider":"codex","reviewer":"claude","capture_diff":false,
-            "interval_seconds":0,"tool_calls":0
+            "session":ID,"provider":"codex","reviewer":"claude","capture_diff":false
         }));
         append_provider_turn(&fixture, &path, "codex", "Start a held review");
         wait_until(|| fixture.launches("claude").len() == 1);
@@ -4580,10 +4397,10 @@ fn tool_and_interval_triggers_share_the_hourly_budget() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     append(&path, &[claude_prompt(&fixture.cwd, "Baseline")]);
+    fixture.limit(json!({"turn_end":false, "interval_seconds":1, "tool_calls":1}));
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(json!({
-        "session": ID, "provider":"claude", "capture_diff":false,
-        "turn_end":false, "interval_seconds":1, "tool_calls":1, "reviews_per_hour":2
+        "session": ID, "provider":"claude", "capture_diff":false, "reviews_per_hour":2
     }));
     let tool = json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"Edit","input":{"path":"fixture.rs"}}]}});
     append(&path, std::slice::from_ref(&tool));
@@ -4682,7 +4499,7 @@ fn restoring_a_lease_stops_the_review_left_by_sigkill() {
         fixture.hook("claude", "SessionStart");
         let path = fixture.transcript("claude");
         let mut first = Peer::start(&fixture, |_| {});
-        let id = first.follow(json!({"reviewer":provider,"capture_diff":false,"turn_end":false}));
+        let id = first.follow(json!({"reviewer":provider,"capture_diff":false,"automatic":false}));
         let record_path = fixture.review_process_file(&id);
         append_claude_turn(&fixture, &path, "First review", "Ready");
         first.tool("review_now", json!({"id":id}));
@@ -4741,14 +4558,13 @@ fn a_failed_launch_reports_the_providers_own_error() {
 }
 
 #[test]
-fn a_review_timeout_names_the_configured_limit() {
+fn a_review_timeout_names_the_limit() {
     for reviewer in ["claude", "codex"] {
         let fixture = Fixture::new();
         let path = fixture.transcript("claude");
+        fixture.limit(json!({"timeout_seconds":2}));
         let mut peer = Peer::start(&fixture, |_| {});
-        let id = peer.follow(json!({
-            "session":ID, "reviewer":reviewer, "capture_diff":false, "timeout_seconds":2
-        }));
+        let id = peer.follow(json!({"session":ID, "reviewer":reviewer, "capture_diff":false}));
         append_claude_turn(&fixture, &path, "Review first", "Ready");
         peer.wait_reviews(&id, 1);
 
@@ -4760,7 +4576,7 @@ fn a_review_timeout_names_the_configured_limit() {
         fs::remove_file(hold).unwrap();
         assert_eq!(
             review["error"],
-            format!("The {reviewer} review did not finish within its timeout_seconds (2).")
+            format!("The {reviewer} review did not finish within 2 seconds.")
         );
         // The CLI never confirmed the conversation it was asked to resume.
         assert_eq!(review["reviewer_start"], Value::Null);
@@ -4873,13 +4689,7 @@ fn reviewer_result_is_saved_when_its_process_record_cannot_be_cleared() {
 fn queued_reviews_wait_for_a_server_slot_without_spending_budget() {
     for capacity in [1, 2] {
         let fixture = Fixture::new();
-        if capacity == 1 {
-            fs::write(
-                fixture.root().join("seguimi.toml"),
-                "max_concurrent_reviews = 1\n",
-            )
-            .unwrap();
-        }
+        fixture.limit(json!({"concurrent_reviews":capacity}));
         let log = fixture.root().join("queue.log");
         let mut peer = Peer::start(&fixture, |command| {
             command
@@ -5027,14 +4837,11 @@ fn reviewer_defaults_resolve_for_each_provider_with_provenance_and_argument_over
 [defaults]
 model = "common-model"
 effort = "high"
-timeout_seconds = 111
 [reviewers.claude]
 model = "claude-model"
 effort = "low"
-timeout_seconds = 50
 [reviewers.codex]
 effort = "medium"
-timeout_seconds = 75
 "#,
     )
     .unwrap();
@@ -5046,7 +4853,6 @@ timeout_seconds = 75
     assert_eq!(claude["model_source"], "provider_config");
     assert_eq!(claude["effort"], "low");
     assert_eq!(claude["effort_source"], "provider_config");
-    assert_eq!(fixture.state(&claude_id)["reviewer_timeout"]["secs"], 50);
 
     let codex_id =
         peer.follow(json!({"session":ID,"provider":"claude","capture_diff":false,"effort":"low"}));
@@ -5056,18 +4862,16 @@ timeout_seconds = 75
     assert_eq!(codex["model_source"], "defaults");
     assert_eq!(codex["effort"], "low");
     assert_eq!(codex["effort_source"], "arguments");
-    assert_eq!(fixture.state(&codex_id)["reviewer_timeout"]["secs"], 75);
 
     peer.tool(
         "configure",
-        json!({"id":codex_id,"model":"custom-model","effort":null,"timeout_seconds":10}),
+        json!({"id":codex_id,"model":"custom-model","effort":null}),
     );
     let configured = peer.follower(&codex_id);
     assert_eq!(configured["reviewer"]["model"], "custom-model");
     assert_eq!(configured["reviewer"]["model_source"], "arguments");
     assert_eq!(configured["reviewer"]["effort"], "medium");
     assert_eq!(configured["reviewer"]["effort_source"], "provider_config");
-    assert_eq!(fixture.state(&codex_id)["reviewer_timeout"]["secs"], 10);
     assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
 }
@@ -5081,11 +4885,9 @@ fn first_manual_review_uses_a_bounded_tail_starting_at_the_latest_turn() {
     let boundary = path.metadata().unwrap().len();
     append_claude_turn(&fixture, &path, "Current ask", "Newest answer");
     assert!(fixture.hook("claude", "SessionStart").is_none());
+    fixture.limit(json!({"initial_context_bytes":512}));
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(
-        json!({"session":ID,"provider":"claude","capture_diff":false,"initial_context_bytes":512}),
-    );
-    assert_eq!(peer.follower(&id)["settings"]["initial_context_bytes"], 512);
+    let id = peer.follow(json!({"session":ID,"provider":"claude","capture_diff":false}));
     peer.tool("review_now", json!({"id":id}));
     peer.wait_reviews(&id, 1);
     let turn = fixture.last_launch("codex");
@@ -5254,10 +5056,10 @@ fn pending_tool_calls_are_distinguished_from_results_on_each_provider() {
     for target in ["claude", "codex"] {
         let fixture = Fixture::new();
         let path = fixture.transcript(target);
+        fixture.limit(json!({"turn_end":false, "tool_calls":1}));
         let mut peer = Peer::start(&fixture, |_| {});
         let id = peer.follow(json!({
             "session":ID,"provider":target,"reviewer":"codex","capture_diff":false,
-            "turn_end":false,"tool_calls":1,"interval_seconds":0,
         }));
         let (call, result) = if target == "claude" {
             (
@@ -5379,7 +5181,7 @@ fn a_completed_manual_review_says_that_its_input_was_shortened() {
     fixture.hook("claude", "SessionStart");
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(json!({
-        "reviewer":"codex", "capture_diff":false, "turn_end":false, "tool_calls":0,
+        "reviewer":"codex", "capture_diff":false, "automatic":false,
     }));
     fixture.fixture_reply(&reply_with(
         &json!([]),
@@ -5581,7 +5383,10 @@ fn permanent_review_errors_stop_the_follower_and_tell_the_session_once() {
     }
 
     executable(&reviewer, include_str!("fixtures/reviewer.sh"));
-    assert_eq!(peer.tool("resume", json!({"id":id}))["state"], "idle");
+    assert_eq!(
+        peer.tool("configure", json!({"id":id,"automatic":true}))["state"],
+        "idle"
+    );
     wait_until(|| peer.follower(&id)["last_outcome"]["outcome"] == "items");
     let follower = peer.follower(&id);
     assert!(follower["failures"].is_null());
@@ -6160,8 +5965,8 @@ fn shared_host_waits_for_an_unregistered_caller() {
     assert_eq!(missing["isError"], true);
     assert!(missing.to_string().contains("No session is registered"));
     for (name, args) in [
-        ("resume", json!({"id":ID})),
         ("item", json!({"id":format!("{ID}-1"),"action":"ack"})),
+        ("configure", json!({"id":ID,"automatic":true})),
     ] {
         let reply = call(&mut peer, OTHER, name, args);
         assert_eq!(reply["isError"], true, "{reply}");
@@ -6170,7 +5975,7 @@ fn shared_host_waits_for_an_unregistered_caller() {
     assert!(fixture.state(ID)["activated_at"].is_null());
 
     call(&mut peer, ID, "followers", json!({}));
-    assert_eq!(peer.follower(ID)["state"], "paused");
+    assert_eq!(peer.follower(ID)["automatic"], false);
     call(&mut peer, OTHER, "followers", json!({}));
     assert_eq!(peer.tool_reply("follow", json!({}))["isError"], true);
 
@@ -6225,7 +6030,7 @@ fn shared_host_restores_the_caller_after_startup_ran_for_another_session() {
         "tools/call",
         json!({"name":"followers", "arguments":{}, "_meta":{"sessionId":OTHER, "threadId":OTHER}}),
     );
-    assert_eq!(peer.follower(OTHER)["state"], "paused");
+    assert_eq!(peer.follower(OTHER)["automatic"], false);
     assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
 }
@@ -6268,7 +6073,7 @@ fn shared_host_first_matching_tool_call_restores_and_timer_retries() {
     let rows = reply["structuredContent"]["followers"].as_array().unwrap();
     let restored = rows.iter().find(|row| row["id"] == ID).unwrap();
     assert_eq!(restored["restored"], true);
-    assert_eq!(restored["state"], "paused");
+    assert_eq!(restored["automatic"], false);
     assert!(fixture.state(OTHER)["activated_at"].is_null());
     drop(lease);
     wait_until(|| fixture.state(OTHER)["activated_at"].is_u64());
@@ -6754,9 +6559,8 @@ fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
     assert!(peer.close().unwrap().success());
 
     // Naming the session on adoption keeps the directory and the conversation.
-    let mut peer = Peer::start(&fixture, |command| {
-        command.env("SEGUIMI_RESTORE", "false");
-    });
+    fixture.set_owner(&id, OTHER);
+    let mut peer = Peer::start(&fixture, |_| {});
     peer.follow(json!({"adopt":id,"session":ID}));
     append_claude_turn_in(&other, &path, "After adoption", "Done");
     let view = peer.wait_reviews(&id, visits.len() + 1);
@@ -6771,9 +6575,9 @@ fn a_turn_that_only_handles_findings_waits_for_the_next_review() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     fixture.hook("claude", "SessionStart");
+    fixture.limit(json!({"interval_seconds":1, "tool_calls":1}));
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer
-        .follow(json!({"session":ID, "capture_diff":false, "interval_seconds":1, "tool_calls":1}));
+    let id = peer.follow(json!({"session":ID, "capture_diff":false}));
     let turn = |ask: &str, tools: &[&str]| {
         let calls: Vec<_> = tools
             .iter()
@@ -6817,9 +6621,10 @@ fn a_turn_that_only_handles_findings_waits_for_the_next_review() {
 fn a_codex_turn_that_only_handles_findings_waits_for_the_next_review() {
     let fixture = Fixture::new();
     let path = fixture.transcript("codex");
+    fixture.limit(json!({"tool_calls":1}));
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(
-        json!({"session":ID, "provider":"codex", "reviewer":"codex", "capture_diff":false, "tool_calls":1}),
+        json!({"session":ID, "provider":"codex", "reviewer":"codex", "capture_diff":false}),
     );
     let begin = |ask: &str, call: &Value| {
         append(
@@ -7372,7 +7177,7 @@ fn configure_cancels_a_resumed_review() {
     wait_until(|| fixture.launches("codex").len() == 2);
     peer.tool(
         "configure",
-        json!({"id":id, "reviewer":"claude", "turn_end":false}),
+        json!({"id":id, "reviewer":"claude", "automatic":false}),
     );
     wait_until(|| !process_alive(provider_pid(&fixture.root().join("codex")).unwrap()));
     fixture.assert_stopped("codex");
@@ -7394,12 +7199,13 @@ fn configure_replays_the_cancelled_review_trigger() {
         let fixture = Fixture::new();
         let path = fixture.transcript("claude");
         fs::write(fixture.root().join("codex/hold-turn"), "").unwrap();
-        let mut peer = Peer::start(&fixture, |_| {});
-        let id = peer.follow(json!({
-            "session":ID,"reviewer":"codex","capture_diff":false,
-            "turn_end":reason == "turn_end", "interval_seconds":u32::from(reason == "interval"),
-            "tool_calls":u32::from(reason == "tool_calls"), "idle_seconds":20
+        let only = |trigger| if reason == trigger { 1 } else { 100_000 };
+        fixture.limit(json!({
+            "turn_end":reason == "turn_end", "interval_seconds":only("interval"),
+            "tool_calls":only("tool_calls"), "idle_seconds":20
         }));
+        let mut peer = Peer::start(&fixture, |_| {});
+        let id = peer.follow(json!({"session":ID,"reviewer":"codex","capture_diff":false}));
         if reason == "tool_calls" {
             let mut end = claude_end("tool");
             end["message"]["content"][0]["text"] = json!("Cancelled activity");
@@ -7447,7 +7253,7 @@ fn model_change_cancels_an_open_review_and_starts_fresh() {
     assert_eq!(fixture.last_launch("codex").resume, fixture_native("codex"));
     peer.tool(
         "configure",
-        json!({"id":id, "model":"new-model", "turn_end":false}),
+        json!({"id":id, "model":"new-model", "automatic":false}),
     );
     fixture.assert_stopped("codex");
     assert!(fixture.state(&id)["saved_session"].is_null());
@@ -7600,7 +7406,7 @@ fn parent_records_from_the_legacy_state_directory_still_guard_hooks_and_mcp() {
 }
 
 #[test]
-fn a_pasted_reviewer_prompt_keeps_hook_delivery_and_only_raises_depth() {
+fn a_pasted_reviewer_prompt_keeps_hook_delivery() {
     for provider in ["claude", "codex"] {
         let fixture = Fixture::new();
         let path = fixture.transcript(provider);
@@ -7622,42 +7428,18 @@ fn a_pasted_reviewer_prompt_keeps_hook_delivery_and_only_raises_depth() {
         let delivered = fixture.hook(provider, "PostToolUse").unwrap();
         assert!(added_context(&delivered).contains("Marker 01"));
 
-        let mut peer = Peer::start(&fixture, |command| {
-            command.env("SEGUIMI_RESTORE", "false");
-        });
+        let mut peer = Peer::start(&fixture, |_| {});
         for args in [json!({}), json!({"session":ID,"provider":provider})] {
             let reply = peer.tool_reply("follow", args);
             assert_eq!(reply["isError"], true);
-            assert!(
-                reply
-                    .to_string()
-                    .contains("Follower depth 1 exceeds max_depth 0"),
-                "{reply}"
-            );
+            assert!(reply.to_string().contains(REFUSED), "{reply}");
         }
-        assert!(peer.close().unwrap().success());
-
-        let mut peer = Peer::start(&fixture, |command| {
-            command.env("SEGUIMI_MAX_DEPTH", "1");
-        });
-        wait_until(|| peer.follower(ID)["restored"] == true);
-        assert_eq!(peer.follower(ID)["depth"], 1);
-        assert!(peer.close().unwrap().success());
-
-        let mut peer = Peer::start(&fixture, |command| {
-            command
-                .env("SEGUIMI_MAX_DEPTH", "1")
-                .env("SEGUIMI_RESTORE", "false");
-        });
-        let followed = peer.tool("follow", json!({"capture_diff":false}));
-        assert_eq!(followed["hint"]["followers"][0]["id"], ID);
-        let follower = peer.follower(followed["id"].as_str().unwrap());
-        assert_eq!(follower["target"]["id"], ID);
-        assert_eq!(follower["depth"], 1);
         assert!(peer.close().unwrap().success());
         fixture.assert_no_provider();
     }
 }
+
+const REFUSED: &str = "seguimi does not follow reviewers";
 
 /// The `unfollow` of a server from before the journal removes the reviewer records
 /// of imported followers. The first prompt still marks these conversations.
@@ -7679,10 +7461,9 @@ fn a_reviewer_conversation_without_a_record_is_not_followed() {
                     .env("SEGUIMI_AUTO_FOLLOW", "true")
                     .stderr(fs::File::create(&log).unwrap());
             });
-            let refused = "Follower depth 1 exceeds max_depth 0";
-            wait_until(|| fs::read_to_string(&log).unwrap().contains(refused));
+            wait_until(|| fs::read_to_string(&log).unwrap().contains(REFUSED));
             let reply = peer.tool_reply("follow", json!({}));
-            assert!(reply.to_string().contains(refused), "{reply}");
+            assert!(reply.to_string().contains(REFUSED), "{reply}");
             assert_eq!(peer.tool("followers", json!({}))["followers"], json!([]));
             assert!(peer.close().unwrap().success());
             fixture.assert_no_provider();
@@ -7729,7 +7510,7 @@ fn finding_call_runs_the_entire_late_startup_pass() {
     assert!(fixture.state(ID)["activated_at"].is_u64());
     assert!(fixture.state(OTHER)["activated_at"].is_u64());
     assert!(fixture.state(OTHER)["paused"].as_bool().unwrap());
-    assert_eq!(peer.follower(OTHER)["state"], "paused");
+    assert_eq!(peer.follower(OTHER)["automatic"], false);
     assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
 }
@@ -7761,28 +7542,6 @@ fn late_startup_timer_keeps_running_after_partial_restore() {
 }
 
 #[test]
-fn resume_activates_an_owned_inactive_follower() {
-    let fixture = Fixture::new();
-    fixture.seed(1);
-    fixture.edit_state(ID, |state| {
-        state["owner"] = json!({"session":{"provider":"claude","id":ID}});
-        state["paused"] = true.into();
-    });
-    fixture.hook("claude", "SessionStart");
-    let mut peer = Peer::start(&fixture, |command| {
-        command.env("SEGUIMI_RESTORE", "false");
-    });
-    assert_eq!(peer.follower(ID)["state"], "inactive");
-    let resumed = peer.tool("resume", json!({"id":ID}));
-    assert_eq!(resumed["state"], "idle");
-    assert_eq!(resumed.as_object().unwrap().len(), 3);
-    assert!(peer.list_changed());
-    assert_eq!(peer.follower(ID)["restored"], true);
-    assert!(peer.close().unwrap().success());
-    fixture.assert_no_provider();
-}
-
-#[test]
 fn default_visibility_is_project_scoped_but_specific_documents_remain_readable() {
     let fixture = Fixture::new();
     fixture.seed_follower(ID, 1);
@@ -7791,9 +7550,7 @@ fn default_visibility_is_project_scoped_but_specific_documents_remain_readable()
         state["target"]["cwd"] = json!(fixture.root().join("another-project"));
     });
     fixture.hook("claude", "SessionStart");
-    let mut peer = Peer::start(&fixture, |command| {
-        command.env("SEGUIMI_RESTORE", "false");
-    });
+    let mut peer = Peer::start(&fixture, |_| {});
     let followers = peer.tool("followers", json!({}));
     assert_eq!(followers["followers"].as_array().unwrap().len(), 1);
     let summary = &followers["followers"][0];
@@ -8055,13 +7812,14 @@ fn a_session_gets_the_items_of_a_follower_that_another_session_owns() {
 fn an_inactive_follower_can_resume_next_to_a_live_one() {
     let fixture = Fixture::new();
     fixture.hook("claude", "SessionStart");
-    let mut peer = Peer::start(&fixture, |command| {
-        command.env("SEGUIMI_RESTORE", "false");
-    });
+    let mut peer = Peer::start(&fixture, |_| {});
     let live = peer.follow(json!({}));
     fixture.seed(1);
     fixture.set_owner(ID, ID);
-    assert_eq!(peer.tool("resume", json!({"id":ID}))["state"], "idle");
+    assert_eq!(
+        peer.tool("configure", json!({"id":ID,"automatic":true}))["state"],
+        "idle"
+    );
     for id in [&live, ID] {
         assert_eq!(peer.follower(id)["active"], true);
     }
@@ -8090,7 +7848,10 @@ fn the_session_is_told_once_about_a_follower_that_was_not_restored() {
     );
     assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
     fs::write(&path, "").unwrap();
-    assert_eq!(peer.tool("resume", json!({"id":ID}))["state"], "idle");
+    assert_eq!(
+        peer.tool("configure", json!({"id":ID,"automatic":true}))["state"],
+        "idle"
+    );
     assert!(peer.follower(ID).get("restore_error").is_none());
     assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
     assert!(peer.close().unwrap().success());
@@ -8234,7 +7995,7 @@ fn an_error_names_a_host_process_that_owns_a_follower() {
     let mut peer = Peer::start(&fixture, |_| {});
     for (tool, args) in [
         ("item", json!({"id":format!("{ID}-1"),"action":"ack"})),
-        ("pause", json!({"id":ID})),
+        ("configure", json!({"id":ID,"automatic":true})),
     ] {
         let reply = peer.tool_reply(tool, args);
         assert_eq!(reply["isError"], true);
@@ -8279,7 +8040,6 @@ fn a_matching_registration_claims_the_follower_created_before_startup_settled() 
     let transcript = fixture.transcript("claude");
     let mut peer = Peer::start(&fixture, |command| {
         command
-            .env("SEGUIMI_RESTORE", "false")
             .env("SEGUIMI_AUTO_FOLLOW", "true")
             .env("SEGUIMI_TEST_LATE_RESTORE_MS", "60000");
     });
@@ -8337,9 +8097,7 @@ fn the_installed_server_record_reader_still_sees_a_bare_depth() {
     fs::create_dir_all(&servers).unwrap();
     let stale = servers.join(format!("{}-0.limit", std::process::id()));
     fs::write(&stale, "9").unwrap();
-    let mut peer = Peer::start(&fixture, |command| {
-        command.env("SEGUIMI_MAX_DEPTH", "3");
-    });
+    let mut peer = Peer::start(&fixture, |_| {});
     let name = format!("{}-", peer.child.0.id());
     let record = fs::read_dir(servers)
         .unwrap()
@@ -8359,7 +8117,7 @@ fn the_installed_server_record_reader_still_sees_a_bare_depth() {
     );
     assert_eq!(
         serde_json::from_slice::<u64>(&fs::read(&limit).unwrap()).unwrap(),
-        3
+        0
     );
     assert!(!stale.exists());
     assert!(peer.close().unwrap().success());
@@ -8488,8 +8246,8 @@ fn startup_finishes_after_bounded_restore_failures_and_explicit_restore_tries_ag
             .contains("Could not restore transcript")
     );
     for (tool, args) in [
-        ("resume", json!({"id":OTHER})),
         ("follow", json!({"adopt":OTHER})),
+        ("configure", json!({"id":OTHER,"automatic":true})),
     ] {
         let reply = peer.tool_reply(tool, args);
         assert_eq!(reply["isError"], true);
@@ -8510,7 +8268,10 @@ fn startup_finishes_after_bounded_restore_failures_and_explicit_restore_tries_ag
         3
     );
     fixture.transcript("codex");
-    assert_eq!(peer.tool("resume", json!({"id":OTHER}))["state"], "idle");
+    assert_eq!(
+        peer.tool("configure", json!({"id":OTHER,"automatic":true}))["state"],
+        "idle"
+    );
     assert!(peer.follower(OTHER).get("restore_error").is_none());
     assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
@@ -8541,39 +8302,78 @@ fn startup_restores_a_transcript_that_appears_after_a_retry() {
     assert!(row.get("restore_error").is_none());
     fixture.transcript("codex");
     wait_until(|| peer.follower(OTHER)["restored"] == true);
-    assert_eq!(peer.follower(OTHER)["state"], "paused");
+    assert_eq!(peer.follower(OTHER)["automatic"], false);
     assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
 }
 
 #[test]
-fn pausing_during_the_first_reviewer_turn_suppresses_the_json_retry() {
+fn without_automatic_only_review_now_starts_a_review() {
     let fixture = Fixture::new();
-    let transcript = fixture.transcript("claude");
-    let provider = fixture.root().join("codex");
-    fs::write(provider.join("gate-review-reply"), "").unwrap();
-    fixture.fixture_reply("No structured response.");
-    fixture.fixture_retry_reply(r#"[{"title":"Wrongly retried","severity":"low"}]"#);
+    let path = fixture.transcript("claude");
+    fixture.hook("claude", "SessionStart");
+    let hold = fixture.root().join("codex/hold-turn");
+    fs::write(&hold, "").unwrap();
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({"session":ID,"provider":"claude","capture_diff":false}));
-    append_provider_turn(
-        &fixture,
-        &transcript,
-        "claude",
-        "Pause the first reviewer turn",
-    );
+    let id = peer.follow(json!({"capture_diff":false}));
+    assert!(peer.follower(&id).get("automatic").is_none());
+    append_claude_turn(&fixture, &path, "Stop this review", "Cancelled answer");
     wait_until(|| fixture.launches("codex").len() == 1);
-    assert_eq!(peer.tool("pause", json!({"id":id}))["state"], "paused");
-    // Even a pause followed by resume must suppress a retry for this turn.
-    assert_eq!(peer.tool("resume", json!({"id":id}))["state"], "idle");
-    fs::write(provider.join("release-review"), "").unwrap();
-    wait_until(|| peer.follower(&id)["last_review"]["error"].is_string());
-    let review = peer.follower(&id)["last_review"].clone();
-    assert_eq!(review["retried"], false);
-    assert_eq!(review["error"], "No JSON in reviewer reply");
+    let configure = |peer: &mut Peer, automatic| {
+        let reply = peer.tool("configure", json!({"id":id,"automatic":automatic}));
+        assert_eq!(reply["state"], "idle", "{reply}");
+    };
+    configure(&mut peer, false);
+    fixture.assert_stopped("codex");
+    fs::remove_file(hold).unwrap();
+    append_claude_turn(&fixture, &path, "Nothing starts", "Later answer");
+    thread::sleep(Duration::from_secs(1));
     assert_eq!(fixture.launches("codex").len(), 1);
+    let follower = peer.follower(&id);
+    assert_eq!(follower["automatic"], false);
+    assert_eq!(follower["state"], "idle");
+    assert_eq!(
+        peer.tool("followers", json!({}))["followers"][0]["automatic"],
+        false
+    );
+
+    let review = peer.tool("review_now", json!({"id":id,"wait_seconds":20}));
+    assert_eq!(review["review"]["reason"], "manual", "{review}");
+    let prompt = fixture.last_launch("codex").prompt;
+    for ask in ["Cancelled answer", "Later answer"] {
+        assert!(prompt.contains(ask), "{prompt}");
+    }
+    let pushed = fixture.hook("claude", "PostToolUse").unwrap();
+    assert!(added_context(&pushed).contains(&format!("seguimi://items/{id}-1")));
+
+    new_finding_reply(&fixture);
+    append_claude_turn(&fixture, &path, "Wait for automatic", "Done");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(fixture.launches("codex").len(), 2);
+    configure(&mut peer, true);
+    let view = peer.wait_reviews(&id, 2);
+    assert_eq!(view["last_review"]["reason"], "turn_end");
+    assert!(view.get("automatic").is_none());
+    assert_eq!(fixture.launches("codex").len(), 3);
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
+}
+
+/// A resumed session can keep the tool definitions of an older build.
+#[test]
+fn removed_tools_name_their_replacement() {
+    let fixture = Fixture::new();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let tools = peer.call("tools/list", json!({})).to_string();
+    for (tool, automatic) in [("pause", false), ("resume", true)] {
+        assert!(!tools.contains(&format!(r#""name":"{tool}""#)));
+        let reply = peer.tool_reply(tool, json!({"id":ID}));
+        assert_eq!(reply["isError"], true);
+        let text =
+            format!("{tool} no longer exists. Use configure with automatic set to {automatic}.");
+        assert!(reply.to_string().contains(&text), "{reply}");
+    }
+    assert!(peer.close().unwrap().success());
 }
 
 #[test]
@@ -8772,8 +8572,8 @@ fn the_journal_keeps_what_happened_and_tells_a_fresh_reviewer() {
         "item",
         json!({"id":item, "action":"comment", "text":"Later"}),
     );
-    peer.tool("pause", json!({"id":id}));
-    peer.tool("resume", json!({"id":id}));
+    peer.tool("configure", json!({"id":id,"automatic":false}));
+    peer.tool("configure", json!({"id":id,"automatic":true}));
     peer.tool("configure", json!({"id":id, "model":"other"}));
     append_claude_turn(&fixture, &path, "Second ask", "Done");
     wait_until(|| fixture.launches("codex").len() == 2);
@@ -8798,7 +8598,12 @@ fn the_journal_keeps_what_happened_and_tells_a_fresh_reviewer() {
     );
     assert_eq!(
         fixture.follower_events(),
-        ["created", "paused", "resumed", "configured model"]
+        [
+            "created",
+            "configured automatic",
+            "configured automatic",
+            "configured model"
+        ]
     );
     let outcome = "SELECT entry ->> 'outcome' FROM reviews WHERE entry ->> 'range' IS NOT NULL";
     assert_eq!(fixture.rows(outcome)[0], "items");
@@ -9125,8 +8930,7 @@ fn manual_reviews_say_how_they_ended_and_the_report_counts_them() {
     fixture.hook("claude", "SessionStart");
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(json!({
-        "capture_diff":false,
-        "turn_end":false, "interval_seconds":0, "tool_calls":0
+        "capture_diff":false, "automatic":false
     }));
     fixture.fixture_reply(
         r#"[{"severity":"high","title":"Red \u001b[31mtitle","detail":"Why it matters","evidence":[{"path":"src/a.rs","line":7}],"fingerprint":"red"}]"#,
@@ -9398,7 +9202,7 @@ fn the_names_before_the_rename_still_work_and_are_not_listed() {
     fixture.hook("claude", "SessionStart");
     let mut peer = Peer::start(&fixture, |_| {});
     wait_until(|| peer.follower(ID)["state"] == "idle");
-    assert_eq!(fixture.state(ID)["version"], 2);
+    assert_eq!(fixture.state(ID)["version"], 3);
     let pushed = fixture.hook("claude", "PostToolUse").unwrap();
     assert!(added_context(&pushed).contains(&format!("seguimi://items/{ID}-2")));
 
@@ -9448,9 +9252,6 @@ fn the_names_before_the_rename_still_work_and_are_not_listed() {
     peer.tool("item", json!({"id":old,"action":"ack"}));
     assert!(peer.resource_updated(&old, WAIT));
 
-    peer.tool("configure", json!({"id":ID,"notes_per_delivery":7}));
-    assert_eq!(peer.follower(ID)["settings"]["lines_per_delivery"], 7);
-    assert_eq!(fixture.state(ID)["settings"]["notes_per_delivery"], 7);
     let guide = |name| {
         fixture
             .command("skills")
@@ -9524,7 +9325,7 @@ fn a_point_raised_again_at_the_reopen_limit_is_told_once() {
         let (mut peer, id, path) = start_reviewed_follower(&fixture);
         peer.tool(
             "configure",
-            json!({"id":id,"turn_end":false,"min_severity":"critical"}),
+            json!({"id":id,"automatic":false,"min_severity":"critical"}),
         );
         fixture.hook("claude", "UserPromptSubmit");
         let item = format!("{id}-1");
@@ -9579,7 +9380,7 @@ fn a_point_raised_again_at_the_reopen_limit_is_told_once() {
 fn another_session_is_told_about_a_point_raised_again_there() {
     let fixture = Fixture::new();
     let (mut peer, id, path) = start_reviewed_follower(&fixture);
-    peer.tool("configure", json!({"id":id,"turn_end":false}));
+    peer.tool("configure", json!({"id":id,"automatic":false}));
     fixture.hook("claude", "UserPromptSubmit");
     let ask = "reopened 2 times, ask the user before another fix";
     for _ in 0..3 {
@@ -9632,7 +9433,7 @@ fn another_session_is_told_about_a_point_raised_again_there() {
 fn a_read_in_another_session_keeps_the_notice_about_a_point_at_the_reopen_limit() {
     let fixture = Fixture::new();
     let (mut peer, id, path) = start_reviewed_follower(&fixture);
-    peer.tool("configure", json!({"id":id,"turn_end":false}));
+    peer.tool("configure", json!({"id":id,"automatic":false}));
     fixture.hook("claude", "UserPromptSubmit");
     for _ in 0..3 {
         raise_again(&fixture, &mut peer, &id, &path);
@@ -9674,7 +9475,7 @@ fn a_read_in_another_session_keeps_the_notice_about_a_point_at_the_reopen_limit(
 fn a_review_with_a_point_at_the_reopen_limit_is_not_rejected() {
     let fixture = Fixture::new();
     let (mut peer, id, path) = start_reviewed_follower(&fixture);
-    peer.tool("configure", json!({"id":id,"turn_end":false}));
+    peer.tool("configure", json!({"id":id,"automatic":false}));
     for _ in 0..2 {
         raise_again(&fixture, &mut peer, &id, &path);
     }
@@ -9707,7 +9508,8 @@ fn a_review_with_a_point_at_the_reopen_limit_is_not_rejected() {
 fn review_now_says_why_a_review_failed_and_what_it_left_out() {
     let fixture = Fixture::new();
     let (mut peer, id, path) = start_reviewed_follower(&fixture);
-    peer.tool("configure", json!({"id":id,"turn_end":false,"max_items":1}));
+    peer.tool("configure", json!({"id":id,"automatic":false}));
+    fixture.limit(json!({"max_items":1}));
     let review = |peer: &mut Peer| {
         append_claude_turn(&fixture, &path, "Next ask", "Done.");
         peer.tool("review_now", json!({"id":id,"wait_seconds":20}))["review"].clone()
@@ -9747,24 +9549,23 @@ fn review_now_says_why_a_review_failed_and_what_it_left_out() {
 }
 
 #[test]
-fn settings_show_the_effective_model_effort_and_timeout() {
+fn settings_show_the_effective_model_and_effort() {
     let fixture = Fixture::new();
     let mut peer = Peer::start(&fixture, |_| {});
     fixture.transcript("claude");
     let id = peer.follow(json!({"session":ID, "reviewer":"claude", "capture_diff":false}));
     let settings = peer.follower(&id)["settings"].clone();
-    assert_eq!(settings["timeout_seconds"], 120);
-    let changes = json!({"id":id,"model":"fixture-model","effort":"low","timeout_seconds":7});
+    assert!(settings["model"].is_null());
+    let changes = json!({"id":id,"model":"fixture-model","effort":"low"});
     peer.tool("configure", changes);
     let settings = peer.follower(&id)["settings"].clone();
     assert_eq!(settings["model"], "fixture-model");
     assert_eq!(settings["effort"], "low");
-    assert_eq!(settings["timeout_seconds"], 7);
     assert!(settings.get("tool_reviewer").is_none(), "{settings}");
     // The installed build reads the stored form.
     let stored = fixture.state(&id)["settings"].clone();
-    assert_eq!(stored["tool_reviewer"]["timeout_seconds"], 7);
-    assert_eq!(stored["timeout_seconds"], Value::Null);
+    assert_eq!(stored["tool_reviewer"]["model"], "fixture-model");
+    assert_eq!(stored["model"], Value::Null);
     assert!(peer.close().unwrap().success());
 }
 
@@ -9777,8 +9578,9 @@ fn a_review_keeps_max_items_and_a_delivered_note_is_closed() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     fixture.hook("claude", "SessionStart");
+    fixture.limit(json!({"max_items":2}));
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({"reviewer":"codex", "capture_diff":false, "max_items":2}));
+    let id = peer.follow(json!({"reviewer":"codex", "capture_diff":false}));
     let item = |kind: &str, severity: Value, name: &str| json!({"kind":kind, "severity":severity, "title":name, "detail":"D", "evidence":null, "fingerprint":name});
     let items = json!([
         item("note", json!(null), "Fact"),
@@ -9836,7 +9638,7 @@ fn a_diff_that_is_gone_is_something_to_see() {
     let full = json!({"level":"full"});
     fixture.fixture_reply(&reply_with(&json!([]), &full));
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({"session":ID, "turn_end":false, "interval_seconds":0}));
+    let id = peer.follow(json!({"session":ID, "automatic":false}));
     append_claude_turn(&fixture, &path, "Change it", "Changed");
     let review = |peer: &mut Peer| {
         let result = peer.tool("review_now", json!({"id":id, "wait_seconds":20}));
@@ -9952,8 +9754,9 @@ fn a_turn_below_the_floor_is_reviewed_with_the_next_one() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     assert!(fixture.hook("claude", "SessionStart").is_none());
+    fixture.limit(json!({"min_tool_calls":3}));
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({"capture_diff":false, "min_tool_calls":3}));
+    let id = peer.follow(json!({"capture_diff":false}));
     append_calls(&fixture, &path, "A question", 0);
     assert_eq!(wait_held(&mut peer, &id, "floor")["trigger"], "turn_end");
     append_calls(&fixture, &path, "A small change", 2);
@@ -9976,7 +9779,8 @@ fn a_turn_below_the_floor_is_reviewed_with_the_next_one() {
     peer.wait_reviews(&id, 2);
     append_calls(&fixture, &path, "A last question", 0);
     wait_held(&mut peer, &id, "floor");
-    peer.tool("configure", json!({"id":id, "min_tool_calls":0}));
+    fixture.limit(json!({"min_tool_calls":0}));
+    peer.tool("configure", json!({"id":id, "reviews_per_hour":30}));
     wait_until(|| fixture.launches("codex").len() == 3);
     assert!(peer.close().unwrap().success());
 }
@@ -9986,10 +9790,9 @@ fn triggers_inside_the_gap_start_one_review_later_even_after_a_restart() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     assert!(fixture.hook("claude", "SessionStart").is_none());
+    fixture.limit(json!({"min_gap_seconds":600}));
     let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({
-        "capture_diff":false, "min_gap_seconds":600, "reviews_per_hour":2
-    }));
+    let id = peer.follow(json!({"capture_diff":false, "reviews_per_hour":2}));
     append_calls(&fixture, &path, "First ask", 1);
     peer.wait_reviews(&id, 1);
     let ended = peer.follower(&id)["last_review"]["completed_at"].clone();
@@ -10009,7 +9812,8 @@ fn triggers_inside_the_gap_start_one_review_later_even_after_a_restart() {
     assert_eq!(peer.follower(&id)["budget"]["used"], 1);
     assert!(held["until"].as_u64().unwrap().abs_diff(until) < 2000);
     new_finding_reply(&fixture);
-    peer.tool("configure", json!({"id":id, "min_gap_seconds":0}));
+    fixture.limit(json!({"min_gap_seconds":0}));
+    peer.tool("configure", json!({"id":id, "min_severity":"low"}));
     peer.wait_reviews(&id, 2);
     assert_eq!(fixture.launches("codex").len(), 2);
     let reviews = log_events(&fixture, "review");
@@ -10023,10 +9827,10 @@ fn triggers_inside_the_gap_start_one_review_later_even_after_a_restart() {
     let held = serde_json::from_str::<Value>(&report(&fixture, &["--json"])).unwrap();
     assert_eq!(held["total"]["held"], json!({"gap":1}));
 
-    // A trigger that is turned off no longer waits.
+    // A trigger no longer waits when automatic reviews are off.
     peer.tool(
         "configure",
-        json!({"id":id, "turn_end":false, "tool_calls":0, "interval_seconds":0, "reviews_per_hour":9}),
+        json!({"id":id, "automatic":false, "reviews_per_hour":9}),
     );
     wait_until(|| peer.follower(&id)["held"].is_null());
     thread::sleep(Duration::from_secs(1));
@@ -10078,7 +9882,7 @@ fn a_follower_backs_off_when_its_reviews_are_rejected() {
     append_calls(&fixture, &path, "Skipped again", 1);
     wait_held(&mut peer, &id, "back_off");
     reply(5);
-    peer.tool("resume", json!({"id":id}));
+    peer.tool("configure", json!({"id":id,"automatic":true}));
     peer.wait_reviews(&id, 5);
     let held = serde_json::from_str::<Value>(&report(&fixture, &["--json"])).unwrap();
     assert_eq!(held["total"]["held"]["back_off"], 2);
@@ -10086,7 +9890,7 @@ fn a_follower_backs_off_when_its_reviews_are_rejected() {
     assert!(peer.close().unwrap().success());
     assert_eq!(
         fixture.follower_events(),
-        ["created", "backing_off", "resumed", "back_off_ended"]
+        ["created", "backing_off", "back_off_ended"]
     );
 }
 
@@ -10095,11 +9899,9 @@ fn items_arrive_by_severity_within_the_line_limits() {
     let fixture = Fixture::new();
     fixture.seed(4);
     fixture.seed_follower(OTHER, 4);
+    fixture.limit(json!({"lines_per_delivery":3, "lines_per_hook":5, "lines_per_hour":3}));
     for id in [ID, OTHER] {
         fixture.edit_state(id, |state| {
-            state["settings"]["notes_per_delivery"] = json!(3);
-            state["settings"]["lines_per_hook"] = json!(5);
-            state["settings"]["lines_per_hour"] = json!(3);
             let severities = ["low", "medium", "critical", "high"];
             for ((_, finding), severity) in items(state).into_iter().zip(severities) {
                 finding["severity"] = json!(severity);
@@ -10142,6 +9944,183 @@ fn items_arrive_by_severity_within_the_line_limits() {
         "[seguimi] status, not a review item. 1 item(s) waiting, highest severity critical. Call updates."
     );
     assert!(fixture.hook("claude", "PostToolUse").is_none());
+    fixture.assert_no_provider();
+}
+
+#[test]
+fn removed_timing_settings_warn_by_name_and_have_no_effect() {
+    let fixture = Fixture::new();
+    let config = r#"
+restore = false
+max_depth = 2
+max_concurrent_reviews = 1
+[defaults]
+turn_end = false
+interval_seconds = 0
+tool_calls = 0
+max_items = 9
+[reviewers.codex]
+timeout_seconds = 60
+"#;
+    fs::write(fixture.root().join("seguimi.toml"), config).unwrap();
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |command| {
+        command
+            .env("SEGUIMI_TURN_END", "perhaps")
+            .env("SEGUIMI_MAX_DEPTH", "2");
+    });
+    let replaced = "automatic replaces turn_end, interval_seconds and tool_calls. Set it to false for reviews only with review_now.";
+    let warnings = peer.tool("followers", json!({}))["warnings"].clone();
+    for key in [
+        "restore",
+        "max_depth",
+        "max_concurrent_reviews",
+        "turn_end",
+        "interval_seconds",
+        "tool_calls",
+        "max_items",
+        "timeout_seconds",
+    ] {
+        let warning = json!(format!("Ignored retired config key {key}."));
+        assert!(
+            warnings.as_array().unwrap().contains(&warning),
+            "{warnings}"
+        );
+    }
+    for warning in [
+        "Ignored retired environment variable SEGUIMI_TURN_END.",
+        "Ignored retired environment variable SEGUIMI_MAX_DEPTH.",
+        replaced,
+    ] {
+        assert!(
+            warnings.as_array().unwrap().contains(&json!(warning)),
+            "{warnings}"
+        );
+    }
+
+    let retired = |more: Value| {
+        let mut input = json!({"tool_calls":0, "timeout_seconds":5});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        input
+    };
+    let warnings = json!([
+        "tool_calls is retired and has no effect.",
+        "timeout_seconds is retired and has no effect.",
+        replaced
+    ]);
+    let reply = peer.tool("follow", retired(json!({"capture_diff":false})));
+    assert_eq!(reply["warnings"], warnings);
+    let id = reply["id"].clone();
+    let reply = peer.tool("configure", retired(json!({"id":id})));
+    assert_eq!(reply["warnings"], warnings);
+    assert_eq!(
+        peer.follower(id.as_str().unwrap())["settings"]["automatic"],
+        true
+    );
+    let reply = peer.tool_reply("configure", json!({"id":id,"turn_ends":true}));
+    assert!(
+        reply.to_string().contains("unknown field `turn_ends`"),
+        "{reply}"
+    );
+    append_claude_turn(
+        &fixture,
+        &fixture.transcript("claude"),
+        "Review this",
+        "Done",
+    );
+    peer.wait_reviews(id.as_str().unwrap(), 1);
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn a_follower_paused_before_the_upgrade_is_reviewed_on_request() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fixture.seed(0);
+    fixture.set_owner(ID, ID);
+    fixture.edit_state(ID, |state| {
+        state["version"] = json!(2);
+        state["version_at"] = state["activated_at"].clone();
+        state["paused"] = true.into();
+        state["settings"] = json!({
+            "capture_diff":false, "turn_end":true, "min_gap_seconds":77, "delivery":"push",
+        });
+    });
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    wait_until(|| peer.follower(ID)["restored"] == true);
+    assert_eq!(peer.follower(ID)["automatic"], false);
+    let warnings = peer.tool("followers", json!({}))["warnings"].to_string();
+    assert!(
+        warnings.contains(&format!(
+            "Follower {ID} was saved with retired settings: min_gap_seconds."
+        )),
+        "{warnings}"
+    );
+    append_claude_turn(&fixture, &path, "Review this", "Done");
+    thread::sleep(Duration::from_secs(1));
+    fixture.assert_no_provider();
+    let review = peer.tool("review_now", json!({"id":ID,"wait_seconds":20}));
+    assert_eq!(review["state"], "completed", "{review}");
+
+    // After a rollback the old build reads it as paused, with its own settings.
+    let state = fixture.state(ID);
+    assert_eq!(state["paused"], true);
+    assert_eq!(state["settings"]["min_gap_seconds"], 77);
+    assert_eq!(state["settings"]["turn_end"], true);
+    peer.tool("configure", json!({"id":ID,"automatic":true}));
+    assert_eq!(fixture.state(ID)["paused"], false);
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn a_manual_review_that_waits_is_shown_and_recorded() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fs::write(fixture.root().join("codex/hold-turn"), "").unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID,"capture_diff":false}));
+    append_claude_turn(&fixture, &path, "Hold this review", "Done");
+    wait_until(|| fixture.launches("codex").len() == 1);
+    assert_eq!(peer.tool("review_now", json!({"id":id}))["state"], "queued");
+    let configured = peer.tool("configure", json!({"id":id,"min_severity":"low"}));
+    assert_eq!(configured["state"], "queued");
+    wait_until(|| fixture.launches("codex").len() == 2);
+    assert_eq!(peer.tool("review_now", json!({"id":id}))["state"], "queued");
+    assert_eq!(peer.tool("unfollow", json!({"id":id}))["state"], "removed");
+    let reviews = log_events(&fixture, "review");
+    let dropped =
+        |review: &&Value| review["trigger"] == "manual" && review["outcome"] == "cancelled";
+    // The one that ran, and the one that waited for it.
+    assert_eq!(reviews.iter().filter(dropped).count(), 2, "{reviews:?}");
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn a_follower_saved_with_a_blank_model_can_be_changed() {
+    let fixture = Fixture::new();
+    fixture.seed(0);
+    fixture.set_owner(ID, ID);
+    fixture.edit_state(ID, |state| {
+        state["paused"] = true.into();
+        state["settings"]["model"] = " ".into();
+        state["reviewer"]["model"] = " ".into();
+    });
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    wait_until(|| peer.follower(ID)["restored"] == true);
+    peer.tool("configure", json!({"id":ID,"effort":"low"}));
+    peer.tool("configure", json!({"id":ID,"reviewer":"claude"}));
+    let reviewer = peer.follower(ID)["reviewer"].clone();
+    assert_eq!(reviewer["provider"], "claude");
+    assert_eq!(reviewer["effort"], "low");
+    assert_ne!(reviewer["model"], " ");
+    assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
 }
 

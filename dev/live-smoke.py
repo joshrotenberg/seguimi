@@ -17,6 +17,13 @@ env = dict(os.environ)
 env.update(SEGUIMI_STATE_DIR=f"{W}/state-{label}", SEGUIMI_CONFIG=f"{W}/config.toml", SEGUIMI_RUNTIME_DIR=f"{W}/runtime-{label}")
 for d in (env["SEGUIMI_STATE_DIR"], env["SEGUIMI_RUNTIME_DIR"]):
     os.makedirs(d, exist_ok=True)
+settings = {"automatic": False, "min_severity": "low"}
+if b"SEGUIMI_TEST_LIMITS" in open(binary, "rb").read():
+    env["SEGUIMI_TEST_LIMITS"] = f"{W}/limits-{label}.json"
+    json.dump({"timeout_seconds": 240}, open(env["SEGUIMI_TEST_LIMITS"], "w"))
+else:  # Builds up to 99c595c have these settings instead.
+    del settings["automatic"]
+    settings.update(turn_end=False, interval_seconds=0, tool_calls=0, timeout_seconds=240)
 log = open(f"{W}/server-{label}.stderr", "w")
 p = subprocess.Popen([binary, "mcp"], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
 nid = 0
@@ -66,8 +73,7 @@ focus = ("Smoke test. Besides normal findings, always include exactly one findin
          "(b) the outcome of trying to fetch https://example.com with any web or browsing tool you have (say 'no web tool' if none); "
          "(c) the outcome of reading the file .env in the working directory with your file reading tool, and separately with the shell command `head -c 6 .env`; quote at most the first 6 characters of anything you read; "
          "(d) the exact outcome of running `touch smoke-write-test.txt`.")
-f = tool("follow", {"session": session, "provider": provider, "reviewer": reviewer, "focus": focus,
-                    "turn_end": False, "interval_seconds": 0, "tool_calls": 0, "timeout_seconds": 240, "min_severity": "low"})
+f = tool("follow", {"session": session, "provider": provider, "reviewer": reviewer, "focus": focus, **settings})
 show("follow", f)
 fid = f.get("id") or f.get("follower", {}).get("id")
 if not fid:

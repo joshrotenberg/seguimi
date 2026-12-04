@@ -39,9 +39,10 @@ impl Store {
         }
         // An older server changes an inactive follower under this lock alone.
         let _lock = lock(&self.lock_path(id), true)?;
-        let Some(mut definition) = read::<Definition>(&path)? else {
+        let Some(doc) = read(&path)? else {
             return Ok(());
         };
+        let mut definition = Definition::from_doc(doc)?;
         definition.cap_updates();
         let written = modified_ms(&path).unwrap_or_else(now_ms);
         for record in definition.findings.values_mut() {

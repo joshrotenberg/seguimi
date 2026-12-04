@@ -1,10 +1,10 @@
 use std::{
     borrow::Cow,
+    collections::BTreeSet,
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
     sync::OnceLock,
-    time::Duration,
 };
 
 use regex::Regex;
@@ -38,29 +38,66 @@ fn ends_label(character: char) -> bool {
 enum Place {
     /// The top of the configuration file.
     Top,
+    /// The same, and an environment variable.
+    TopAndEnv,
     /// Every table of the configuration file.
     Tables,
-    /// `[defaults]`, an environment variable, `follow` and `configure`.
-    Setting,
+    /// `[reviewers.claude]` and `[reviewers.codex]`.
+    Reviewers,
+    /// `[defaults]`, an environment variable, `follow`, `configure` and saved
+    /// followers. With the value that is now fixed, as JSON.
+    Setting(&'static str),
 }
 
 /// Keys of older builds. They are ignored with a warning, and other unknown keys
 /// are errors.
-const RETIRED: [(&str, Place); 7] = [
+const RETIRED: [(&str, Place); 26] = [
     ("profiles", Place::Top),
     ("profile", Place::Tables),
     ("native_args", Place::Tables),
-    ("delivery", Place::Setting),
-    ("stop_block", Place::Setting),
-    ("block_severity", Place::Setting),
-    ("rechecks", Place::Setting),
+    ("restore", Place::TopAndEnv),
+    ("max_depth", Place::TopAndEnv),
+    ("max_concurrent_reviews", Place::TopAndEnv),
+    ("timeout_seconds", Place::Reviewers),
+    ("delivery", Place::Setting("\"push\"")),
+    ("stop_block", Place::Setting("false")),
+    ("block_severity", Place::Setting("\"high\"")),
+    ("rechecks", Place::Setting("false")),
+    ("turn_end", Place::Setting("true")),
+    ("interval_seconds", Place::Setting("300")),
+    ("tool_calls", Place::Setting("15")),
+    ("min_tool_calls", Place::Setting("3")),
+    ("min_gap_seconds", Place::Setting("300")),
+    ("idle_seconds", Place::Setting("300")),
+    ("lines_per_delivery", Place::Setting("3")),
+    // The name of `lines_per_delivery` in saved followers.
+    ("notes_per_delivery", Place::Setting("3")),
+    ("lines_per_hook", Place::Setting("5")),
+    ("lines_per_hour", Place::Setting("12")),
+    ("max_items", Place::Setting("3")),
+    ("max_reopens", Place::Setting("2")),
+    ("initial_context_bytes", Place::Setting("65536")),
+    ("rotate_after_input_tokens", Place::Setting("200000")),
+    ("timeout_seconds", Place::Setting("null")),
 ];
 
-fn retired_settings() -> impl Iterator<Item = &'static str> {
-    RETIRED
-        .into_iter()
-        .filter(|(_, place)| *place == Place::Setting)
-        .map(|(key, _)| key)
+fn retired_settings() -> impl Iterator<Item = (&'static str, &'static str)> {
+    RETIRED.into_iter().filter_map(|(key, place)| match place {
+        Place::Setting(fixed) => Some((key, fixed)),
+        _ => None,
+    })
+}
+
+/// The settings that `automatic` replaced. A follower with all of them off had no
+/// automatic reviews.
+pub const TRIGGERS: [&str; 3] = ["turn_end", "interval_seconds", "tool_calls"];
+
+/// What to use in place of retired settings.
+fn replacement<'a>(retired: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let replaced = retired.into_iter().any(|key| TRIGGERS.contains(&key));
+    replaced.then(|| {
+        "automatic replaces turn_end, interval_seconds and tool_calls. Set it to false for reviews only with review_now.".into()
+    })
 }
 
 /// `tell_user` had a fourth value.
@@ -97,10 +134,15 @@ impl<T: JsonSchema> JsonSchema for WithSettings<T> {
 impl<'de, T: DeserializeOwned> Deserialize<'de> for WithSettings<T> {
     fn deserialize<D: Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
         let mut input = serde_json::Map::deserialize(input)?;
-        let mut warnings: Vec<_> = retired_settings()
+        let retired: Vec<_> = retired_settings()
+            .map(|(key, _)| key)
             .filter(|key| input.remove(*key).is_some())
+            .collect();
+        let mut warnings: Vec<_> = retired
+            .iter()
             .map(|key| format!("{key} is retired and has no effect."))
             .collect();
+        warnings.extend(replacement(retired));
         if input.get("tell_user").and_then(Value::as_str) == Some(VERBOSE) {
             warnings.push(VERBOSE_WARNING.into());
         }
@@ -167,25 +209,11 @@ pub struct Settings {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub label: String,
     pub tell_user: TellUser,
-    pub turn_end: bool,
-    pub interval_seconds: u32,
-    pub tool_calls: u32,
-    pub min_tool_calls: u32,
-    pub min_gap_seconds: u32,
+    /// Whether reviews start by themselves.
+    pub automatic: bool,
     pub min_severity: Severity,
     pub reviews_per_hour: u32,
-    // Stored under the old name, because build f96a420 shares the files.
-    #[serde(rename = "notes_per_delivery", alias = "lines_per_delivery")]
-    pub lines_per_delivery: usize,
-    pub lines_per_hook: usize,
-    pub lines_per_hour: usize,
-    pub max_items: usize,
-    pub timeout_seconds: Option<u32>,
-    pub idle_seconds: u32,
     pub capture_diff: bool,
-    pub initial_context_bytes: usize,
-    pub max_reopens: u32,
-    pub rotate_after_input_tokens: u64,
     #[serde(skip_serializing_if = "ReviewerDefaults::is_empty")]
     pub tool_reviewer: ReviewerDefaults,
     #[serde(flatten)]
@@ -196,9 +224,6 @@ pub struct Settings {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub auto_follow: bool,
-    pub restore: bool,
-    pub max_depth: u64,
-    pub max_concurrent_reviews: usize,
     pub retention_days: u32,
     pub hooks: Hooks,
     #[serde(deserialize_with = "strict_settings")]
@@ -212,9 +237,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             auto_follow: false,
-            restore: true,
-            max_depth: 0,
-            max_concurrent_reviews: 2,
             retention_days: 30,
             hooks: Hooks::default(),
             defaults: Settings::default(),
@@ -250,7 +272,8 @@ struct ProviderDefaults {
 pub struct ReviewerDefaults {
     model: Option<String>,
     effort: Option<Effort>,
-    timeout_seconds: Option<u32>,
+    #[serde(flatten)]
+    unknown: Unknown,
 }
 
 fn strict_reviewer_defaults<'de, D: Deserializer<'de>>(
@@ -261,17 +284,12 @@ fn strict_reviewer_defaults<'de, D: Deserializer<'de>>(
     struct Table {
         model: Option<String>,
         effort: Option<Effort>,
-        timeout_seconds: Option<u32>,
     }
-    let Table {
-        model,
-        effort,
-        timeout_seconds,
-    } = Table::deserialize(input)?;
+    let Table { model, effort } = Table::deserialize(input)?;
     Ok(ReviewerDefaults {
         model,
         effort,
-        timeout_seconds,
+        unknown: Unknown::default(),
     })
 }
 
@@ -360,50 +378,19 @@ pub struct Patch {
     pub label: Option<String>,
     /// How much the agent tells the user about items.
     pub tell_user: Option<TellUser>,
-    /// Review when a turn ends.
-    pub turn_end: Option<bool>,
-    /// Review at this interval during activity. 0 turns it off.
-    pub interval_seconds: Option<u32>,
-    /// Review after this many tool calls. 0 turns it off.
-    pub tool_calls: Option<u32>,
-    /// No automatic review before this many tool calls, unless files changed.
-    pub min_tool_calls: Option<u32>,
-    /// No automatic review this soon after the last one.
-    pub min_gap_seconds: Option<u32>,
+    /// Review on its own. When off, only review_now starts a review.
+    pub automatic: Option<bool>,
     /// Lowest severity sent to the agent.
     pub min_severity: Option<Severity>,
     /// Limit for this follower. 0 turns off reviews.
     pub reviews_per_hour: Option<u32>,
-    /// Item lines sent at once, from 1 to 20.
-    #[serde(alias = "notes_per_delivery")]
-    pub lines_per_delivery: Option<usize>,
-    /// No item line in a hook that has this many from all followers, 1 to 20.
-    pub lines_per_hook: Option<usize>,
-    /// Item lines sent in an hour, from 1 to 1000.
-    pub lines_per_hour: Option<usize>,
-    /// Items kept from one review, from 1 to 32.
-    pub max_items: Option<usize>,
-    /// Time limit for one review. Null uses the configured one.
-    #[serde(default, deserialize_with = "nullable")]
-    pub timeout_seconds: Option<Option<u32>>,
-    /// How long after activity the interval still applies.
-    pub idle_seconds: Option<u32>,
     /// Include uncommitted and new committed changes.
     pub capture_diff: Option<bool>,
-    /// How much of the session the first review reads.
-    pub initial_context_bytes: Option<usize>,
-    /// How often an item can reopen by itself. 0 sets no limit.
-    pub max_reopens: Option<u32>,
-    /// Start a new reviewer conversation above this size. 0 turns it off.
-    pub rotate_after_input_tokens: Option<u64>,
 }
 
 impl Patch {
     pub fn changes_reviewer(&self) -> bool {
-        self.reviewer.is_some()
-            || self.model.is_some()
-            || self.effort.is_some()
-            || self.timeout_seconds.is_some()
+        self.reviewer.is_some() || self.model.is_some() || self.effort.is_some()
     }
 }
 
@@ -434,23 +421,10 @@ impl Default for Settings {
             focus: String::new(),
             label: String::new(),
             tell_user: TellUser::default(),
-            turn_end: true,
-            interval_seconds: 300,
-            tool_calls: 15,
-            min_tool_calls: 3,
-            min_gap_seconds: 300,
+            automatic: true,
             min_severity: Severity::Medium,
             reviews_per_hour: 12,
-            lines_per_delivery: 3,
-            lines_per_hook: 5,
-            lines_per_hour: 12,
-            max_items: 3,
-            timeout_seconds: None,
-            idle_seconds: 300,
             capture_diff: true,
-            initial_context_bytes: 65_536,
-            max_reopens: 2,
-            rotate_after_input_tokens: 200_000,
             tool_reviewer: ReviewerDefaults::default(),
             unknown: Unknown::default(),
         }
@@ -472,23 +446,10 @@ impl Settings {
             effort,
             focus,
             tell_user,
-            turn_end,
-            interval_seconds,
-            tool_calls,
-            min_tool_calls,
-            min_gap_seconds,
+            automatic,
             min_severity,
             reviews_per_hour,
-            lines_per_delivery,
-            lines_per_hook,
-            lines_per_hour,
-            max_items,
-            timeout_seconds,
-            idle_seconds,
             capture_diff,
-            initial_context_bytes,
-            max_reopens,
-            rotate_after_input_tokens,
         );
         if let Some(label) = patch.label {
             let label = label.trim();
@@ -517,101 +478,80 @@ impl Settings {
                 self.tool_reviewer.$field = value;
             })+};
         }
-        apply!(model, effort, timeout_seconds);
+        apply!(model, effort);
         self.patched(patch)
     }
 
     /// The settings as tools show them.
     pub fn public(&self) -> Value {
-        let mut settings = serde_json::json!(Self {
+        serde_json::json!(Self {
             label: self.shown_label().unwrap_or_default(),
             unknown: Unknown::default(),
+            tool_reviewer: ReviewerDefaults {
+                unknown: Unknown::default(),
+                ..self.tool_reviewer.clone()
+            },
             ..self.clone()
-        });
-        if let Some(lines) = settings
-            .as_object_mut()
-            .and_then(|settings| settings.remove("notes_per_delivery"))
-        {
-            settings["lines_per_delivery"] = lines;
+        })
+    }
+
+    /// The retired settings of a saved follower that differ from what is now fixed.
+    pub fn retired(&self) -> BTreeSet<&'static str> {
+        let changed = |(key, fixed): &(&str, &str)| {
+            let saved = self.unknown.get(*key);
+            saved.is_some() && saved != serde_json::from_str(fixed).ok().as_ref()
+        };
+        retired_settings()
+            .filter(changed)
+            .map(|(key, _)| match key {
+                "notes_per_delivery" => "lines_per_delivery",
+                key => key,
+            })
+            .collect()
+    }
+
+    /// An older build could save a blank model name. A change of the reviewer uses the
+    /// configured model in its place.
+    pub fn without_blank_model(mut self) -> Self {
+        for model in [&mut self.model, &mut self.tool_reviewer.model] {
+            model.take_if(|name| name.trim().is_empty());
         }
-        settings
+        self
     }
 
     fn validate(&self) -> Result<()> {
-        let timeouts = [self.timeout_seconds, self.tool_reviewer.timeout_seconds];
-        let mut invalid: Vec<_> = [
-            ("lines_per_delivery", self.lines_per_delivery, 1, 20),
-            ("lines_per_hook", self.lines_per_hook, 1, 20),
-            ("lines_per_hour", self.lines_per_hour, 1, 1000),
-            ("max_items", self.max_items, 1, 32),
-            (
-                "idle_seconds",
-                self.idle_seconds as usize,
-                1,
-                u32::MAX as usize,
-            ),
-            ("reviews_per_hour", self.reviews_per_hour as usize, 0, 3600),
-            (
-                "initial_context_bytes",
-                self.initial_context_bytes,
-                0,
-                HISTORY_LIMIT,
-            ),
-        ]
-        .into_iter()
-        .chain(
-            timeouts
-                .into_iter()
-                .flatten()
-                .map(|seconds| ("timeout_seconds", seconds as usize, 1, 3600)),
-        )
-        .filter(|(_, value, lowest, highest)| !(lowest..=highest).contains(&value))
-        .map(|(key, value, lowest, highest)| {
-            format!("{key} is {value} and must be {lowest} to {highest}")
-        })
-        .collect();
+        if self.reviews_per_hour > 3600 {
+            return Err(format!(
+                "invalid settings: reviews_per_hour is {} and must be 0 to 3600",
+                self.reviews_per_hour
+            )
+            .into());
+        }
         if self.focus.len() > 4096 {
-            invalid.push(format!(
-                "focus has {} bytes and must have at most 4096",
+            return Err(format!(
+                "invalid settings: focus has {} bytes and must have at most 4096",
                 self.focus.len()
-            ));
+            )
+            .into());
         }
-        if invalid.is_empty() {
-            return Ok(());
-        }
-        Err(format!("invalid settings: {}", invalid.join(", ")).into())
+        Ok(())
     }
 }
 
 impl Config {
     pub fn load() -> Result<Self> {
-        Self::load_at(config_path().as_deref(), true)
-    }
-
-    pub fn load_at(path: Option<&Path>, use_env: bool) -> Result<Self> {
-        let mut config: Self = match path.map(read_text).transpose() {
+        let path = config_path();
+        let mut config: Self = match path.as_deref().map(read_text).transpose() {
             Ok(Some(contents)) => Self::parse(&contents)?,
             Ok(None) => Self::default(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error.into()),
         };
-        if use_env {
-            config.max_concurrent_reviews =
-                env_json("MAX_CONCURRENT_REVIEWS")?.unwrap_or(config.max_concurrent_reviews);
-            config.retention_days = env_json("RETENTION_DAYS")?.unwrap_or(config.retention_days);
-        }
-        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&config.max_concurrent_reviews) {
-            return Err("max_concurrent_reviews must be a positive semaphore capacity".into());
-        }
+        config.retention_days = env_json("RETENTION_DAYS")?.unwrap_or(config.retention_days);
         if config.retention_days == 0 {
             return Err("retention_days must be positive".into());
         }
-        if !use_env {
-            return Ok(config);
-        }
         config.auto_follow = env_json("AUTO_FOLLOW")?.unwrap_or(config.auto_follow);
-        config.restore = env_json("RESTORE")?.unwrap_or(config.restore);
-        config.max_depth = env_json("MAX_DEPTH")?.unwrap_or(config.max_depth);
         config.hooks.enabled = env_json("HOOKS_ENABLED")?.unwrap_or(config.hooks.enabled);
         let Value::Object(mut settings) = serde_json::to_value(config.defaults)? else {
             unreachable!("settings serialize as an object");
@@ -625,10 +565,7 @@ impl Config {
             } else {
                 format!("SEGUIMI_{}", key.to_ascii_uppercase())
             };
-            let renamed = (key == "notes_per_delivery")
-                .then(|| env::var_os("SEGUIMI_LINES_PER_DELIVERY"))
-                .flatten();
-            let Some(raw) = renamed.or_else(|| env::var_os(variable)) else {
+            let Some(raw) = env::var_os(variable) else {
                 continue;
             };
             let raw = raw
@@ -648,11 +585,20 @@ impl Config {
     }
 
     fn warn_about_env(&mut self) {
-        let variables = retired_settings()
-            .map(|key| format!("SEGUIMI_{}", key.to_ascii_uppercase()))
-            .filter(|name| env::var_os(name).is_some())
-            .map(|name| format!("Ignored retired environment variable {name}."));
-        self.warnings.extend(variables);
+        let name = |key: &str| format!("SEGUIMI_{}", key.to_ascii_uppercase());
+        let retired: Vec<_> = RETIRED
+            .into_iter()
+            .filter(|(_, place)| matches!(place, Place::TopAndEnv | Place::Setting(_)))
+            .map(|(key, _)| key)
+            .filter(|key| env::var_os(name(key)).is_some())
+            .collect();
+        let ignored = |key: &&str| format!("Ignored retired environment variable {}.", name(key));
+        self.warnings.extend(retired.iter().map(ignored));
+        if let Some(replacement) = replacement(retired)
+            && !self.warnings.contains(&replacement)
+        {
+            self.warnings.push(replacement);
+        }
         if env::var_os("SEGUIMI_TELL_USER").is_some_and(|value| value == VERBOSE)
             && !self.warnings.iter().any(|it| it == VERBOSE_WARNING)
         {
@@ -662,17 +608,18 @@ impl Config {
 
     fn parse(contents: &str) -> Result<Self> {
         let mut table: toml::Table = toml::from_str(contents)?;
-        let mut warnings = Vec::new();
+        let mut retired = BTreeSet::new();
         for (key, place) in RETIRED {
             let tables: &[&[&str]] = match place {
-                Place::Top => &[&[]],
+                Place::Top | Place::TopAndEnv => &[&[]],
                 Place::Tables => &[
                     &[],
                     &["defaults"],
                     &["reviewers", "claude"],
                     &["reviewers", "codex"],
                 ],
-                Place::Setting => &[&["defaults"]],
+                Place::Reviewers => &[&["reviewers", "claude"], &["reviewers", "codex"]],
+                Place::Setting(_) => &[&["defaults"]],
             };
             let mut found = false;
             for path in tables {
@@ -682,9 +629,14 @@ impl Config {
                 found |= table.is_some_and(|table| table.remove(key).is_some());
             }
             if found {
-                warnings.push(format!("Ignored retired config key {key}."));
+                retired.insert(key);
             }
         }
+        let mut warnings: Vec<_> = retired
+            .iter()
+            .map(|key| format!("Ignored retired config key {key}."))
+            .collect();
+        warnings.extend(replacement(retired));
         let told = table
             .get("defaults")
             .and_then(|defaults| defaults.get("tell_user"));
@@ -696,11 +648,7 @@ impl Config {
         Ok(config)
     }
 
-    pub fn reviewer(
-        &self,
-        settings: &Settings,
-        target: Provider,
-    ) -> Result<(ReviewerPlan, Duration)> {
+    pub fn reviewer(&self, settings: &Settings, target: Provider) -> Result<ReviewerPlan> {
         let other = |provider| match provider {
             Provider::Claude => Provider::Codex,
             Provider::Codex => Provider::Claude,
@@ -726,13 +674,13 @@ impl Config {
         self.reviewer_on(provider, selection, settings)
     }
 
-    /// The model, effort and timeout for a provider that is already chosen.
+    /// The model and effort for a provider that is already chosen.
     pub fn reviewer_on(
         &self,
         provider: Provider,
         selection: ReviewerSelection,
         settings: &Settings,
-    ) -> Result<(ReviewerPlan, Duration)> {
+    ) -> Result<ReviewerPlan> {
         let arguments = &settings.tool_reviewer;
         let table = match provider {
             Provider::Claude => &self.reviewers.claude,
@@ -745,27 +693,16 @@ impl Config {
         ]);
         let (effort, effort_source) =
             reviewer_value([arguments.effort, table.effort, settings.effort]);
-        let seconds = arguments
-            .timeout_seconds
-            .or(table.timeout_seconds)
-            .or(settings.timeout_seconds)
-            .unwrap_or(120);
-        if !(1..=3600).contains(&seconds) {
-            return Err("timeout_seconds must be 1 to 3600".into());
-        }
         // A follower saved with such a model still starts.
         validate_model(model.as_deref().map(str::trim))?;
-        Ok((
-            ReviewerPlan {
-                provider,
-                selection,
-                model,
-                effort,
-                model_source,
-                effort_source,
-            },
-            Duration::from_secs(u64::from(seconds)),
-        ))
+        Ok(ReviewerPlan {
+            provider,
+            selection,
+            model,
+            effort,
+            model_source,
+            effort_source,
+        })
     }
 }
 

@@ -283,7 +283,7 @@ fn choose(
     let mut chosen: HashMap<_, Vec<_>> = HashMap::new();
     for (_, _, follower, index) in due {
         let definition = &definitions[&follower];
-        if out.reserve(follower, &definition.settings, &definition.sent) {
+        if out.reserve(follower, &definition.sent) {
             if !order.contains(&follower) {
                 order.push(follower);
             }
@@ -312,17 +312,13 @@ fn status_line(
         return false;
     }
     let now = crate::state::now_ms();
-    let (id, paused, quiet) = (definition.id, definition.paused, definition.is_quiet());
+    let (id, paused, quiet) = (definition.id, definition.is_paused(), definition.is_quiet());
     let label = definition.settings.shown_label();
     let name = label.map_or_else(|| id.to_string(), |label| format!("{id} (\"{label}\")"));
-    let settings = &definition.settings;
+    let limit = definition.settings.reviews_per_hour as usize;
     let returns = Returns {
-        budget: frees_at(
-            &definition.review_starts,
-            settings.reviews_per_hour as usize,
-            now,
-        ),
-        lines: definition.sent.returns_at(settings.lines_per_hour, now),
+        budget: frees_at(&definition.review_starts, limit, now),
+        lines: definition.sent.returns_at(now),
     };
     let health = &mut definition.health;
     health
@@ -381,7 +377,7 @@ fn push(
         }
         let settings = &definition.settings;
         let line = definition.findings[&index].push_line(Id { follower, index }, version, settings);
-        if !out.item(follower, settings, &mut definition.sent, heading, &line) {
+        if !out.item(follower, &mut definition.sent, heading, &line) {
             break;
         }
         pushed = true;
@@ -393,13 +389,12 @@ fn push(
         .filter(|(index, _)| is_due(definition, **index, session))
         .map(|(_, record)| record.finding.severity);
     let (count, highest) = (left.clone().count(), left.max());
-    let settings = &definition.settings;
     // Only a follower that runs in this session answers `updates`.
     let waiting = matches!(&definition.owner, Some(Owner::Session(owner)) if owner == session)
         && highest.is_some()
         && store.is_leased(follower)?
-        && highest.is_some_and(|highest| out.wait(count, highest, settings, &mut definition.sent));
-    let spent = definition.sent.returns_at(settings.lines_per_hour, now);
+        && highest.is_some_and(|highest| out.wait(count, highest, &mut definition.sent));
+    let spent = definition.sent.returns_at(now);
     if waiting || spent.is_none() {
         definition.health.lines_spent(spent.is_some(), now);
     }

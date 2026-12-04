@@ -24,6 +24,7 @@ use crate::{
     Result,
     config::{ReviewerPlan, Settings},
     health::{self, ErrorClass, Failures, Hold, Outcome, frees_at, within_hour},
+    limits::limits,
     log,
     reviewer::{Launcher, Reply, Turn},
     session::Event,
@@ -40,10 +41,7 @@ pub struct Control {
     pub settings: Settings,
     pub reviewer: ReviewerPlan,
     pub cwd: PathBuf,
-    pub timeout: Duration,
-    pub paused: bool,
     pub generation: u64,
-    pub pause_epoch: u64,
 }
 
 pub struct Live {
@@ -149,7 +147,7 @@ impl Schedule {
         if let Some(failures) = self.past.failures.filter(|failures| failures.held(now)) {
             return Some((Hold::Failures, failures.until()));
         }
-        let gap = u64::from(settings.min_gap_seconds) * 1000;
+        let gap = limits().min_gap_seconds * 1000;
         if let Some(ended) = self.past.ended
             && now.checked_sub(ended).is_some_and(|passed| passed < gap)
         {
@@ -221,12 +219,9 @@ impl Live {
     }
 
     pub fn review_now(&self) -> Result<impl Future<Output = ReviewNow> + use<>> {
-        let control = self.control.borrow();
-        if control.paused {
-            return Err("Follower is paused.".into());
-        }
+        let limit = self.control.borrow().settings.reviews_per_hour;
         let mut schedule = self.schedule.lock().unwrap();
-        let budget = schedule.budget(control.settings.reviews_per_hour);
+        let budget = schedule.budget(limit);
         if budget.used >= budget.limit as usize {
             schedule.manual = None;
             return Err(match budget.next_available_at {
@@ -266,34 +261,23 @@ impl Live {
         self.schedule.lock().unwrap().held
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        let mut schedule = self.schedule.lock().unwrap();
-        if paused {
-            schedule.manual = None;
-        } else {
-            schedule.past.failures = None;
-            schedule.reconsider(false);
-        }
-        drop(schedule);
-        self.control.send_modify(|control| {
-            if paused && !control.paused {
-                control.pause_epoch = control.pause_epoch.wrapping_add(1);
-            }
-            control.paused = paused;
-        });
+    /// Whether a `review_now` request waits for its review.
+    pub fn requested(&self) -> bool {
+        self.schedule.lock().unwrap().manual.is_some()
     }
 
-    pub fn configure(&self, mut control: Control) -> impl std::future::Future<Output = ()> + use<> {
-        let previous = self.control.borrow();
-        control.pause_epoch = previous.pause_epoch;
-        let same_task = previous.settings.focus == control.settings.focus;
-        drop(previous);
+    /// `backs_off` keeps what rejected reviews made it skip.
+    pub fn configure(
+        &self,
+        control: Control,
+        backs_off: bool,
+    ) -> impl std::future::Future<Output = ()> + use<> {
         let mut schedule = self.schedule.lock().unwrap();
         if !schedule.available(control.settings.reviews_per_hour) {
             schedule.manual = None;
         }
         schedule.past.failures = None;
-        schedule.reconsider(same_task);
+        schedule.reconsider(backs_off);
         drop(schedule);
         self.control.send_replace(control);
         let reviewing_process = self.reviewing_process.clone();
@@ -629,6 +613,11 @@ impl Turns {
         self.schedule.lock().unwrap().manual.is_some()
     }
 
+    /// The settings for a `review_now` request that the stop of the follower drops.
+    pub fn dropped_request(&self) -> Option<Control> {
+        self.requested().then(|| self.settings.borrow().clone())
+    }
+
     /// Whether `Control` changed since the last `next`.
     pub fn reconfigured(&self) -> bool {
         self.settings.has_changed().unwrap_or(true)
@@ -648,21 +637,15 @@ impl Turns {
     pub fn trigger(&self, control: &Control, progress: &Progress) -> Option<&'static str> {
         let settings = &control.settings;
         let mut schedule = self.schedule.lock().unwrap();
-        if control.paused {
-            return None;
-        }
         if schedule.manual.is_some() && schedule.available(settings.reviews_per_hour) {
             return Some("manual");
         }
-        // A trigger can be turned off while one of its kind waits.
-        schedule.held = schedule.held.filter(|held| match held.trigger {
-            "turn_end" => settings.turn_end,
-            "tool_calls" => settings.tool_calls > 0,
-            _ => settings.interval_seconds > 0,
-        });
+        if !settings.automatic {
+            return None;
+        }
         let waiting = schedule.held.filter(|held| held.pending);
         let trigger = self
-            .automatic(settings, progress)
+            .automatic(progress)
             .or(waiting.map(|held| held.trigger))?;
         let now = storage::now_ms();
         let Some((reason, until)) = schedule.hold(settings, now) else {
@@ -687,22 +670,21 @@ impl Turns {
             .then_some((held.trigger, held.reason))
     }
 
-    fn automatic(&self, settings: &Settings, progress: &Progress) -> Option<&'static str> {
+    fn automatic(&self, progress: &Progress) -> Option<&'static str> {
         let now = Instant::now();
-        if settings.turn_end && progress.ended {
+        let limits = limits();
+        if limits.turn_end && progress.ended {
             return Some("turn_end");
         }
-        if settings.tool_calls > 0
-            && progress.tools.saturating_sub(progress.passed_over) >= settings.tool_calls
-        {
+        if progress.tools.saturating_sub(progress.passed_over) >= limits.tool_calls {
             return Some("tool_calls");
         }
-        (settings.interval_seconds > 0
-            && now.duration_since(self.last_check)
-                >= Duration::from_secs(u64::from(settings.interval_seconds))
-            && progress.last_activity.is_some_and(|last| {
-                now.duration_since(last) <= Duration::from_secs(u64::from(settings.idle_seconds))
-            }))
+        let interval = Duration::from_secs(limits.interval_seconds);
+        let idle = Duration::from_secs(limits.idle_seconds);
+        (now.duration_since(self.last_check) >= interval
+            && progress
+                .last_activity
+                .is_some_and(|last| now.duration_since(last) <= idle))
         .then_some("interval")
     }
 
@@ -729,7 +711,7 @@ impl Turns {
         let mut updates = self.settings.clone();
         let admission = async {
             let _ = updates
-                .wait_for(|latest| latest.paused || latest.generation != control.generation)
+                .wait_for(|latest| latest.generation != control.generation)
                 .await;
         };
         #[cfg(debug_assertions)]
@@ -810,16 +792,11 @@ impl Turns {
     }
 
     /// Gives back the trigger and the budget of a cancelled turn.
-    pub fn restore_trigger(
-        &self,
-        control: &Control,
-        trigger: ConsumedTrigger,
-        progress: &mut Progress,
-    ) {
-        let latest = self.settings.borrow();
-        if *self.stopped.borrow() || latest.pause_epoch != control.pause_epoch {
+    pub fn restore_trigger(&self, trigger: ConsumedTrigger, progress: &mut Progress) {
+        if *self.stopped.borrow() {
             return;
         }
+        let latest = self.settings.borrow();
         let mut schedule = self.schedule.lock().unwrap();
         // The review runs again, so the cancelled launch does not count.
         schedule.past.started.pop_back();
@@ -857,7 +834,8 @@ impl Turns {
         request: &Request<'_>,
         read: impl Fn(&Reply) -> std::result::Result<T, String>,
     ) -> Result<Option<(std::result::Result<T, Failure>, Option<SavedReviewer>)>> {
-        let mut deadline = record.clock + control.timeout;
+        let timeout = Duration::from_secs(limits().timeout_seconds);
+        let mut deadline = record.clock + timeout;
         let saved = request.saved.filter(|saved| {
             !request.rotated
                 && saved.provider == control.reviewer.provider
@@ -904,7 +882,7 @@ impl Turns {
             let prompt = (request.prompt)(None);
             record.prompt_bytes = Some(prompt.len());
             // A resume that failed late must leave time for a useful attempt.
-            deadline = deadline.max(Instant::now() + control.timeout / 2);
+            deadline = deadline.max(Instant::now() + timeout / 2);
             let Some(native) = self
                 .assignment(control, request, None, &prompt, deadline)
                 .await?
@@ -931,9 +909,9 @@ impl Turns {
             if native.timed_out {
                 // The CLI wrapper names what was left of the limit at launch.
                 return Err(format!(
-                    "The {} review did not finish within its timeout_seconds ({}).",
+                    "The {} review did not finish within {} seconds.",
                     control.reviewer.provider,
-                    control.timeout.as_secs()
+                    timeout.as_secs()
                 )
                 .into());
             }
@@ -949,11 +927,7 @@ impl Turns {
                     });
                     return Ok(Some((Ok(reply), conversation)));
                 }
-                Err(error)
-                    if record.retried
-                        || self.settings.borrow().pause_epoch != control.pause_epoch
-                        || self.settings.borrow().paused =>
-                {
+                Err(error) if record.retried => {
                     // The text of an unreadable reply says nothing about the CLI.
                     return Ok(Some((Err(Failure::new(ErrorClass::Other, &error)), None)));
                 }
@@ -1069,7 +1043,7 @@ pub fn rotation_reason(
 ) -> Option<RotationReason> {
     if timed_out {
         Some(RotationReason::Timeout)
-    } else if threshold > 0 && input_tokens.is_some_and(|tokens| tokens > threshold) {
+    } else if input_tokens.is_some_and(|tokens| tokens > threshold) {
         Some(RotationReason::InputTokens)
     } else {
         None

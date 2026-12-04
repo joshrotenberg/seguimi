@@ -19,12 +19,13 @@ use uuid::Uuid;
 use crate::{
     Result,
     backoff::Rejections,
-    config::{ReviewerPlan, ReviewerSelection, Settings},
+    config::{ReviewerPlan, ReviewerSelection, Settings, TRIGGERS},
     coverage::Coverage,
     delivery::Sent,
     findings::{Attribution, Finding, Id, Range, Record, Status},
     health::Health,
     journal::{self, Journal},
+    limits::limits,
     log::{self, Log},
     process::{self, Identity},
     storage::{
@@ -83,9 +84,10 @@ pub fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
-/// The version of the followers that this build writes. Before version 2, hooks could
-/// leave the items to the session.
-pub const VERSION: u64 = 2;
+/// The version of the followers that this build writes.
+pub const VERSION: u64 = 3;
+/// Before this version, hooks could leave the items to the session.
+const ALWAYS_PUSHES: u64 = 2;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Definition {
@@ -107,7 +109,6 @@ pub struct Definition {
     pub started_in: Option<PathBuf>,
     pub settings: Settings,
     pub reviewer: ReviewerPlan,
-    pub reviewer_timeout: Option<Duration>,
     #[serde(default, deserialize_with = "saved_reviewer")]
     pub saved_session: Option<SavedReviewer>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -124,7 +125,6 @@ pub struct Definition {
     /// Where the next review starts looking for commits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_mark: Option<CommitMark>,
-    pub paused: bool,
     pub last_review: Option<Review>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,7 +174,7 @@ pub enum UpdateEvent {
     /// From a build with rechecks. `updates` leaves it out.
     #[schemars(skip)]
     RecheckConfirmed,
-    /// Still reported after it reopened `max_reopens` times. It stays resolved, and
+    /// Still reported after it reopened as often as it can. It stays resolved, and
     /// the user decides. `update_events` never has it, because older builds cannot
     /// read it.
     RaisedAgain,
@@ -246,7 +246,7 @@ pub struct Review {
     /// Closed points that it raised again and that were dropped.
     #[serde(default)]
     pub repeats: usize,
-    /// Items beyond `max_items` that were dropped.
+    /// Items beyond the limit of a review that were dropped.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: usize,
     /// Items the review added or changed, by severity, or by kind without one.
@@ -507,13 +507,6 @@ pub struct Registration {
 }
 
 impl Definition {
-    /// The time limit of a review.
-    pub fn timeout(&self) -> Duration {
-        self.reviewer_timeout.unwrap_or_else(|| {
-            Duration::from_secs(self.settings.timeout_seconds.unwrap_or(120).into())
-        })
-    }
-
     /// The session used an item, or wants reviews at the normal pace.
     pub fn stop_backing_off(&mut self, now: u64) {
         self.rejections.clear();
@@ -522,7 +515,7 @@ impl Definition {
 
     /// Records whether rejected reviews now slow it down.
     pub fn check_back_off(&mut self, now: u64) {
-        let active = self.rejections.is_active();
+        let active = self.settings.automatic && self.rejections.is_active();
         if self.health.backed_off(active, now) {
             let name = if active {
                 "backing_off"
@@ -571,7 +564,12 @@ impl Definition {
     /// The retired `delivery` of a follower that an older server runs.
     fn old_delivery(&self) -> Option<&str> {
         let delivery = self.settings.unknown.get("delivery")?.as_str();
-        delivery.filter(|_| self.server_version() < VERSION)
+        delivery.filter(|_| self.server_version() < ALWAYS_PUSHES)
+    }
+
+    /// Whether an older server runs it, and the session paused it there.
+    pub fn is_paused(&self) -> bool {
+        self.unknown.get("paused") == Some(&true.into()) && self.server_version() < VERSION
     }
 
     pub fn is_quiet(&self) -> bool {
@@ -584,21 +582,52 @@ impl Definition {
     }
 
     /// Takes the follower over from an older server. Hooks do not push the items that
-    /// it left to the session, because there can be many.
-    pub fn take_over(&mut self) {
+    /// it left to the session, because there can be many. Returns a warning about
+    /// settings that no longer exist.
+    pub fn take_over(&mut self) -> Option<String> {
         if self.server_version() >= VERSION {
-            return;
+            return None;
         }
-        let held_back = !self.pushes();
-        for record in self.findings.values_mut() {
-            record.held_back = held_back && record.status() == Status::New;
-        }
-        if self.is_quiet() {
-            for raised in self.raised_again.values_mut() {
-                raised.told = true;
+        if self.server_version() < ALWAYS_PUSHES {
+            let held_back = !self.pushes();
+            for record in self.findings.values_mut() {
+                record.held_back = held_back && record.status() == Status::New;
             }
-            self.health.skip_notices();
         }
+        // The next review can raise these notices again.
+        if self.is_quiet() {
+            self.raised_again.retain(|_, raised| raised.told);
+        }
+        if self.is_quiet() || self.is_paused() {
+            self.health.drop_notices();
+        }
+        if self.is_paused() {
+            self.health.clear_failures(now_ms());
+        }
+        self.retired_settings()
+    }
+
+    fn retired_settings(&self) -> Option<String> {
+        let mut retired = self.settings.retired();
+        let timeout = self.unknown.get("reviewer_timeout");
+        if timeout.is_some_and(|it| !it.is_null() && it["secs"] != 120) {
+            retired.insert("timeout_seconds");
+        }
+        if retired.is_empty() {
+            return None;
+        }
+        let replaced = retired.iter().any(|key| TRIGGERS.contains(key));
+        let names: Vec<_> = retired.into_iter().collect();
+        let mut warning = format!(
+            "Follower {} was saved with retired settings: {}. They have no effect.",
+            self.id,
+            names.join(", ")
+        );
+        if replaced {
+            let automatic = self.settings.automatic;
+            warning.push_str(&format!(" automatic is {automatic} instead."));
+        }
+        Some(warning)
     }
 
     pub fn update_count(&self) -> usize {
@@ -729,14 +758,13 @@ impl Definition {
                 .max_by_key(|(_, record)| record.is_open())
                 .map(|(index, _)| *index);
             if let Some(index) = known {
-                let limit = self.settings.max_reopens;
                 let record = self.findings.get_mut(&index).expect("known item");
                 if record.is_open() {
                     record.held_back = false;
                     continue;
                 }
                 let unfixed = record.is_unfixed(read_at);
-                let at_limit = unfixed && limit > 0 && record.reopens >= limit;
+                let at_limit = unfixed && record.reopens >= limits().max_reopens;
                 let reopens = record.status() == Status::Expired || unfixed && !at_limit;
                 repeats.at_limit |= at_limit;
                 // An item from an earlier session was not raised again in this one.
@@ -877,7 +905,7 @@ impl Store {
         self.list_changed.notified().await;
     }
 
-    pub fn enter_server(&self, depth: u64, max_depth: u64) -> Result<Option<ServerRegistration>> {
+    pub fn enter_server(&self) -> Result<Option<ServerRegistration>> {
         let Some(identity) = process::identity() else {
             return Ok(None);
         };
@@ -904,9 +932,9 @@ impl Store {
         let registration = ServerRegistration {
             path: dir.join(format!("{}.json", Self::host_prefix(identity))),
         };
-        // The installed reader decodes the primary file directly as a u64.
-        write(&registration.path.with_extension("limit"), &max_depth)?;
-        write(&registration.path, &depth)?;
+        // Older servers read its depth and the depth limit as numbers.
+        write(&registration.path.with_extension("limit"), &0)?;
+        write(&registration.path, &0)?;
         Ok(Some(registration))
     }
 
@@ -1451,9 +1479,7 @@ mod tests {
                     },
                     Provider::Claude,
                 )
-                .unwrap()
-                .0,
-            reviewer_timeout: None,
+                .unwrap(),
             saved_session: None,
             review_generation: 0,
             reviewer_indexed: true,
@@ -1466,7 +1492,6 @@ mod tests {
             review_starts: Default::default(),
             rejections: Default::default(),
             sent: Default::default(),
-            paused: false,
             last_review: None,
             error: None,
             restore_error: None,
@@ -1586,9 +1611,8 @@ mod tests {
     fn an_expired_point_reopens_at_any_limit() {
         let mut definition = definition();
         let review = attribution();
-        definition.settings.max_reopens = 1;
         definition.add(vec![finding("point")], &review, RANGE, 1000);
-        for at in [2000, 3000] {
+        for at in [2000, 3000, 4000] {
             let record = definition.findings.get_mut(&0).unwrap();
             record.set_status(Status::Expired, at);
             let repeats = definition.add(vec![finding("point")], &review, RANGE, 1000);
@@ -1626,7 +1650,6 @@ mod tests {
         assert!(definition.asks_user(0));
         let again = definition.add(vec![finding("again")], &review, RANGE, 9);
         assert_eq!((again.dropped, again.at_limit), (1, true));
-        definition.settings.max_reopens = 0;
         // Resolved in another session before the follower moved to this one. A
         // later comment does not count as a fix.
         let record = definition.findings.get_mut(&0).unwrap();
@@ -1635,9 +1658,9 @@ mod tests {
             id: "earlier".into(),
         });
         record.add_note("later".into(), None, 12);
-        assert_eq!(report(&mut definition, 9), (0, Status::New));
+        assert_eq!(report(&mut definition, 9), (0, Status::Resolved));
         assert!(definition.findings[&0].is_from_current_target(&definition.target.key));
-        assert!(definition.raised_again.is_empty());
+        assert!(definition.asks_user(0));
         close(&mut definition, Status::Dismissed, 8);
         assert_eq!(report(&mut definition, 9), (1, Status::Dismissed));
         assert_eq!(definition.findings.len(), 1);

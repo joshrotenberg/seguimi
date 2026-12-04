@@ -304,6 +304,9 @@ pub struct FollowerDocument<'a> {
     pub label: Option<String>,
     /// Current follower state.
     pub state: &'static str,
+    /// False when only review_now starts a review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<bool>,
     /// Reason the saved follower could not be restored, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_error: Option<&'a str>,
@@ -374,8 +377,6 @@ pub struct FollowerDetail {
     pub owner: Value,
     /// Distance from an ordinary session.
     pub depth: u64,
-    /// Whether reviews are paused.
-    pub paused: bool,
     /// Whether the local server holds an active lease.
     pub active: bool,
     /// Whether this activation restored the saved follower.
@@ -388,7 +389,7 @@ pub struct FollowerDetail {
     pub error: Option<String>,
     /// Resolved reviewer provider and settings with their sources.
     pub reviewer: Value,
-    /// The settings in force, with the effective model, effort and timeout. A null
+    /// The settings in force, with the effective model and effort. A null
     /// model or effort is left to the reviewer CLI.
     pub settings: Value,
     /// Server version and build commit.
@@ -470,7 +471,7 @@ pub struct ReviewOutcome {
     /// Why it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<ErrorClass>,
-    /// Automatic reviews wait for `configure`, `resume` or `review_now`.
+    /// Automatic reviews wait for `configure` or `review_now`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
     /// Whether the reviewer saw what the review is about.
@@ -484,7 +485,7 @@ pub struct ReviewOutcome {
     /// Closed points that it raised again and that were dropped.
     #[serde(skip_serializing_if = "crate::state::is_zero")]
     pub repeats: usize,
-    /// Items beyond `max_items` that were dropped.
+    /// Items beyond the limit of a review that were dropped.
     #[serde(skip_serializing_if = "crate::state::is_zero")]
     pub dropped: usize,
 }

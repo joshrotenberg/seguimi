@@ -9,13 +9,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Marks the process of a server. Older builds read all of it.
+#[cfg(unix)]
 #[derive(Deserialize, Serialize)]
-pub struct Breadcrumb {
+struct Breadcrumb {
     identity: Identity,
-    pub depth: u64,
-    pub max_depth: u64,
-    pub state_dir: PathBuf,
-    pub config_path: Option<PathBuf>,
+    depth: u64,
+    max_depth: u64,
+    state_dir: PathBuf,
+    config_path: Option<PathBuf>,
 }
 
 /// Every reviewer prompt starts with it, so a session is recognized as a
@@ -90,7 +92,6 @@ fn home() -> Result<PathBuf> {
 struct RuntimePaths {
     breadcrumbs: PathBuf,
     legacy: PathBuf,
-    config: Option<PathBuf>,
     home: Option<PathBuf>,
 }
 
@@ -101,7 +102,6 @@ impl RuntimePaths {
         Self {
             breadcrumbs: state.join("seguimi-runtime"),
             legacy: state.join("seguimi"),
-            config: Some(home.join(".config/seguimi/config.toml")),
             home: Some(home),
         }
     }
@@ -113,7 +113,6 @@ impl RuntimePaths {
             return Ok(Self {
                 legacy: breadcrumbs.join("legacy-state"),
                 breadcrumbs,
-                config: None,
                 home: None,
             });
         }
@@ -161,14 +160,6 @@ impl RuntimePaths {
 }
 
 #[cfg(unix)]
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ServerRecord {
-    WithLimit { depth: u64, max_depth: Option<u64> },
-    Depth(u64),
-}
-
-#[cfg(unix)]
 fn directory(path: &Path, private: bool) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(path)?;
@@ -212,26 +203,29 @@ fn path_for(dir: &Path, identity: Identity) -> PathBuf {
     dir.join(format!("{}-{}.json", identity.pid, identity.start))
 }
 
-pub fn ancestor() -> Option<Breadcrumb> {
+/// Whether this process belongs to a reviewer. It does nothing there, because a
+/// reviewer that has reviewers of its own would never end.
+pub fn in_reviewer() -> bool {
+    if worker_depth() > 0 {
+        return true;
+    }
     #[cfg(unix)]
     {
-        let paths = logged(RuntimePaths::resolve())?;
-        find_ancestor(&paths, process::ancestor_identities())
+        logged(RuntimePaths::resolve())
+            .is_some_and(|paths| has_server(&paths, process::ancestor_identities()))
     }
     #[cfg(not(unix))]
-    None
+    false
 }
 
+/// Whether one of these processes is a server.
 #[cfg(unix)]
-fn find_ancestor(
-    paths: &RuntimePaths,
-    mut identities: impl Iterator<Item = Identity>,
-) -> Option<Breadcrumb> {
+fn has_server(paths: &RuntimePaths, mut identities: impl Iterator<Item = Identity>) -> bool {
     let use_breadcrumbs = paths.use_breadcrumbs(false);
     let servers = paths.legacy.join("servers");
     let use_legacy = logged(directory(&paths.legacy, false)).is_some()
         && logged(directory(&servers, false)).is_some();
-    identities.find_map(|identity| {
+    identities.any(|identity| {
         if use_breadcrumbs
             && let Some(breadcrumb) = logged(read_record::<Breadcrumb>(&path_for(
                 &paths.breadcrumbs,
@@ -246,32 +240,13 @@ fn find_ancestor(
                     .as_ref()
                     .is_none_or(|path| path.is_absolute())
             {
-                return Some(breadcrumb);
+                return true;
             }
             eprintln!("seguimi: ignoring mismatched runtime breadcrumb");
         }
-        if !use_legacy {
-            return None;
-        }
-        let record_path = path_for(&servers, identity);
-        let record = logged(read_record::<ServerRecord>(&record_path)).flatten()?;
-        let (depth, max_depth) = match record {
-            ServerRecord::WithLimit { depth, max_depth } => (depth, max_depth),
-            ServerRecord::Depth(depth) => (depth, None),
-        };
-        let max_depth = max_depth
-            .or_else(|| logged(read_record::<u64>(&record_path.with_extension("limit"))).flatten())
-            .unwrap_or_else(|| {
-                crate::config::Config::load_at(paths.config.as_deref(), false)
-                    .map_or(0, |config| config.max_depth)
-            });
-        Some(Breadcrumb {
-            identity,
-            depth,
-            max_depth,
-            state_dir: paths.legacy.clone(),
-            config_path: paths.config.clone(),
-        })
+        // A number, or an object from an older build.
+        let record = || read_record::<serde_json::Value>(&path_for(&servers, identity));
+        use_legacy && logged(record()).flatten().is_some()
     })
 }
 
@@ -303,12 +278,8 @@ impl Drop for Registration {
     }
 }
 
-pub fn publish(
-    depth: u64,
-    max_depth: u64,
-    state_dir: PathBuf,
-    config_path: Option<PathBuf>,
-) -> Result<Option<Registration>> {
+/// Marks this process as a server.
+pub fn publish(state_dir: PathBuf, config_path: Option<PathBuf>) -> Result<Option<Registration>> {
     let Some(identity) = process::identity() else {
         return Ok(None);
     };
@@ -345,8 +316,8 @@ pub fn publish(
             &path,
             &Breadcrumb {
                 identity,
-                depth,
-                max_depth,
+                depth: 0,
+                max_depth: 0,
                 state_dir,
                 config_path,
             },
@@ -355,7 +326,7 @@ pub fn publish(
     }
     #[cfg(not(unix))]
     {
-        let _ = (identity, depth, max_depth, state_dir, config_path);
+        let _ = (identity, state_dir, config_path);
         Ok(None)
     }
 }
@@ -366,7 +337,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
-    fn bad_breadcrumb_parent_falls_back_to_the_launcher_record_and_limit() {
+    fn bad_breadcrumb_parent_falls_back_to_the_launcher_record() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let local = root.path().join("local");
@@ -378,30 +349,21 @@ mod tests {
         fs::create_dir_all(&servers).unwrap();
         fs::set_permissions(&paths.legacy, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&servers, fs::Permissions::from_mode(0o700)).unwrap();
-        let config = paths.config.as_ref().unwrap();
-        fs::create_dir_all(config.parent().unwrap()).unwrap();
-        fs::write(config, "max_depth = 1\n").unwrap();
 
         let identity = Identity { pid: 17, start: 21 };
         let path = path_for(&servers, identity);
         assert!(paths.prepare_breadcrumbs(false).is_err());
+        assert!(!has_server(&paths, std::iter::once(identity)));
         storage::write(&path, &serde_json::json!({"depth":2,"max_depth":7})).unwrap();
-        let ancestor = find_ancestor(&paths, std::iter::once(identity)).unwrap();
-        assert_eq!((ancestor.depth, ancestor.max_depth), (2, 7));
-        assert_eq!(ancestor.state_dir, paths.legacy);
-
+        assert!(has_server(&paths, std::iter::once(identity)));
         storage::write(&path, &2).unwrap();
-        let ancestor = find_ancestor(&paths, std::iter::once(identity)).unwrap();
-        assert_eq!((ancestor.depth, ancestor.max_depth), (2, 1));
-        storage::write(&path.with_extension("limit"), &9).unwrap();
-        let ancestor = find_ancestor(&paths, std::iter::once(identity)).unwrap();
-        assert_eq!((ancestor.depth, ancestor.max_depth), (2, 9));
+        assert!(has_server(&paths, std::iter::once(identity)));
         assert_eq!(read_record::<u64>(&path).unwrap(), Some(2));
     }
 }
 
 /// The old marker remains readable for hooks launched by mixed installations.
-pub fn worker_depth() -> u64 {
+fn worker_depth() -> u64 {
     ["SEGUIMI_REVIEWER_DEPTH", "DUE_WORKER_DEPTH"]
         .into_iter()
         .filter_map(|name| std::env::var(name).ok()?.parse().ok())

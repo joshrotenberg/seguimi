@@ -13,11 +13,10 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | One concern | `{"focus":"Tests: missing cases and tests that cannot fail"}` |
 | The plan is followed | `{"focus":"Check the work against the plan in PLAN.md"}` |
 | Only important items | `{"min_severity":"high"}` |
-| Fewer items from each review | `{"max_items":1}` |
-| Review only on request | `{"turn_end":false,"interval_seconds":0,"tool_calls":0}`, then call `review_now`, with `wait_seconds` to wait for the result |
+| Review only on request | `{"automatic":false}`, then call `review_now`, with `wait_seconds` to wait for the result |
 | The user hears about every item | `{"tell_user":"detailed"}` |
 | The user hears nothing about reviews | `{"tell_user":"never"}` |
-| Lower cost | `{"effort":"low","min_gap_seconds":900}` |
+| Lower cost | `{"effort":"low","reviews_per_hour":4}` |
 | Review by the other provider | `{"reviewer":"other"}` |
 
 ## Writing a focus
@@ -41,16 +40,16 @@ A follower waits for three tool calls or changed files, and for five minutes aft
 
 | Sign | Change with `configure` |
 | --- | --- |
-| Items about things that do not matter | Narrow the focus. Raise `min_severity`. Lower `max_items`. |
-| Too many reviews for the work done | Raise `min_gap_seconds` or `min_tool_calls`. Turn off `turn_end`. |
-| Items arrive after the work is reported | Lower `tool_calls` or `min_gap_seconds`. |
-| Reviews wanted only at chosen points | Turn off every automatic trigger and call `review_now`. |
+| Items about things that do not matter | Narrow the focus. Raise `min_severity`. |
+| Too many reviews for the work done | Lower `reviews_per_hour`. |
+| Items arrive after the work is reported | Call `review_now` with `wait_seconds` before reporting. |
+| Reviews wanted only at chosen points | Set `automatic` to `false` and call `review_now`. |
 | A problem was missed | Check `followers` for `coverage`, `held` and `failures` first. Then widen the focus. |
-| No review left (`held` for `budget`) | Raise `reviews_per_hour`, or raise `min_gap_seconds` so that it lasts the hour. |
-| No more items are sent | Narrow the focus, or raise `lines_per_hour`. `updates` has the rest. |
-| Reviews less often (`held` for `back_off`) | Change the focus, or call `resume` to return to the normal pace. |
+| No review left (`held` for `budget`) | Raise `reviews_per_hour`, or wait. |
+| No more items are sent | Narrow the focus or raise `min_severity`. `updates` has the rest. |
+| Reviews less often (`held` for `back_off`) | Change the focus, or set `automatic` to `true` again to return to the normal pace. |
 
-You can change these settings without asking. Tell the user when you pause or remove a follower.
+You can change these settings without asking. Tell the user when you turn off automatic reviews or remove a follower.
 
 ## Several reviewers
 

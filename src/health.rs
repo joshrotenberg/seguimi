@@ -216,7 +216,7 @@ pub struct Failures {
     /// Time of the last failure in Unix milliseconds.
     pub at: u64,
     /// Two errors in a row that retrying does not fix. The follower waits for
-    /// `configure`, `resume` or `review_now`.
+    /// `configure` or `review_now`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
 }
@@ -249,9 +249,9 @@ impl Failures {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Hold {
-    /// Fewer tool calls than `min_tool_calls`, and no changed files.
+    /// Few tool calls, and no changed files.
     Floor,
-    /// Less than `min_gap_seconds` since the last review.
+    /// Too soon after the last review.
     Gap,
     /// No review left under `reviews_per_hour`.
     Budget,
@@ -475,8 +475,8 @@ impl Health {
         self.blind = Condition::default();
     }
 
-    /// Leaves out what `notify` has not told the session yet.
-    pub fn skip_notices(&mut self) {
+    /// Drops what `notify` has not told the session yet.
+    pub fn drop_notices(&mut self) {
         for condition in [
             &mut self.blind,
             &mut self.backing_off,
@@ -484,7 +484,7 @@ impl Health {
             &mut self.lines,
             &mut self.first,
         ] {
-            condition.told = condition.active;
+            condition.active &= condition.told;
         }
     }
 

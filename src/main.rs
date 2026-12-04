@@ -10,6 +10,7 @@ mod follower;
 mod health;
 mod hook;
 mod journal;
+mod limits;
 mod log;
 mod mcp;
 mod plugin;
@@ -61,14 +62,10 @@ enum Command {
     Skills(skills::SkillsCommand),
 }
 
-fn guarded() -> bool {
-    runtime::worker_depth() > 0 || runtime::ancestor().is_some()
-}
-
 fn main() -> ExitCode {
     let run = || match Cli::parse().command {
         Command::Hook { provider } => {
-            if !guarded() {
+            if !runtime::in_reviewer() {
                 hook::run(provider);
             }
             Ok(())

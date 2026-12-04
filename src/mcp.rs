@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Config, HISTORY_LIMIT, Patch, Reviewer, Settings, WithSettings},
+    config::{self, Config, Patch, Reviewer, Settings, WithSettings},
     documents::{
         self, ChangedItem, ChangedItems, Confirmation, Counts, FollowerDetail, FollowerDocument,
         FollowerTarget, FollowersPage, LastReview, PublicReview, ReviewNowConfirmation,
@@ -31,6 +31,7 @@ use crate::{
     findings::{Id, Status},
     follower::{self, History},
     health::Health,
+    limits::limits,
     log::{self, Size},
     process,
     reviewer::Launcher,
@@ -52,7 +53,6 @@ const MAX_FOLLOWERS: usize = 16;
 
 struct App {
     launcher: Arc<Launcher>,
-    depth: u64,
     config: Config,
     store: Store,
     host: Option<process::Identity>,
@@ -70,6 +70,8 @@ struct LiveFollowers {
     closed: bool,
     followers: HashMap<Uuid, Live>,
     provisional: HashSet<Uuid>,
+    /// About retired settings of the followers that it took over.
+    warnings: Vec<String>,
 }
 
 impl LiveFollowers {
@@ -187,7 +189,6 @@ const MAX_CHANGED_ITEMS: usize = 50;
 enum AccessFollower {
     LiveOnly,
     Restore,
-    Resume,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -332,11 +333,6 @@ impl App {
     }
 
     fn ordinary_registrations(&self) -> Result<Vec<Registration>> {
-        // A descendant server's host belongs to the reviewer launch tree,
-        // even before seguimi observes the reviewer's native ID.
-        if self.depth > 0 {
-            return Ok(Vec::new());
-        }
         let mut ordinary = Vec::new();
         for registration in self.host_registrations()? {
             if !self.reviewer_target(&registration.target)? {
@@ -350,19 +346,13 @@ impl App {
         Ok(self.store.reviewer_depth(&target.key)?.is_some())
     }
 
-    fn target_depth(&self, target: &Target, previous: u64) -> Result<u64> {
-        let depth = self
-            .depth
-            .max(previous)
-            .max(self.store.reviewer_depth(&target.key)?.unwrap_or(0))
-            .max(u64::from(target.has_reviewer_prompt()));
-        if depth > self.config.max_depth {
-            return Err(format!(
-                "Follower depth {depth} exceeds max_depth {}. Raise max_depth or SEGUIMI_MAX_DEPTH to allow it.",
-                self.config.max_depth
-            ).into());
+    fn refuse_reviewers(&self, target: &Target) -> Result<()> {
+        if self.reviewer_target(target)? || target.has_reviewer_prompt() {
+            return Err(
+                "This session is a reviewer, and seguimi does not follow reviewers.".into(),
+            );
         }
-        Ok(depth)
+        Ok(())
     }
 
     fn current(registrations: &[Registration]) -> Result<Option<&Target>> {
@@ -422,15 +412,7 @@ impl App {
                 .await;
         }
         let target = self
-            .target(
-                &registrations,
-                input.session.as_deref(),
-                provider,
-                input
-                    .patch
-                    .initial_context_bytes
-                    .unwrap_or(self.config.defaults.initial_context_bytes),
-            )
+            .target(&registrations, input.session.as_deref(), provider)
             .await?;
         let owner = self.owner_for(&registrations, &target);
         let settings = self.config.defaults.clone().tool_patched(input.patch)?;
@@ -489,7 +471,6 @@ impl App {
         registrations: &[Registration],
         session: Option<&str>,
         provider: Option<crate::session::Provider>,
-        initial_limit: usize,
     ) -> Result<Target> {
         let matches_provider =
             |target: &Target| provider.is_none_or(|provider| provider == target.key.provider);
@@ -524,7 +505,7 @@ impl App {
                 None => explicit_target(&id, provider)?,
             };
             if !target.cwd.as_ref().is_some_and(|cwd| cwd.is_absolute()) {
-                target.cwd = target_cwd(&store, &target.key, &target.file(), initial_limit)?;
+                target.cwd = target_cwd(&store, &target.key, &target.file())?;
             }
             if target.cwd.is_none() {
                 return Err(missing_cwd(&target.key));
@@ -534,7 +515,7 @@ impl App {
         .await?
     }
 
-    async fn recover_target_cwd(&self, mut target: Target, initial_limit: usize) -> Result<Target> {
+    async fn recover_target_cwd(&self, mut target: Target) -> Result<Target> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
             let file = recovery_file(&target);
@@ -542,7 +523,7 @@ impl App {
             if target.cwd.as_ref().is_some_and(|cwd| cwd.is_dir()) {
                 return Ok(target);
             }
-            let cwd = target_cwd(&store, &target.key, &file, initial_limit)?;
+            let cwd = target_cwd(&store, &target.key, &file)?;
             target.cwd = cwd.or(target.cwd);
             Ok(target)
         })
@@ -585,10 +566,10 @@ impl App {
         if automatic && self.reviewer_target(&target)? {
             return Ok(None);
         }
-        let depth = self.target_depth(&target, 0)?;
-        let control = self.control(&target, settings, false)?;
+        self.refuse_reviewers(&target)?;
+        let control = self.control(&target, settings)?;
         let file = target.file();
-        let initial_limit = control.settings.initial_context_bytes;
+        let initial_limit = limits().initial_context_bytes;
         let history =
             tokio::task::spawn_blocking(move || History::open(file, initial_limit)).await??;
         let _startup_lock = if automatic {
@@ -612,12 +593,11 @@ impl App {
             version_at: activated_at,
             id,
             owner,
-            depth,
+            depth: 0,
             target,
             started_in: None,
             settings: control.settings.clone(),
             reviewer: control.reviewer.clone(),
-            reviewer_timeout: Some(control.timeout),
             saved_session: None,
             review_generation: 0,
             reviewer_indexed: true,
@@ -626,7 +606,6 @@ impl App {
             activated_at,
             transcript: None,
             commit_mark: None,
-            paused: false,
             error: None,
             restore_error: None,
             health: Health::new(),
@@ -688,14 +667,7 @@ impl App {
         let lease = self.lease(id).await?;
         let definition = self.store.get(id)?.ok_or("unknown follower ID")?;
         let target = if session.is_some() {
-            let mut target = self
-                .target(
-                    registrations,
-                    session,
-                    provider,
-                    definition.settings.initial_context_bytes,
-                )
-                .await?;
+            let mut target = self.target(registrations, session, provider).await?;
             let saved = &definition.target;
             if saved.key == target.key && saved.cwd.as_ref().is_some_and(|cwd| cwd.is_dir()) {
                 target.cwd.clone_from(&saved.cwd);
@@ -706,11 +678,7 @@ impl App {
             if provider.is_some_and(|provider| provider != definition.target.key.provider) {
                 return Err("provider does not match the saved target session".into());
             }
-            self.recover_target_cwd(
-                definition.target.clone(),
-                definition.settings.initial_context_bytes,
-            )
-            .await?
+            self.recover_target_cwd(definition.target.clone()).await?
         };
         let Some(owner @ Owner::Session(_)) = self.owner_for(registrations, &target) else {
             Self::current(registrations)?.ok_or_else(|| missing_registration(ADOPTING))?;
@@ -719,8 +687,7 @@ impl App {
         let control = self.patch_control(&definition, &target, patch)?;
         self.activate_saved(&definition, lease, owner, target, control, true)
             .await?;
-        let state = if definition.paused { "paused" } else { "idle" };
-        Ok(self.with_reviewer(id, confirmation(id, state)))
+        Ok(self.with_reviewer(id, confirmation(id, "idle")))
     }
 
     fn with_reviewer(&self, id: Uuid, mut confirmation: Value) -> Value {
@@ -767,7 +734,7 @@ impl App {
         if !adopt && self.reviewer_target(&target)? {
             return Ok(false);
         }
-        let depth = self.target_depth(&target, if retargeted { 0 } else { definition.depth })?;
+        self.refuse_reviewers(&target)?;
         let mut live = self.live.lock().unwrap();
         live.admit()?;
         let id = definition.id;
@@ -775,12 +742,13 @@ impl App {
         // Only replace activation fields. Hooks may have delivered items while
         // we read the transcript.
         let keys = changed_keys(&definition.settings, &control.settings);
+        let mut warning = None;
         let updated = self.store.update(id, true, |stored| {
-            stored.take_over();
+            warning = stored.take_over();
             stored.version = crate::state::VERSION;
             stored.version_at = Some(restored_at);
             stored.owner = Some(owner);
-            stored.depth = depth;
+            stored.depth = 0;
             if retargeted {
                 for record in stored.findings.values_mut() {
                     record.preserve_origin(&stored.target.key);
@@ -805,7 +773,6 @@ impl App {
             stored.raised = None;
             stored.activated_at = Some(restored_at);
             stored.reviewer = control.reviewer.clone();
-            stored.reviewer_timeout = Some(control.timeout);
             stored.error = None;
             stored.restore_error = None;
             let keys = (!keys.is_empty()).then(|| keys.join(", "));
@@ -823,6 +790,7 @@ impl App {
             return Err("unknown follower ID".into());
         }
         let updated = self.store.get(id)?.ok_or("unknown follower ID")?;
+        live.warnings.extend(warning);
         live.followers.insert(
             id,
             follower::start(
@@ -839,24 +807,9 @@ impl App {
         Ok(true)
     }
 
-    fn control(&self, target: &Target, settings: Settings, paused: bool) -> Result<Control> {
-        let (reviewer, timeout) = self.config.reviewer(&settings, target.key.provider)?;
-        self.resolved_control(target, settings, paused, reviewer, timeout)
-    }
-
-    fn saved_control(
-        &self,
-        definition: &Definition,
-        target: &Target,
-        settings: Settings,
-    ) -> Result<Control> {
-        self.resolved_control(
-            target,
-            settings,
-            definition.paused,
-            definition.reviewer.clone(),
-            definition.timeout(),
-        )
+    fn control(&self, target: &Target, settings: Settings) -> Result<Control> {
+        let reviewer = self.config.reviewer(&settings, target.key.provider)?;
+        resolved_control(target, settings, reviewer)
     }
 
     fn patch_control(
@@ -867,45 +820,25 @@ impl App {
     ) -> Result<Control> {
         let changes_provider = patch.reviewer.is_some();
         let changes_reviewer = patch.changes_reviewer();
-        let settings = definition.settings.clone().tool_patched(patch)?;
+        let mut settings = definition.settings.clone();
+        if changes_reviewer {
+            settings = settings.without_blank_model();
+        }
+        let settings = settings.tool_patched(patch)?;
         if changes_provider
             || matches!(settings.reviewer, Reviewer::Auto | Reviewer::Other)
                 && definition.target.key.provider != target.key.provider
         {
-            self.control(target, settings, definition.paused)
+            self.control(target, settings)
         } else if changes_reviewer {
             let current = &definition.reviewer;
-            let (reviewer, timeout) =
+            let reviewer =
                 self.config
                     .reviewer_on(current.provider, current.selection, &settings)?;
-            self.resolved_control(target, settings, definition.paused, reviewer, timeout)
+            resolved_control(target, settings, reviewer)
         } else {
-            self.saved_control(definition, target, settings)
+            resolved_control(target, settings, definition.reviewer.clone())
         }
-    }
-
-    fn resolved_control(
-        &self,
-        target: &Target,
-        settings: Settings,
-        paused: bool,
-        reviewer: config::ReviewerPlan,
-        timeout: Duration,
-    ) -> Result<Control> {
-        config::validate_model(reviewer.model.as_deref())?;
-        Ok(Control {
-            settings,
-            reviewer,
-            cwd: target
-                .cwd
-                .clone()
-                .filter(|cwd| cwd.is_absolute())
-                .ok_or_else(|| missing_cwd(&target.key))?,
-            timeout,
-            paused,
-            generation: 0,
-            pause_epoch: 0,
-        })
     }
 
     /// Without `all`, a session sees live followers, its own, and those of its
@@ -960,6 +893,7 @@ impl App {
             .config
             .warnings
             .iter()
+            .chain(&live.warnings)
             .cloned()
             .chain(self.store.warning())
             .collect();
@@ -1015,8 +949,7 @@ impl App {
         });
         let restore = match access {
             AccessFollower::LiveOnly => false,
-            AccessFollower::Restore => self.config.restore,
-            AccessFollower::Resume => true,
+            AccessFollower::Restore => true,
         };
         if restore
             && let (Some(owner), Some(current)) = (session_owner, current)
@@ -1045,10 +978,6 @@ impl App {
             "leased elsewhere".to_owned()
         } else if let Some(owner) = foreign {
             format!("owned by {}", owner.name())
-        } else if session_owner.is_some() && !self.config.restore {
-            return Err(format!(
-                "Follower {id} is inactive and restore is disabled. Use resume or follow with adopt."
-            ).into());
         } else {
             "inactive".to_owned()
         };
@@ -1342,7 +1271,6 @@ impl App {
             let Some(definition) = self.store.get_readable(id) else {
                 break;
             };
-            let paused = definition.paused;
             let failures = definition.health.failures;
             if let Some(review) = definition
                 .last_review
@@ -1368,9 +1296,6 @@ impl App {
                     }),
                 );
             }
-            if paused {
-                break;
-            }
             let live = self.live.lock().unwrap();
             let Some(follower) = live.followers.get(&id).filter(|worker| worker.active()) else {
                 break;
@@ -1385,35 +1310,10 @@ impl App {
         (ReviewNow::Queued, None)
     }
 
-    async fn pause(&self, input: FollowerId, paused: bool) -> Result<Value> {
-        let access = if paused {
-            AccessFollower::Restore
-        } else {
-            AccessFollower::Resume
-        };
-        let id = self.mutation_id(&input.id, access).await?;
-        let live = self.live.lock().unwrap();
-        let follower = live
-            .followers
-            .get(&id)
-            .filter(|worker| worker.active())
-            .ok_or("Follower is inactive. Use follow with adopt to start it.")?;
-        let response = self.update(id, |definition| {
-            definition.paused = paused;
-            definition.log(if paused { "paused" } else { "resumed" }, None);
-            if !paused {
-                let now = crate::state::now_ms();
-                definition.health.clear_failures(now);
-                definition.stop_backing_off(now);
-            }
-            Ok(confirmation(id, if paused { "paused" } else { "idle" }))
-        })?;
-        follower.set_paused(paused);
-        Ok(response)
-    }
-
     async fn configure(&self, input: Configure) -> Result<Value> {
         let id = self.mutation_id(&input.id, AccessFollower::Restore).await?;
+        // `automatic` asks for reviews at the normal pace, also without a change.
+        let automatic = input.patch.automatic.is_some();
         let (response, stopped) = {
             let live = self.live.lock().unwrap();
             // It can search PATH, which must not keep the store busy. Settings
@@ -1421,7 +1321,8 @@ impl App {
             let saved = self.store.get(id)?.ok_or("unknown follower ID")?;
             let mut changed = self.patch_control(&saved, &saved.target, input.patch)?;
             let keys = changed_keys(&saved.settings, &changed.settings);
-            let response = self.update(id, |definition| {
+            let backs_off = !automatic && !keys.iter().any(|key| key == "focus");
+            let mut response = self.update(id, |definition| {
                 definition.review_generation = definition.review_generation.wrapping_add(1);
                 changed.generation = definition.review_generation;
                 definition.settings = changed.settings.clone();
@@ -1437,21 +1338,18 @@ impl App {
                     definition.reviewer_reviews = 0;
                 }
                 definition.reviewer = changed.reviewer.clone();
-                definition.reviewer_timeout = Some(changed.timeout);
                 let now = crate::state::now_ms();
                 definition.health.clear_failures(now);
-                if keys.iter().any(|key| key == "focus") {
+                if !backs_off {
                     definition.stop_backing_off(now);
                 }
-                Ok(confirmation(
-                    id,
-                    if definition.paused { "paused" } else { "idle" },
-                ))
+                Ok(confirmation(id, "idle"))
             })?;
-            let stopped = live
-                .followers
-                .get(&id)
-                .map(|follower| follower.configure(changed));
+            let follower = live.followers.get(&id);
+            let stopped = follower.map(|follower| follower.configure(changed, backs_off));
+            if follower.is_some_and(Live::requested) {
+                response["state"] = json!("queued");
+            }
             (response, stopped)
         };
         if let Some(stopped) = stopped {
@@ -1652,16 +1550,13 @@ impl App {
     }
 
     async fn startup_pass(&self, current: &Target, attempts: &mut StartupAttempts) -> Result<bool> {
-        if !self.config.restore && !self.config.auto_follow {
-            return Ok(true);
-        }
         let owner = Owner::Session(current.key.clone());
         let mut saved: Vec<_> = self
             .store
             .ids()?
             .into_iter()
             .filter_map(|id| self.store.get_readable(id))
-            .filter(|item| self.config.restore && item.owner.as_ref() == Some(&owner))
+            .filter(|item| item.owner.as_ref() == Some(&owner))
             .map(|item| (self.store.last_active(&item), item))
             .collect();
         saved.sort_unstable_by_key(|(at, item)| Reverse((*at, item.id)));
@@ -1749,7 +1644,6 @@ impl App {
             && self
                 .live_target(&self.live.lock().unwrap(), &owner, &current.key)
                 .is_none()
-            && (self.config.restore || !self.has_saved_target(Some(&owner), &current.key)?)
         {
             if auto.waiting() {
                 settled = false;
@@ -1818,10 +1712,9 @@ impl App {
         } else {
             definition.target.clone()
         };
-        let target = self
-            .recover_target_cwd(target, definition.settings.initial_context_bytes)
-            .await?;
-        let control = self.saved_control(&definition, &target, definition.settings.clone())?;
+        let target = self.recover_target_cwd(target).await?;
+        let (settings, reviewer) = (definition.settings.clone(), definition.reviewer.clone());
+        let control = resolved_control(&target, settings, reviewer)?;
         let restored = self
             .activate_saved(&definition, lease, owner.clone(), target, control, false)
             .await?;
@@ -1868,11 +1761,10 @@ fn follower_document(
         "error"
     } else if !active {
         "inactive"
-    } else if definition.paused {
-        "paused"
     } else {
         "idle"
     };
+    let automatic = definition.settings.automatic;
     let target = FollowerTarget {
         session: &definition.target.key,
         cwd: definition.target.cwd.as_deref(),
@@ -1884,6 +1776,7 @@ fn follower_document(
         id: definition.id,
         label: definition.settings.shown_label(),
         state,
+        automatic: (!automatic).then_some(false),
         restore_error: (!active && !leased_elsewhere)
             .then_some(definition.restore_error.as_deref())
             .flatten(),
@@ -1908,7 +1801,7 @@ fn follower_document(
         last_outcome: definition.health.last_outcome,
         failures,
         held: worker
-            .filter(|worker| worker.active() && !definition.paused)
+            .filter(|worker| worker.active() && automatic)
             .and_then(Live::held),
         last_review_skip_at: worker.and_then(Live::last_review_skip_at),
         items: item_counts(definition),
@@ -1922,7 +1815,6 @@ fn follower_document(
             Live::budget,
         ),
         detail: detail.then(|| FollowerDetail {
-            paused: definition.paused,
             owner: json!(definition.owner),
             depth: definition.depth,
             restored: worker.and_then(Live::restored_at).is_some(),
@@ -1938,7 +1830,7 @@ fn follower_document(
     .expect("follower document is serializable")
 }
 
-/// `configure` stores the model, effort and timeout apart from those of the
+/// `configure` stores the model and effort apart from those of the
 /// configuration file.
 fn effective_settings(definition: &Definition) -> Value {
     let mut settings = definition.settings.public();
@@ -1948,7 +1840,6 @@ fn effective_settings(definition: &Definition) -> Value {
     settings["focus"] = json!(redact_str(&definition.settings.focus));
     settings["model"] = json!(definition.reviewer.model);
     settings["effort"] = json!(definition.reviewer.effort);
-    settings["timeout_seconds"] = json!(definition.timeout().as_secs());
     settings
 }
 
@@ -2073,16 +1964,33 @@ fn target_cwd(
     store: &Store,
     key: &SessionKey,
     file: &crate::session::SessionFile,
-    initial_limit: usize,
 ) -> Result<Option<PathBuf>> {
     if let Some(cwd) = store.registered_cwd(key)? {
         return Ok(Some(cwd));
     }
     Ok(
-        crate::session::session_cwd(file, initial_limit.min(HISTORY_LIMIT))
+        crate::session::session_cwd(file, limits().initial_context_bytes)
             .ok()
             .flatten(),
     )
+}
+
+fn resolved_control(
+    target: &Target,
+    settings: Settings,
+    reviewer: config::ReviewerPlan,
+) -> Result<Control> {
+    config::validate_model(reviewer.model.as_deref())?;
+    Ok(Control {
+        settings,
+        reviewer,
+        cwd: target
+            .cwd
+            .clone()
+            .filter(|cwd| cwd.is_absolute())
+            .ok_or_else(|| missing_cwd(&target.key))?,
+        generation: 0,
+    })
 }
 
 fn missing_cwd(key: &SessionKey) -> crate::Error {
@@ -2214,20 +2122,6 @@ fn router(app: Arc<App>) -> McpRouter {
                 let result = app.review_now(input).await;
                 app.respond("review_now", follower, result)
             }).build())
-        .tool(ToolBuilder::new("pause").description("Pause automatic reviews for a follower.")
-            .output_schema(documents::schema::<Confirmation>())
-            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
-                let follower = input.id.parse().ok();
-                let result = app.pause(input, true).await;
-                app.respond("pause", follower, result)
-            }).build())
-        .tool(ToolBuilder::new("resume").description("Resume automatic reviews for a follower.")
-            .output_schema(documents::schema::<Confirmation>())
-            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
-                let follower = input.id.parse().ok();
-                let result = app.pause(input, false).await;
-                app.respond("resume", follower, result)
-            }).build())
         .tool(ToolBuilder::new("configure").description("Apply settings to one follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<WithSettings<Configure>>| async move {
@@ -2246,35 +2140,8 @@ fn router(app: Arc<App>) -> McpRouter {
 
 pub async fn serve() -> Result<()> {
     let signal = shutdown_signal()?;
-    let ancestor = crate::runtime::ancestor();
-    let depth = ancestor
-        .as_ref()
-        .map_or(0, |parent| parent.depth.saturating_add(1))
-        .max(crate::runtime::worker_depth());
-    let (state_dir, config_path) = match &ancestor {
-        Some(parent) => (parent.state_dir.clone(), parent.config_path.clone()),
-        None => (
-            std::path::absolute(config::state_dir()?)?,
-            config::config_path().map(std::path::absolute).transpose()?,
-        ),
-    };
-    let config = match &ancestor {
-        Some(parent) if depth > parent.max_depth => None,
-        _ => Some(Config::load_at(config_path.as_deref(), ancestor.is_none())?),
-    };
-    let max_depth = ancestor.as_ref().map_or_else(
-        || {
-            config
-                .as_ref()
-                .expect("loaded root configuration")
-                .max_depth
-        },
-        |parent| parent.max_depth,
-    );
-    if depth > max_depth {
-        eprintln!(
-            "seguimi: server depth {depth} exceeds max_depth {max_depth}; serving an empty MCP session"
-        );
+    if crate::runtime::in_reviewer() {
+        eprintln!("seguimi: this server belongs to a reviewer; serving an empty MCP session");
         let router = server_router();
         let mut transport = StdioTransport::new(router)
             .protocol_support(ProtocolSupport::stable())
@@ -2284,35 +2151,31 @@ pub async fn serve() -> Result<()> {
             result = transport.run() => result.map_err(Into::into),
         };
     }
-    let mut config = config.expect("loaded configuration for enabled server");
-    config.max_depth = max_depth;
-    let _breadcrumb =
-        crate::runtime::publish(depth, max_depth, state_dir.clone(), config_path.clone())
-            .unwrap_or_else(|error| {
-                eprintln!("seguimi: could not publish server breadcrumb: {error}");
-                None
-            });
+    let state_dir = std::path::absolute(config::state_dir()?)?;
+    let config_path = config::config_path().map(std::path::absolute).transpose()?;
+    let config = Config::load()?;
+    let _breadcrumb = crate::runtime::publish(state_dir.clone(), config_path.clone())
+        .unwrap_or_else(|error| {
+            eprintln!("seguimi: could not publish server breadcrumb: {error}");
+            None
+        });
     let store = Store::new(state_dir.clone());
-    let _registration = store.enter_server(depth, max_depth).unwrap_or_else(|error| {
-        eprintln!("seguimi: server registry unavailable at depth {depth}, using breadcrumb and worker depth: {error}");
+    let _registration = store.enter_server().unwrap_or_else(|error| {
+        eprintln!("seguimi: server registry unavailable: {error}");
         None
     });
     if let Err(error) = store.import_followers() {
         // The tools say so too.
         eprintln!("seguimi: {error}");
     }
-    // A nested server does not know the user's environment.
-    if ancestor.is_none() {
-        store.remove_old_history(config.retention_days);
-    }
+    store.remove_old_history(config.retention_days);
     store.rotate_log();
     let app = Arc::new(App {
         launcher: Arc::new(Launcher::new(
-            config.max_concurrent_reviews,
+            limits().concurrent_reviews,
             state_dir,
             config_path,
         )),
-        depth,
         config,
         store,
         host: process::host(),

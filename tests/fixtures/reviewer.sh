@@ -6,9 +6,6 @@ provider=${0##*/}
 depth=${SEGUIMI_REVIEWER_DEPTH:-0}
 root=${0%/*}/..
 directory="$root/$provider"
-if [ "$depth" = 2 ] && [ -f "$root/codex/nested-probe" ]; then
-    directory="$root/codex-level-two"
-fi
 if [ "${1:-}" = --version ]; then
     printf '.\n' >> "$directory/version-calls"
     if [ "$provider" = claude ]; then
@@ -64,7 +61,6 @@ else
     first_native=10000000-0000-4000-8000-000000000002
 fi
 native=${resume:-$first_native}
-if [ "$depth" = 2 ]; then native=10000000-0000-4000-8000-000000000004; fi
 if [ -f "$directory/fail-resume" ] && [ -z "$resume" ]; then
     native=10000000-0000-4000-8000-000000000003
 fi
@@ -82,7 +78,7 @@ if [ -f "$directory/fail-resume" ] && [ "$resume" = "$first_native" ]; then
 fi
 if [ -f "$root/codex/nested-probe" ] && [ "$provider" = codex ]; then
     IFS= read -r probe < "$root/codex/nested-probe"
-    SEGUIMI_TEST_REVIEW_PROBE_ROOT="$root" SEGUIMI_TEST_REVIEW_PROBE_LEVEL="$depth" \
+    SEGUIMI_TEST_REVIEW_PROBE_ROOT="$root" \
         "$probe" --ignored nested_reviewer_mcp_fixture --nocapture \
         > "$directory/probe.log" 2>&1 &
     probe_pid=$!
