@@ -69,8 +69,6 @@ Of the settings for a reviewer that become fixed, only `idle_seconds` was ever c
 
 **Not built, and not in the release:** issues 19, 22, 23, 24, 25, 92, 134, 138 and 142.
 
-**One gap to fix for the release:** issue 136. A reviewer misses code changes when the session is not in a Git directory.
-
 ## Decisions
 
 | Question | Decision |
@@ -95,9 +93,9 @@ This repository has been public since 2026-12-04, with its history, issues and p
 Before the release:
 
 - [ ] Finish the checks of what a reviewer can read on macOS.
-- [ ] Clean up the code and its comments for readers from outside.
-- [ ] Write a shorter `SPEC.md`.
-- [ ] CI passes on macOS and Linux.
+- [x] Clean up the code and its comments for readers from outside.
+- [x] Write a shorter `SPEC.md`.
+- [x] CI passes on macOS and Linux.
 
 ## Order
 
@@ -106,7 +104,7 @@ Before the release:
    1. **Delivery:** `quiet` and `offer`, `stop_block`, `rechecks` and `verbose`. This round also makes saved reviewers and settings files with removed settings load.
    2. **Timing:** add `automatic`, remove `pause`, `resume` and the timing settings, and fix the values of the rest.
    3. **The remainder:** `adopt`, `auto_follow`, the parked resources and the environment variables. Shorten the guides.
-3. Finish the cleanup above and issue 136.
+3. Finish the cleanup above.
 4. Restart the two-week trial on the trimmed build.
 5. Release version 0.1.0.
 

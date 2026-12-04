@@ -5,7 +5,7 @@ description: Reviewer settings for common needs, and how to tune a reviewer.
 
 # Reviewer patterns
 
-These are arguments of `follow`, and they combine. `configure` takes the same ones with the `id` of an existing reviewer. Call `follow`, or change `reviewer`, only after the user agrees.
+These are arguments of `follow`, and they combine. `configure` takes the same ones with the `id` of an existing reviewer. Call `follow` only after the user agrees or if the project's instructions file says so. Change `reviewer` only after the user agrees.
 
 | Need | Arguments |
 | --- | --- |
