@@ -24,7 +24,7 @@ skill that points to the guides. Its version
 includes a hash of that content, so a changed package replaces the host's cached
 copy. `plugin uninstall` removes the plugin, the marketplace and the package. It
 leaves a setup made by hand alone and names its files. Both commands print each
-host command before they run it.
+host command that changes something before they run it.
 
 seguimi asks Codex only for the plugins of its own marketplace. The full
 `codex plugin list` also loads the remote catalog, which took 84 seconds on
