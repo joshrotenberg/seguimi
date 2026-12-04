@@ -159,7 +159,7 @@ fn tail(file: &SessionFile, limit: usize, at_turn: bool) -> io::Result<(Vec<u8>,
     if !at_turn {
         return Ok((bytes, start));
     }
-    let mut steps = Steps::for_turn_starts(file.provider);
+    let mut steps = Steps::new(file.provider);
     let mut events = Vec::new();
     let mut position = start;
     let mut last_user = None;

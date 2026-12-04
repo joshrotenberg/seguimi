@@ -134,15 +134,6 @@ pub struct Counts {
 /// A time as a record writes it, `2026-11-28T15:57:33.123Z`, in
 /// milliseconds since 1970.
 pub(crate) fn instant(text: &str) -> Option<i64> {
-    parse_instant::<3>(text)
-}
-
-/// Parse a provider's UTC record timestamp to nanoseconds since the Unix epoch.
-pub fn record_timestamp_ns(text: &str) -> Option<i64> {
-    parse_instant::<9>(text)
-}
-
-fn parse_instant<const DIGITS: usize>(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     let shape = b"dddd-dd-ddTdd:dd:dd";
     if bytes.len() < shape.len() + 1
@@ -168,9 +159,7 @@ fn parse_instant<const DIGITS: usize>(text: &str) -> Option<i64> {
     let fraction = match rest.strip_prefix('.') {
         None if rest.is_empty() => 0,
         Some(fraction) if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) => {
-            format!("{fraction:0<DIGITS$}")[..DIGITS]
-                .parse::<i64>()
-                .ok()?
+            format!("{fraction:0<3}")[..3].parse::<i64>().ok()?
         }
         _ => return None,
     };
@@ -183,7 +172,7 @@ fn parse_instant<const DIGITS: usize>(text: &str) -> Option<i64> {
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
     let seconds = ((days * 24 + hour) * 60 + minute) * 60 + second;
-    i64::try_from(i128::from(seconds) * 10_i128.pow(DIGITS as u32) + i128::from(fraction)).ok()
+    Some(seconds * 1000 + fraction)
 }
 
 /// The first line of a text that has anything on it, cut to 80 characters.
@@ -233,7 +222,7 @@ fn without_reminders(said: &str) -> &str {
 
 /// Decode Claude's known harness records and slash commands. Other markup
 /// can be part of a user's prompt and is preserved.
-fn claude_prompt_source(said: &str, details: bool) -> (Option<String>, String) {
+fn claude_prompt_source(said: &str) -> (Option<String>, String) {
     let plain = without_reminders(said);
     if plain.is_empty() {
         return (Some("system-reminder".to_owned()), String::new());
@@ -244,9 +233,7 @@ fn claude_prompt_source(said: &str, details: bool) -> (Option<String>, String) {
     if let Some((command, args)) = claude_command(plain) {
         let builtin = CLAUDE_SESSION_COMMANDS.contains(&command.trim_start_matches('/'));
         let tag = builtin.then(|| "session-command".to_owned());
-        let text = if !details {
-            String::new()
-        } else if args.is_empty() {
+        let text = if args.is_empty() {
             command.to_owned()
         } else {
             format!("{command} {args}")
@@ -259,18 +246,8 @@ fn claude_prompt_source(said: &str, details: bool) -> (Option<String>, String) {
         .and_then(|(opening, _)| opening.split_ascii_whitespace().next())
         .filter(|tag| CLAUDE_HARNESS.contains(tag));
     let Some(tag) = tag else {
-        return (
-            None,
-            if details {
-                plain.to_owned()
-            } else {
-                String::new()
-            },
-        );
+        return (None, plain.to_owned());
     };
-    if !details {
-        return (Some(tag.to_owned()), String::new());
-    }
     let summary = plain.find("<summary>").and_then(|start| {
         let inner = &plain[start + "<summary>".len()..];
         inner
@@ -369,7 +346,6 @@ struct Ending {
 /// The state between records.
 pub(crate) struct Steps {
     provider: Provider,
-    details: bool,
     line_offset: Option<u64>,
     started_offset: Option<u64>,
     turns: usize,
@@ -393,7 +369,6 @@ impl Steps {
     pub(crate) fn new(provider: Provider) -> Self {
         Steps {
             provider,
-            details: true,
             line_offset: None,
             started_offset: None,
             turns: 0,
@@ -407,22 +382,6 @@ impl Steps {
             ending: None,
             last: None,
             cwd: None,
-        }
-    }
-
-    pub(crate) fn for_turn_starts(provider: Provider) -> Self {
-        Self {
-            details: false,
-            ..Self::new(provider)
-        }
-    }
-
-    fn record_time(&self, record: &Value) -> Option<i64> {
-        let stamp = text(record.get("timestamp"))?;
-        if self.details {
-            instant(stamp)
-        } else {
-            record_timestamp_ns(stamp)
         }
     }
 
@@ -490,14 +449,10 @@ impl Steps {
         self.ending = None;
         match self.open.take() {
             Some(open) => {
-                let took_s = open.started.zip(at).map(|(from, to)| {
-                    let units = if self.details {
-                        1000.0
-                    } else {
-                        1_000_000_000.0
-                    };
-                    (i128::from(to) - i128::from(from)) as f64 / units
-                });
+                let took_s = open
+                    .started
+                    .zip(at)
+                    .map(|(from, to)| (to - from) as f64 / 1000.0);
                 events.push(event(open.n, took_s));
                 true
             }
@@ -519,7 +474,7 @@ impl Steps {
                 seen,
                 ..
             } = ending;
-            let text = self.details.then(|| texts.join("\n\n"));
+            let text = Some(texts.join("\n\n"));
             if self.close(
                 |n, took_s| Event::Ended {
                     n,
@@ -602,7 +557,7 @@ impl Steps {
         self.note_cwd(record.get("cwd"));
         let message = record.get("message");
         let content = message.and_then(|message| message.get("content"));
-        let at = self.record_time(record);
+        let at = text(record.get("timestamp")).and_then(instant);
         match text(record.get("type")) {
             Some("assistant") => {
                 let id = message
@@ -647,30 +602,28 @@ impl Steps {
                 };
                 // Tools and notes, in the order of the blocks. Text in the
                 // ending message is the answer and not a note.
-                if self.details {
-                    for block in blocks {
-                        match text(block.get("type")) {
-                            Some("tool_use") => events.push(Event::Tool {
-                                name: text(block.get("name")).unwrap_or_default().to_owned(),
-                                at,
-                                id: text(block.get("id")).map(str::to_owned),
-                                input: block
-                                    .get("input")
-                                    .filter(|input| !input.is_null())
-                                    .map(Value::to_string),
-                            }),
-                            Some("text") if ends.is_none() => {
-                                if let Some(note) =
-                                    text(block.get("text")).filter(|note| !trim(note).is_empty())
-                                {
-                                    events.push(Event::Note {
-                                        at,
-                                        text: note.to_owned(),
-                                    });
-                                }
+                for block in blocks {
+                    match text(block.get("type")) {
+                        Some("tool_use") => events.push(Event::Tool {
+                            name: text(block.get("name")).unwrap_or_default().to_owned(),
+                            at,
+                            id: text(block.get("id")).map(str::to_owned),
+                            input: block
+                                .get("input")
+                                .filter(|input| !input.is_null())
+                                .map(Value::to_string),
+                        }),
+                        Some("text") if ends.is_none() => {
+                            if let Some(note) =
+                                text(block.get("text")).filter(|note| !trim(note).is_empty())
+                            {
+                                events.push(Event::Note {
+                                    at,
+                                    text: note.to_owned(),
+                                });
                             }
-                            _ => {}
                         }
+                        _ => {}
                     }
                 }
                 if let Some(reason) = ends {
@@ -683,16 +636,12 @@ impl Steps {
                     });
                     ending.reason = reason;
                     ending.at = at;
-                    if self.details {
-                        ending.texts.extend(of("text", "text"));
-                    }
+                    ending.texts.extend(of("text", "text"));
                 }
             }
             Some("user") => {
                 self.flush(events);
-                if self.details
-                    && let Some(Value::Array(blocks)) = content
-                {
+                if let Some(Value::Array(blocks)) = content {
                     events.extend(blocks.iter().filter_map(|block| {
                         if text(block.get("type")) != Some("tool_result") {
                             return None;
@@ -781,7 +730,7 @@ impl Steps {
             return;
         }
         self.unanswered.push((queued, plain.to_owned()));
-        let at = self.record_time(record);
+        let at = text(record.get("timestamp")).and_then(instant);
         self.pending = Some(Pending {
             at,
             offset: self.line_offset,
@@ -790,14 +739,10 @@ impl Steps {
         if self.open.is_some() {
             self.steers += 1;
         }
-        let (tag, plain) = claude_prompt_source(said, self.details);
+        let (tag, plain) = claude_prompt_source(said);
         events.push(Event::Prompt {
             at,
-            head: if self.details {
-                head(said)
-            } else {
-                String::new()
-            },
+            head: head(said),
             during: self.open_turn(),
             text: plain,
             tag,
@@ -809,7 +754,7 @@ impl Steps {
         let payload = record.get("payload");
         let field = |key: &str| payload.and_then(|payload| payload.get(key));
         let kind = text(field("type"));
-        let at = self.record_time(record);
+        let at = text(record.get("timestamp")).and_then(instant);
         let said = || -> String {
             field("content")
                 .and_then(Value::as_array)
@@ -833,13 +778,9 @@ impl Steps {
                 self.start(at, trigger, events);
             }
             (Some("event_msg"), Some("task_complete")) => {
-                let answer = if self.details {
-                    text(field("last_agent_message"))
-                        .map(str::to_owned)
-                        .or(self.last.clone())
-                } else {
-                    None
-                };
+                let answer = text(field("last_agent_message"))
+                    .map(str::to_owned)
+                    .or(self.last.clone());
                 if self.close(
                     |n, took_s| Event::Ended {
                         n,
@@ -888,33 +829,23 @@ impl Steps {
                     }
                     events.push(Event::Prompt {
                         at,
-                        head: if self.details {
-                            head(&said)
-                        } else {
-                            String::new()
-                        },
+                        head: head(&said),
                         during,
-                        text: if self.details {
-                            start.to_owned()
-                        } else {
-                            String::new()
-                        },
+                        text: start.to_owned(),
                         tag: None,
                         entrypoint: None,
                     });
                 }
-                Some("assistant")
-                    if self.details && text(field("phase")) == Some("final_answer") =>
-                {
+                Some("assistant") if text(field("phase")) == Some("final_answer") => {
                     self.last = Some(said());
                 }
-                Some("assistant") if self.details => events.push(Event::Note { at, text: said() }),
+                Some("assistant") => events.push(Event::Note { at, text: said() }),
                 _ => {}
             },
             (
                 Some("response_item"),
                 Some(call @ ("custom_tool_call" | "function_call" | "local_shell_call")),
-            ) if self.details => {
+            ) => {
                 let input = ["arguments", "input", "action"]
                     .iter()
                     .find_map(|key| field(key).filter(|value| truthy(Some(value))))
@@ -936,9 +867,7 @@ impl Steps {
                     input,
                 });
             }
-            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output"))
-                if self.details =>
-            {
+            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
                 if let Some(id) = text(field("call_id")) {
                     events.push(Event::ToolResult {
                         id: id.to_owned(),
@@ -1506,7 +1435,7 @@ mod tests {
 
     #[test]
     fn a_prompt_says_who_wrote_it() {
-        let by = |said: &str| claude_prompt_source(said, true);
+        let by = |said: &str| claude_prompt_source(said);
         assert_eq!(by("  Fix it.  "), (None, "Fix it.".to_owned()));
         // A non-breaking space at the end stays, as in the script.
         assert_eq!(by("Fix it.\u{a0}\n"), (None, "Fix it.\u{a0}".to_owned()));
