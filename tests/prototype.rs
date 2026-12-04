@@ -7433,6 +7433,37 @@ fn a_pasted_reviewer_prompt_keeps_hook_delivery_and_only_raises_depth() {
     }
 }
 
+/// The `unfollow` of a server from before the journal removes the reviewer records
+/// of imported followers. The first prompt still marks these conversations.
+#[test]
+fn a_reviewer_conversation_without_a_record_is_not_followed() {
+    for provider in ["claude", "codex"] {
+        for prefix in [REVIEWER_PREFIX, OLD_REVIEWER_PREFIX] {
+            let fixture = Fixture::new();
+            append_provider_turn(
+                &fixture,
+                &fixture.transcript(provider),
+                provider,
+                &format!("{prefix}Focus\nReview the work."),
+            );
+            assert!(fixture.hook(provider, "SessionStart").is_none());
+            let log = fixture.root().join("guard.log");
+            let mut peer = Peer::start(&fixture, |command| {
+                command
+                    .env("SEGUIMI_AUTO_FOLLOW", "true")
+                    .stderr(fs::File::create(&log).unwrap());
+            });
+            let refused = "Follower depth 1 exceeds max_depth 0";
+            wait_until(|| fs::read_to_string(&log).unwrap().contains(refused));
+            let reply = peer.tool_reply("follow", json!({}));
+            assert!(reply.to_string().contains(refused), "{reply}");
+            assert_eq!(peer.tool("followers", json!({}))["followers"], json!([]));
+            assert!(peer.close().unwrap().success());
+            fixture.assert_no_provider();
+        }
+    }
+}
+
 fn seed_late_followers(fixture: &Fixture) {
     fixture.seed("quiet", 1);
     fixture.set_owner(ID, ID);
