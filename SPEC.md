@@ -521,6 +521,32 @@ Checked on 2026-12-04 on macOS with fake providers and builds with debug asserti
 
 Not covered: the real CLIs, and the Codex host in `dev/host-smoke.py`.
 
+### Live results for build `73348a8` and round 3 of the release cut
+
+On 2026-12-04 on macOS, with scratch state, Claude Code 2.1.336 and codex-cli
+0.173.0.
+
+- **Upgrade and rollback:** from `73348a8` to `f63cfa1`, every host and reviewer
+  pair resumed its conversation and kept its items. From `f63cfa1` to `73348a8`,
+  the same held for Claude with Claude and for Codex with Codex.
+- **Rotation:** a reviewer above the input limit continued in a new conversation.
+- **Lost conversation:** a resume with an unknown session ID failed, and the review
+  ran in a fresh conversation.
+- **Cancellation:** `configure` and `unfollow` during a review ended the process of
+  the reviewer.
+- **Errors:** a signed-out CLI, a missing CLI and an unknown model gave errors that
+  say so. `73348a8` took an unknown Codex model for a temporary failure.
+- **Access of a Claude reviewer:** `Read` rules with a bare name denied the shell the
+  directory, also in subdirectories (issue 101). A denied `Read` call was recorded as
+  a warning. Files outside the working directory could be read, apart from the fixed
+  private paths. Writes failed.
+- **Codex hooks:** with two labelled reviewers on a real Codex session, `seguimi hook`
+  returned the items of both with their labels. The hook was run by hand, not by
+  Codex.
+- **Schemas:** real replies of all seven tools match their output schemas.
+- **Linux:** the code and tests compile and pass clippy for
+  `x86_64-unknown-linux-gnu`. They did not run there.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -674,11 +700,9 @@ refused 88 ms.
 
 | Area | Coverage pending |
 | --- | --- |
-| Native launcher | Seeded fallback for a failed resume, and cancellation with real providers. |
-| Review failures | The error text of each CLI for a missing sign-in, a rejected option, a missing sandbox and a usage limit. Text seguimi does not recognize is treated as transient. The fields that report denied calls, and what Claude's `Read` and sandboxed commands can read outside the working directory. |
-| Deny rules | Whether the shell of a reviewer in an unmoved session is denied a directory named by a bare name, in subdirectories (issue 101). Files are confirmed. |
-| Review behavior | Rotation and the single retry with the standalone launcher. |
-| Follower labels | A labeled line in Codex, and a rollback to `5debe7c` after a label was set. |
+| Review failures | The error text of each CLI for a rejected option, a missing sandbox and a usage limit. Text seguimi does not recognize is treated as transient. |
+| Review behavior | The single retry with the standalone launcher. |
+| Follower labels | A labeled line that Codex itself asked the hook for, and a rollback to `5debe7c` after a label was set. |
 | Host behavior | ChatGPT desktop behavior. |
 | Session turns | A tool result with `toolEndsTurn`: no local transcript has one, so the fixture follows the code of CLI 2.1.336. |
 | Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
