@@ -163,12 +163,12 @@ record 1403
   Ended { n: 1, reason: "end_turn", text: Some("Done.\n\nAll green."), at: Some(1795860005500), took_s: Some(5.5), seen: Some(SystemTime { tv_sec: 0, tv_nsec: 0 }) }
   at Some(1452), cwd Some("/work/a")
 record 1452
-  Prompt { at: None, during: None, text: "/model opus", tag: Some("session-command"), entrypoint: None }
   at Some(1565), cwd Some("/work/a")
 record 1565
-  Prompt { at: None, during: None, text: "/review", tag: None, entrypoint: None }
+  Prompt { at: None, during: None, text: "/model opus", tag: Some("session-command"), entrypoint: None }
   at Some(1685), cwd Some("/work/a")
 record 1685
+  Prompt { at: None, during: None, text: "/review", tag: None, entrypoint: None }
   at Some(1756), cwd Some("/work/a")
 record 1756
   at Some(1831), cwd Some("/work/a")
@@ -197,77 +197,89 @@ record 2311
 record 2327
   Prompt { at: None, during: None, text: "Next.", tag: None, entrypoint: None }
   at Some(2373), cwd Some("/work/a")
+record 2373
+  Started { n: 4, at: None, trigger: None }
+  Tool { name: "StructuredOutput", at: None, input: Some("{\"ok\":true}"), id: Some("t2") }
+  at Some(2529), cwd Some("/work/a")
+record 2529
+  ToolResult { id: "t2", output: Some("Received.") }
+  Ended { n: 4, reason: "tool", text: Some(""), at: None, took_s: None, seen: Some(SystemTime { tv_sec: 0, tv_nsec: 0 }) }
+  at Some(2653), cwd Some("/work/a")
 settled
-  at Some(2373), cwd Some("/work/a")
-Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 1, open: false, pending: true }
-tail 2373: 0..Some(2373) Some("/work/a") Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 1, open: false, pending: true } Prompt Started Note Tool Prompt ToolResult Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-turn 2373: 2327..Some(2373) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Prompt
-replay 2373: 0..2373 Prompt Started Note Tool Prompt ToolResult Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-replay turn 2373: 2327..2373 Prompt
+  at Some(2653), cwd Some("/work/a")
+Counts { turns: 4, ended: 3, interrupted: 1, stray: 0, steers: 1, open: false, pending: false }
+tail 2653: 0..Some(2653) Some("/work/a") Counts { turns: 4, ended: 3, interrupted: 1, stray: 0, steers: 1, open: false, pending: false } Prompt Started Note Tool Prompt ToolResult Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+turn 2653: 2327..Some(2653) None Counts { turns: 1, ended: 1, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } Prompt Started Tool ToolResult Ended
+replay 2653: 0..2653 Prompt Started Note Tool Prompt ToolResult Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+replay turn 2653: 2327..2653 Prompt Started Tool ToolResult Ended
 first prompt Some("Fix the test.\nPlease."), cwd Some("/work")
-tail 1186: 1232..Some(2373) Some("/work/a") Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-turn 1186: 2327..Some(2373) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Prompt
-replay 1186: 1232..2373 Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-replay turn 1186: 2327..2373 Prompt
+tail 1326: 1403..Some(2653) None Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+turn 1326: 2327..Some(2653) None Counts { turns: 1, ended: 1, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } Prompt Started Tool ToolResult Ended
+replay 1326: 1403..2653 Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+replay turn 1326: 2327..2653 Prompt Started Tool ToolResult Ended
 first prompt Some("Fix the test.\nPlease."), cwd Some("/work")
-tail 300: 2120..Some(2373) None Counts { turns: 1, ended: 1, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt
-turn 300: 2327..Some(2373) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Prompt
-replay 300: 2120..2373 Started Ended Prompt
-replay turn 300: 2327..2373 Prompt
+tail 300: 2373..Some(2653) None Counts { turns: 1, ended: 1, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } Started Tool ToolResult Ended
+turn 300: 2373..Some(2653) None Counts { turns: 1, ended: 1, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } Started Tool ToolResult Ended
+replay 300: 2373..2653 Started Tool ToolResult Ended
+replay turn 300: 2373..2653 Started Tool ToolResult Ended
 first prompt Some("Fix the test.\nPlease."), cwd Some("/work")
-tail 10: 2373..Some(2373) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
-turn 10: 2373..Some(2373) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
-replay 10: 2373..2373 
-replay turn 10: 2373..2373 
+tail 10: 2653..Some(2653) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 10: 2653..Some(2653) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 10: 2653..2653 
+replay turn 10: 2653..2653 
 first prompt Some("Fix the test.\nPlease."), cwd Some("/work")
-after 0: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 1: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 135: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 136: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 322: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 323: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 614: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 615: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 708: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 709: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 841: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 842: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 1000: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 1001: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 1082: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 1083: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 1232: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
-after 1233: error InvalidData
-after 1403: 1403..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 0: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 1: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 135: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 136: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 322: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 323: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 614: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 615: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 708: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 709: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 841: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 842: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 1000: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 1001: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 1082: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 1083: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 1232: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 1233: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
+after 1403: 1403..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
 after 1404: error InvalidData
-after 1452: 1452..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1452: 1452..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
 after 1453: error InvalidData
-after 1565: 1565..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1565: 1565..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
 after 1566: error InvalidData
-after 1685: 1685..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Note Interrupted Prompt Started Ended Prompt
+after 1685: 1685..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
 after 1686: error InvalidData
-after 1756: 1756..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Note Interrupted Prompt Started Ended Prompt
+after 1756: 1756..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
 after 1757: error InvalidData
-after 1831: 1831..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Note Interrupted Prompt Started Ended Prompt
+after 1831: 1831..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Started Note Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
 after 1832: error InvalidData
-after 1941: 1941..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Interrupted Prompt Started Ended Prompt
+after 1941: 1941..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Interrupted Prompt Started Ended Prompt Started Tool ToolResult Ended
 after 1942: error InvalidData
-after 2011: 2011..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt Started Ended Prompt
+after 2011: 2011..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Started Ended Prompt Started Tool ToolResult Ended
 after 2012: error InvalidData
-after 2120: 2120..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt
+after 2120: 2120..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended
 after 2121: error InvalidData
-after 2203: 2203..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt
+after 2203: 2203..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Started Tool ToolResult Ended
 after 2204: error InvalidData
-after 2260: 2260..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt
+after 2260: 2260..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Started Tool ToolResult Ended
 after 2261: error InvalidData
-after 2295: 2295..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt
+after 2295: 2295..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Started Tool ToolResult Ended
 after 2296: error InvalidData
-after 2311: 2311..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt
+after 2311: 2311..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Started Tool ToolResult Ended
 after 2312: error InvalidData
-after 2327: 2327..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt
+after 2327: 2327..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Started Tool ToolResult Ended
 after 2328: error InvalidData
-after 2373: 2373..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } 
+after 2373: 2373..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Started Tool ToolResult Ended
 after 2374: error InvalidData
+after 2529: 2529..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } ToolResult Ended
+after 2530: error InvalidData
+after 2653: 2653..Some(2653) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } 
+after 2654: error InvalidData
 
 # codex-0.167.0.jsonl
 record 0

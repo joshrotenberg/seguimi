@@ -7,10 +7,13 @@
 //! while the turn goes on, `end_turn` or another reason for the message that
 //! ends it. The ending message can span several records, so its end is held
 //! until a record of another message, a user record, a system record or a
-//! short silence shows that it is complete.
+//! short silence shows that it is complete. A tool result with `toolEndsTurn`
+//! ends a turn without another message.
 //!
 //! A prompt is a user record. One that the user sends during a turn is an
-//! attachment of type `queued_command` instead.
+//! attachment of type `queued_command` instead. The record after a slash command
+//! shows what the command was: one that asks for work is followed by its
+//! expanded prompt, and one that manages the session by its output, if it has any.
 //!
 //! Codex writes `task_started` when a turn begins and `task_complete`, with
 //! the last message, when it ends. `turn_aborted` ends an interrupted turn.
@@ -20,7 +23,7 @@ use std::{
     time::SystemTime,
 };
 
-use claude_wrapper::history::{ContentBlock, HistoryEntry, PromptOrigin};
+use claude_wrapper::history::{ContentBlock, HistoryEntry, PromptOrigin, TurnEnd};
 use codex_wrapper::history::{SessionEntry, SessionRecord};
 use serde_json::Value;
 
@@ -195,20 +198,13 @@ fn claude_prompt_source(said: &str) -> (Option<String>, String) {
         return (Some("system-reminder".to_owned()), String::new());
     }
     // A slash command record starts with its command tags in either order.
-    // Built-in session commands such as `/compact` or `/model` are not the
-    // user's task, so they are tagged and leave the latest ask alone.
     if let Some((command, args)) = claude_command(plain) {
-        let name = command.trim_start_matches('/');
-        let builtin = CLAUDE_SESSION_COMMANDS
-            .split_ascii_whitespace()
-            .any(|known| known == name);
-        let tag = builtin.then(|| "session-command".to_owned());
         let text = if args.is_empty() {
             command.to_owned()
         } else {
             format!("{command} {args}")
         };
-        return (tag, text);
+        return (None, text);
     }
     let tag = plain
         .strip_prefix('<')
@@ -292,6 +288,9 @@ pub(crate) struct Steps {
     /// Claude Code: the prompts since the last assistant record, and whether
     /// each was a queued one.
     unanswered: Vec<(bool, String)>,
+    /// Claude Code: the prompt of a slash command, until the next record shows
+    /// whether it asked for work.
+    command: Option<Event>,
     ending: Option<Ending>,
     /// Codex: the final answer, for a `task_complete` that carries none.
     last: Option<String>,
@@ -313,6 +312,7 @@ impl Steps {
             open: None,
             pending: None,
             unanswered: Vec::new(),
+            command: None,
             ending: None,
             last: None,
             cwd: None,
@@ -455,14 +455,41 @@ impl Steps {
         }
     }
 
+    /// Where the prompt is that waits for a turn.
+    pub(crate) fn pending_offset(&self) -> Option<u64> {
+        let pending = self.pending.as_ref().filter(|pending| !pending.followed);
+        pending
+            .filter(|_| self.open.is_none())
+            .map(|pending| pending.offset)
+    }
+
     pub(crate) fn context_offset(&self) -> Option<u64> {
-        if self.open.is_none()
-            && let Some(pending) = &self.pending
-            && !pending.followed
-        {
-            return Some(pending.offset);
+        self.pending_offset().or(self.started_offset)
+    }
+
+    /// Passes on a slash command, once `entry` after it shows what it was. One that
+    /// manages the session is tagged, so that it leaves the latest ask alone.
+    fn claude_command_done(&mut self, entry: &HistoryEntry, events: &mut Vec<Event>) {
+        let asked = match entry {
+            HistoryEntry::Assistant { .. } => self.open.is_none(),
+            HistoryEntry::User { .. } => {
+                // The note before the output of the next command is no prompt.
+                entry.is_meta() == Some(true)
+                    && entry
+                        .text()
+                        .is_none_or(|text| claude_prompt_source(&text).0.is_none())
+            }
+            _ if entry.queued_mode().is_some() => false,
+            _ => return,
+        };
+        if let Some(mut command) = self.command.take() {
+            if let Event::Prompt { tag, .. } = &mut command
+                && !asked
+            {
+                *tag = Some("session-command".to_owned());
+            }
+            events.push(command);
         }
-        self.started_offset
     }
 
     fn claude(&mut self, entry: &HistoryEntry, events: &mut Vec<Event>) {
@@ -477,6 +504,7 @@ impl Steps {
             return;
         }
         self.note_cwd(entry.cwd().map(Path::new));
+        self.claude_command_done(entry, events);
         let at = entry.timestamp().and_then(instant);
         match entry {
             HistoryEntry::Assistant { .. } => {
@@ -531,18 +559,32 @@ impl Steps {
             }
             HistoryEntry::User { .. } => {
                 self.flush(events);
+                let mut failed = false;
                 for block in entry.content() {
                     if let ContentBlock::ToolResult {
                         tool_use_id,
                         content,
+                        is_error,
                         ..
                     } = block
                     {
+                        failed |= is_error;
                         events.extend(tool_use_id.map(|id| Event::ToolResult {
                             id: id.to_owned(),
                             output: tool_value(content),
                         }));
                     }
+                }
+                // The session goes on after an error.
+                if self.open.is_some() && !failed && entry.turn_end() == Some(TurnEnd::ToolResult) {
+                    self.ending = Some(Ending {
+                        message: None,
+                        reason: "tool".to_owned(),
+                        texts: Vec::new(),
+                        at,
+                        seen: None,
+                    });
+                    self.flush(events);
                 }
                 if entry.is_meta() == Some(true) || entry.is_compact_summary() {
                     return;
@@ -618,13 +660,18 @@ impl Steps {
             self.steers += 1;
         }
         let (tag, text) = claude_prompt_source(said);
-        events.push(Event::Prompt {
+        let prompt = Event::Prompt {
             at,
             during: self.open_turn(),
             text,
             tag,
             entrypoint: entry.entrypoint().map(str::to_owned),
-        });
+        };
+        if claude_command(plain).is_some() {
+            self.command = Some(prompt);
+        } else {
+            events.push(prompt);
+        }
     }
 
     fn codex(&mut self, entry: &SessionEntry, events: &mut Vec<Event>) {
@@ -776,18 +823,6 @@ fn tool_value(value: &Value) -> Option<String> {
         other => Some(other.to_string()),
     }
 }
-
-/// Commands that manage the session and do not ask for work, so the latest ask
-/// stays what it was. They are from https://code.claude.com/docs/en/commands,
-/// without those that can carry a request and names that a project is likely to
-/// use for a command of its own. One that is missing here replaces the latest ask
-/// until the next prompt.
-const CLAUDE_SESSION_COMMANDS: &str = "add-dir agents allowed-tools autocompact cd \
-    checkpoint clear color compact config context copy cost effort exit export fast \
-    feedback help hooks ide keybindings login logout mcp memory model new output-style \
-    permissions plugin quit rc recap reload-plugins reload-skills remote-control rename \
-    reset resume rewind sandbox settings skills stats status tasks theme tui undo usage \
-    voice workflows";
 
 const CLAUDE_HARNESS: &[&str] = &[
     "task-notification",
@@ -1084,6 +1119,56 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn claude_a_tool_result_can_end_the_turn() {
+        let result = r#"{"type":"user","toolEndsTurn":true,"message":{"content":[{"type":"tool_result","content":"ok"}]}}"#;
+        let (events, counts) = run(Provider::Claude, &[P1, TOOL, result, RESULT, P1]);
+        assert_eq!(
+            names(&events)[4..],
+            ["ended 1 tool: ", "prompt: Fix the test."]
+        );
+        assert_eq!((counts.ended, counts.stray, counts.steers), (1, 0, 0));
+
+        let failed = result.replace(r#""content":"ok""#, r#""is_error":true"#);
+        let (_, counts) = run(Provider::Claude, &[P1, TOOL, &failed, END_A]);
+        assert_eq!((counts.turns, counts.ended), (1, 1));
+    }
+
+    #[test]
+    fn claude_the_record_after_a_command_shows_whether_it_asked_for_work() {
+        const COMMAND: &str =
+            r#"{"type":"user","message":{"content":"<command-name>/any</command-name>"}}"#;
+        const OUTPUT: &str = r#"{"type":"user","message":{"content":"<local-command-stdout></local-command-stdout>"}}"#;
+        const CAVEAT: &str = r#"{"type":"user","isMeta":true,"message":{"content":"<local-command-caveat>Not a prompt.</local-command-caveat>"}}"#;
+        const EXPANDED: &str =
+            r#"{"type":"user","isMeta":true,"message":{"content":"Do the work."}}"#;
+        const SYSTEM: &str = r#"{"type":"system","subtype":"x"}"#;
+        for (before, after, asked) in [
+            (None, vec![EXPANDED], Some(true)),
+            (None, vec![SYSTEM, EXPANDED], Some(true)),
+            (None, vec![END_A], Some(true)),
+            (None, vec![OUTPUT], Some(false)),
+            // Without output, the next command or prompt follows.
+            (None, vec![CAVEAT, COMMAND], Some(false)),
+            (None, vec![P1], Some(false)),
+            // The answer belongs to the turn that was already running.
+            (Some(TOOL), vec![END_A], Some(false)),
+            // Nothing is passed on while the next record is missing.
+            (None, vec![], None),
+            (None, vec![SYSTEM], None),
+        ] {
+            let lines: Vec<_> = before.into_iter().chain([COMMAND]).chain(after).collect();
+            let found = run(Provider::Claude, &lines)
+                .0
+                .into_iter()
+                .find_map(|event| match event {
+                    Event::Prompt { text, tag, .. } if text == "/any" => Some(tag.is_none()),
+                    _ => None,
+                });
+            assert_eq!(found, asked, "{lines:?}");
+        }
+    }
+
     const STARTED: &str = r#"{"type":"event_msg","timestamp":"2026-11-28T10:00:00.000Z","payload":{"type":"task_started"}}"#;
     const PROMPT: &str = r#"{"type":"response_item","timestamp":"2026-11-28T10:00:00.100Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Review the diff."}]}}"#;
     const OWN: &str = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"  <environment_context>x"}]}}"#;
@@ -1185,13 +1270,13 @@ mod tests {
         );
         assert_eq!(
             by("<command-name>/model</command-name>\n  <command-args>opus</command-args>"),
-            (Some("session-command".to_owned()), "/model opus".to_owned())
+            (None, "/model opus".to_owned())
         );
         assert_eq!(
             by(
                 "<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>"
             ),
-            (Some("session-command".to_owned()), "/compact".to_owned())
+            (None, "/compact".to_owned())
         );
         assert_eq!(
             by("<command-message>review</command-message>\n<command-name>/review</command-name>"),
@@ -1209,14 +1294,6 @@ mod tests {
         ] {
             let record = format!("<{tag}>temporary output</{tag}>");
             assert_eq!(by(&record).0.as_deref(), Some(tag));
-        }
-        for command in ["copy", "reset", "quit", "settings", "allowed-tools"] {
-            let record = format!("<command-name>/{command}</command-name>");
-            assert_eq!(by(&record).0.as_deref(), Some("session-command"));
-        }
-        for command in ["plan", "goal", "btw", "init"] {
-            let record = format!("<command-name>/{command}</command-name>");
-            assert_eq!(by(&record), (None, format!("/{command}")));
         }
         let quoted = "<command-message>copy</command-message> is in my log, then <command-name>/copy</command-name>. Why?";
         assert_eq!(by(quoted), (None, quoted.to_owned()));
