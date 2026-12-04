@@ -924,6 +924,7 @@ struct Peer {
     reader: Option<JoinHandle<()>>,
     next_id: u64,
     server_info: Value,
+    instructions: String,
 }
 
 impl Peer {
@@ -947,6 +948,7 @@ impl Peer {
             reader: Some(reader),
             next_id: 1,
             server_info: Value::Null,
+            instructions: String::new(),
         };
         let result = peer.call(
             "initialize",
@@ -958,6 +960,10 @@ impl Peer {
         );
         assert_eq!(result["serverInfo"]["name"], "seguimi");
         peer.server_info = result["serverInfo"].clone();
+        peer.instructions = result["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         for notification in ["subscribe", "listChanged"] {
             let resources = &result["capabilities"]["resources"];
             assert_ne!(resources[notification], true);
@@ -8465,6 +8471,32 @@ fn guides_are_the_same_in_the_command_and_the_resources() {
         assert_eq!(read["contents"][0]["text"], skills(&["show", name]));
         let empty = peer.call("resources/read", json!({"uri":format!("{uri}?")}));
         assert_eq!(empty["contents"][0]["text"], read["contents"][0]["text"]);
+    }
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn the_skill_and_the_server_give_the_same_rule_for_suggesting_a_reviewer() {
+    let skill = include_str!("../skills/seguimi.md");
+    let description = skill
+        .lines()
+        .find_map(|line| line.strip_prefix("description: "))
+        .unwrap();
+    // The skill format allows no more, and the others make it invalid YAML.
+    assert!(description.len() <= 1024, "{}", description.len());
+    assert!(!description.contains(": ") && !description.contains(" #"));
+
+    let fixture = Fixture::new();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let (rule, _) = peer.instructions.split_once("\n\n").unwrap();
+    assert!(description.starts_with(rule), "{rule}");
+    // Claude Code cuts off longer instructions.
+    assert!(peer.instructions.len() <= 2048);
+    for name in ["setup", "patterns", "items"] {
+        assert!(
+            peer.instructions
+                .contains(&format!("seguimi://skills/{name}"))
+        );
     }
     assert!(peer.close().unwrap().success());
 }
