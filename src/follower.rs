@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -20,8 +20,7 @@ use crate::{
     reviewer::{self, Launcher},
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
-        self, Checkpoint, Definition, FileIdentity, Lease, Owner, PendingRecheck, Raised, Review,
-        SessionKey, Store, UpdateEvent,
+        self, Checkpoint, Definition, FileIdentity, Lease, Owner, Raised, Review, SessionKey, Store,
     },
     storage::{CommitMark, ReviewerStart, RotationReason, SavedReviewer},
     text::{self, bounded_redaction},
@@ -68,7 +67,6 @@ pub fn start(
             id,
             depth,
             history,
-            attempted_rechecks: definition.attempted_rechecks.clone(),
             last_diff: None,
             started_in: definition.started_in.clone().unwrap_or_else(|| cwd.clone()),
             cwd,
@@ -483,7 +481,6 @@ struct Task {
     id: Uuid,
     depth: u64,
     history: History,
-    attempted_rechecks: HashSet<Uuid>,
     last_diff: Option<String>,
     /// The directory under review. It replaces the one in the settings.
     cwd: PathBuf,
@@ -628,8 +625,7 @@ impl Task {
             // A diff that is now empty is something to look at.
             empty: self.history.activity.is_empty()
                 && subject.diffs().is_empty()
-                && !subject.diff_changed
-                && subject.rechecks.is_empty(),
+                && !subject.diff_changed,
             diffs: subject.diffs(),
         };
         let result = self
@@ -669,8 +665,6 @@ impl Task {
         let mut failures = None;
         let finished = Finished {
             completed,
-            rechecks: &subject.rechecks,
-            attempted_rechecks: &self.attempted_rechecks,
             range,
             known_at,
             next_mark: subject.next_mark,
@@ -697,8 +691,6 @@ impl Task {
         if !succeeded {
             return Ok(());
         }
-        self.attempted_rechecks
-            .extend(subject.rechecks.iter().map(|recheck| recheck.token));
         if let Some((diff, _)) = subject.diff {
             self.last_diff = Some(diff);
         }
@@ -768,15 +760,8 @@ impl Task {
             && (!self.history.latest_ask.is_empty()
                 || !self.history.activity.is_empty()
                 || diff.as_ref().is_some_and(|(diff, _)| !diff.is_empty()));
-        let mut rechecks = definition.pending_rechecks();
-        let pending: HashSet<_> = rechecks.iter().map(|recheck| recheck.token).collect();
-        self.attempted_rechecks
-            .retain(|token| pending.contains(token));
-        let fresh_recheck = pending
-            .iter()
-            .any(|token| !self.attempted_rechecks.contains(token));
         let dirty = self.history.progress.is_due(reason);
-        if !dirty && !diff_changed && !first_manual && !fresh_recheck && !retry_failed {
+        if !dirty && !diff_changed && !first_manual && !retry_failed {
             if !self.turns.reconfigured() {
                 let progress = &mut self.history.progress;
                 let trigger = self.turns.consume_trigger(reason, true, progress);
@@ -794,15 +779,12 @@ impl Task {
             }
             return Ok(None);
         }
-        rechecks.sort_by_key(|recheck| self.attempted_rechecks.contains(&recheck.token));
-        rechecks.truncate(32);
         let mut subject = Subject {
             send_diff: diff_changed || last_review_failed,
             diff,
             diff_changed,
             committed: None,
             next_mark: None,
-            rechecks,
         };
         if control.settings.capture_diff
             && let Some(mark) = &definition.commit_mark
@@ -949,9 +931,8 @@ impl Task {
             },
             committed: committed.map(|(diff, _)| diff.as_str()),
             shell: reviewer::shell_note(control.reviewer.provider),
-            rechecks: control.settings.rechecks.then_some(&subject.rechecks),
         }
-        .body()?;
+        .body();
         Ok((body, self.cuts(diff, committed)))
     }
 
@@ -1035,7 +1016,6 @@ impl Task {
             coverage: None,
             repeats: 0,
             dropped: 0,
-            rechecks_confirmed: 0,
             findings: Default::default(),
             timed_out: record.timed_out,
             rotation_reason: rotate,
@@ -1161,7 +1141,7 @@ impl Task {
             rotated,
             prompt: &prompt,
             retry: prompt::retry,
-            schema: &findings::reply_schema(control.settings.rechecks).to_string(),
+            schema: &findings::reply_schema().to_string(),
             started_in: &self.started_in,
             seen: &seen,
         };
@@ -1189,7 +1169,6 @@ struct Subject {
     send_diff: bool,
     committed: Option<Captured>,
     next_mark: Option<CommitMark>,
-    rechecks: Vec<PendingRecheck>,
 }
 
 impl Subject {
@@ -1226,10 +1205,8 @@ struct CompletedReview {
 }
 
 /// A review that ended, and what it looked at.
-struct Finished<'a> {
+struct Finished {
     completed: CompletedReview,
-    rechecks: &'a [PendingRecheck],
-    attempted_rechecks: &'a HashSet<Uuid>,
     range: Range,
     /// When the follower's items were read for the prompt.
     known_at: u64,
@@ -1237,7 +1214,7 @@ struct Finished<'a> {
     checkpoint: std::io::Result<Checkpoint>,
 }
 
-impl Finished<'_> {
+impl Finished {
     /// Applies the reply to the follower, and completes the log entry.
     fn apply(self, definition: &mut Definition, entry: &mut log::Review) {
         let completed = self.completed;
@@ -1249,9 +1226,8 @@ impl Finished<'_> {
         let returned = completed.reply.findings.len();
         let read_at = completed.review.read_at.unwrap_or_default();
         let updates = definition.update_count();
-        let repeats = definition.apply_review(
-            self.rechecks,
-            completed.reply,
+        let repeats = definition.add(
+            completed.reply.findings,
             &completed.attribution,
             self.range,
             read_at,
@@ -1333,24 +1309,12 @@ impl Finished<'_> {
         {
             definition.transcript = Some(checkpoint);
         }
-        definition
-            .attempted_rechecks
-            .clone_from(self.attempted_rechecks);
-        if succeeded {
-            definition
-                .attempted_rechecks
-                .extend(self.rechecks.iter().map(|recheck| recheck.token));
-        }
         let mut review = completed.review;
         review.repeats = entry.repeats;
-        let mut changed = BTreeSet::new();
-        for (position, index) in definition.updates_after(updates) {
-            if definition.event_at(position, index) == UpdateEvent::RecheckConfirmed {
-                review.rechecks_confirmed += 1;
-            } else {
-                changed.insert(index);
-            }
-        }
+        let changed: BTreeSet<_> = definition
+            .updates_after(updates)
+            .map(|(_, index)| index)
+            .collect();
         for index in changed {
             if let Some(record) = definition.findings.get(&index) {
                 let severity = record.finding.rating();

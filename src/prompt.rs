@@ -4,10 +4,9 @@
 use serde_json::json;
 
 use crate::{
-    Result,
     findings::{Record, Status},
     runtime::HEAD,
-    state::{Definition, PendingRecheck, Review},
+    state::{Definition, Review},
     text::{bounded_redaction, head},
 };
 
@@ -100,7 +99,7 @@ pub fn review(max_items: usize, raised: Option<&str>, body: &str) -> String {
 /// Asks for the last reply again.
 pub fn retry(reason: &str) -> String {
     format!(
-        "{HEAD}\nThe previous reply was not valid JSON for a review. Reason: {reason}. Return the same answer as valid JSON only, preserving any recheck verdicts."
+        "{HEAD}\nThe previous reply was not valid JSON for a review. Reason: {reason}. Return the same answer as valid JSON only."
     )
 }
 
@@ -118,12 +117,10 @@ pub struct Context<'a> {
     pub committed: Option<&'a str>,
     /// What the reviewer has to know about its own shell.
     pub shell: &'a str,
-    /// Present when rechecks are on.
-    pub rechecks: Option<&'a [PendingRecheck]>,
 }
 
 impl Context<'_> {
-    pub fn body(&self) -> Result<String> {
+    pub fn body(&self) -> String {
         let trigger = match self.trigger {
             "manual" => "the session asked for a review",
             "turn_end" => "a turn ended",
@@ -160,18 +157,7 @@ impl Context<'_> {
         ));
         body.push_str(self.shell);
         body.push_str("\n\nReturn only a JSON object with items and coverage. Use an empty items array when there is nothing to report.");
-        if let Some(rechecks) = self.rechecks {
-            body.push_str(" Add a rechecks array, which can be empty.");
-            if !rechecks.is_empty() {
-                body.push_str(concat!(
-                    "\n\nResolved items to recheck\n",
-                    "Confirm each fix or report it still open. ",
-                    "For each recheck, include its exact id, a verdict of confirmed or still_open, and detail (null when omitted).\n"
-                ));
-                body.push_str(&serde_json::to_string(rechecks)?);
-            }
-        }
-        Ok(body)
+        body
     }
 }
 
@@ -238,11 +224,7 @@ pub fn already_raised(
     let raised = if since.is_none() { usize::MAX } else { 0 };
     let delivered = is(Status::Delivered);
     let own = [
-        // With `quiet` delivery, nothing is pushed and everything stays new.
-        recent(
-            &|record| delivered(record) && record.is_open() || is(Status::Disputed)(record),
-            raised,
-        ),
+        recent(&|record| delivered(record) && record.is_open(), raised),
         recent(&is(Status::New), raised),
         recent(&is(Status::Dismissed), 20),
         recent(&is(Status::Acked), usize::MAX),
@@ -289,7 +271,7 @@ fn title(record: &Record) -> String {
 fn line(record: &Record) -> serde_json::Value {
     let status = match record.status() {
         Status::Delivered if !record.is_open() => "delivered",
-        Status::New | Status::Delivered | Status::Disputed => "open",
+        Status::New | Status::Delivered => "open",
         Status::Acked => "acked",
         Status::Dismissed => "dismissed",
         Status::Resolved => "resolved",

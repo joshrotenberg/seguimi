@@ -10,7 +10,7 @@ use std::{
 };
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Map, Value, json};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tower_mcp::{
@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Config, HISTORY_LIMIT, Patch, Reviewer, Settings},
+    config::{self, Config, HISTORY_LIMIT, Patch, Reviewer, Settings, WithSettings},
     documents::{
         self, ChangedItem, ChangedItems, Confirmation, Counts, FollowerDetail, FollowerDocument,
         FollowerTarget, FollowersPage, LastReview, PublicReview, ReviewNowConfirmation,
@@ -259,8 +259,10 @@ struct ItemInput {
     /// Latest comments to include on get. Defaults to five; zero omits all.
     #[serde(alias = "notes_limit")]
     comments_limit: Option<usize>,
-    /// Rechecks to include on get. Defaults to five; zero omits all.
-    rechecks_limit: Option<usize>,
+    /// An agent can know it from an older build.
+    #[serde(default, rename = "rechecks_limit")]
+    #[schemars(skip)]
+    _rechecks_limit: IgnoredAny,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -624,7 +626,6 @@ impl App {
             activated_at,
             transcript: None,
             commit_mark: None,
-            attempted_rechecks: Default::default(),
             paused: false,
             error: None,
             restore_error: None,
@@ -633,7 +634,6 @@ impl App {
             rejections: Default::default(),
             sent: Default::default(),
             last_review: None,
-            untold: Vec::new(),
             cursor: 0,
             findings: Default::default(),
             next_finding: 0,
@@ -776,6 +776,7 @@ impl App {
         // we read the transcript.
         let keys = changed_keys(&definition.settings, &control.settings);
         let updated = self.store.update(id, true, |stored| {
+            stored.take_over();
             stored.version = crate::state::VERSION;
             stored.version_at = Some(restored_at);
             stored.owner = Some(owner);
@@ -787,7 +788,6 @@ impl App {
                 stored.transcript = None;
                 stored.commit_mark = None;
                 stored.started_in = None;
-                stored.untold.clear();
                 stored.sent = Default::default();
             }
             stored.target = target;
@@ -1151,12 +1151,12 @@ impl App {
 
     fn item(&self, input: ItemInput) -> Result<Value> {
         let action = input.action;
-        let reads = input.fields.is_some()
-            || input.max_chars.is_some()
-            || input.comments_limit.is_some()
-            || input.rechecks_limit.is_some();
+        let reads =
+            input.fields.is_some() || input.max_chars.is_some() || input.comments_limit.is_some();
         if reads && action != ItemAction::Get {
-            return Err("fields, max_chars, comments_limit and rechecks_limit are only accepted for the get action".into());
+            return Err(
+                "fields, max_chars and comments_limit are only accepted for the get action".into(),
+            );
         }
         let text = input.text.as_deref().map(str::trim);
         if text.is_some() && matches!(action, ItemAction::Get | ItemAction::Reopen) {
@@ -1178,7 +1178,6 @@ impl App {
                 let mut view = View {
                     max_chars: input.max_chars,
                     comments_limit: input.comments_limit,
-                    rechecks_limit: input.rechecks_limit,
                     ..View::default()
                 };
                 if let Some(fields) = input.fields {
@@ -1256,7 +1255,6 @@ impl App {
                     ).into()),
                 }
             }
-            let rechecks = definition.settings.rechecks;
             let record = definition
                 .findings
                 .get_mut(&id.index)
@@ -1266,12 +1264,7 @@ impl App {
             match action {
                 ItemAction::Ack => record.set_status(Status::Acked, at),
                 ItemAction::Dismiss => record.set_status(Status::Dismissed, at),
-                ItemAction::Resolve => {
-                    record.set_status(Status::Resolved, at);
-                    if !rechecks {
-                        record.skip_recheck();
-                    }
-                }
+                ItemAction::Resolve => record.set_status(Status::Resolved, at),
                 ItemAction::Reopen => record.reopen(at),
                 ItemAction::Comment => {}
                 ItemAction::Get => unreachable!("get is read before opening a transaction"),
@@ -1293,6 +1286,7 @@ impl App {
                 updated_at: at,
                 reviewer: None,
                 hint: None,
+                warnings: None,
             });
             Ok(Some(()))
         })?;
@@ -1369,7 +1363,6 @@ impl App {
                         coverage: review.coverage,
                         input_shortened,
                         items: review.findings,
-                        rechecks_confirmed: review.rechecks_confirmed,
                         repeats: review.repeats,
                         dropped: review.dropped,
                     }),
@@ -1896,7 +1889,6 @@ fn follower_document(
             .flatten(),
         leased_elsewhere: (detail || leased_elsewhere).then_some(leased_elsewhere),
         reviewer_provider: definition.reviewer.provider,
-        delivery: definition.settings.delivery,
         target,
         focus: if detail {
             focus.into_owned()
@@ -1968,7 +1960,7 @@ fn log_startup_error(error: &crate::Error) {
 }
 
 fn item_counts(definition: &Definition) -> Counts {
-    let mut counts = [0; 7];
+    let mut counts = [0; 6];
     for record in definition.findings.values() {
         counts[match record.status() {
             Status::New => 0,
@@ -1976,16 +1968,9 @@ fn item_counts(definition: &Definition) -> Counts {
             Status::Acked => 2,
             Status::Dismissed => 3,
             Status::Resolved => 4,
-            Status::Disputed => 5,
-            Status::Expired => 6,
+            Status::Expired => 5,
         }] += 1;
     }
-    // Only a recheck can settle a disputed item.
-    let disputed = if definition.settings.rechecks {
-        counts[5]
-    } else {
-        0
-    };
     let open = definition
         .findings
         .values()
@@ -1997,9 +1982,8 @@ fn item_counts(definition: &Definition) -> Counts {
         acked: counts[2],
         dismissed: counts[3],
         resolved: counts[4],
-        disputed: counts[5],
-        expired: counts[6],
-        open: open.count() + disputed,
+        expired: counts[5],
+        open: open.count(),
         unread: definition.unread_count(),
     }
 }
@@ -2012,8 +1996,16 @@ fn confirmation(id: Uuid, state: &str) -> Value {
         updated_at: crate::state::now_ms(),
         reviewer: None,
         hint: None,
+        warnings: None,
     })
     .expect("confirmation is serializable")
+}
+
+fn with_warnings(mut reply: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty() {
+        reply["warnings"] = json!(warnings);
+    }
+    reply
 }
 
 fn page_limit(limit: Option<usize>) -> Result<usize> {
@@ -2188,8 +2180,8 @@ fn router(app: Arc<App>) -> McpRouter {
         .instructions("Attach an independent reviewer with follow. Use followers for reviewer state and updates for its items. Use item to read or change an item. For the first use in a project, read seguimi://skills/setup. seguimi://skills/patterns and seguimi://skills/items cover settings and handling items.")
         .tool(ToolBuilder::new("follow").description("Follow a provider session with an independent reviewer, or adopt an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
-            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowInput>| async move {
-                let result = app.follow(input).await;
+            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<WithSettings<FollowInput>>| async move {
+                let result = app.follow(input.input).await.map(|reply| with_warnings(reply, input.warnings));
                 let follower = result.as_ref().ok().and_then(|value| value["id"].as_str()?.parse().ok());
                 app.respond("follow", follower, result)
             }).build())
@@ -2238,9 +2230,9 @@ fn router(app: Arc<App>) -> McpRouter {
             }).build())
         .tool(ToolBuilder::new("configure").description("Apply settings to one follower.")
             .output_schema(documents::schema::<Confirmation>())
-            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<Configure>| async move {
-                let follower = input.id.parse().ok();
-                let result = app.configure(input).await;
+            .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<WithSettings<Configure>>| async move {
+                let follower = input.input.id.parse().ok();
+                let result = app.configure(input.input).await.map(|reply| with_warnings(reply, input.warnings));
                 app.respond("configure", follower, result)
             }).build())
         .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and hide it with its items. They are deleted after retention_days. Also removes an inactive follower.")

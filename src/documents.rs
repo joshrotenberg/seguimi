@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    config::{Delivery, ReviewerSelection, Severity},
+    config::{ReviewerSelection, Severity},
     coverage::Coverage,
-    findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Status, Verdict},
+    findings::{Attribution, Evidence, Id, Note, Range, Record, Status},
     health::{ErrorClass, Failures, LastOutcome},
     session::Provider,
     state::{Review, SessionKey, UpdateEvent},
@@ -19,27 +19,10 @@ impl Record {
     pub fn document(&self, id: Id, session: &SessionKey, view: &View) -> serde_json::Value {
         let finding = &self.finding;
         let session = self.origin_session.as_ref().unwrap_or(session);
-        let pending = self.pending_recheck.map(|_| Recheck {
-            review: None,
-            verdict: Verdict::Pending,
-            at: self
-                .pending_recheck_at
-                .or(self.updated_at)
-                .unwrap_or_default(),
-            detail: None,
-        });
-        let rechecks_limit = view.rechecks_limit.unwrap_or(5);
-        let historical_limit = rechecks_limit.saturating_sub(usize::from(pending.is_some()));
-        let rechecks = self.rechecks[self.rechecks.len().saturating_sub(historical_limit)..]
-            .iter()
-            .chain(pending.iter().filter(|_| rechecks_limit > 0))
-            .collect::<Vec<_>>();
         let notes = &self.notes[self
             .notes
             .len()
             .saturating_sub(view.comments_limit.unwrap_or(5))..];
-        let rechecks_remaining =
-            self.rechecks.len() + usize::from(pending.is_some()) - rechecks.len();
         view.apply(
             serde_json::to_value(ItemDocument {
                 id: id.to_string(),
@@ -59,8 +42,6 @@ impl Record {
                 comments: notes,
                 reopens: self.reopens,
                 comments_remaining: self.notes.len() - notes.len(),
-                rechecks,
-                rechecks_remaining,
                 truncated: None,
             })
             .expect("finding document is serializable"),
@@ -73,7 +54,6 @@ pub struct View {
     pub fields: Option<Vec<String>>,
     pub max_chars: Option<usize>,
     pub comments_limit: Option<usize>,
-    pub rechecks_limit: Option<usize>,
 }
 
 fn cut(value: &mut Value, limit: usize) -> Option<usize> {
@@ -132,15 +112,13 @@ impl View {
                     truncated.insert(key, length);
                 }
             }
-            for (key, text) in [("comments", "text"), ("rechecks", "detail")] {
-                if let Some(entries) = object.get_mut(key).and_then(Value::as_array_mut) {
-                    for entry in entries {
-                        if let Some(length) =
-                            entry.get_mut(text).and_then(|value| cut(value, limit))
-                        {
-                            entry["truncated"] = true.into();
-                            entry["full_length"] = length.into();
-                        }
+            if let Some(comments) = object.get_mut("comments").and_then(Value::as_array_mut) {
+                for comment in comments {
+                    if let Some(length) =
+                        comment.get_mut("text").and_then(|value| cut(value, limit))
+                    {
+                        comment["truncated"] = true.into();
+                        comment["full_length"] = length.into();
                     }
                 }
             }
@@ -187,10 +165,6 @@ pub struct ItemDocument<'a> {
     pub comments: &'a [Note],
     /// Number of earlier comments omitted.
     pub comments_remaining: usize,
-    /// Most recent rechecks, oldest first. Defaults to five.
-    pub rechecks: Vec<&'a Recheck>,
-    /// Number of earlier rechecks omitted.
-    pub rechecks_remaining: usize,
     /// Number of automatic reopenings since the last manual reopen.
     pub reopens: u32,
     /// Original character counts for truncated detail and text evidence.
@@ -228,23 +202,15 @@ impl<'a> Summary<'a> {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct IndexEntry<'a> {
-    #[serde(flatten)]
-    pub summary: Summary<'a>,
-    /// Time of the most recent recheck verdict in Unix milliseconds.
-    pub last_recheck_at: Option<u64>,
-}
-
-#[derive(Serialize, JsonSchema)]
 pub struct ItemsIndex<'a> {
     /// Owner of these items.
     #[schemars(with = "String")]
     pub follower: Uuid,
     /// Page of items ordered by identifier.
-    pub items: Vec<IndexEntry<'a>>,
+    pub items: Vec<Summary<'a>>,
     /// Item identifier to pass as after for the next page, if available.
     pub next_after: Option<String>,
-    /// Latest update cursor, including recheck verdicts.
+    /// Latest update cursor.
     pub update_cursor: usize,
 }
 
@@ -295,13 +261,10 @@ pub struct Counts {
     pub dismissed: usize,
     /// Items marked fixed.
     pub resolved: usize,
-    /// Items whose fix has repeatedly failed recheck.
-    pub disputed: usize,
     /// Items that nobody dealt with in time, when there are any.
     #[serde(default, skip_serializing_if = "crate::state::is_zero")]
     pub expired: usize,
-    /// New items, and delivered findings that the session has not closed. With
-    /// rechecks on, disputed ones too.
+    /// New items, and delivered findings that the session has not closed.
     pub open: usize,
     /// Distinct items with events after the shared cursor.
     pub unread: usize,
@@ -350,8 +313,6 @@ pub struct FollowerDocument<'a> {
     /// Provider that runs the reviews.
     #[schemars(with = "String")]
     pub reviewer_provider: Provider,
-    /// How items reach the session.
-    pub delivery: Delivery,
     /// Target provider, session ID and working directory.
     pub target: FollowerTarget<'a>,
     /// Review focus limited to 120 characters in compact output.
@@ -443,7 +404,7 @@ pub struct FollowersPage<'a> {
     /// Inactive followers left out of the list, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub more_inactive: Option<usize>,
-    /// Retired configuration keys that were ignored, when present.
+    /// Retired settings that were ignored, and problems with the journal, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
     /// Server build, present in the detailed view.
@@ -469,6 +430,9 @@ pub struct Confirmation {
     /// Candidates to adopt, when explicitly applicable to a new follow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<Value>,
+    /// Retired settings that were ignored, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<String>>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -517,9 +481,6 @@ pub struct ReviewOutcome {
     pub input_shortened: Option<&'static str>,
     /// Items it added or changed, by severity, or by kind without one.
     pub items: BTreeMap<String, usize>,
-    /// Resolved items whose fix it confirmed.
-    #[serde(skip_serializing_if = "crate::state::is_zero")]
-    pub rechecks_confirmed: usize,
     /// Closed points that it raised again and that were dropped.
     #[serde(skip_serializing_if = "crate::state::is_zero")]
     pub repeats: usize,
