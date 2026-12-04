@@ -211,19 +211,19 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_at: Option<u64>,
     /// Note creation time in Unix milliseconds.
-    created_at: Option<u64>,
-    updated_at: Option<u64>,
-    review: Option<Attribution>,
-    range: Option<Range>,
+    pub created_at: Option<u64>,
+    pub updated_at: Option<u64>,
+    pub review: Option<Attribution>,
+    pub range: Option<Range>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    origin_session: Option<SessionKey>,
+    pub origin_session: Option<SessionKey>,
     #[serde(default)]
-    notes: Vec<Note>,
+    pub notes: Vec<Note>,
     pub pending_recheck: Option<Uuid>,
     #[serde(default)]
-    rechecks: Vec<Recheck>,
+    pub rechecks: Vec<Recheck>,
     #[serde(default)]
-    pending_recheck_at: Option<u64>,
+    pub pending_recheck_at: Option<u64>,
     #[serde(flatten)]
     unknown: Unknown,
 }
@@ -407,62 +407,6 @@ impl Record {
             .is_none_or(|origin| origin == target)
     }
 
-    pub fn document(
-        &self,
-        id: Id,
-        session: &SessionKey,
-        view: &crate::documents::View,
-    ) -> serde_json::Value {
-        let finding = &self.finding;
-        let session = self.origin_session.as_ref().unwrap_or(session);
-        let pending = self.pending_recheck.map(|_| Recheck {
-            review: None,
-            verdict: Verdict::Pending,
-            at: self
-                .pending_recheck_at
-                .or(self.updated_at)
-                .unwrap_or_default(),
-            detail: None,
-        });
-        let rechecks_limit = view.rechecks_limit.unwrap_or(5);
-        let historical_limit = rechecks_limit.saturating_sub(usize::from(pending.is_some()));
-        let rechecks = self.rechecks[self.rechecks.len().saturating_sub(historical_limit)..]
-            .iter()
-            .chain(pending.iter().filter(|_| rechecks_limit > 0))
-            .collect::<Vec<_>>();
-        let notes = &self.notes[self
-            .notes
-            .len()
-            .saturating_sub(view.comments_limit.unwrap_or(5))..];
-        let rechecks_remaining =
-            self.rechecks.len() + usize::from(pending.is_some()) - rechecks.len();
-        view.apply(
-            serde_json::to_value(crate::documents::ItemDocument {
-                id: id.to_string(),
-                follower: id.follower,
-                session,
-                kind: &finding.kind,
-                severity: finding.rating(),
-                title: &finding.title,
-                detail: &finding.detail,
-                evidence: &finding.evidence,
-                fingerprint: &finding.fingerprint,
-                status: self.status(),
-                created_at: self.created_at,
-                updated_at: self.updated_at,
-                review: self.review.as_ref(),
-                range: self.range,
-                comments: notes,
-                reopens: self.reopens,
-                comments_remaining: self.notes.len() - notes.len(),
-                rechecks,
-                rechecks_remaining,
-                truncated: None,
-            })
-            .expect("finding document is serializable"),
-        )
-    }
-
     /// The finding for the user, cut to `limit` bytes. One that a review changed
     /// after `since` names the change.
     pub fn user_text(&self, since: u64, limit: usize) -> String {
@@ -536,13 +480,13 @@ pub enum Verdict {
 pub struct Recheck {
     /// Review that returned the verdict, or null while pending.
     #[schemars(with = "Option<String>")]
-    review: Option<Uuid>,
+    pub review: Option<Uuid>,
     /// Whether the reviewer confirmed the fix or found it still open.
-    verdict: Verdict,
+    pub verdict: Verdict,
     /// Unix milliseconds when the verdict or recheck request was recorded.
-    at: u64,
+    pub at: u64,
     /// Reviewer explanation, when provided.
-    detail: Option<String>,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

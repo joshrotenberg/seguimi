@@ -11,6 +11,9 @@ use serde_json::Value;
 
 use crate::{Result, session::Provider, storage::Unknown};
 
+/// How much of a transcript is read at once, in bytes.
+pub const HISTORY_LIMIT: usize = 512 * 1024;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Delivery {
@@ -412,7 +415,7 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.initial_context_bytes > crate::follower::HISTORY_LIMIT {
+        if self.initial_context_bytes > HISTORY_LIMIT {
             return Err("initial_context_bytes must be at most 524288".into());
         }
         if !(1..=20).contains(&self.lines_per_delivery)

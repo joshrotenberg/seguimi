@@ -8,12 +8,65 @@ use uuid::Uuid;
 use crate::{
     config::{ReviewerSelection, Severity},
     coverage::Coverage,
-    findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Status},
+    findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Status, Verdict},
     health::{Failures, LastOutcome},
     session::Provider,
     state::{Review, SessionKey, UpdateEvent},
     turns::{Budget, ReviewNow},
 };
+
+impl Record {
+    pub fn document(&self, id: Id, session: &SessionKey, view: &View) -> serde_json::Value {
+        let finding = &self.finding;
+        let session = self.origin_session.as_ref().unwrap_or(session);
+        let pending = self.pending_recheck.map(|_| Recheck {
+            review: None,
+            verdict: Verdict::Pending,
+            at: self
+                .pending_recheck_at
+                .or(self.updated_at)
+                .unwrap_or_default(),
+            detail: None,
+        });
+        let rechecks_limit = view.rechecks_limit.unwrap_or(5);
+        let historical_limit = rechecks_limit.saturating_sub(usize::from(pending.is_some()));
+        let rechecks = self.rechecks[self.rechecks.len().saturating_sub(historical_limit)..]
+            .iter()
+            .chain(pending.iter().filter(|_| rechecks_limit > 0))
+            .collect::<Vec<_>>();
+        let notes = &self.notes[self
+            .notes
+            .len()
+            .saturating_sub(view.comments_limit.unwrap_or(5))..];
+        let rechecks_remaining =
+            self.rechecks.len() + usize::from(pending.is_some()) - rechecks.len();
+        view.apply(
+            serde_json::to_value(ItemDocument {
+                id: id.to_string(),
+                follower: id.follower,
+                session,
+                kind: &finding.kind,
+                severity: finding.rating(),
+                title: &finding.title,
+                detail: &finding.detail,
+                evidence: &finding.evidence,
+                fingerprint: &finding.fingerprint,
+                status: self.status(),
+                created_at: self.created_at,
+                updated_at: self.updated_at,
+                review: self.review.as_ref(),
+                range: self.range,
+                comments: notes,
+                reopens: self.reopens,
+                comments_remaining: self.notes.len() - notes.len(),
+                rechecks,
+                rechecks_remaining,
+                truncated: None,
+            })
+            .expect("finding document is serializable"),
+        )
+    }
+}
 
 #[derive(Default)]
 pub struct View {

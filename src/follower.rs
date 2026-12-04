@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::{
     Result,
     changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, review_directory},
-    config::TellUser,
+    config::{HISTORY_LIMIT, TellUser},
     coverage::{self, Coverage},
     findings::{self, Attribution, Range, ReviewReply},
     health::{ErrorClass, Outcome},
@@ -41,7 +41,6 @@ use crate::{
 
 const POLL: Duration = Duration::from_millis(200);
 const ACTIVITY_LIMIT: usize = 24 * 1024;
-pub const HISTORY_LIMIT: usize = 512 * 1024;
 /// Starts the task of a follower.
 pub fn start(
     launcher: Arc<Launcher>,

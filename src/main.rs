@@ -1,6 +1,7 @@
 mod changes;
 mod config;
 mod coverage;
+mod delivery;
 mod deny;
 mod documents;
 mod findings;

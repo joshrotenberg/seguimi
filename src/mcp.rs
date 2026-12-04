@@ -22,14 +22,14 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Config, Patch, Reviewer, Settings},
+    config::{self, Config, HISTORY_LIMIT, Patch, Reviewer, Settings},
     documents::{
         self, ChangedItem, ChangedItems, Confirmation, Counts, FollowerDetail, FollowerDocument,
         FollowerTarget, FollowersPage, LastReview, PublicReview, ReviewNowConfirmation,
         ReviewSummary, Summary, Update, UpdatesPage, View,
     },
     findings::{Id, Status},
-    follower::{self, HISTORY_LIMIT, History},
+    follower::{self, History},
     log::{self, Size},
     process,
     reviewer::Launcher,
