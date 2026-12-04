@@ -522,7 +522,7 @@ pub struct Turns {
     pub launcher: Arc<Launcher>,
     follower: Uuid,
     depth: u64,
-    pub stopped: watch::Receiver<bool>,
+    stopped: watch::Receiver<bool>,
     settings: watch::Receiver<Control>,
     timer: Interval,
     schedule: Arc<Mutex<Schedule>>,
@@ -716,11 +716,10 @@ impl Turns {
     pub async fn take<T>(
         &self,
         control: &Control,
-        record: Record,
+        mut record: Record,
         request: &Request<'_>,
         read: impl Fn(&Reply) -> std::result::Result<T, String>,
     ) -> Option<Response<T>> {
-        let mut record = record;
         match self.perform(control, &mut record, request, read).await {
             Ok(Some((reply, conversation))) => Some(record.response(reply, conversation)),
             Ok(None) => None,
