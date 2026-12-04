@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -11,44 +11,29 @@ use std::{
 };
 
 use crate::session::Provider;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tempfile::NamedTempFile;
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::{
     Result,
     config::{ReviewerPlan, ReviewerSelection, Settings, TellUser},
-    coverage::{Coverage, Level},
-    findings::{
-        Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict, bounded_redaction,
-    },
-    health::{Health, Outcome},
+    coverage::Coverage,
+    findings::{Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict},
+    health::{Health, Level, Outcome},
     journal::Journal,
     log::{self, Log},
     process::{self, Identity},
+    storage::{
+        CommitMark, ReviewProcesses, ReviewerStart, RotationReason, SavedReviewer, Unknown,
+        content_hash, lock, log_unreadable, read, read_logged, registration_host, remove_file,
+        write,
+    },
+    text::bounded_redaction,
 };
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct SessionKey {
-    /// Host CLI provider.
-    #[schemars(with = "String")]
-    pub provider: Provider,
-    /// Native session identifier.
-    pub id: String,
-}
-
-impl SessionKey {
-    pub fn valid_id(id: &str) -> bool {
-        !id.is_empty()
-            && !id.starts_with('-')
-            && id.len() <= 200
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-    }
-}
+pub use crate::storage::{SessionKey, is_busy, now_ms};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Target {
@@ -63,7 +48,7 @@ impl Target {
         crate::session::first_prompt(&self.file())
             .ok()
             .flatten()
-            .is_some_and(|prompt| crate::prompt::is_reviewer(&prompt))
+            .is_some_and(|prompt| crate::runtime::is_reviewer(&prompt))
     }
 
     pub fn file(&self) -> crate::session::SessionFile {
@@ -85,9 +70,6 @@ pub enum Owner {
 fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
-
-/// Fields another build wrote. They stay in the file when this one rewrites it.
-pub type Unknown = serde_json::Map<String, Value>;
 
 /// The version of the follower files that this build writes.
 pub const VERSION: u64 = 1;
@@ -270,22 +252,6 @@ impl<'de> Deserialize<'de> for ReviewStartTime {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewerStart {
-    Fresh,
-    Resumed,
-    FreshAfterRestart,
-    Rotated,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RotationReason {
-    InputTokens,
-    Timeout,
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Raised {
     /// The reviewer's native conversation.
@@ -294,85 +260,12 @@ pub struct Raised {
     pub at: u64,
 }
 
-#[derive(Debug, Serialize)]
-pub struct SavedReviewer {
-    pub native_id: String,
-    pub provider: Provider,
-    pub cwd: PathBuf,
-}
-
-impl<'de> Deserialize<'de> for SavedReviewer {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Identity {
-            provider: Provider,
-            cwd: PathBuf,
-        }
-
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Format {
-            Current {
-                native_id: String,
-                #[serde(flatten)]
-                identity: Identity,
-            },
-            Legacy {
-                native_id: String,
-                worker: Identity,
-            },
-        }
-
-        let (native_id, identity) = match Format::deserialize(input)? {
-            Format::Current {
-                native_id,
-                identity,
-            }
-            | Format::Legacy {
-                native_id,
-                worker: identity,
-            } => (native_id, identity),
-        };
-        Ok(Self {
-            native_id,
-            provider: identity.provider,
-            cwd: identity.cwd,
-        })
-    }
-}
-
 fn saved_reviewer<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> std::result::Result<Option<SavedReviewer>, D::Error> {
     // An obsolete session format can be discarded without losing the follower.
     let value = Option::<Value>::deserialize(input)?;
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
-}
-
-impl SavedReviewer {
-    pub fn session_key(&self) -> SessionKey {
-        SessionKey {
-            provider: self.provider,
-            id: self.native_id.clone(),
-        }
-    }
-}
-
-/// A point in a worktree's `HEAD` history, with a timestamp for fallback.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct CommitMark {
-    /// Unix seconds, the resolution of the reflog.
-    pub at: u64,
-    pub commit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reflog_entry: Option<u64>,
-}
-
-pub(crate) fn content_hash(bytes: &[u8]) -> u64 {
-    // FNV-1a is stable across Rust and seguimi releases.
-    bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-    })
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -522,13 +415,6 @@ impl FileIdentity {
 }
 
 pub type Lease = File;
-
-#[derive(Deserialize, Serialize)]
-struct ReviewProcess {
-    ticket: Uuid,
-    #[serde(default)]
-    leader: Option<Identity>,
-}
 
 #[derive(Serialize)]
 pub struct PendingRecheck {
@@ -1266,61 +1152,13 @@ impl Store {
             self.open_lease(id)?
         };
         if lease.is_some() {
-            self.finish_review_process(id).await?;
+            self.review_processes().finish_review_process(id).await?;
         }
         Ok(lease)
     }
 
-    fn review_path(&self, id: Uuid) -> PathBuf {
-        self.lease_path(id).with_extension("review.json")
-    }
-
-    // Invalidate a pending launch under the same lock its child uses to register.
-    fn review_for_recovery(&self, id: Uuid) -> Result<Option<Identity>> {
-        let _lock = lock(&self.review_lock_path(id), true)?;
-        let path = self.review_path(id);
-        let leader = read_logged::<ReviewProcess>(&path).and_then(|review| review.leader);
-        if leader.is_none() {
-            remove_file(&path)?;
-        }
-        Ok(leader)
-    }
-
-    pub fn prepare_review_process(&self, id: Uuid) -> Result<Uuid> {
-        let _lock = lock(&self.review_lock_path(id), true)?;
-        let path = self.review_path(id);
-        if path.try_exists()? {
-            return Err("Previous reviewer process record was not cleared.".into());
-        }
-        let ticket = Uuid::new_v4();
-        write(
-            &path,
-            &ReviewProcess {
-                ticket,
-                leader: None,
-            },
-        )?;
-        Ok(ticket)
-    }
-
-    pub fn register_review_process(&self, id: Uuid, ticket: Uuid, parent: u32) -> Result<()> {
-        let _lock = lock(&self.review_lock_path(id), true)?;
-        let path = self.review_path(id);
-        let mut review = read::<ReviewProcess>(&path)?
-            .filter(|review| review.ticket == ticket && review.leader.is_none())
-            .ok_or("Reviewer launch is no longer pending.")?;
-        review.leader =
-            Some(process::review_leader(parent).ok_or("Cannot identify reviewer process.")?);
-        write(&path, &review)
-    }
-
-    pub async fn finish_review_process(&self, id: Uuid) -> Result<()> {
-        if let Some(leader) = self.review_for_recovery(id)? {
-            process::stop_review_group(leader).await?;
-            let _lock = lock(&self.review_lock_path(id), true)?;
-            remove_file(&self.review_path(id))?;
-        }
-        Ok(())
+    fn review_processes(&self) -> ReviewProcesses {
+        ReviewProcesses::new(&self.root)
     }
 
     pub fn is_leased(&self, id: Uuid) -> io::Result<bool> {
@@ -1517,13 +1355,6 @@ impl Store {
             .join(format!("stripe-{}.lock", id.as_bytes()[0] % 64))
     }
 
-    fn review_lock_path(&self, id: Uuid) -> PathBuf {
-        // Keep the review stripes independent of hook delivery and never unlink them.
-        self.followers()
-            .join("leases")
-            .join(format!("review-stripe-{}.lock", id.as_bytes()[0] % 64))
-    }
-
     pub fn update<T>(
         &self,
         id: Uuid,
@@ -1628,14 +1459,6 @@ impl Store {
     }
 }
 
-pub(crate) fn registration_host(name: &str) -> Option<Identity> {
-    let mut parts = name.strip_suffix(".json")?.split('-');
-    Some(Identity {
-        pid: parts.next()?.parse().ok()?,
-        start: parts.next()?.parse().ok()?,
-    })
-}
-
 fn dir_entries(path: &Path) -> io::Result<Vec<fs::DirEntry>> {
     match fs::read_dir(path) {
         Ok(entries) => entries.collect(),
@@ -1655,37 +1478,6 @@ fn ids(path: &Path) -> Result<Vec<Uuid>> {
     Ok(ids)
 }
 
-pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-pub fn is_busy(error: &crate::Error) -> bool {
-    error
-        .downcast_ref::<io::Error>()
-        .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-}
-
-fn log_unreadable(path: &Path, error: &crate::Error) {
-    eprintln!(
-        "seguimi: skipping unreadable state {} ({})",
-        path.display(),
-        bounded_redaction(&error.to_string(), 256)
-    );
-}
-
-fn read_logged<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    match read(path) {
-        Ok(value) => value,
-        Err(error) => {
-            log_unreadable(path, &error);
-            None
-        }
-    }
-}
-
 fn lock_briefly(path: &Path) -> Result<File> {
     lock_for(path, Duration::from_millis(75))
 }
@@ -1703,72 +1495,9 @@ fn lock_for(path: &Path, timeout: Duration) -> Result<File> {
     }
 }
 
-pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    match options.open(path) {
-        Ok(file) if file.metadata()?.is_file() => {
-            Ok(Some(serde_json::from_reader(BufReader::new(file))?))
-        }
-        Ok(_) => Err("state path is not a regular file".into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn lock(path: &Path, blocking: bool) -> io::Result<Option<File>> {
-    // Keep the sidecar inode stable across replacement and deletion.
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
-    let deadline = Instant::now() + Duration::from_millis(100);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
-            Err(TryLockError::WouldBlock) if !blocking => return Ok(None),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(TryLockError::WouldBlock) => {
-                return Err(crate::journal::busy());
-            }
-            Err(TryLockError::Error(error)) => return Err(error),
-        }
-    }
-}
-
-pub(crate) fn write(path: &Path, value: &impl Serialize) -> Result<()> {
-    let mut file = NamedTempFile::new_in(path.parent().unwrap())?;
-    {
-        let mut writer = io::BufWriter::new(file.as_file_mut());
-        serde_json::to_writer(&mut writer, value)?;
-        writer.flush()?;
-    }
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
-}
-
 fn modified_ms(path: &Path) -> Option<u64> {
     let modified = path.metadata().ok()?.modified().ok()?;
     Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
-}
-
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
 }
 
 mod import;
@@ -1780,6 +1509,7 @@ mod store_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::ReviewProcess;
 
     #[test]
     fn reviews_with_findings_wait_for_the_user_longest() {
@@ -1855,17 +1585,18 @@ mod tests {
         let store = Store::new(dir.path().to_owned());
         let definition = definition();
         let id = definition.id;
+        let reviews = store.review_processes();
         let lease = store.create(&definition).unwrap();
-        let old_ticket = store.prepare_review_process(id).unwrap();
+        let old_ticket = reviews.prepare_review_process(id).unwrap();
         drop(lease);
 
         let _lease = store.try_lease(id).await.unwrap().unwrap();
-        let ticket = store.prepare_review_process(id).unwrap();
-        let error = store
+        let ticket = reviews.prepare_review_process(id).unwrap();
+        let error = reviews
             .register_review_process(id, old_ticket, std::process::id())
             .unwrap_err();
         assert_eq!(error.to_string(), "Reviewer launch is no longer pending.");
-        let record = read::<ReviewProcess>(&store.review_path(id))
+        let record = read::<ReviewProcess>(&reviews.review_path(id))
             .unwrap()
             .unwrap();
         assert_eq!(record.ticket, ticket);
@@ -1876,7 +1607,7 @@ mod tests {
         Finding {
             kind: "finding".into(),
             unrated: false,
-            severity: crate::findings::Severity::High,
+            severity: crate::config::Severity::High,
             title: title.into(),
             detail: String::new(),
             evidence: crate::findings::Evidence::Text(String::new()),

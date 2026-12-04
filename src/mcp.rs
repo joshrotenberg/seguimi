@@ -22,18 +22,20 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Config, Patch, Reviewer, Settings},
+    config::{self, Config, HISTORY_LIMIT, Patch, Reviewer, Settings},
     documents::{
         self, ChangedItem, ChangedItems, Confirmation, Counts, FollowerDetail, FollowerDocument,
         FollowerTarget, FollowersPage, LastReview, PublicReview, ReviewNowConfirmation,
         ReviewSummary, Summary, Update, UpdatesPage, View,
     },
-    findings::{Id, Status, bounded_redaction},
-    follower::{Control, HISTORY_LIMIT, History, Live, ReviewNow},
+    findings::{Id, Status},
+    follower::{self, History},
     log::{self, Size},
     process,
     reviewer::Launcher,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target},
+    text::bounded_redaction,
+    turns::{Control, Live, ReviewNow},
 };
 
 const STARTUP_WAIT: Duration = Duration::from_secs(30);
@@ -640,7 +642,7 @@ impl App {
         }
         live.followers.insert(
             id,
-            Live::start(
+            follower::start(
                 self.launcher.clone(),
                 self.store.clone(),
                 &definition,
@@ -805,7 +807,7 @@ impl App {
         let updated = self.store.get(id)?.ok_or("unknown follower ID")?;
         live.followers.insert(
             id,
-            Live::start(
+            follower::start(
                 self.launcher.clone(),
                 self.store.clone(),
                 &updated,
@@ -1829,7 +1831,7 @@ fn follower_document(
         last_review_skip_at: worker.and_then(Live::last_review_skip_at),
         items: item_counts(definition),
         budget: worker.filter(|worker| worker.active()).map_or_else(
-            || crate::follower::Budget::empty(definition.settings.reviews_per_hour),
+            || crate::turns::Budget::empty(definition.settings.reviews_per_hour),
             Live::budget,
         ),
         detail: detail.then(|| FollowerDetail {

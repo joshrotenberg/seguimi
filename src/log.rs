@@ -12,9 +12,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    coverage::Level,
-    health::{ErrorClass, Outcome},
-    state::{SessionKey, now_ms},
+    health::{ErrorClass, Level, Outcome},
+    storage::{SessionKey, now_ms},
 };
 
 /// The earlier file is kept until the next change, so this is half of the limit.

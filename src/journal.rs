@@ -18,7 +18,7 @@ use rusqlite::{
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::Result;
+use crate::{Result, storage::busy};
 
 /// Each entry moves the schema one version forward. Entries never change after
 /// a release.
@@ -49,14 +49,6 @@ impl fmt::Display for Unavailable {
 }
 
 impl std::error::Error for Unavailable {}
-
-/// Callers retry on this kind, as they do for a busy lock file.
-pub fn busy() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "The follower store is busy. Try again.",
-    )
-}
 
 /// A follower as documents.
 #[derive(Clone, Default)]

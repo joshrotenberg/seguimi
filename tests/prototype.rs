@@ -8458,7 +8458,7 @@ fn another_sessions_imported_follower_asks_for_a_reload() {
     fixture.set_owner(ID, ID);
     fixture.save_as_file(ID);
     // No session is registered, so this server belongs to none.
-    let mut peer = Peer::start(&fixture, |_| {});
+    assert!(Peer::start(&fixture, |_| {}).close().unwrap().success());
     assert!(!fixture.state_file(ID).exists());
     let hook = || fixture.hook("claude", "UserPromptSubmit");
     // A line that cannot be recorded does not hold back the items.
@@ -8466,10 +8466,10 @@ fn another_sessions_imported_follower_asks_for_a_reload() {
     fs::write(&told, "").unwrap();
     assert!(added_context(&hook().unwrap()).contains("Marker 01"));
     fs::remove_file(&told).unwrap();
-    fixture.hook("claude", "SessionEnd");
     assert!(added_context(&hook().unwrap()).contains("Reload the session"));
     assert!(hook().is_none());
-    // That hook registered the session with this server.
+    // The session reloads.
+    let mut peer = Peer::start(&fixture, |_| {});
     wait_until(|| peer.follower(ID)["restored"] == true);
     let told = format!("state/reload-told/claude-{ID}");
     fs::remove_file(fixture.root().join(told)).unwrap();

@@ -13,9 +13,9 @@ use tokio::{io::AsyncReadExt, process::Command, time::Instant};
 
 use crate::{
     deny::DeniedFiles,
-    findings::{self, bounded_redaction},
     session::redact,
-    state::{self, CommitMark},
+    storage::{self, CommitMark},
+    text::{self, bounded_redaction},
 };
 
 pub const DIFF_LIMIT: usize = 32 * 1024;
@@ -189,7 +189,7 @@ fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> Vec<&'a str> {
     let position = mark.reflog_entry.and_then(|saved| {
         reflog
             .lines()
-            .position(|line| state::content_hash(line.as_bytes()) == saved)
+            .position(|line| storage::content_hash(line.as_bytes()) == saved)
     });
     let mut commits = Vec::new();
     let mut amended = false;
@@ -275,9 +275,9 @@ pub async fn capture_commits(
     };
 
     let next_mark = CommitMark {
-        at: state::now_ms() / 1000,
+        at: storage::now_ms() / 1000,
         commit: Some(head.to_owned()),
-        reflog_entry: Some(state::content_hash(first.as_bytes())),
+        reflog_entry: Some(storage::content_hash(first.as_bytes())),
     };
     let commits = commits_since(text, mark);
     let shown = committed_diff(cwd, &commits, limit, deadline, denied).await;
@@ -491,7 +491,7 @@ fn cut_to_size(diff: &str, limit: usize) -> Captured {
         return (redacted.into_owned(), false);
     }
     let marker = "\n[tracked diff truncated]";
-    let kept = findings::head(&redacted, limit - marker.len());
+    let kept = text::head(&redacted, limit - marker.len());
     (format!("{kept}{marker}"), true)
 }
 
@@ -557,13 +557,13 @@ fn describe_untracked(
         }
     }
     if truncated {
-        output.truncate(findings::head(&output, paths_limit - PATHS_CUT.len()).len());
+        output.truncate(text::head(&output, paths_limit - PATHS_CUT.len()).len());
         output.push_str(PATHS_CUT);
     }
     let room = limit - output.len();
     let contents_cut = contents.len() > room;
     if contents_cut {
-        output.push_str(findings::head(&contents, room - CONTENTS_CUT.len()));
+        output.push_str(text::head(&contents, room - CONTENTS_CUT.len()));
         output.push_str(CONTENTS_CUT);
     } else {
         output.push_str(&contents);

@@ -6,29 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{changes::private_name, findings::shortened};
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Level {
-    Full,
-    Partial,
-    None,
-    /// The reviewer did not say, or another build wrote it.
-    #[serde(other)]
-    Unknown,
-}
-
-impl Level {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Partial => "partial",
-            Self::None => "none",
-            Self::Unknown => "unknown",
-        }
-    }
-}
+use crate::{changes::private_name, health::Level, text::shortened};
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct Coverage {
