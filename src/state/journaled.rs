@@ -139,6 +139,14 @@ impl Store {
         blocking: bool,
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        if self.path(id).try_exists()? {
+            if blocking {
+                return Err(
+                    "An older server still runs this follower. Reload its session first.".into(),
+                );
+            }
+            return Ok(None);
+        }
         let mut readable = false;
         let updated = journal.update(id, blocking, |follower| {
             let mut definition = Definition::from_rows(follower)?;
@@ -155,11 +163,6 @@ impl Store {
             let added = definition.next_finding > next_finding;
             Ok(Some((definition.to_rows()?, (result, added))))
         });
-        if blocking && matches!(updated, Ok(None)) && !journal.exists(id)? && self.exists(id)? {
-            return Err(
-                "An older server still runs this follower. Reload its session first.".into(),
-            );
-        }
         let updated = match updated {
             Err(error) if !blocking && !readable => {
                 log_unreadable(&self.saved_at(id), &error);

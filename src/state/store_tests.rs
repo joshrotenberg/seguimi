@@ -492,7 +492,7 @@ fn follower_files_move_into_the_journal() {
     drop(runtime.block_on(store.try_lease(used.id)).unwrap().unwrap());
     assert!(change(used.id).unwrap().is_some());
 
-    let told = store.session_dir(&key).join("reload-told");
+    let told = root.path().join("reload-told/claude-a");
     fs::remove_file(&told).unwrap();
     assert!(store.should_reload(&key).unwrap());
     fs::remove_file(&told).unwrap();

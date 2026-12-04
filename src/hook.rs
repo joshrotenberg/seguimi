@@ -335,7 +335,11 @@ fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>
     lines.log(store, key, event);
     if event == "UserPromptSubmit"
         && lines.text.len() + 1 + RELOAD.len() <= MAX_CONTEXT_BYTES
-        && store.should_reload(key)?
+        // The lines above are already marked as delivered.
+        && store.should_reload(key).unwrap_or_else(|error| {
+            eprintln!("seguimi hook: {}", crate::findings::bounded_redaction(&error.to_string(), 256));
+            false
+        })
     {
         append_note(&mut lines.text, RELOAD, MAX_CONTEXT_BYTES);
         log_delivery(store, key, None, event, 0, Size::of(RELOAD));

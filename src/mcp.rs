@@ -1513,6 +1513,9 @@ impl App {
             return Ok(StartupProgress::Complete);
         }
         let registrations = self.registrations()?;
+        for registration in &registrations {
+            self.store.session_reloaded(&registration.target.key)?;
+        }
         let Some(target) = Self::current(&registrations)? else {
             return Ok(StartupProgress::WaitingForRegistration);
         };
@@ -1522,7 +1525,6 @@ impl App {
                 ..StartupAttempts::default()
             };
         }
-        self.store.session_reloaded(&target.key)?;
         if !self.startup_pass(target, &mut attempts).await? {
             return Ok(StartupProgress::WaitingForFollowers);
         }
@@ -1778,10 +1780,10 @@ fn follower_document(
 ) -> Value {
     let active = worker.is_some_and(Live::active);
     let failures = definition.health.failures;
-    let state = if worker.is_some_and(Live::reviewing) {
-        "reviewing"
-    } else if worker.is_some_and(Live::waiting) {
+    let state = if worker.is_some_and(Live::waiting) {
         "waiting_for_store"
+    } else if worker.is_some_and(Live::reviewing) {
+        "reviewing"
     } else if worker.is_some() && definition.error.is_some()
         || active && failures.is_some_and(|failures| failures.stopped)
     {

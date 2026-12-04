@@ -8410,18 +8410,18 @@ fn follower_files_are_imported_when_their_server_is_gone() {
     fixture.save_as_file(ID);
     let state = fixture.root().join("state");
     let hook = |event| fixture.hook("claude", event);
-    // No server with the journal has run yet.
+    assert!(hook("UserPromptSubmit").is_none());
+    // An older server runs the follower, and none with the journal has started.
+    fs::create_dir_all(state.join("followers/leases")).unwrap();
+    let lease = state.join(format!("followers/leases/{ID}.lock"));
+    let lease = fs::File::create(lease).unwrap();
+    lease.lock().unwrap();
     assert!(hook("PostToolUse").is_none());
     let line = hook("UserPromptSubmit").unwrap();
     assert!(added_context(&line).contains("Reload the session"));
     assert!(hook("UserPromptSubmit").is_none());
     assert!(!state.join("journal.db").exists());
 
-    // An older server still runs the follower.
-    fs::create_dir_all(state.join("followers/leases")).unwrap();
-    let lease = state.join(format!("followers/leases/{ID}.lock"));
-    let lease = fs::File::create(lease).unwrap();
-    lease.lock().unwrap();
     let mut peer = Peer::start(&fixture, |command| {
         command.env("SEGUIMI_AUTO_FOLLOW", "true");
     });
@@ -8439,7 +8439,7 @@ fn follower_files_are_imported_when_their_server_is_gone() {
     let index = state.join(format!("followers/by-session/claude/{ID}"));
     assert!(!index.join(format!("{ID}.json")).exists());
     assert_eq!(fixture.state(ID)["findings"]["0"]["status"], "new");
-    fs::remove_file(index.join("reload-told")).unwrap();
+    fs::remove_file(state.join(format!("reload-told/claude-{ID}"))).unwrap();
     let line = hook("UserPromptSubmit").unwrap();
     let line = added_context(&line);
     assert!(line.contains("Marker 01"), "{line}");
@@ -8454,18 +8454,24 @@ fn another_sessions_imported_follower_asks_for_a_reload() {
         return;
     }
     let fixture = Fixture::new();
-    fixture.seed("quiet", 0);
+    fixture.seed("push", 1);
     fixture.set_owner(ID, ID);
     fixture.save_as_file(ID);
     // No session is registered, so this server belongs to none.
     let mut peer = Peer::start(&fixture, |_| {});
     assert!(!fixture.state_file(ID).exists());
     let hook = || fixture.hook("claude", "UserPromptSubmit");
+    // A line that cannot be recorded does not hold back the items.
+    let told = fixture.root().join("state/reload-told");
+    fs::write(&told, "").unwrap();
+    assert!(added_context(&hook().unwrap()).contains("Marker 01"));
+    fs::remove_file(&told).unwrap();
+    fixture.hook("claude", "SessionEnd");
     assert!(added_context(&hook().unwrap()).contains("Reload the session"));
     assert!(hook().is_none());
     // That hook registered the session with this server.
     wait_until(|| peer.follower(ID)["restored"] == true);
-    let told = format!("state/followers/by-session/claude/{ID}/reload-told");
+    let told = format!("state/reload-told/claude-{ID}");
     fs::remove_file(fixture.root().join(told)).unwrap();
     assert!(hook().is_none());
     assert!(peer.close().unwrap().success());

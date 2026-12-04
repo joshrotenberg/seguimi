@@ -1242,12 +1242,12 @@ impl Store {
     }
 
     fn exists(&self, id: Uuid) -> Result<bool> {
-        if let Some(journal) = self.journal()?
-            && journal.exists(id)?
-        {
-            return Ok(true);
+        // An import adds the row before it moves the file.
+        let file = self.path(id).try_exists()?;
+        match self.journal()? {
+            Some(journal) if !file => journal.exists(id),
+            _ => Ok(file),
         }
-        Ok(self.path(id).try_exists()?)
     }
 
     /// A reviewer session stays one while the journal cannot be read.
@@ -1444,12 +1444,13 @@ impl Store {
     }
 
     pub fn get(&self, id: Uuid) -> Result<Option<Definition>> {
-        if let Some(journal) = self.journal()?
-            && let Some(follower) = journal.get(id)?
-        {
-            return Definition::from_rows(follower).map(Some);
+        let file = read(&self.path(id))?;
+        match self.journal()? {
+            Some(journal) if file.is_none() => {
+                journal.get(id)?.map(Definition::from_rows).transpose()
+            }
+            _ => Ok(file),
         }
-        read(&self.path(id))
     }
 
     pub fn get_readable(&self, id: Uuid) -> Option<Definition> {
@@ -1501,7 +1502,11 @@ impl Store {
 
     pub fn session_followers(&self, key: &SessionKey) -> Result<Vec<Uuid>> {
         match self.journal()? {
-            Some(journal) => journal.session_followers(key.provider.name(), &key.id),
+            Some(journal) => {
+                let mut ids = journal.session_followers(key.provider.name(), &key.id)?;
+                ids.retain(|id| !self.path(*id).exists());
+                Ok(ids)
+            }
             None => ids(&self.session_dir(key)),
         }
     }

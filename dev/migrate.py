@@ -8,8 +8,8 @@ migrate.py items OLD NEW
     build again. Every item, status and comment must still be there.
 
 migrate.py journal OLD NEW
-    Runs without a reviewer, in a temporary directory. OLD keeps followers in
-    files and NEW in the journal. Checks each row of the upgrade table in
+    Runs without a reviewer, in a temporary directory. Both are debug builds.
+    OLD keeps followers in files and NEW in the journal. Checks each row of the upgrade table in
     SPEC.md, then a rollback and a second upgrade.
 
 migrate.py phase1|phase2 BINARY CWD SESSION PROVIDER REVIEWER LABEL [SECOND_TURN_SCRIPT]
@@ -202,7 +202,7 @@ def journal(old, new):
         cwd, transcript, env = prepare(root)
         env["SEGUIMI_TEST_STORE"] = "journal"  # Only a debug build reads it.
         state, other = root / "state", SESSION.replace("dead", "cafe")
-        followers, told = state / "followers", state / f"followers/by-session/claude/{SESSION}/reload-told"
+        followers, told = state / "followers", state / f"reload-told/claude-{SESSION}"
         transcript.with_name(f"{other}.jsonl").write_text("")
 
         def run(binary, event, session=SESSION):

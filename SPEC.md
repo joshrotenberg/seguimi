@@ -1701,8 +1701,7 @@ JSON documents with generated columns for what is queried.
   one. A query replaces the per-session index, and the store's own locking
   replaces the stripe locks. The import still takes the old stripe lock of
   each follower, because an older server edits an inactive follower under
-  that lock alone. Hooks still read the old index, to find follower files
-  that are not imported. The four places that test whether a
+  that lock alone. The four places that test whether a
   follower file exists become journal lookups: three for reviewer records,
   one of them on the hook path, and one in `try_lease`. The journal also
   stores the time of the last write, which `last_active` reads from the file
@@ -1714,8 +1713,7 @@ JSON documents with generated columns for what is queried.
   timeout. If the journal is absent, older, newer or busy, the hook prints no
   item lines and exits 0. The reload line of the upgrade table is the one
   exception. A `UserPromptSubmit` hook sends it at most once an hour per
-  session, and `reload-told` in the old index folder of the session records
-  when. A session
+  session, and a file in `reload-told/` records when. A session
   with a reviewer record gets no output when the journal cannot be read. The
   follower's server counts user prompts since an item was pushed, from the
   transcript.
@@ -1723,7 +1721,8 @@ JSON documents with generated columns for what is queried.
   100 ms for the store. The follower task keeps a finished review and tries a
   busy store again every second, until it is free or the follower is stopped.
   Meanwhile `followers` shows the state `waiting_for_store`. Known limit: a
-  finished review is lost if its server stops during the wait.
+  finished review is lost if its server stops during the wait. The reviewer
+  conversation has then reported its items already and may not repeat them.
   The server does other work in between. A tool call reports that the store
   is busy. The import and the retention pass commit one follower at a time.
   Hook time under a held write lock is measured and recorded under Status.
@@ -1737,19 +1736,22 @@ JSON documents with generated columns for what is queried.
   interrupted, or an older build continued with the file. A file whose lease
   is held stays. Whichever server next takes the lease imports it first, so
   the owning session's startup pass does so when it restores the follower.
-  Until then the follower is read from its file: it counts as a saved follower for auto-follow,
-  `followers` shows it as `leased_elsewhere`, and a change to it is refused
-  with a request to reload its session. An imported follower is marked until
-  a server with the journal takes it, or until the owning session has such a
-  server, whether it restores the follower or not. Hooks run the installed binary, so they read the journal
-  from the moment of the install. The intended results:
+  Until then the follower is read from its file: it counts as a saved
+  follower for auto-follow, `followers` shows it as `leased_elsewhere`, and a
+  change to it is refused with a request to reload its session. An imported
+  follower is marked until a server with the journal takes it, or until the
+  owning session has such a server, whether it restores the follower or not.
+  Known limit: `unfollow` in an older server removes the records that tell the
+  reviewer sessions of imported followers from ordinary ones. The next review
+  of each follower writes its record again. Hooks run the installed binary, so
+  they read the journal from the moment of the install. The intended results:
 
   | Case | Result |
   | --- | --- |
   | A session reloads after the install | Its server imports, restores its followers and clears the mark. |
-  | A session has not reloaded | Its older server keeps its lease and its files. Its reviews are not delivered. A hook that sees a follower file of its session, or an imported follower that its session owns and that is still marked, prints one status line asking for a reload. This line repeats until the reload, at most once an hour. |
+  | A session has not reloaded | Its older server keeps its lease and its files. Its reviews are not delivered. A hook whose session owns a follower that an older server runs, or an imported follower that is still marked, prints one status line asking for a reload. This line repeats until the reload, at most once an hour. |
   | `follow` on an older server after the import | It writes a follower file. The next new server imports it. |
-  | A hook runs before any new server has started | The journal is absent. The hook prints the reload line if its session has follower files, and nothing else. |
+  | A hook runs before any new server has started | The journal is absent. The hook prints the reload line if an older server runs a follower of its session, and nothing else. |
 
   `dev/migrate.py journal` asserts each row with state written by the last
   build before the journal.

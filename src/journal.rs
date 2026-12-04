@@ -129,7 +129,7 @@ impl Journal {
     /// Adds or replaces a follower that a server without the journal saved. It
     /// counts as not seen until its session has a server with the journal.
     pub fn import(&self, id: Uuid, follower: &Follower, updated_at: u64) -> Result<()> {
-        self.write(true, |transaction| {
+        self.write(false, |transaction| {
             transaction.execute(
                 "INSERT INTO followers (id, doc, updated_at, schema_seen) VALUES (?1, '{}', 0, 0) \
                  ON CONFLICT (id) DO UPDATE SET schema_seen = 0, removed_at = NULL",
@@ -142,8 +142,8 @@ impl Journal {
                 params![id.to_string(), i64::try_from(updated_at)?],
             )?;
             Ok(Some(()))
-        })
-        .map(drop)
+        })?
+        .ok_or_else(|| busy().into())
     }
 
     /// Records that a server of this build takes the follower. Returns whether
@@ -170,8 +170,8 @@ impl Journal {
         self.read(|transaction| {
             Ok(transaction.query_row(
                 "SELECT NOT EXISTS (SELECT 1 FROM followers WHERE owner_provider = ?1 \
-                 AND owner_session = ?2 AND schema_seen = 0 AND removed_at IS NULL)",
-                [provider, session],
+                 AND owner_session = ?2 AND schema_seen < ?3 AND removed_at IS NULL)",
+                params![provider, session, VERSION],
                 |row| row.get(0),
             )?)
         })
@@ -366,7 +366,6 @@ fn connect(path: &Path) -> Result<Connection> {
         )
         .into());
     }
-    connection.pragma_update(None, "synchronous", "NORMAL")?;
     migrate(&mut connection)?;
     Ok(connection)
 }

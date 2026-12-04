@@ -3,8 +3,9 @@
 use super::*;
 
 impl Store {
-    /// Imports every follower file that no server uses. The rest stay readable
-    /// as files until a later server start or a lease imports them.
+    /// Imports every follower file that no server uses, until the store is
+    /// busy. The rest stay readable as files until a later server start or a
+    /// lease imports them.
     pub(super) fn import_followers(&self, journal: &Journal) -> Result<()> {
         for id in ids(&self.followers())? {
             let imported = self.open_lease(id).and_then(|lease| match lease {
@@ -16,6 +17,9 @@ impl Store {
                     "seguimi: could not import follower {id} yet: {}",
                     bounded_redaction(&error.to_string(), 256)
                 );
+                if is_busy(&error) {
+                    break;
+                }
             }
         }
         Ok(())
@@ -39,9 +43,9 @@ impl Store {
             record.upgrade_status();
         }
         definition.reviewer_indexed |= self.index_reviewer(&definition);
-        journal.import(id, &definition.to_rows()?, modified_ms(&path).unwrap_or(0))?;
         let imported = self.followers().join("imported");
         fs::create_dir_all(&imported)?;
+        journal.import(id, &definition.to_rows()?, modified_ms(&path).unwrap_or(0))?;
         fs::rename(&path, imported.join(format!("{id}.json")))?;
         if SessionKey::valid_id(&definition.target.key.id) {
             // An obsolete entry is harmless because its file is gone.
@@ -64,18 +68,19 @@ impl Store {
         if self.journal.is_none() {
             return Ok(false);
         }
-        let dir = self.session_dir(key);
-        let told = dir.join("reload-told");
+        let dir = self.root.join("reload-told");
+        let told = dir.join(format!("{}-{}", key.provider, key.id));
         let hour = 60 * 60 * 1000;
         if modified_ms(&told).is_some_and(|at| now_ms().saturating_sub(at) < hour) {
             return Ok(false);
         }
         let owner = Owner::Session(key.clone());
-        let files = ids(&dir)?.into_iter().any(|id| {
-            read_logged::<Definition>(&self.path(id))
-                .is_some_and(|definition| definition.owner.as_ref() == Some(&owner))
+        let runs_file = ids(&self.followers())?.into_iter().any(|id| {
+            self.is_leased(id).unwrap_or(false)
+                && read_logged::<Definition>(&self.path(id))
+                    .is_some_and(|definition| definition.owner.as_ref() == Some(&owner))
         });
-        let outdated = files
+        let outdated = runs_file
             || match self.journal() {
                 Ok(Some(journal)) => !journal.is_session_seen(key.provider.name(), &key.id)?,
                 _ => false,
