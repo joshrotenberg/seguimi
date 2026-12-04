@@ -312,7 +312,7 @@ fn status_line(
         return false;
     }
     let now = crate::state::now_ms();
-    let (id, paused) = (definition.id, definition.paused);
+    let (id, paused, quiet) = (definition.id, definition.paused, definition.is_quiet());
     let label = definition.settings.shown_label();
     let name = label.map_or_else(|| id.to_string(), |label| format!("{id} (\"{label}\")"));
     let settings = &definition.settings;
@@ -329,6 +329,7 @@ fn status_line(
         .tell(&name, paused, now, |line| out.status(id, line, told))
         .is_some()
         || !paused
+            && !quiet
             && out.hook == Hook::Prompt
             && health
                 .notify(&name, now, &returns, |line| out.status(id, line, told))

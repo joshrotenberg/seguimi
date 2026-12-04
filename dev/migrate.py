@@ -334,7 +334,7 @@ def phase(phase, binary, cwd, session, provider, reviewer, label, second=None):
 
     idfile = f"{W}/follower-{label}.id"
     if phase == "phase1":
-        f = tool("follow", {"reviewer": reviewer, "delivery": "quiet", "turn_end": False, "interval_seconds": 0, "tool_calls": 0, "timeout_seconds": 240})
+        f = tool("follow", {"reviewer": reviewer, "turn_end": False, "interval_seconds": 0, "tool_calls": 0, "timeout_seconds": 240})
         print("follow", json.dumps(f)[:300], flush=True); fid = f["id"]; open(idfile, "w").write(fid)
         print("review_now", json.dumps(tool("review_now", {"id": fid}))[:200], flush=True)
         print("after review:", json.dumps(pick(wait(fid, None)), indent=1), flush=True)

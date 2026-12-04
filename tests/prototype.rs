@@ -10202,13 +10202,38 @@ fn followers_saved_with_removed_settings_load_and_their_backlog_is_not_pushed() 
     for event in ["PostToolUse", "Stop"] {
         assert!(fixture.hook("claude", event).is_none());
     }
+    // The first reviews are reported, except the one of the quiet follower.
+    let told: Vec<_> = (0..3)
+        .flat_map(|_| status_lines(fixture.hook("claude", "UserPromptSubmit")))
+        .collect();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(!told.iter().any(|line| line.contains(quiet)));
+    // A point of the second one is at the reopen limit, and the third one stopped.
+    fixture.edit_state(offer, |state| {
+        state["findings"]["2"]["status"] = "resolved".into();
+        state["raised_again"] = json!({"2":{"position":4,"told":false}});
+        state["raised_updates"] = json!([4]);
+        state["update_log"] = json!([0, 1, 2, 2]);
+    });
+    fixture.edit_state(quiet, |state| {
+        state["health"]["failures"] = json!({"count":2,"class":"sign_in","at":1,"stopped":true});
+        state["health"]["stopped"]["active"] = true.into();
+    });
+
     fixture.hook("claude", "SessionStart");
     let mut peer = Peer::start(&fixture, |_| {});
     for id in [push, offer, quiet] {
         wait_until(|| peer.follower(id)["active"] == true);
         assert!(peer.follower(id)["restore_error"].is_null());
     }
-    assert!(fixture.hook("claude", "PostToolUse").is_none());
+    let hook = fixture.hook("claude", "UserPromptSubmit").unwrap();
+    let lines = added_context(&hook);
+    assert_eq!(lines.matches("verify before acting").count(), 1, "{lines}");
+    assert!(lines.contains(&format!("seguimi://items/{offer}-3) reopened")));
+    assert!(lines.contains("stopped after failed reviews (sign-in). Tell the user."));
+    for event in ["UserPromptSubmit", "PostToolUse"] {
+        assert!(fixture.hook("claude", event).is_none());
+    }
 
     // The items of the one with rechecks, one of them disputed.
     assert_eq!(peer.follower(push)["settings"]["tell_user"], "detailed");
@@ -10222,29 +10247,37 @@ fn followers_saved_with_removed_settings_load_and_their_backlog_is_not_pushed() 
     let events: Vec<_> = updates["updates"].as_array().unwrap().iter().collect();
     let events: Vec<_> = events.iter().map(|update| &update["event"]).collect();
     assert_eq!(events[..4], ["new"; 4]);
-    assert_eq!(events[4..], ["reopened"; 4]);
+    // A confirmed fix did not reopen its item.
+    assert_eq!(events[4..], ["reopened"; 3]);
     let closed = peer.tool("item", json!({"id":disputed,"action":"dismiss"}));
     assert_eq!(closed["status"], "dismissed");
     assert_eq!(get(&mut peer, &format!("{push}-4"))["status"], "resolved");
 
     // Waiting items stay readable.
-    for id in [offer, quiet] {
-        assert_eq!(peer.follower(id)["items"]["new"], 3);
+    for (id, waiting) in [(offer, 2), (quiet, 3)] {
+        assert_eq!(peer.follower(id)["items"]["new"], waiting);
     }
     let page = peer.tool("updates", json!({"id":offer}));
-    assert_eq!(page["updates"].as_array().unwrap().len(), 3);
+    assert_eq!(page["updates"].as_array().unwrap().len(), 4);
     assert_eq!(get(&mut peer, &format!("{quiet}-1"))["title"], "Point 1");
 
-    // Only what comes later is pushed.
+    // Only what later reviews report is pushed, also if it was waiting.
+    let point = |title, fingerprint| json!({"severity":"high","title":title,"detail":"Why","fingerprint":fingerprint});
     fixture.fixture_reply(
-        r#"[{"severity":"high","title":"Later point","detail":"Why","fingerprint":"later"}]"#,
+        &json!([point("Later point", "later"), point("Point 3", "point-3")]).to_string(),
     );
     append_claude_turn(&fixture, &fixture.transcript("claude"), "Next ask", "Done.");
     let review = peer.tool("review_now", json!({"id":quiet,"wait_seconds":20}));
     assert_eq!(review["review"]["items"], json!({"high":1}), "{review}");
     let pushed = fixture.hook("claude", "PostToolUse").unwrap();
-    assert!(added_context(&pushed).contains("Later point"));
-    assert!(!added_context(&pushed).contains("Point "));
+    for (title, sent) in [
+        ("Later point", true),
+        ("Point 3", true),
+        ("Point 1", false),
+        ("Point 2", false),
+    ] {
+        assert_eq!(added_context(&pushed).contains(title), sent, "{title}");
+    }
     assert!(fixture.hook("claude", "PostToolUse").is_none());
     let reopened = format!("{quiet}-2");
     peer.tool("item", json!({"id":reopened,"action":"dismiss"}));
@@ -10254,6 +10287,8 @@ fn followers_saved_with_removed_settings_load_and_their_backlog_is_not_pushed() 
     assert!(peer.close().unwrap().success());
 
     // The old build loads this after a rollback, with the settings that it had.
+    let events = fixture.state(push)["update_events"].to_string();
+    assert!(events.contains("recheck_confirmed"), "{events}");
     for (id, saved) in [push, offer, quiet].into_iter().zip(saved) {
         let mut state = fixture.state(id);
         for key in ["delivery", "stop_block", "block_severity", "rechecks"] {

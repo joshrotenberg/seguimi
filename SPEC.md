@@ -1562,12 +1562,15 @@ environment. `follow` and `configure` also ignore the last four, with
 older build. Other unknown keys remain errors, so a setting that an older build does not know must be
 removed from the file before going back to that build.
 
-A follower keeps the retired settings that it was saved with, so an older build
-finds them after a rollback. One that had `quiet` or `offer` delivery is not
-pushed to the session until a server of this build starts it. The items that
-wait then are marked `offered` and are never pushed, because there can be many.
-`updates` and `item` read them, and one that reopens is pushed. The status
-`disputed` of older builds is read as `delivered`.
+A follower keeps the retired settings that it was saved with, except that
+`verbose` is saved as `detailed`. An older build finds them after a rollback.
+Hooks push no items of a follower that had `quiet` or `offer` delivery until a
+server of this build starts it. The items that wait then are marked `offered` and
+are not pushed, because there can be many. `updates` and `item` read them. One that
+a later review reports again, or that reopens, is pushed. With `quiet`, waiting
+notices and status lines are dropped too, except those that say that the follower
+stopped working. The status `disputed` of older builds is read as `delivered`, and
+their event `recheck_confirmed` is not listed.
 
 Environment overrides: `SEGUIMI_AUTO_FOLLOW`, `SEGUIMI_RESTORE`, `SEGUIMI_MAX_DEPTH`, `SEGUIMI_MAX_CONCURRENT_REVIEWS`, `SEGUIMI_HOOKS_ENABLED`,
 `SEGUIMI_REVIEWER_PROVIDER`, and `SEGUIMI_` plus other setting names. `follow`

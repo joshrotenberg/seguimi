@@ -305,7 +305,7 @@ to `follow` or `configure`, it gives one in the reply, except that `profile` and
 
 A saved follower that has one of them still loads. If it had `quiet` or `offer`
 delivery, the items that were waiting are not sent to the agent. `updates` and
-`item` still read them. Items of later reviews are sent.
+`item` still read them. Items that later reviews report are sent.
 
 ## Pace
 

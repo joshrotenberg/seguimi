@@ -169,9 +169,11 @@ pub struct Definition {
 #[serde(rename_all = "snake_case")]
 pub enum UpdateEvent {
     New,
-    // Older builds had events for rechecks.
-    #[serde(alias = "recheck_confirmed", alias = "disputed")]
+    #[serde(alias = "disputed")]
     Reopened,
+    /// From a build with rechecks. `updates` leaves it out.
+    #[schemars(skip)]
+    RecheckConfirmed,
     /// Still reported after it reopened `max_reopens` times. It stays resolved, and
     /// the user decides. `update_events` never has it, because older builds cannot
     /// read it.
@@ -566,16 +568,23 @@ impl Definition {
         self.added.review = Some(json!(entry));
     }
 
-    /// Whether hooks push its items. An older server can still run it with a delivery
-    /// that leaves them to the session.
-    pub fn pushes(&self) -> bool {
-        let delivery = self.settings.unknown.get("delivery");
-        self.server_version() >= VERSION
-            || !matches!(delivery.and_then(Value::as_str), Some("quiet" | "offer"))
+    /// The retired `delivery` of a follower that an older server runs.
+    fn old_delivery(&self) -> Option<&str> {
+        let delivery = self.settings.unknown.get("delivery")?.as_str();
+        delivery.filter(|_| self.server_version() < VERSION)
     }
 
-    /// Takes the follower over from an older server. Items that hooks did not push by
-    /// then are not pushed later, because there can be many.
+    pub fn is_quiet(&self) -> bool {
+        self.old_delivery() == Some("quiet")
+    }
+
+    /// Whether hooks push its items, and do not leave them to the session.
+    pub fn pushes(&self) -> bool {
+        !matches!(self.old_delivery(), Some("quiet" | "offer"))
+    }
+
+    /// Takes the follower over from an older server. Hooks do not push the items that
+    /// it left to the session, because there can be many.
     pub fn take_over(&mut self) {
         if self.server_version() >= VERSION {
             return;
@@ -584,8 +593,11 @@ impl Definition {
         for record in self.findings.values_mut() {
             record.held_back = held_back && record.status() == Status::New;
         }
-        for raised in self.raised_again.values_mut() {
-            raised.told |= held_back;
+        if self.is_quiet() {
+            for raised in self.raised_again.values_mut() {
+                raised.told = true;
+            }
+            self.health.skip_notices();
         }
     }
 
@@ -603,8 +615,8 @@ impl Definition {
             let index = self.update_log.as_ref().map_or(Some(offset), |log| {
                 log.get(offset - self.update_base).copied()
             })?;
-            self.findings
-                .contains_key(&index)
+            let event = self.update_events.get(&(offset + 1));
+            (self.findings.contains_key(&index) && event != Some(&UpdateEvent::RecheckConfirmed))
                 .then_some((offset + 1, index))
         })
     }
@@ -720,6 +732,7 @@ impl Definition {
                 let limit = self.settings.max_reopens;
                 let record = self.findings.get_mut(&index).expect("known item");
                 if record.is_open() {
+                    record.held_back = false;
                     continue;
                 }
                 let unfixed = record.is_unfixed(read_at);
