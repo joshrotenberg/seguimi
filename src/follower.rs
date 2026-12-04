@@ -704,7 +704,7 @@ impl Task {
         Ok(())
     }
 
-    /// Whether this trigger is skipped, because the last reviews were rejected.
+    /// Whether this trigger has to wait, because the last reviews were rejected.
     async fn backs_off(&mut self, control: &Control, reason: &'static str) -> Result<bool> {
         let prompts = self.history.progress.prompts;
         let saving = self.save(|definition| {
@@ -712,12 +712,15 @@ impl Task {
             if !own || definition.review_generation != control.generation {
                 return Ok(None);
             }
-            let skip = definition.rejections.skip(&definition.findings, prompts);
-            definition.check_back_off(state::now_ms());
-            Ok(skip)
+            let now = state::now_ms();
+            let changed = definition.rejections.decide(&definition.findings, prompts);
+            definition.check_back_off(now);
+            let last = definition.last_review.as_ref();
+            let last = last.map(|review| review.start.started_at);
+            let held = definition.rejections.holds(last, now);
+            Ok((changed || held).then_some(held))
         });
-        let skip = saving.await?;
-        if skip != Some(true) {
+        if saving.await? != Some(true) {
             return Ok(false);
         }
         let progress = &mut self.history.progress;

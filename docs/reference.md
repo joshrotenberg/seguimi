@@ -213,10 +213,9 @@ follower one. A review can take 120 seconds and keeps at most three items.
 
 A review is rejected when all its items were dismissed, were repeats of closed
 items, or were findings that nobody touched through two later user prompts. After
-three rejected reviews in a row, the follower skips one trigger before each
-review, then 2, 4, 8 and 16. An item that is acknowledged or resolved, a new
-focus and `configure` with `automatic` end this. A review without items takes one
-step back.
+two rejected reviews in a row, at most one automatic review starts every 30 minutes.
+An item that is acknowledged or resolved, a new focus and `configure` with
+`automatic` end this.
 
 After a failed review, the next one covers the same work, and the failed one uses no
 budget. Timeouts, rate limits, network errors and unknown errors delay automatic

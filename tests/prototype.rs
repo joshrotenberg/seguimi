@@ -9467,7 +9467,7 @@ fn a_follower_backs_off_when_its_reviews_are_rejected() {
             r#"[{{"severity":"high","title":"Point {point}","detail":"Why","fingerprint":"point-{point}"}}]"#
         ));
     };
-    for point in 1..=3 {
+    for point in 1..=2 {
         reply(point);
         append_calls(&fixture, &path, &format!("Ask {point}"), 1);
         peer.wait_reviews(&id, point);
@@ -9476,27 +9476,33 @@ fn a_follower_backs_off_when_its_reviews_are_rejected() {
             json!({"id":format!("{id}-{point}"),"action":"dismiss"}),
         );
     }
-    append_calls(&fixture, &path, "Skipped ask", 1);
+    append_calls(&fixture, &path, "Held ask", 1);
     wait_held(&mut peer, &id, "back_off");
     let told = status_lines(fixture.hook("claude", "UserPromptSubmit"));
     assert!(told[0].contains("reviews less often"), "{told:?}");
-    assert_eq!(fixture.launches("codex").len(), 3);
+    assert_eq!(fixture.launches("codex").len(), 2);
 
-    // The next trigger starts a review that also covers the skipped turn.
-    reply(4);
+    // Half an hour after the last review, the next one also covers the held turn.
+    let earlier = "UPDATE reviews SET doc = json_set(doc, '$.started_at', json_extract(doc, '$.started_at') - 1800000) WHERE doc IS NOT NULL";
+    assert!(fixture.journal().execute(earlier, []).unwrap() > 0);
+    reply(3);
     append_calls(&fixture, &path, "Next ask", 1);
-    peer.wait_reviews(&id, 4);
+    peer.wait_reviews(&id, 3);
     let prompt = fixture.last_launch("codex").prompt;
-    assert!(prompt.contains("Skipped ask") && prompt.contains("Next ask"));
-    peer.tool("item", json!({"id":format!("{id}-4"),"action":"dismiss"}));
-    append_calls(&fixture, &path, "Skipped again", 1);
+    assert!(prompt.contains("Held ask") && prompt.contains("Next ask"));
+    append_calls(&fixture, &path, "Held again", 1);
+    wait_held(&mut peer, &id, "back_off");
+    reply(4);
+    peer.tool("review_now", json!({"id":id}));
+    peer.wait_reviews(&id, 4);
+    append_calls(&fixture, &path, "Held once more", 1);
     wait_held(&mut peer, &id, "back_off");
     reply(5);
     peer.tool("configure", json!({"id":id,"automatic":true}));
     peer.wait_reviews(&id, 5);
     let held = serde_json::from_str::<Value>(&report(&fixture, &["--json"])).unwrap();
-    assert_eq!(held["total"]["held"]["back_off"], 2);
-    assert!(held["total"]["rejected"].as_u64().unwrap() >= 3, "{held}");
+    assert_eq!(held["total"]["held"]["back_off"], 3);
+    assert!(held["total"]["rejected"].as_u64().unwrap() >= 2, "{held}");
     assert!(peer.close().unwrap().success());
     assert_eq!(
         fixture.follower_events(),

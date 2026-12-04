@@ -642,7 +642,6 @@ impl App {
             let keys = (!keys.is_empty()).then(|| keys.join(", "));
             stored.log("restored", keys);
             stored.health.task_started(restored_at);
-            stored.rejections.restarted();
             Ok(Some(()))
         })?;
         if updated.is_none() {
