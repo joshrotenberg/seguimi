@@ -284,6 +284,13 @@ impl Record {
         })
     }
 
+    /// Replaces the fields that older builds kept the status in.
+    pub fn upgrade_status(&mut self) {
+        self.status = Some(self.status());
+        self.disposition = None;
+        self.delivered = None;
+    }
+
     pub fn set_status(&mut self, status: Status, at: u64) {
         let previous = self.status();
         if previous == status {

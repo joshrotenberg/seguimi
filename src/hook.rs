@@ -138,15 +138,15 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Val
             }
             Ok(None)
         }
-        Event::UserPromptSubmit => quiet(deliver(&store, &key, "UserPromptSubmit")),
-        Event::PostToolUse => quiet(deliver(&store, &key, "PostToolUse")),
-        Event::Stop => quiet(stop(&store, &key)),
+        Event::UserPromptSubmit => deliver(&store, &key, "UserPromptSubmit"),
+        Event::PostToolUse => deliver(&store, &key, "PostToolUse"),
+        Event::Stop => stop(&store, &key),
     }
 }
 
-/// Without a journal there is nothing to say.
-fn quiet(output: Result<Option<Value>>) -> Result<Option<Value>> {
-    output.or_else(|error| error.is::<Unavailable>().then_some(None).ok_or(error))
+/// Without a journal no follower has anything to say.
+fn quiet(lines: Result<Option<Lines>>) -> Result<Option<Lines>> {
+    lines.or_else(|error| error.is::<Unavailable>().then_some(None).ok_or(error))
 }
 
 fn infer_provider(path: Option<&std::path::Path>) -> Result<Provider> {
@@ -229,7 +229,7 @@ impl Lines {
 }
 
 fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
-    let Some(mut lines) = store.batch(|batch| stop_lines(store, key, batch))? else {
+    let Some(mut lines) = quiet(store.batch(|batch| stop_lines(store, key, batch)))? else {
         return Ok(None);
     };
     if lines.text.is_empty() {
@@ -329,10 +329,17 @@ fn log_delivery(
 }
 
 fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>> {
-    let Some(lines) = store.batch(|batch| new_lines(store, key, event, batch))? else {
-        return Ok(None);
-    };
+    const RELOAD: &str = "[seguimi] status, not a review item. This session runs an older seguimi, so its reviews are not shown. Reload the session to show them. Tell the user.";
+    let saved = store.batch(|batch| new_lines(store, key, event, batch));
+    let mut lines = quiet(saved)?.unwrap_or_default();
     lines.log(store, key, event);
+    if event == "UserPromptSubmit"
+        && lines.text.len() + 1 + RELOAD.len() <= MAX_CONTEXT_BYTES
+        && store.should_reload(key)?
+    {
+        append_note(&mut lines.text, RELOAD, MAX_CONTEXT_BYTES);
+        log_delivery(store, key, None, event, 0, Size::of(RELOAD));
+    }
     let output = (!lines.text.is_empty()).then(|| {
         json!({
             "hookSpecificOutput": { "hookEventName": event, "additionalContext": lines.text }

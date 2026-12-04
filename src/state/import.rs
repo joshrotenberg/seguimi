@@ -1,0 +1,89 @@
+//! Moves follower files of older builds into the journal.
+
+use super::*;
+
+impl Store {
+    /// Imports every follower file that no server uses. The rest stay readable
+    /// as files until a later server start or a lease imports them.
+    pub(super) fn import_followers(&self, journal: &Journal) -> Result<()> {
+        for id in ids(&self.followers())? {
+            let imported = self.open_lease(id).and_then(|lease| match lease {
+                Some(_lease) => self.import(journal, id),
+                None => Ok(()),
+            });
+            if let Err(error) = imported {
+                eprintln!(
+                    "seguimi: could not import follower {id} yet: {}",
+                    bounded_redaction(&error.to_string(), 256)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The caller holds the lease. A file that is still there wins over the
+    /// journal: either an import was interrupted, or the user went back to an
+    /// older build that continued with the file.
+    pub(super) fn import(&self, journal: &Journal, id: Uuid) -> Result<()> {
+        let path = self.path(id);
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        // An older server changes an inactive follower under this lock alone.
+        let _lock = lock(&self.lock_path(id), true)?;
+        let Some(mut definition) = read::<Definition>(&path)? else {
+            return Ok(());
+        };
+        definition.cap_history();
+        for record in definition.findings.values_mut() {
+            record.upgrade_status();
+        }
+        definition.reviewer_indexed |= self.index_reviewer(&definition);
+        journal.import(id, &definition.to_rows()?, modified_ms(&path).unwrap_or(0))?;
+        let imported = self.followers().join("imported");
+        fs::create_dir_all(&imported)?;
+        fs::rename(&path, imported.join(format!("{id}.json")))?;
+        if SessionKey::valid_id(&definition.target.key.id) {
+            // An obsolete entry is harmless because its file is gone.
+            let _ = self.remove_from_index(id, &definition.target.key);
+        }
+        Ok(())
+    }
+
+    /// Hooks stop asking a session to reload once its server has the journal.
+    pub fn session_reloaded(&self, key: &SessionKey) -> Result<()> {
+        match self.journal()? {
+            Some(journal) => journal.session_seen(key.provider.name(), &key.id),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether an older server still runs followers of this session, at most
+    /// once an hour.
+    pub fn should_reload(&self, key: &SessionKey) -> Result<bool> {
+        if self.journal.is_none() {
+            return Ok(false);
+        }
+        let dir = self.session_dir(key);
+        let told = dir.join("reload-told");
+        let hour = 60 * 60 * 1000;
+        if modified_ms(&told).is_some_and(|at| now_ms().saturating_sub(at) < hour) {
+            return Ok(false);
+        }
+        let owner = Owner::Session(key.clone());
+        let files = ids(&dir)?.into_iter().any(|id| {
+            read_logged::<Definition>(&self.path(id))
+                .is_some_and(|definition| definition.owner.as_ref() == Some(&owner))
+        });
+        let outdated = files
+            || match self.journal() {
+                Ok(Some(journal)) => !journal.is_session_seen(key.provider.name(), &key.id)?,
+                _ => false,
+            };
+        if outdated {
+            fs::create_dir_all(&dir)?;
+            write(&told, &now_ms())?;
+        }
+        Ok(outdated)
+    }
+}

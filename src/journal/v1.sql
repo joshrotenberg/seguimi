@@ -3,7 +3,8 @@ CREATE TABLE followers (
     doc TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
     removed_at INTEGER,
-    -- Schema version of the server that last activated the follower.
+    -- Schema version of the last server that took the follower. An imported
+    -- follower has 0 until its session has a server with the journal.
     schema_seen INTEGER NOT NULL,
     target_provider TEXT GENERATED ALWAYS AS (json_extract(doc, '$.target.provider')) VIRTUAL,
     target_session TEXT GENERATED ALWAYS AS (json_extract(doc, '$.target.id')) VIRTUAL,

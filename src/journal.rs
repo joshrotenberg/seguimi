@@ -126,6 +126,71 @@ impl Journal {
         .ok_or_else(|| "follower was not created".into())
     }
 
+    /// Adds or replaces a follower that a server without the journal saved. It
+    /// counts as not seen until its session has a server with the journal.
+    pub fn import(&self, id: Uuid, follower: &Follower, updated_at: u64) -> Result<()> {
+        self.write(true, |transaction| {
+            transaction.execute(
+                "INSERT INTO followers (id, doc, updated_at, schema_seen) VALUES (?1, '{}', 0, 0) \
+                 ON CONFLICT (id) DO UPDATE SET schema_seen = 0, removed_at = NULL",
+                [id.to_string()],
+            )?;
+            let (_, stored) = load(transaction, id)?.ok_or("follower was not imported")?;
+            save(transaction, id, follower, &stored)?;
+            transaction.execute(
+                "UPDATE followers SET updated_at = ?2 WHERE id = ?1",
+                params![id.to_string(), i64::try_from(updated_at)?],
+            )?;
+            Ok(Some(()))
+        })
+        .map(drop)
+    }
+
+    /// Records that a server of this build takes the follower. Returns whether
+    /// the follower exists.
+    pub fn seen(&self, id: Uuid) -> Result<bool> {
+        let id = id.to_string();
+        let seen = self.read(|transaction| {
+            let query = "SELECT schema_seen FROM followers WHERE id = ?1 AND removed_at IS NULL";
+            Ok(transaction
+                .query_row(query, [&id], |row| row.get::<_, i64>(0))
+                .optional()?)
+        })?;
+        if seen.is_some_and(|seen| seen < VERSION) {
+            self.write(true, |transaction| {
+                let update = "UPDATE followers SET schema_seen = ?2 WHERE id = ?1";
+                Ok(Some(transaction.execute(update, params![id, VERSION])?))
+            })?;
+        }
+        Ok(seen.is_some())
+    }
+
+    /// Whether a server of this build has seen all followers the session owns.
+    pub fn is_session_seen(&self, provider: &str, session: &str) -> Result<bool> {
+        self.read(|transaction| {
+            Ok(transaction.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM followers WHERE owner_provider = ?1 \
+                 AND owner_session = ?2 AND schema_seen = 0 AND removed_at IS NULL)",
+                [provider, session],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub fn session_seen(&self, provider: &str, session: &str) -> Result<()> {
+        if self.is_session_seen(provider, session)? {
+            return Ok(());
+        }
+        self.write(true, |transaction| {
+            Ok(Some(transaction.execute(
+                "UPDATE followers SET schema_seen = ?3 \
+                 WHERE owner_provider = ?1 AND owner_session = ?2 AND schema_seen < ?3",
+                params![provider, session, VERSION],
+            )?))
+        })
+        .map(drop)
+    }
+
     pub fn get(&self, id: Uuid) -> Result<Option<Follower>> {
         self.read(|transaction| Ok(load(transaction, id)?.map(|(follower, _)| follower)))
     }

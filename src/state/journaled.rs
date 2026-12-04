@@ -4,7 +4,7 @@ use super::*;
 use crate::journal::{Follower, Rows};
 
 impl Definition {
-    fn to_rows(&self) -> Result<Follower> {
+    pub(super) fn to_rows(&self) -> Result<Follower> {
         let Value::Object(mut doc) = serde_json::to_value(self)? else {
             unreachable!("a definition is an object");
         };
@@ -104,12 +104,15 @@ impl Store {
     }
 
     pub(super) fn lease_journaled(&self, journal: &Journal, id: Uuid) -> Result<Option<Lease>> {
-        let lease = self.open_lease(id)?;
-        if lease.is_some() && !journal.exists(id)? {
+        let Some(lease) = self.open_lease(id)? else {
+            return Ok(None);
+        };
+        self.import(journal, id)?;
+        if !journal.seen(id)? {
             remove_file(&self.lease_path(id))?;
             return Ok(None);
         }
-        Ok(lease)
+        Ok(Some(lease))
     }
 
     pub(super) fn create_journaled(
@@ -152,6 +155,11 @@ impl Store {
             let added = definition.next_finding > next_finding;
             Ok(Some((definition.to_rows()?, (result, added))))
         });
+        if blocking && matches!(updated, Ok(None)) && !journal.exists(id)? && self.exists(id)? {
+            return Err(
+                "An older server still runs this follower. Reload its session first.".into(),
+            );
+        }
         let updated = match updated {
             Err(error) if !blocking && !readable => {
                 log_unreadable(&self.saved_at(id), &error);

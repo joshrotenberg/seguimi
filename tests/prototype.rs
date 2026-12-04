@@ -306,6 +306,26 @@ esac
             .unwrap() as u64
     }
 
+    /// Leaves a follower as a build without the journal has it.
+    fn save_as_file(&self, id: &str) {
+        let state = self.state(id);
+        for file in fs::read_dir(self.root().join("state")).unwrap() {
+            let file = file.unwrap();
+            if file.file_name().to_string_lossy().starts_with("journal.db") {
+                fs::remove_file(file.path()).unwrap();
+            }
+        }
+        let target = &state["target"];
+        let (provider, session) = (&target["provider"], &target["id"]);
+        let index = self.root().join("state/followers/by-session");
+        let index = index
+            .join(provider.as_str().unwrap())
+            .join(session.as_str().unwrap());
+        fs::create_dir_all(&index).unwrap();
+        fs::write(index.join(format!("{id}.json")), "").unwrap();
+        fs::write(self.state_file(id), state.to_string()).unwrap();
+    }
+
     fn fixture_reply(&self, reply: &str) {
         self.provider_reply("codex", reply);
     }
@@ -1362,12 +1382,12 @@ fn reviewer_sessions_are_excluded_from_implicit_selection_for_both_providers() {
         );
         assert!(first.close().unwrap().success());
         fixture.assert_stopped(provider);
-        if provider == "claude" && !JOURNAL {
+        if provider == "claude" {
             // Exercise upgrading a saved reviewer from before depth records.
             fs::write(&reviewer_record, "1").unwrap();
-            fixture.edit_state(&id, |state| {
-                state.as_object_mut().unwrap().remove("reviewer_indexed");
-            });
+            let mut state = fixture.state(&id);
+            state.as_object_mut().unwrap().remove("reviewer_indexed");
+            fs::write(fixture.state_file(&id), state.to_string()).unwrap();
         }
 
         fs::write(&reviewer_path, metadata.to_string() + "\n").unwrap();
@@ -8377,6 +8397,79 @@ fn a_busy_store_delays_a_review_and_does_not_end_the_follower() {
         assert!(stopping.elapsed() < Duration::from_millis(900));
         fixture.assert_stopped("codex");
     }
+}
+
+#[test]
+fn follower_files_are_imported_when_their_server_is_gone() {
+    if !JOURNAL {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.seed("push", 1);
+    fixture.set_owner(ID, ID);
+    fixture.save_as_file(ID);
+    let state = fixture.root().join("state");
+    let hook = |event| fixture.hook("claude", event);
+    // No server with the journal has run yet.
+    assert!(hook("PostToolUse").is_none());
+    let line = hook("UserPromptSubmit").unwrap();
+    assert!(added_context(&line).contains("Reload the session"));
+    assert!(hook("UserPromptSubmit").is_none());
+    assert!(!state.join("journal.db").exists());
+
+    // An older server still runs the follower.
+    fs::create_dir_all(state.join("followers/leases")).unwrap();
+    let lease = state.join(format!("followers/leases/{ID}.lock"));
+    let lease = fs::File::create(lease).unwrap();
+    lease.lock().unwrap();
+    let mut peer = Peer::start(&fixture, |command| {
+        command.env("SEGUIMI_AUTO_FOLLOW", "true");
+    });
+    let row = peer.follower(ID);
+    assert_eq!(row["leased_elsewhere"], true);
+    let reply = peer.tool_reply("item", json!({"id":format!("{ID}-1"),"action":"ack"}));
+    assert!(reply.to_string().contains("older server"), "{reply}");
+    assert!(fixture.state_file(ID).exists());
+
+    drop(lease);
+    wait_until(|| peer.follower(ID)["restored"] == true);
+    let all = peer.tool("followers", json!({"all":true}));
+    assert_eq!(all["followers"].as_array().unwrap().len(), 1);
+    assert!(state.join(format!("followers/imported/{ID}.json")).exists());
+    let index = state.join(format!("followers/by-session/claude/{ID}"));
+    assert!(!index.join(format!("{ID}.json")).exists());
+    assert_eq!(fixture.state(ID)["findings"]["0"]["status"], "new");
+    fs::remove_file(index.join("reload-told")).unwrap();
+    let line = hook("UserPromptSubmit").unwrap();
+    let line = added_context(&line);
+    assert!(line.contains("Marker 01"), "{line}");
+    assert!(!line.contains("Reload"), "{line}");
+    assert!(peer.close().unwrap().success());
+    fixture.assert_no_provider();
+}
+
+#[test]
+fn another_sessions_imported_follower_asks_for_a_reload() {
+    if !JOURNAL {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.seed("quiet", 0);
+    fixture.set_owner(ID, ID);
+    fixture.save_as_file(ID);
+    // No session is registered, so this server belongs to none.
+    let mut peer = Peer::start(&fixture, |_| {});
+    assert!(!fixture.state_file(ID).exists());
+    let hook = || fixture.hook("claude", "UserPromptSubmit");
+    assert!(added_context(&hook().unwrap()).contains("Reload the session"));
+    assert!(hook().is_none());
+    // That hook registered the session with this server.
+    wait_until(|| peer.follower(ID)["restored"] == true);
+    let told = format!("state/followers/by-session/claude/{ID}/reload-told");
+    fs::remove_file(fixture.root().join(told)).unwrap();
+    assert!(hook().is_none());
+    assert!(peer.close().unwrap().success());
+    fixture.assert_no_provider();
 }
 
 #[test]

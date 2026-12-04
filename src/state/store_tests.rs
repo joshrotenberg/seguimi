@@ -433,3 +433,86 @@ fn a_changed_finding_list_is_announced(journal: bool) {
         assert_eq!(announced(&store.list_changed), grown);
     }
 }
+
+#[test]
+fn follower_files_move_into_the_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let files = open(root.path(), false);
+    let mut old = definition("a", &["one", "two"]);
+    old.activated_at = None;
+    old.last_review = None;
+    let used = definition("a", &["three"]);
+    drop(files.create(&old).unwrap());
+    let lease = files.create(&used).unwrap();
+    // An older format, last written long ago.
+    let mut value = document(&old);
+    let mut list: Vec<_> = value["findings"]
+        .as_object()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    list[0].as_object_mut().unwrap().remove("status");
+    list[0]["disposition"] = "dismissed".into();
+    value["findings"] = list.into();
+    let path = files.path(old.id);
+    fs::write(&path, value.to_string()).unwrap();
+    let written = UNIX_EPOCH + Duration::from_millis(7000);
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_modified(written).unwrap();
+
+    let store = open(root.path(), true);
+    let read = |id| store.get(id).unwrap().unwrap();
+    store.index_saved_followers().unwrap();
+    assert!(!path.exists());
+    let imported = read(old.id);
+    assert_eq!(imported.findings[&0].status(), Status::Dismissed);
+    assert!(document(&imported)["findings"]["0"]["disposition"].is_null());
+    assert_eq!(imported.findings[&1].finding.title, "two");
+    assert_eq!(store.last_active(&imported), 7000);
+    let key = key("a");
+    assert_eq!(store.session_followers(&key).unwrap(), [old.id]);
+    assert!(store.should_reload(&key).unwrap());
+    assert!(!store.should_reload(&key).unwrap());
+
+    // An older server runs the other one.
+    assert!(files.path(used.id).exists());
+    assert_eq!(document(&read(used.id)), document(&used));
+    let mut ids = [old.id, used.id];
+    ids.sort_unstable();
+    assert_eq!(store.ids().unwrap(), ids);
+    let change = |id| store.update(id, true, |_| Ok(Some(())));
+    assert!(change(used.id).is_err());
+    assert!(change(old.id).unwrap().is_some());
+    drop(lease);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    drop(runtime.block_on(store.try_lease(used.id)).unwrap().unwrap());
+    assert!(change(used.id).unwrap().is_some());
+
+    let told = store.session_dir(&key).join("reload-told");
+    fs::remove_file(&told).unwrap();
+    assert!(store.should_reload(&key).unwrap());
+    fs::remove_file(&told).unwrap();
+    store.session_reloaded(&key).unwrap();
+    assert!(!store.should_reload(&key).unwrap());
+}
+
+#[test]
+fn a_follower_file_replaces_the_journals_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path(), true);
+    let mut definition = definition("a", &["one", "two"]);
+    drop(store.create(&definition).unwrap());
+    store.remove(definition.id).unwrap();
+    definition.findings.remove(&0);
+    definition.reviewer_indexed = true;
+    write(&store.path(definition.id), &definition).unwrap();
+    store.index_saved_followers().unwrap();
+    let imported = store.get(definition.id).unwrap().unwrap();
+    assert_eq!(document(&imported), document(&definition));
+    assert_eq!(store.ids().unwrap(), [definition.id]);
+    assert!(!store.path(definition.id).exists());
+}

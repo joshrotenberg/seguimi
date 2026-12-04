@@ -1522,6 +1522,7 @@ impl App {
                 ..StartupAttempts::default()
             };
         }
+        self.store.session_reloaded(&target.key)?;
         if !self.startup_pass(target, &mut attempts).await? {
             return Ok(StartupProgress::WaitingForFollowers);
         }

@@ -1242,10 +1242,12 @@ impl Store {
     }
 
     fn exists(&self, id: Uuid) -> Result<bool> {
-        match self.journal()? {
-            Some(journal) => journal.exists(id),
-            None => Ok(self.path(id).try_exists()?),
+        if let Some(journal) = self.journal()?
+            && journal.exists(id)?
+        {
+            return Ok(true);
         }
+        Ok(self.path(id).try_exists()?)
     }
 
     /// A reviewer session stays one while the journal cannot be read.
@@ -1367,7 +1369,8 @@ impl Store {
     }
 
     pub fn index_saved_followers(&self) -> Result<()> {
-        if self.journal()?.is_some() {
+        if let Some(journal) = self.journal()? {
+            self.import_followers(journal)?;
             self.prune_reviewers_logged();
             return Ok(());
         }
@@ -1386,18 +1389,7 @@ impl Store {
                 if capped {
                     definition.cap_history();
                 }
-                let migrated = !definition.reviewer_indexed
-                    && definition
-                        .saved_session
-                        .as_ref()
-                        .map(SavedReviewer::session_key)
-                        .is_none_or(|key| {
-                            self.record_reviewer_logged(
-                                id,
-                                &key,
-                                definition.depth.saturating_add(1),
-                            )
-                        });
+                let migrated = self.index_reviewer(&definition);
                 if migrated || capped {
                     definition.reviewer_indexed |= migrated;
                     write(&self.path(id), &definition)?;
@@ -1407,6 +1399,19 @@ impl Store {
         }
         self.prune_reviewers_logged();
         Ok(())
+    }
+
+    /// Records the saved reviewer of a follower from before reviewer records.
+    fn index_reviewer(&self, definition: &Definition) -> bool {
+        !definition.reviewer_indexed
+            && definition
+                .saved_session
+                .as_ref()
+                .map(SavedReviewer::session_key)
+                .is_none_or(|key| {
+                    let depth = definition.depth.saturating_add(1);
+                    self.record_reviewer_logged(definition.id, &key, depth)
+                })
     }
 
     fn prune_reviewers_logged(&self) {
@@ -1439,10 +1444,12 @@ impl Store {
     }
 
     pub fn get(&self, id: Uuid) -> Result<Option<Definition>> {
-        match self.journal()? {
-            Some(journal) => journal.get(id)?.map(Definition::from_rows).transpose(),
-            None => read(&self.path(id)),
+        if let Some(journal) = self.journal()?
+            && let Some(follower) = journal.get(id)?
+        {
+            return Definition::from_rows(follower).map(Some);
         }
+        read(&self.path(id))
     }
 
     pub fn get_readable(&self, id: Uuid) -> Option<Definition> {
@@ -1472,20 +1479,24 @@ impl Store {
             )
             .max()
             .or_else(|| {
-                if let Some(journal) = self.journal().ok()? {
-                    return journal.updated_at(definition.id).ok()?;
+                if let Some(journal) = self.journal().ok()?
+                    && let Some(at) = journal.updated_at(definition.id).ok()?
+                {
+                    return Some(at);
                 }
-                let modified = self.path(definition.id).metadata().ok()?.modified().ok()?;
-                Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
+                modified_ms(&self.path(definition.id))
             })
             .unwrap_or_default()
     }
 
     pub fn ids(&self) -> Result<Vec<Uuid>> {
-        match self.journal()? {
-            Some(journal) => journal.ids(),
-            None => ids(&self.followers()),
+        let mut ids = ids(&self.followers())?;
+        if let Some(journal) = self.journal()? {
+            ids.extend(journal.ids()?);
+            ids.sort_unstable();
+            ids.dedup();
         }
+        Ok(ids)
     }
 
     pub fn session_followers(&self, key: &SessionKey) -> Result<Vec<Uuid>> {
@@ -1741,6 +1752,11 @@ pub(crate) fn write(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn modified_ms(path: &Path) -> Option<u64> {
+    let modified = path.metadata().ok()?.modified().ok()?;
+    Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1750,6 +1766,7 @@ pub fn now_ms() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+mod import;
 mod journaled;
 pub use journaled::Batch;
 #[cfg(test)]
