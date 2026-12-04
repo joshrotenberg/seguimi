@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::state::Unknown;
+use crate::{coverage::Level, state::Unknown};
 
 const MINUTE: u64 = 60 * 1000;
 pub const HOUR: u64 = 60 * MINUTE;
@@ -234,6 +234,12 @@ impl Condition {
         self.told = false;
     }
 
+    fn tell(&mut self, line: String, now: u64) -> String {
+        self.told = true;
+        self.told_at = Some(now);
+        line
+    }
+
     /// One that comes back soon after the session was told waits out the hour.
     fn due(&self, now: u64) -> bool {
         self.active && !self.told && !self.cleared_at.is_some_and(|at| within_hour(at, now))
@@ -258,6 +264,11 @@ pub struct Health {
     ended: Condition,
     #[serde(default)]
     unrestored: Condition,
+    #[serde(default)]
+    blind: Condition,
+    /// Reviews in a row that did not see everything.
+    #[serde(default)]
+    partial: u32,
     #[serde(flatten)]
     unknown: Unknown,
 }
@@ -293,6 +304,28 @@ impl Health {
         self.stopped.clear(now);
     }
 
+    /// One review that saw nothing is reported, and so are two in a row that saw
+    /// a part.
+    pub fn covered(&mut self, level: Level, now: u64) {
+        match level {
+            Level::Full => {
+                self.partial = 0;
+                self.blind.clear(now);
+            }
+            Level::Partial | Level::None => {
+                self.partial += 1;
+                self.blind.active |= level == Level::None || self.partial > 1;
+            }
+            Level::Unknown => {}
+        }
+    }
+
+    /// For another session, what earlier reviews saw does not matter.
+    pub fn forget_coverage(&mut self) {
+        self.partial = 0;
+        self.blind = Condition::default();
+    }
+
     pub fn task_ended(&mut self) {
         self.ended.active = true;
     }
@@ -312,10 +345,16 @@ impl Health {
 
     /// How many status lines about this follower went out in the last hour.
     pub fn told_within_hour(&self, now: u64) -> usize {
-        [&self.failing, &self.stopped, &self.ended, &self.unrestored]
-            .into_iter()
-            .filter(|condition| condition.told_at.is_some_and(|at| within_hour(at, now)))
-            .count()
+        [
+            &self.failing,
+            &self.stopped,
+            &self.ended,
+            &self.unrestored,
+            &self.blind,
+        ]
+        .into_iter()
+        .filter(|condition| condition.told_at.is_some_and(|at| within_hour(at, now)))
+        .count()
     }
 
     /// The next status line and the condition it reports. Fixed text only.
@@ -353,11 +392,20 @@ impl Health {
         allowed: impl FnOnce(&str) -> bool,
     ) -> Option<String> {
         let (line, condition) = self.due(id, paused, now)?;
-        allowed(&line).then(|| {
-            condition.told = true;
-            condition.told_at = Some(now);
-            line
-        })
+        allowed(&line).then(|| condition.tell(line, now))
+    }
+
+    /// The same for what the reviews of a working follower did not see.
+    pub fn tell_coverage(
+        &mut self,
+        id: Uuid,
+        now: u64,
+        allowed: impl FnOnce(&str) -> bool,
+    ) -> Option<String> {
+        let line = format!(
+            "[seguimi] status, not a review item. Follower {id} did not see all of what it reviews. Check `followers`."
+        );
+        (self.blind.due(now) && allowed(&line)).then(|| self.blind.tell(line, now))
     }
 }
 
@@ -460,6 +508,23 @@ mod tests {
         }
         // The clock was set back.
         assert!(!failed(3, ErrorClass::Network).held(0));
+    }
+
+    #[test]
+    fn reviews_that_did_not_see_their_target_are_told_once() {
+        let mut health = Health::default();
+        let mut tell = |level, now| {
+            health.covered(level, now);
+            health.tell_coverage(Uuid::nil(), now, |_| true).is_some()
+        };
+        assert!(!tell(Level::Partial, 1));
+        assert!(!tell(Level::Unknown, 2));
+        assert!(tell(Level::Partial, 3));
+        assert!(!tell(Level::None, 4));
+        assert!(!tell(Level::Full, 5));
+        assert!(!tell(Level::None, 6));
+        assert!(tell(Level::None, 5 + HOUR));
+        assert_eq!(health.told_within_hour(6 + HOUR), 1);
     }
 
     #[test]

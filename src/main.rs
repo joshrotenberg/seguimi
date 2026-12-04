@@ -1,5 +1,6 @@
 mod changes;
 mod config;
+mod coverage;
 mod deny;
 mod documents;
 mod findings;
@@ -11,6 +12,7 @@ mod log;
 mod mcp;
 mod plugin;
 mod process;
+mod prompt;
 mod report;
 mod reviewer;
 mod runtime;

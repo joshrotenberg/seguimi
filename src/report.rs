@@ -58,6 +58,8 @@ struct Counts {
     input_tokens: Mean,
     output_tokens: Mean,
     prompt_bytes: Mean,
+    coverage: Tally,
+    kinds: Tally,
     severities: Tally,
     statuses: Tally,
     /// Items that hooks put into sessions, by hook event.
@@ -137,6 +139,9 @@ impl Counts {
                     }
                     _ => {}
                 }
+                if let Some(coverage) = review.coverage {
+                    add(&mut self.coverage, coverage, 1);
+                }
                 self.tool_calls.add(Some(review.tool_calls.into()));
                 self.input_tokens.add(review.input_tokens);
                 self.output_tokens.add(review.output_tokens);
@@ -176,6 +181,8 @@ impl Counts {
             ("reviews", &self.outcomes),
             ("triggers", &self.triggers),
             ("errors", &self.errors),
+            ("coverage", &self.coverage),
+            ("item kinds", &self.kinds),
             ("item severities", &self.severities),
             ("item statuses", &self.statuses),
             ("items pushed", &self.pushed),
@@ -248,6 +255,8 @@ impl Counts {
             (&mut self.outcomes, other.outcomes),
             (&mut self.triggers, other.triggers),
             (&mut self.errors, other.errors),
+            (&mut self.coverage, other.coverage),
+            (&mut self.kinds, other.kinds),
             (&mut self.severities, other.severities),
             (&mut self.statuses, other.statuses),
             (&mut self.pushed, other.pushed),
@@ -297,11 +306,12 @@ fn build(store: &Store, days: u64) -> Result<Report> {
         let mut findings = Counts::default();
         for record in definition.findings.values() {
             if record.created_at().is_some_and(|at| at >= after) {
-                add(&mut findings.severities, record.finding.severity, 1);
+                add(&mut findings.kinds, &record.finding.kind, 1);
+                add(&mut findings.severities, record.finding.rating(), 1);
                 add(&mut findings.statuses, record.status(), 1);
             }
         }
-        if !findings.severities.is_empty() {
+        if !findings.kinds.is_empty() {
             let session = session_name(Some(&definition.target.key));
             sessions.entry(session).or_default().merge(findings.clone());
             followers

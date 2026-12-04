@@ -60,6 +60,7 @@ pub struct Settings {
     // Stored under the old name, because build f96a420 shares the files.
     #[serde(rename = "notes_per_delivery", alias = "lines_per_delivery")]
     pub lines_per_delivery: usize,
+    pub max_items: usize,
     pub stop_block: bool,
     pub rechecks: bool,
     pub timeout_seconds: Option<u32>,
@@ -247,6 +248,8 @@ pub struct Patch {
     /// Item lines sent at once, from 1 to 20.
     #[serde(alias = "notes_per_delivery")]
     pub lines_per_delivery: Option<usize>,
+    /// Items kept from one review, from 1 to 32.
+    pub max_items: Option<usize>,
     /// Block the end of a turn once for each open item.
     pub stop_block: Option<bool>,
     /// Check each resolved item again.
@@ -309,6 +312,7 @@ impl Default for Settings {
             block_severity: Severity::High,
             reviews_per_hour: 6,
             lines_per_delivery: 3,
+            max_items: 3,
             stop_block: false,
             rechecks: false,
             timeout_seconds: None,
@@ -346,6 +350,7 @@ impl Settings {
             block_severity,
             reviews_per_hour,
             lines_per_delivery,
+            max_items,
             stop_block,
             rechecks,
             timeout_seconds,
@@ -389,6 +394,7 @@ impl Settings {
             return Err("initial_context_bytes must be at most 524288".into());
         }
         if !(1..=20).contains(&self.lines_per_delivery)
+            || !(1..=32).contains(&self.max_items)
             || [self.timeout_seconds, self.tool_reviewer.timeout_seconds]
                 .into_iter()
                 .flatten()
@@ -397,7 +403,7 @@ impl Settings {
             || self.reviews_per_hour > 3600
             || self.focus.len() > 4096
         {
-            return Err("invalid settings: lines_per_delivery must be 1 to 20, timeout_seconds 1 to 3600, idle_seconds positive, reviews_per_hour at most 3600, and focus at most 4096 bytes".into());
+            return Err("invalid settings: lines_per_delivery must be 1 to 20, max_items 1 to 32, timeout_seconds 1 to 3600, idle_seconds positive, reviews_per_hour at most 3600, and focus at most 4096 bytes".into());
         }
         Ok(())
     }
