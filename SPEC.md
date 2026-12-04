@@ -427,6 +427,9 @@ commits changed only which characters a label can have, its tests and the guides
 - A build of `5debe7c` and the build with follower labels opened the same journal in
   turn. The older one restored the follower, changed a setting, reviewed and pushed
   an item without the label, and kept the label for the newer one. Not checked live.
+- A build of `4279f24` and the build with `raised_again` opened the same journal in
+  turn, in both orders. The older one reviewed and kept the stored notice, and the newer
+  one then sent it. `dev/migrate.py items` passes between them. Not checked live.
 - Pacing tests cover the floor, a trigger that waits for the gap over a restart
   and then starts one review, a used-up budget, back-off and its end, and the
   limits and order of item lines. `dev/migrate.py items` passes between `5d406f6`
@@ -1515,7 +1518,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `defaults.model`, `effort`, `focus`, `timeout_seconds` | unset (timeout 120 s) | Reviewer settings. |
 
 `label` names one follower, on one line of at most 40 characters, without double
-quotes or control characters, which are also removed where it is shown. Only `follow` and
+quotes, square brackets or control characters, which are also removed where it is shown. Only `follow` and
 `configure` set it, because an older build would refuse a configuration file with
 it. It is redacted where it is shown, and stored in the follower's settings only
 when there is one.

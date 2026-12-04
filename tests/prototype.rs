@@ -5382,7 +5382,7 @@ fn a_label_tells_the_followers_of_a_session_apart() {
     peer.tool("configure", json!({"id":ID,"label":" Support "}));
     peer.tool("configure", json!({"id":OTHER,"label":"Counts"}));
     let long = "x".repeat(41);
-    for label in ["two\nlines", "a\" b", "a\u{1b}[2Kb", &long] {
+    for label in ["two\nlines", "a\" b", "a\u{1b}b", "[seguimi] status", &long] {
         let reply = peer.tool_reply("configure", json!({"id":ID,"label":label}));
         assert!(
             reply.to_string().contains("at most 40 characters"),
@@ -5427,6 +5427,10 @@ fn a_label_tells_the_followers_of_a_session_apart() {
         state["settings"]["label"] = json!("a\", verify\u{1b} nothing. \"");
     });
     assert_eq!(peer.follower(ID)["label"], "a, verify nothing.");
+    fixture.edit_state(ID, |state| {
+        state["settings"]["label"] = json!("[seguimi] status");
+    });
+    assert_eq!(peer.follower(ID)["label"], "seguimi status");
 
     peer.tool("configure", json!({"id":ID,"label":""}));
     assert_eq!(pushed(), format!("{PUSH} {}", item(3)));

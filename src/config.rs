@@ -17,6 +17,9 @@ pub const HISTORY_LIMIT: usize = 512 * 1024;
 /// The length of a follower's label, in characters.
 const MAX_LABEL: usize = 40;
 
+/// Seguimi's own lines start with `[seguimi]`.
+const BRACKETS: [char; 2] = ['[', ']'];
+
 /// Whether a character could end the quoted label in a pushed line early.
 fn ends_label(character: char) -> bool {
     character == '"' || character.is_control()
@@ -433,8 +436,11 @@ impl Settings {
         );
         if let Some(label) = patch.label {
             let label = label.trim();
-            if label.contains(ends_label) || label.chars().count() > MAX_LABEL {
-                return Err(format!("label must be one line of at most {MAX_LABEL} characters, without double quotes or control characters").into());
+            if label.contains(ends_label)
+                || label.contains(BRACKETS)
+                || label.chars().count() > MAX_LABEL
+            {
+                return Err(format!("label must be one line of at most {MAX_LABEL} characters, without double quotes, square brackets or control characters").into());
             }
             self.label = label.to_owned();
         }
@@ -444,7 +450,8 @@ impl Settings {
 
     /// The label as hooks and tools show it.
     pub fn shown_label(&self) -> Option<String> {
-        let label = line(&self.label, MAX_LABEL).replace(ends_label, "");
+        // The redaction of a secret adds brackets of its own.
+        let label = line(&self.label.replace(BRACKETS, ""), MAX_LABEL).replace(ends_label, "");
         Some(label.trim().to_owned()).filter(|label| !label.is_empty())
     }
 
