@@ -148,6 +148,10 @@ pub struct Definition {
     /// keeps it as a field that it does not know.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub raised_again: BTreeMap<usize, RaisedAgain>,
+    /// The updates that say so. They stay when the item reopens or is raised again in
+    /// another session.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub raised_updates: BTreeSet<usize>,
     /// What the current change adds to the follower's history.
     #[serde(skip)]
     pub added: journal::Added,
@@ -171,7 +175,7 @@ pub enum UpdateEvent {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RaisedAgain {
     /// Its position in the updates.
-    position: usize,
+    pub position: usize,
     /// Whether the session was told.
     #[serde(default)]
     pub told: bool,
@@ -181,8 +185,9 @@ pub struct RaisedAgain {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Repeats {
     pub dropped: usize,
-    /// Those that the reviewer had no reason to raise.
-    pub rejected: usize,
+    /// Whether the review raised a point whose item is at the reopen limit. It was
+    /// right to do so, and the user decides.
+    pub at_limit: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -647,8 +652,7 @@ impl Definition {
     }
 
     pub fn event_at(&self, position: usize, index: usize) -> UpdateEvent {
-        let raised = self.raised_again.get(&index);
-        if raised.is_some_and(|raised| raised.position == position) {
+        if self.raised_updates.contains(&position) {
             return UpdateEvent::RaisedAgain;
         }
         self.update_events
@@ -713,6 +717,8 @@ impl Definition {
             self.update_base += excess;
             self.update_events
                 .retain(|position, _| *position > self.update_base);
+            self.raised_updates
+                .retain(|position| *position > self.update_base);
         }
     }
 
@@ -818,9 +824,12 @@ impl Definition {
                 let unfixed = !rechecks && record.is_unfixed(read_at);
                 let at_limit = unfixed && limit > 0 && record.reopens >= limit;
                 let reopens = record.status() == Status::Expired || unfixed && !at_limit;
-                if !reopens && (!at_limit || self.raised_again.contains_key(&index)) {
+                repeats.at_limit |= at_limit;
+                // An item from an earlier session was not raised again in this one.
+                let told = self.raised_again.contains_key(&index)
+                    && record.is_from_current_target(&self.target.key);
+                if !reopens && (!at_limit || told) {
                     repeats.dropped += 1;
-                    repeats.rejected += usize::from(!at_limit);
                     continue;
                 }
                 let at = review.completed_at;
@@ -837,6 +846,7 @@ impl Definition {
                     self.record_reopen(index);
                 } else {
                     let position = self.add_update(index);
+                    self.raised_updates.insert(position);
                     let told = false;
                     self.raised_again
                         .insert(index, RaisedAgain { position, told });
@@ -1571,6 +1581,7 @@ mod tests {
             update_log: None,
             update_events: Default::default(),
             raised_again: Default::default(),
+            raised_updates: Default::default(),
             added: Default::default(),
             unknown: Default::default(),
         }
@@ -1723,7 +1734,7 @@ mod tests {
         };
         let report = |definition: &mut Definition, read_at| {
             let repeats = definition.add(vec![finding("again")], &review, RANGE, read_at);
-            assert_eq!(repeats.rejected, repeats.dropped);
+            assert!(!repeats.at_limit || repeats.dropped == 0);
             (repeats.dropped, definition.findings[&0].status())
         };
         assert_eq!(report(&mut definition, 0), (0, Status::New));
@@ -1738,7 +1749,7 @@ mod tests {
         assert_eq!(report(&mut definition, 9), (0, Status::Resolved));
         assert!(definition.asks_user(0));
         let again = definition.add(vec![finding("again")], &review, RANGE, 9);
-        assert_eq!((again.dropped, again.rejected), (1, 0));
+        assert_eq!((again.dropped, again.at_limit), (1, true));
         definition.settings.max_reopens = 0;
         // Resolved in another session before the follower moved to this one. A
         // later comment does not count as a fix.

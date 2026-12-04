@@ -1277,13 +1277,13 @@ impl Finished<'_> {
             };
             definition.health.record(outcome, at);
             entry.outcome = outcome;
-            // One that was raised again is up to the user, and says nothing about
-            // the reviewer.
-            let mut judged = entry.findings.clone();
-            judged.retain(|index| !definition.raised_again.contains_key(index));
-            definition
-                .rejections
-                .reviewed(returned, &judged, repeats.rejected);
+            // A review that was right about one point is not rejected.
+            let (judged, rejected) = if repeats.at_limit {
+                (&[][..], 0)
+            } else {
+                (&entry.findings[..], repeats.dropped)
+            };
+            definition.rejections.reviewed(returned, judged, rejected);
             entry.rejected = std::mem::take(&mut definition.rejections.unlogged);
             definition.check_back_off(at);
             let starts = &mut definition.review_starts;

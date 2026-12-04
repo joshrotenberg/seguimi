@@ -493,7 +493,7 @@ file is over 8 MiB, the next server that starts renames it to
 
 `seguimi report [--days N] [--json]` counts all of them, for 7 days by default.
 It lists the ten busiest followers and sessions, with totals for the rest.
-Averages are per successful review. An hour counts when the session has an entry
+Averages are per successful review. Tool calls before a failed one are included. An hour counts when the session has an entry
 in it. Items come from the followers that still exist, so `unfollow` leaves
 out theirs.
 

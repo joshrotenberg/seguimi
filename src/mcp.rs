@@ -639,6 +639,7 @@ impl App {
             update_base: 0,
             update_log: None,
             raised_again: Default::default(),
+            raised_updates: Default::default(),
             update_events: Default::default(),
             added: Default::default(),
             unknown: Default::default(),
@@ -1097,11 +1098,8 @@ impl App {
             let mut changed = definition.cursor != previous;
             if caller.is_some_and(|caller| caller.key == definition.target.key) {
                 for (position, index) in &read {
-                    if matches!(
-                        definition.event_at(*position, *index),
-                        UpdateEvent::RaisedAgain
-                    ) && let Some(raised) = definition.raised_again.get_mut(index)
-                    {
+                    let raised = definition.raised_again.get_mut(index);
+                    if let Some(raised) = raised.filter(|raised| raised.position == *position) {
                         changed |= !raised.told;
                         raised.told = true;
                     }
@@ -1123,7 +1121,8 @@ impl App {
                     Update {
                         summary: Summary::new(definition.finding_id(index), record),
                         event,
-                        hint: (matches!(event, UpdateEvent::RaisedAgain)
+                        hint: (event == UpdateEvent::RaisedAgain
+                            && definition.raised_again.contains_key(&index)
                             && record.status() == Status::Resolved)
                             .then(|| record.ask_user()),
                         detail: input.detail.then_some(record.finding.detail.as_str()),

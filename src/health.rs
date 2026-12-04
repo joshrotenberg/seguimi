@@ -142,6 +142,13 @@ pub fn summary(error: &str) -> String {
             })
             .for_each(|reason| push_line(&reason, &mut text));
     }
+    if text.trim().is_empty() {
+        text = if is_error_body(error) {
+            error.to_owned()
+        } else {
+            "The reviewer failed without an error message.".to_owned()
+        };
+    }
     if UNKNOWN_MODEL.iter().any(|sign| text.contains(sign)) {
         text.insert_str(
             0,
@@ -150,6 +157,16 @@ pub fn summary(error: &str) -> String {
     }
     text.truncate(text.trim_end().len());
     text
+}
+
+/// Whether an error message is the JSON body of a response, and not an event of the
+/// CLI, which can quote what the reviewer read.
+fn is_error_body(error: &str) -> bool {
+    serde_json::from_str::<Value>(error).is_ok_and(|body| {
+        let kind = &body["type"];
+        body.is_object()
+            && (kind.is_null() || kind.as_str().is_some_and(|kind| kind.ends_with("error")))
+    })
 }
 
 /// Leave out everything but the errors from lines that are JSON events. The
@@ -623,6 +640,31 @@ mod tests {
             ("Codex review failed.", ErrorClass::Other),
         ] {
             assert_eq!(ErrorClass::of(error), class, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_failed_review_always_has_an_error_text() {
+        let detail = r#"{"detail":"The 'x' model is not supported"}"#;
+        let typed = r#"{"type":"invalid_request_error","detail":"Bad request"}"#;
+        for message in [detail, typed, "Codex review failed."] {
+            assert_eq!(summary(message), message);
+        }
+        let nested = r#"{"type":"error","error":{"type":"x","message":"Bad request"}}"#;
+        assert_eq!(summary(nested), "Bad request");
+
+        let read = r#"{"type":"item.completed","item":{"aggregated_output":"SECRET"}}"#;
+        let result = r#"{"type":"result","is_error":false,"result":"SECRET"}"#;
+        for events in [
+            read.to_owned(),
+            result.to_owned(),
+            format!("{read}\n{detail}"),
+            format!("[{read}]"),
+            String::new(),
+        ] {
+            let text = summary(&events);
+            assert!(!text.is_empty(), "{events}");
+            assert!(!text.contains("SECRET"), "{text}");
         }
     }
 

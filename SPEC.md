@@ -941,7 +941,7 @@ a running review finish and clears any queued manual request.
 
 A failed review leaves its activity, diff and rechecks for the next one and
 uses no budget slot. `last_review` keeps the diagnostics of its error without the
-CLI's result JSON. For a timeout it names the configured limit. When the CLI does not
+CLI's result JSON, and is never empty. For a timeout it names the configured limit. When the CLI does not
 know the model, it names the `model` setting. The error has a class:
 
 | Kind | Classes | What happens |
@@ -1290,12 +1290,13 @@ session. Any other repeat is dropped, and the review counts it in `repeats`.
 
 With rechecks off, a repeat past `max_reopens` is not dropped without a word. The
 item stays `resolved`, gets the new detail as a comment and emits `raised_again`,
-once until it reopens. Push or offer delivers one line with the reopen count that
+once until it reopens, or until it is raised again in another session that the follower
+moved to. Push or offer delivers one line with the reopen count that
 asks the host to consult the user before another fix, whatever the minimum
 severity. `updates` gives the same text in `hint`, and the line is not sent when the
-followed session has read that. These repeats do not count as rejected reviews, so
-they do not lead to back-off. The follower keeps them in `raised_again`, which build
-`4279f24` carries along without reading it. That build shows the event as `reopened`.
+followed session has read that. A review with such a repeat does not count as rejected,
+whatever happens to its other items. The follower keeps them in `raised_again` and
+`raised_updates`, which build `4279f24` carries along without reading them. That build shows the event as `reopened`.
 
 With `rechecks`, off by default, every repeat of a closed item is dropped, and
 reviews check resolved items:
@@ -1707,8 +1708,9 @@ ones from measured cost and outcomes.
 
 **Back-off.** A follower slows down when its reviews are rejected. A review
 is rejected when every item it produced was dismissed, was dropped as a
-repeat (except at the reopen limit), or was a finding that was pushed and left untouched through two
-later user prompts. A note needs no action, so an untouched note does not
+repeat, or was a finding that was pushed and left untouched through two
+later user prompts. A repeat at the reopen limit keeps its review from being rejected.
+A note needs no action, so an untouched note does not
 count. Let `n` be the number of rejected reviews in a row, up to 7. For `n`
 up to 2 nothing changes. From 3, the follower skips `2^(n-3)` triggers
 before each review, which is 16 at most. Only triggers that pass the floor

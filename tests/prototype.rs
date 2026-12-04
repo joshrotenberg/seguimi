@@ -9363,7 +9363,7 @@ fn the_report_averages_over_successful_reviews() {
     fs::write(state.join("review-log.jsonl"), log).unwrap();
     let text = report(&fixture, &[]);
     let line =
-        "per successful review: 15 tool calls, 50 input and - output tokens, 300 prompt bytes";
+        "per successful review: 18 tool calls, 50 input and - output tokens, 300 prompt bytes";
     assert!(text.contains(line), "{text}");
 }
 
@@ -9717,6 +9717,92 @@ fn a_point_raised_again_at_the_reopen_limit_is_told_once() {
         assert_eq!(peer.tool("item", get)["status"], "resolved");
         assert!(peer.close().unwrap().success());
     }
+}
+
+#[test]
+fn another_session_is_told_about_a_point_raised_again_there() {
+    let fixture = Fixture::new();
+    let (mut peer, id, path) = start_reviewed_follower(&fixture);
+    peer.tool("configure", json!({"id":id,"turn_end":false}));
+    fixture.hook("claude", "UserPromptSubmit");
+    let ask = "reopened 2 times, ask the user before another fix";
+    for _ in 0..3 {
+        raise_again(&fixture, &mut peer, &id, &path);
+    }
+    let shown = fixture.hook("claude", "PostToolUse").unwrap();
+    assert!(added_context(&shown).contains(ask));
+    let events = |peer: &mut Peer| {
+        let page = peer.tool("updates", json!({"id":id,"after":0}));
+        let updates = page["updates"].as_array().unwrap().iter();
+        updates
+            .map(|update| update["event"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let before = ["new", "reopened", "reopened", "raised_again"];
+    assert_eq!(events(&mut peer), before);
+    assert!(peer.close().unwrap().success());
+
+    let other = path.with_file_name(format!("{OTHER}.jsonl"));
+    fs::copy(&path, &other).unwrap();
+    let hook = |event| {
+        let mut payload = fixture.payload("claude", event);
+        payload["session_id"] = json!(OTHER);
+        payload["transcript_path"] = json!(other);
+        fixture.hook_input(&payload.to_string(), |_| {})
+    };
+    hook("SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    peer.tool(
+        "follow",
+        json!({"adopt":id,"session":OTHER,"provider":"claude"}),
+    );
+    hook("UserPromptSubmit");
+    assert_eq!(events(&mut peer), before);
+    raise_again(&fixture, &mut peer, &id, &other);
+    let shown = hook("PostToolUse").expect("a line for the other session");
+    assert!(added_context(&shown).contains(ask));
+    raise_again(&fixture, &mut peer, &id, &other);
+    assert!(hook("PostToolUse").is_none());
+    assert_eq!(events(&mut peer)[3..], ["raised_again", "raised_again"]);
+
+    // The earlier events stay what they were after the item reopens.
+    peer.tool("item", json!({"id":format!("{id}-1"),"action":"reopen"}));
+    let after = ["raised_again", "raised_again", "reopened"];
+    assert_eq!(events(&mut peer)[3..], after);
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn a_review_with_a_point_at_the_reopen_limit_is_not_rejected() {
+    let fixture = Fixture::new();
+    let (mut peer, id, path) = start_reviewed_follower(&fixture);
+    peer.tool("configure", json!({"id":id,"turn_end":false}));
+    for _ in 0..2 {
+        raise_again(&fixture, &mut peer, &id, &path);
+    }
+    peer.tool("item", json!({"id":format!("{id}-1"),"action":"resolve"}));
+    let saved = fixture.state(&id)["findings"]["0"].clone();
+    // The first one is told to the session, and the second one is dropped.
+    for number in [2, 3] {
+        let finding = |title: &Value, fingerprint: &Value| json!({"severity":"high", "title":title, "detail":"D", "evidence":"", "fingerprint":fingerprint});
+        let name = json!(format!("new {number}"));
+        let reply = json!([
+            finding(&saved["title"], &saved["fingerprint"]),
+            finding(&name, &name)
+        ]);
+        fixture.fixture_reply(&reply.to_string());
+        append_claude_turn(&fixture, &path, "Next ask", "Done.");
+        peer.tool("review_now", json!({"id":id,"wait_seconds":20}));
+        peer.tool(
+            "item",
+            json!({"id":format!("{id}-{number}"),"action":"dismiss"}),
+        );
+        // Reviews whose items decide whether they are rejected.
+        let undecided = fixture.state(&id)["rejections"]["undecided"].clone();
+        let last = undecided.as_array().and_then(|reviews| reviews.last());
+        assert_ne!(last, Some(&json!([number - 1])));
+    }
+    assert!(peer.close().unwrap().success());
 }
 
 #[test]

@@ -57,7 +57,8 @@ struct Counts {
     held: Tally,
     /// Reviews whose items were not used.
     rejected: usize,
-    // These are averages over the successful reviews. A failed one has no tokens.
+    // These are averages over the successful reviews. The tool calls include those
+    // before a failed review, which the next one covers.
     tool_calls: Mean,
     input_tokens: Mean,
     output_tokens: Mean,
@@ -156,11 +157,10 @@ impl Counts {
                 match review.outcome {
                     // Its tool calls count with the next review.
                     Outcome::Cancelled => return,
-                    Outcome::Skipped => {
+                    Outcome::Skipped | Outcome::Failed => {
                         self.tool_calls.sum += u64::from(review.tool_calls);
                         return;
                     }
-                    Outcome::Failed => return,
                     _ => {}
                 }
                 if let Some(coverage) = review.coverage {
