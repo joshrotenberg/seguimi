@@ -7,7 +7,11 @@
 //! while the turn goes on, `end_turn` or another reason for the message that
 //! ends it. The ending message can span several records, so its end is held
 //! until a record of another message, a user record, a system record or a
-//! short silence shows that it is complete.
+//! short silence shows that it is complete. A tool result with `toolEndsTurn`
+//! ends a turn without another message.
+//!
+//! A prompt is a user record. One that the user sends during a turn is an
+//! attachment of type `queued_command` instead.
 //!
 //! Codex writes `task_started` when a turn begins and `task_complete`, with
 //! the last message, when it ends. `turn_aborted` ends an interrupted turn.
@@ -214,11 +218,9 @@ pub(crate) fn cut(line: &str, units: usize) -> String {
     kept + "..."
 }
 
-/// Decode Claude's known harness records and slash commands. Other markup
-/// can be part of a user's prompt and is preserved.
-fn claude_prompt_source(said: &str, details: bool) -> (Option<String>, String) {
-    // Strip leading wrapper reminders while leaving markup in the user's
-    // own text and command arguments intact.
+/// Strip leading wrapper reminders while leaving markup in the user's own text
+/// and command arguments intact.
+fn without_reminders(said: &str) -> &str {
     let mut plain = trim(said);
     while let Some((_, rest)) = plain
         .strip_prefix("<system-reminder>")
@@ -226,6 +228,13 @@ fn claude_prompt_source(said: &str, details: bool) -> (Option<String>, String) {
     {
         plain = trim(rest);
     }
+    plain
+}
+
+/// Decode Claude's known harness records and slash commands. Other markup
+/// can be part of a user's prompt and is preserved.
+fn claude_prompt_source(said: &str, details: bool) -> (Option<String>, String) {
+    let plain = without_reminders(said);
     if plain.is_empty() {
         return (Some("system-reminder".to_owned()), String::new());
     }
@@ -308,6 +317,33 @@ fn text(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str)
 }
 
+/// The text of a string or of the text blocks in a list.
+fn said(content: Option<&Value>) -> Option<String> {
+    match content? {
+        Value::String(said) => Some(said.clone()),
+        Value::Array(blocks) => {
+            let texts: Vec<&str> = blocks
+                .iter()
+                .filter(|block| text(block.get("type")) == Some("text"))
+                .filter_map(|block| text(block.get("text")))
+                .collect();
+            (!texts.is_empty()).then(|| texts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+/// Whether Claude Code ends the turn at this tool result. It goes on after an
+/// error.
+fn tool_ends_turn(record: &Value, content: Option<&Value>) -> bool {
+    truthy(record.get("toolEndsTurn"))
+        && !content
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|block| truthy(block.get("is_error")))
+}
+
 struct Open {
     n: usize,
     started: Option<i64>,
@@ -343,6 +379,9 @@ pub(crate) struct Steps {
     steers: usize,
     open: Option<Open>,
     pending: Option<Pending>,
+    /// Claude Code: the prompts since the last assistant record, and whether
+    /// each was a queued one.
+    unanswered: Vec<(bool, String)>,
     ending: Option<Ending>,
     /// Codex: the final answer, for a `task_complete` that carries none.
     last: Option<String>,
@@ -364,6 +403,7 @@ impl Steps {
             steers: 0,
             open: None,
             pending: None,
+            unanswered: Vec::new(),
             ending: None,
             last: None,
             cwd: None,
@@ -421,10 +461,10 @@ impl Steps {
 
     fn start(&mut self, at: Option<i64>, trigger: Option<String>, events: &mut Vec<Event>) {
         let n = self.turns + 1;
-        let started = self.pending.as_ref().and_then(|pending| pending.at).or(at);
-        self.started_offset = self
-            .pending
-            .as_ref()
+        // A prompt that the turn before answered did not start this one.
+        let pending = self.pending.take().filter(|pending| !pending.followed);
+        let started = pending.as_ref().and_then(|pending| pending.at).or(at);
+        self.started_offset = pending
             .and_then(|pending| pending.offset)
             .or(self.line_offset);
         self.turns = n;
@@ -433,7 +473,6 @@ impl Steps {
             started,
             codex_prompt_seen: false,
         });
-        self.pending = None;
         events.push(Event::Started {
             n,
             at: started,
@@ -506,6 +545,7 @@ impl Steps {
                 r#""type":"assistant""#,
                 r#""type":"user""#,
                 r#""type":"system""#,
+                r#""type":"queued_command""#,
             ]
             .iter()
             .any(|kind| line.contains(kind)),
@@ -590,6 +630,7 @@ impl Steps {
                 if self.open.is_none() {
                     self.start(at, None, events);
                 }
+                self.unanswered.clear();
                 // A prompt sent during a turn has now had an assistant record.
                 if let Some(pending) = &mut self.pending {
                     pending.followed = true;
@@ -649,32 +690,32 @@ impl Steps {
             }
             Some("user") => {
                 self.flush(events);
-                let said = match content {
-                    Some(Value::String(said)) => Some(said.clone()),
-                    Some(Value::Array(blocks)) => {
-                        if self.details {
-                            events.extend(blocks.iter().filter_map(|block| {
-                                if text(block.get("type")) != Some("tool_result") {
-                                    return None;
-                                }
-                                Some(Event::ToolResult {
-                                    id: text(block.get("tool_use_id"))?.to_owned(),
-                                    output: tool_value(block.get("content")),
-                                })
-                            }));
+                if self.details
+                    && let Some(Value::Array(blocks)) = content
+                {
+                    events.extend(blocks.iter().filter_map(|block| {
+                        if text(block.get("type")) != Some("tool_result") {
+                            return None;
                         }
-                        let texts: Vec<&str> = blocks
-                            .iter()
-                            .filter(|block| text(block.get("type")) == Some("text"))
-                            .filter_map(|block| text(block.get("text")))
-                            .collect();
-                        (!texts.is_empty()).then(|| texts.join("\n"))
-                    }
-                    _ => None,
-                };
+                        Some(Event::ToolResult {
+                            id: text(block.get("tool_use_id"))?.to_owned(),
+                            output: tool_value(block.get("content")),
+                        })
+                    }));
+                }
+                if self.open.is_some() && tool_ends_turn(record, content) {
+                    self.ending = Some(Ending {
+                        message: None,
+                        reason: "tool".to_owned(),
+                        texts: Vec::new(),
+                        at,
+                        seen: None,
+                    });
+                    self.flush(events);
+                }
                 // Tool results, text the CLI wrote itself, compaction
                 // summaries.
-                let Some(said) = said else { return };
+                let Some(said) = said(content) else { return };
                 if truthy(record.get("isMeta")) || truthy(record.get("isCompactSummary")) {
                     return;
                 }
@@ -703,33 +744,65 @@ impl Steps {
                         self.interrupted += 1;
                     }
                     self.pending = None;
+                    self.unanswered.clear();
                     return;
                 }
-                self.pending = Some(Pending {
-                    at,
-                    offset: self.line_offset,
-                    followed: false,
-                });
-                if self.open.is_some() {
-                    self.steers += 1;
+                self.claude_prompt(record, &said, false, events);
+            }
+            Some("attachment") => {
+                let Some(queued) = record.get("attachment") else {
+                    return;
+                };
+                let origin = queued.get("origin").and_then(|origin| origin.get("kind"));
+                // Task notifications and messages of other agents are queued too.
+                if text(queued.get("type")) == Some("queued_command")
+                    && text(queued.get("commandMode")) == Some("prompt")
+                    && text(origin) == Some("human")
+                    && let Some(said) = said(queued.get("prompt"))
+                {
+                    self.flush(events);
+                    self.claude_prompt(record, &said, true, events);
                 }
-                let (tag, plain) = claude_prompt_source(&said, self.details);
-                events.push(Event::Prompt {
-                    at,
-                    head: if self.details {
-                        head(&said)
-                    } else {
-                        String::new()
-                    },
-                    during: self.open_turn(),
-                    text: plain,
-                    tag,
-                    entrypoint: text(record.get("entrypoint")).map(str::to_owned),
-                });
             }
             Some("system") => self.flush(events),
             _ => {}
         }
+    }
+
+    fn claude_prompt(&mut self, record: &Value, said: &str, queued: bool, events: &mut Vec<Event>) {
+        // The same prompt in both kinds of record counts once.
+        let plain = without_reminders(said);
+        if let Some(same) = self
+            .unanswered
+            .iter()
+            .position(|(other, text)| *other != queued && text == plain)
+        {
+            self.unanswered.remove(same);
+            return;
+        }
+        self.unanswered.push((queued, plain.to_owned()));
+        let at = self.record_time(record);
+        self.pending = Some(Pending {
+            at,
+            offset: self.line_offset,
+            followed: false,
+        });
+        if self.open.is_some() {
+            self.steers += 1;
+        }
+        let (tag, plain) = claude_prompt_source(said, self.details);
+        events.push(Event::Prompt {
+            at,
+            head: if self.details {
+                head(said)
+            } else {
+                String::new()
+            },
+            during: self.open_turn(),
+            text: plain,
+            tag,
+            entrypoint: text(record.get("entrypoint")).map(str::to_owned),
+        });
     }
 
     fn codex(&mut self, record: &Value, events: &mut Vec<Event>) {
@@ -1228,6 +1301,123 @@ mod tests {
         );
         assert_eq!(names(&events).len(), 3);
         assert_eq!((counts.ended, counts.stray), (1, 0));
+    }
+
+    fn queued(mode: &str, origin: &str, prompt: Value) -> String {
+        serde_json::json!({
+            "type": "attachment",
+            "timestamp": "2026-11-28T10:00:03.500Z",
+            "attachment": {
+                "type": "queued_command",
+                "prompt": prompt,
+                "commandMode": mode,
+                "origin": {"kind": origin},
+            },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn claude_a_message_queued_during_a_turn_is_a_steer() {
+        let first = queued("prompt", "human", "Also the docs.".into());
+        let second = queued(
+            "prompt",
+            "human",
+            serde_json::json!([
+                {"type": "text", "text": "<system-reminder>From the host.</system-reminder>"},
+                {"type": "image"},
+                {"type": "text", "text": "And the tests."},
+            ]),
+        );
+        let (events, counts) = run(
+            Provider::Claude,
+            &[P1, TOOL, RESULT, &first, &second, END_A],
+        );
+        let steers: Vec<_> = events[4..6]
+            .iter()
+            .map(|event| match event {
+                Event::Prompt {
+                    at,
+                    during,
+                    text,
+                    tag: None,
+                    ..
+                } => (*at, *during, text.as_str()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let at = Some(1_795_860_003_500);
+        assert_eq!(
+            steers,
+            [
+                (at, Some(1), "Also the docs."),
+                (at, Some(1), "And the tests."),
+            ]
+        );
+        assert_eq!((counts.turns, counts.steers, counts.ended), (1, 2, 1));
+    }
+
+    #[test]
+    fn claude_a_queued_record_that_is_not_from_the_user_says_nothing() {
+        let mut steps = Steps::new(Provider::Claude);
+        let mut events = Vec::new();
+        for line in [P1, END_A] {
+            steps.line(line, &mut events);
+        }
+        for (mode, origin) in [
+            ("task-notification", "task-notification"),
+            ("prompt", "peer"),
+            ("bash", "human"),
+        ] {
+            steps.line(&queued(mode, origin, "Not an ask.".into()), &mut events);
+        }
+        assert_eq!(events.len(), 2);
+        assert!(steps.has_ending());
+    }
+
+    #[test]
+    fn claude_a_prompt_in_both_kinds_of_record_counts_once() {
+        let steer = queued("prompt", "human", "Also the docs.".into());
+        for both in [[&steer, STEER], [STEER, &steer]] {
+            let (_, counts) = run(Provider::Claude, &[P1, TOOL, both[0], both[1], END_A]);
+            assert_eq!(counts.steers, 1);
+        }
+        // The user can send the same text again.
+        for again in [
+            vec![P1, TOOL, &steer, &steer, END_A],
+            vec![P1, TOOL, &steer, TOOL, STEER, END_A],
+        ] {
+            assert_eq!(run(Provider::Claude, &again).1.steers, 2);
+        }
+    }
+
+    #[test]
+    fn claude_a_steer_that_was_answered_does_not_start_the_next_turn() {
+        let next = r#"{"type":"assistant","timestamp":"2026-11-28T11:00:00.000Z","message":{"id":"m3","stop_reason":"tool_use","content":[]}}"#;
+        let (events, _) = run(Provider::Claude, &[P1, TOOL, STEER, END_A, next]);
+        assert!(matches!(
+            events.last(),
+            Some(Event::Started {
+                n: 2,
+                at: Some(1_795_863_600_000),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn claude_a_tool_result_can_end_the_turn() {
+        let result = r#"{"type":"user","toolEndsTurn":true,"message":{"content":[{"type":"tool_result","content":"ok"}]}}"#;
+        let (events, counts) = run(Provider::Claude, &[P1, TOOL, result, RESULT, P1]);
+        assert_eq!(
+            names(&events)[4..],
+            ["ended 1 tool: ", "prompt: Fix the test."]
+        );
+        assert_eq!((counts.ended, counts.stray, counts.steers), (1, 0, 0));
+
+        let failed = result.replace(r#""content":"ok""#, r#""is_error":true"#);
+        let (_, counts) = run(Provider::Claude, &[P1, TOOL, &failed, END_A]);
+        assert_eq!((counts.turns, counts.ended), (1, 1));
     }
 
     const STARTED: &str = r#"{"type":"event_msg","timestamp":"2026-11-28T10:00:00.000Z","payload":{"type":"task_started"}}"#;

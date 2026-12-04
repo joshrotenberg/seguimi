@@ -169,7 +169,9 @@ fn tail(file: &SessionFile, limit: usize, at_turn: bool) -> io::Result<(Vec<u8>,
             .drain(..)
             .any(|event| matches!(event, Event::Prompt { tag: None, .. }))
         {
-            last_user = Some(position);
+            // A prompt in an open turn belongs to that turn.
+            let turn = steps.open_turn().and(steps.context_offset());
+            last_user = Some(turn.unwrap_or(position));
         }
         position += line.len() as u64;
     }
@@ -427,6 +429,44 @@ mod tests {
         assert!(start > saved);
         assert!(events.is_empty());
         assert!(Follow::open_tail_after(&file, 8192, saved - 1).is_err());
+    }
+
+    #[test]
+    fn a_queued_claude_prompt_after_the_saved_position_is_a_steer() {
+        const TOOL: &str =
+            r#"{"type":"assistant","message":{"id":"m0","stop_reason":"tool_use","content":[]}}"#;
+        const QUEUED: &str = r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":"And this."}}"#;
+        let dir = TestDir::new();
+        let file = write(&dir, "s.jsonl", &[P1, END, P1, TOOL]);
+        let saved = file.path.metadata().unwrap().len();
+        append(&file, &format!("{QUEUED}\n{TOOL}\n"));
+
+        let (follow, events, _) = Follow::open_tail_after(&file, 8192, saved).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Prompt { during: Some(2), text, .. }] if text == "And this."
+        ));
+        let (_, events, _) =
+            Follow::open_tail_after(&file, 8192, follow.position().unwrap()).unwrap();
+        assert!(events.is_empty());
+
+        // The turn of the latest ask starts at its first prompt, also after a turn
+        // that the harness started.
+        let turn = (P1.len() + END.len() + 2) as u64;
+        assert_eq!(replay_turn_tail(&file, 8192).unwrap().1, turn);
+        const TASK: &str = r#"{"type":"user","message":{"content":"<task-notification>Done</task-notification>"}}"#;
+        append(&file, &format!("{END}\n{TASK}\n{TOOL}\n"));
+        assert_eq!(replay_turn_tail(&file, 8192).unwrap().1, turn);
+
+        let codex = write(
+            &dir,
+            NAME,
+            &[
+                STARTED, COMPLETE, STARTED, PROMPT, COMPLETE, STARTED, COMPLETE,
+            ],
+        );
+        let turn = (STARTED.len() + COMPLETE.len() + 2) as u64;
+        assert_eq!(replay_turn_tail(&codex, 8192).unwrap().1, turn);
     }
 
     #[test]

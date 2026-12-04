@@ -5012,6 +5012,37 @@ fn first_manual_review_keeps_codex_activity_before_a_steer() {
 }
 
 #[test]
+fn a_message_queued_during_a_claude_turn_is_the_latest_ask() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let queued = |mode: &str, origin: &str, text: &str| json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":mode,"origin":{"kind":origin},"prompt":text}});
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    append(
+        &path,
+        &[
+            claude_prompt(&fixture.cwd, "Original ask"),
+            json!({"type":"assistant","message":{"id":"one","stop_reason":"tool_use","content":[{"type":"text","text":"Activity before steer"}]}}),
+            queued("prompt", "human", &format!("Steering ask {token}")),
+            queued("prompt", "peer", "Message of another session"),
+            queued("task-notification", "task-notification", "Task done"),
+            claude_end("Activity after steer"),
+        ],
+    );
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID,"provider":"claude","capture_diff":false}));
+    peer.tool("review_now", json!({"id":id}));
+    peer.wait_reviews(&id, 1);
+    let prompt = fixture.last_launch("codex").prompt;
+    assert!(prompt.contains("Latest user ask\nSteering ask [redacted:"));
+    assert!(!prompt.contains(&token));
+    assert!(prompt.contains("Activity before steer"));
+    assert!(!prompt.contains("Message of another session"));
+    assert!(!prompt.contains("Task done"));
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
 fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
     let fixture = Fixture::new();
     let (mut first, id, path) = start_reviewed_follower(&fixture);
