@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     config::{Settings, Severity},
     health::{frees_at, within_hour},
-    log::{self, Log, Size},
+    log::{self, Entry, Size},
     storage::{SessionKey, now_ms},
 };
 
@@ -65,7 +65,7 @@ impl Hook {
 /// What one hook sends.
 #[derive(Clone)]
 pub struct Outgoing {
-    hook: Hook,
+    pub hook: Hook,
     context: String,
     user: String,
     /// The last line about what the agent tells the user.
@@ -208,13 +208,9 @@ impl Outgoing {
         added
     }
 
-    /// Adds the status line of a session that runs an older build, if `due`.
-    pub fn reload(&mut self, due: impl FnOnce() -> bool) {
-        let limit = MAX_CONTEXT_BYTES - RESERVED_BYTES;
-        let fits = append(&mut self.context.clone(), RELOAD, limit);
-        if self.hook == Hook::Prompt && !self.has_status && fits && due() {
-            self.has_status = self.add(None, 0, RELOAD, limit);
-        }
+    /// Adds the status line of a session that runs an older build.
+    pub fn reload(&mut self) {
+        self.has_status = self.add(None, 0, RELOAD, MAX_CONTEXT_BYTES);
     }
 
     /// Adds the line of a follower with `offer` delivery.
@@ -230,8 +226,8 @@ impl Outgoing {
         append(&mut self.user, note, MAX_USER_BYTES)
     }
 
-    /// Writes the output of the hook, and records its size.
-    pub fn send(mut self, log: &Log, session: &SessionKey) -> io::Result<()> {
+    /// Adds the last line, and returns what to record about the output.
+    pub fn finish(&mut self, session: &SessionKey) -> Vec<Entry> {
         if self.hook == Hook::Stop && self.items() > 0 {
             self.add(None, 0, CLOSE_ITEMS, usize::MAX);
         } else if let Some((count, severity)) = self.waiting {
@@ -241,14 +237,18 @@ impl Outgoing {
             );
             self.add(None, 0, &line, MAX_CONTEXT_BYTES);
         }
-        for (follower, (findings, size)) in &self.added {
+        let entry = |(follower, (findings, size)): (&Option<Uuid>, &(usize, Size))| {
             let event = log::Event::Delivery {
                 hook: self.hook.name().to_owned(),
                 findings: *findings,
                 size: *size,
             };
-            log.write(Some(session), *follower, event);
-        }
+            Entry::new(Some(session), *follower, event)
+        };
+        self.added.iter().map(entry).collect()
+    }
+
+    pub fn send(self) -> io::Result<()> {
         match self.output() {
             Some(output) => writeln!(io::stdout().lock(), "{output}"),
             None => Ok(()),

@@ -45,6 +45,7 @@ impl Store {
         let Some(journal) = self.journal()? else {
             return Ok(());
         };
+        journal.remove_io(before)?;
         let mut deleted = false;
         for id in journal.idle(before)? {
             // A server can run a follower whose session is idle.

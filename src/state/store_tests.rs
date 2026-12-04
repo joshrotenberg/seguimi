@@ -542,8 +542,14 @@ fn old_history_is_removed_and_old_open_items_expire() {
             Ok(Some(()))
         })
         .unwrap();
+    let tool = log::Event::Tool {
+        tool: "updates".to_owned(),
+        size: log::Size::of("one line"),
+    };
+    store.record(log::Entry::new(None, None, tool));
     let read = |id| store.get(id).unwrap();
     store.remove_before(5).unwrap();
+    assert_eq!(store.entries(0).unwrap().len(), 1);
     assert_eq!(read(used.id).unwrap().findings.len(), 3);
 
     let active = store.last_active(&read(used.id).unwrap());
@@ -571,6 +577,7 @@ fn old_history_is_removed_and_old_open_items_expire() {
         "item_events",
         "reviews",
         "follower_events",
+        "session_io",
     ] {
         let query = format!("SELECT count(*) FROM {table}");
         let rows: i64 = journal.query_row(&query, [], |row| row.get(0)).unwrap();

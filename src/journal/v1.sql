@@ -62,13 +62,9 @@ CREATE TABLE follower_events (
 ) STRICT;
 CREATE INDEX follower_events_follower ON follower_events (follower);
 
+-- What each hook output and tool result added to a session, without its text.
 CREATE TABLE session_io (
     id INTEGER PRIMARY KEY,
     at INTEGER NOT NULL,
-    provider TEXT NOT NULL,
-    session TEXT NOT NULL,
-    follower TEXT,
-    source TEXT NOT NULL,
-    lines INTEGER NOT NULL,
-    bytes INTEGER NOT NULL
+    entry TEXT NOT NULL
 ) STRICT;

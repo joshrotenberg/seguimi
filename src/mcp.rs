@@ -1443,9 +1443,8 @@ impl App {
     fn log(&self, follower: Option<Uuid>, event: log::Event) {
         let registrations = self.registrations().unwrap_or_default();
         let session = Self::current(&registrations).ok().flatten();
-        self.store
-            .log()
-            .write(session.map(|target| &target.key), follower, event);
+        let session = session.map(|target| &target.key);
+        self.store.record(log::Entry::new(session, follower, event));
     }
 
     /// Turns a result into a tool reply and records its size.

@@ -8903,9 +8903,17 @@ fn plugin_install_refuses_a_setup_made_by_hand() {
 }
 
 fn log_events(fixture: &Fixture, event: &str) -> Vec<Value> {
-    fs::read_to_string(fixture.root().join("state/review-log.jsonl"))
-        .unwrap()
-        .lines()
+    let lines = if JOURNAL {
+        assert!(!fixture.root().join("state/review-log.jsonl").exists());
+        fixture.rows(
+            "SELECT entry FROM reviews WHERE entry IS NOT NULL UNION ALL SELECT entry FROM session_io",
+        )
+    } else {
+        let log = fs::read_to_string(fixture.root().join("state/review-log.jsonl"));
+        log.unwrap().lines().map(str::to_owned).collect()
+    };
+    lines
+        .iter()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .filter(|entry| entry["event"] == event)
         .collect()
@@ -8992,20 +9000,26 @@ fn verbose_shows_the_user_each_review_and_the_report_counts_them() {
     assert_eq!(deliveries.len(), 2);
     assert_eq!(deliveries[0]["bytes"], added_context(&shown).len());
     assert_eq!(deliveries[0]["lines"], 2);
-    let configured: Vec<_> = log_events(&fixture, "configure")
-        .iter()
-        .map(|entry| entry["changed"].clone())
-        .collect();
-    assert_eq!(
-        configured,
-        [json!(["tell_user"]), json!(["model"]), json!(["model"])]
-    );
+    if JOURNAL {
+        let query = "SELECT text FROM follower_events WHERE event = 'configured'";
+        assert_eq!(fixture.rows(query), ["tell_user", "model", "model"]);
+    } else {
+        let configured = log_events(&fixture, "configure");
+        let configured: Vec<_> = configured
+            .iter()
+            .map(|entry| &entry["changed"][0])
+            .collect();
+        assert_eq!(configured, ["tell_user", "model", "model"]);
+    }
     let tools = log_events(&fixture, "tool");
     assert_eq!(tools[0]["tool"], "follow");
     assert!(tools.iter().all(|entry| entry["session"]["id"] == ID));
     assert!(tools.iter().all(|entry| entry["follower"] == json!(id)));
-    let log = fs::read_to_string(fixture.root().join("state/review-log.jsonl")).unwrap();
-    assert!(!log.contains("Why it matters"));
+    assert!(
+        !json!([reviews, deliveries, tools])
+            .to_string()
+            .contains("Why it matters")
+    );
 
     let json: Value = serde_json::from_str(&report(&fixture, &["--json"])).unwrap();
     assert_eq!(json["days"], 7);
@@ -9026,6 +9040,41 @@ fn verbose_shows_the_user_each_review_and_the_report_counts_them() {
     let text = report(&fixture, &["--days", "1"]);
     assert!(text.starts_with("Last 1 days, all followers\n  reviews: items 1,"));
     assert!(text.contains(&format!("Follower {id}\n")));
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
+fn the_report_adds_the_reviews_of_servers_without_the_journal() {
+    if !JOURNAL {
+        return;
+    }
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    let state = fixture.root().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let review = json!({
+        "at":now.as_millis() as u64, "session":{"provider":"claude","id":ID}, "follower":OTHER,
+        "event":"review", "trigger":"turn_end", "tool_calls":3, "directory":"/", "started_at":1,
+        "duration_ms":1500, "outcome":"nothing"
+    });
+    fs::write(state.join("review-log.jsonl"), format!("{review}\n")).unwrap();
+    let outcomes = || {
+        let report = report(&fixture, &["--json"]);
+        serde_json::from_str::<Value>(&report).unwrap()["total"]["outcomes"].clone()
+    };
+    assert_eq!(outcomes(), json!({"nothing":1}));
+    assert!(!state.join("journal.db").exists());
+
+    // A review that ends after its follower was removed counts too.
+    fs::write(fixture.root().join("codex/gate-review-reply"), "").unwrap();
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"capture_diff":false}));
+    append_claude_turn(&fixture, &path, "Review this", "Done");
+    wait_until(|| fixture.launches("codex").len() == 1);
+    peer.tool("unfollow", json!({"id":id}));
+    assert_eq!(outcomes(), json!({"cancelled":1, "nothing":1}));
     assert!(peer.close().unwrap().success());
 }
 

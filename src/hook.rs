@@ -221,33 +221,42 @@ fn needs(definition: &Definition, session: &SessionKey, hook: Hook) -> Wanted {
     wanted
 }
 
-/// Without a journal no follower has anything to say.
-fn save(
+/// Saves what `work` changes, and prints its lines after that.
+fn send(
     store: &Store,
     session: &SessionKey,
-    hook: Hook,
+    start: Outgoing,
     work: impl Fn(&[Uuid], &mut Batch, Outgoing) -> Result<Lines>,
-) -> Result<Lines> {
+) -> Result<()> {
+    let hook = start.hook;
     let saved = store.session_followers(session).and_then(|followers| {
         store.batch(
             hook.name(),
             |definition| needs(definition, session, hook),
-            |batch| work(&followers, batch, Outgoing::new(hook)),
+            |batch| {
+                let (mut out, result) = work(&followers, batch, start.clone())?;
+                for entry in out.finish(session) {
+                    batch.record(entry);
+                }
+                Ok((out, result))
+            },
         )
     });
-    match saved {
-        Ok(Some(lines)) => Ok(lines),
-        Err(error) if !error.is::<Unavailable>() => Err(error),
-        _ => Ok((Outgoing::new(hook), Ok(()))),
-    }
+    let (out, result) = match saved {
+        Ok(Some(lines)) => lines,
+        Err(error) if !error.is::<Unavailable>() => (start, Err(error)),
+        // Without a journal no follower has anything to say.
+        _ => (start, Ok(())),
+    };
+    out.send()?;
+    result
 }
 
 fn stop(store: &Store, key: &SessionKey) -> Result<()> {
-    let (out, result) = save(store, key, Hook::Stop, |followers, batch, out| {
+    let out = Outgoing::new(Hook::Stop);
+    send(store, key, out, |followers, batch, out| {
         stop_lines(store, key, followers, batch, out)
-    })?;
-    out.send(&store.log(), key)?;
-    result
+    })
 }
 
 fn stop_lines(
@@ -328,18 +337,17 @@ fn stop_lines(
 }
 
 fn deliver(store: &Store, key: &SessionKey, hook: Hook) -> Result<()> {
-    let (mut out, result) = save(store, key, hook, |followers, batch, out| {
+    let mut out = Outgoing::new(hook);
+    if hook == Hook::Prompt {
+        match store.should_reload(key) {
+            Ok(true) => out.reload(),
+            Ok(false) => {}
+            Err(error) => log_error(&error),
+        }
+    }
+    send(store, key, out, |followers, batch, out| {
         new_lines(store, key, followers, batch, out)
-    })?;
-    out.reload(|| {
-        // The lines above are already marked as delivered.
-        store.should_reload(key).unwrap_or_else(|error| {
-            log_error(&error);
-            false
-        })
-    });
-    out.send(&store.log(), key)?;
-    result
+    })
 }
 
 fn new_lines(

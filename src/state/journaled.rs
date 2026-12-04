@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::journal::{Event, Follower, Rows, Wanted};
+use crate::log::Entry;
 
 /// A fresh reviewer conversation is told about these reviews.
 pub(super) const KEPT_REVIEWS: u32 = 10;
@@ -98,19 +99,69 @@ impl Store {
         let run = |rows: &Rows| {
             let mut batch = Batch::new(self, event, &needs, Some(rows));
             let result = work(&mut batch)?;
-            Ok((result, batch.changed))
+            Ok((result, batch.changed, batch.entries))
         };
-        let (result, changed) = journal.view(run)?;
-        if changed.is_empty() {
+        let (result, changed, entries) = journal.view(run)?;
+        if changed.is_empty() && entries.is_empty() {
             return Ok(Some(result));
         }
         journal.batch(|rows| {
-            let (result, changed) = run(rows)?;
+            let (result, changed, entries) = run(rows)?;
             for (id, follower) in &changed {
                 rows.put(*id, follower)?;
             }
+            for entry in entries {
+                rows.add_io(entry.at, &serde_json::to_string(&entry)?)?;
+            }
             Ok(result)
         })
+    }
+
+    /// Records what came into a session, or a change of settings. It is for the
+    /// report only, so a failure is printed and ignored.
+    pub fn record(&self, entry: Entry) {
+        let saved = self.journal().and_then(|journal| match journal {
+            None => {
+                self.log().write(&entry);
+                Ok(())
+            }
+            // The history of the follower has it.
+            Some(_) if matches!(entry.event, log::Event::Configure { .. }) => Ok(()),
+            Some(journal) => journal.add_io(entry.at, &serde_json::to_string(&entry)?),
+        });
+        if let Err(error) = saved {
+            eprintln!(
+                "seguimi: could not record session input: {}",
+                bounded_redaction(&error.to_string(), 256)
+            );
+        }
+    }
+
+    /// Records a review that ended after its follower was removed.
+    pub fn record_removed(&self, entry: &Entry) -> Result<()> {
+        if let Some(journal) = self.journal()?
+            && let Some(id) = entry.follower
+        {
+            journal.add_review(id, entry.at, &serde_json::to_string(entry)?)?;
+        }
+        Ok(())
+    }
+
+    /// Reviews and session input since `after`, oldest first. The review log has
+    /// those of servers without the journal.
+    pub fn entries(&self, after: u64) -> Result<Vec<Entry>> {
+        let mut entries = self.log().read(after)?;
+        if let Some(journal) = self.journal()? {
+            let recorded = journal.entries(after)?;
+            // Other builds can write entries that this one does not know.
+            entries.extend(
+                recorded
+                    .iter()
+                    .filter_map(|it| serde_json::from_str(it).ok()),
+            );
+            entries.sort_by_key(|entry| entry.at);
+        }
+        Ok(entries)
     }
 
     /// The last ten reviews that were not cancelled, oldest first.
@@ -230,6 +281,7 @@ pub struct Batch<'a> {
     rows: Option<&'a Rows<'a>>,
     read: BTreeMap<Uuid, Definition>,
     changed: BTreeMap<Uuid, Follower>,
+    entries: Vec<Entry>,
 }
 
 impl<'a> Batch<'a> {
@@ -246,6 +298,15 @@ impl<'a> Batch<'a> {
             rows,
             read: BTreeMap::new(),
             changed: BTreeMap::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Records what the hook adds to the session.
+    pub fn record(&mut self, entry: Entry) {
+        match self.rows {
+            Some(_) => self.entries.push(entry),
+            None => self.store.record(entry),
         }
     }
 

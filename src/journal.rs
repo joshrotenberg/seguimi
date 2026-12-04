@@ -303,6 +303,46 @@ impl Journal {
         self.read(|transaction| work(&Rows(transaction)))
     }
 
+    /// Adds what came into a session.
+    pub fn add_io(&self, at: u64, entry: &str) -> Result<()> {
+        self.batch(|rows| rows.add_io(at, entry)).map(drop)
+    }
+
+    /// Adds an attempted review of a follower that was removed meanwhile.
+    pub fn add_review(&self, id: Uuid, at: u64, entry: &str) -> Result<()> {
+        self.write(true, |transaction| {
+            let insert = "INSERT INTO reviews (follower, at, entry) \
+                SELECT id, ?2, ?3 FROM followers WHERE id = ?1";
+            let values = params![id.to_string(), i64::try_from(at)?, entry];
+            Ok(Some(transaction.execute(insert, values)?))
+        })
+        .map(drop)
+    }
+
+    /// What was recorded of reviews and session input since `after`.
+    pub fn entries(&self, after: u64) -> Result<Vec<String>> {
+        self.read(|transaction| {
+            let mut query = transaction.prepare(
+                "SELECT entry FROM reviews WHERE at >= ?1 AND entry IS NOT NULL \
+                 UNION ALL SELECT entry FROM session_io WHERE at >= ?1",
+            )?;
+            let entries = query.query_map([i64::try_from(after)?], |row| row.get(0))?;
+            Ok(entries.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn remove_io(&self, before: u64) -> Result<()> {
+        let before = i64::try_from(before)?;
+        let old = "SELECT EXISTS (SELECT 1 FROM session_io WHERE at < ?1)";
+        if self.read(|transaction| Ok(transaction.query_row(old, [before], |row| row.get(0))?))? {
+            self.write(true, |transaction| {
+                let delete = "DELETE FROM session_io WHERE at < ?1";
+                Ok(Some(transaction.execute(delete, [before])?))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Hides a follower from every read. Its history stays for the report.
     pub fn remove(&self, id: Uuid) -> Result<()> {
         self.write(true, |transaction| {
@@ -467,6 +507,12 @@ impl Rows<'_> {
             )?;
         }
         Ok(items)
+    }
+
+    pub fn add_io(&self, at: u64, entry: &str) -> Result<()> {
+        let insert = "INSERT INTO session_io (at, entry) VALUES (?1, ?2)";
+        self.0.execute(insert, params![i64::try_from(at)?, entry])?;
+        Ok(())
     }
 
     /// Saves a follower. Its items that were not read stay as they are.

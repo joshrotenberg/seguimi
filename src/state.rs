@@ -518,7 +518,9 @@ impl Definition {
     /// can show it to the user.
     pub fn record_review(&mut self, review: log::Review) {
         const LIMIT: usize = 10;
-        self.added.review = Some(json!(review));
+        let event = log::Event::Review(review.clone());
+        let entry = log::Entry::new(Some(&self.target.key), Some(self.id), event);
+        self.added.review = Some(json!(entry));
         if self.settings.tell_user == TellUser::Verbose {
             self.untold.push(review);
             if self.untold.len() > LIMIT {
@@ -855,6 +857,15 @@ impl Store {
             hook: true,
             ..Self::new(root)
         }
+    }
+
+    /// It reads the journal if there is one, and does not create it.
+    pub fn for_report(root: PathBuf) -> Self {
+        let mut store = Self::for_hook(root);
+        if !store.journal_path().exists() {
+            store.journal = None;
+        }
+        store
     }
 
     /// Whether it keeps what each review did.

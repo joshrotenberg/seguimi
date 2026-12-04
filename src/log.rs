@@ -51,6 +51,17 @@ pub enum Event {
     },
 }
 
+impl Entry {
+    pub fn new(session: Option<&SessionKey>, follower: Option<Uuid>, event: Event) -> Self {
+        Self {
+            at: now_ms(),
+            session: session.cloned(),
+            follower,
+            event,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 pub struct Size {
     pub lines: usize,
@@ -137,15 +148,9 @@ impl Log {
     }
 
     /// The record is for reports only, so a failure is printed and ignored.
-    pub fn write(&self, session: Option<&SessionKey>, follower: Option<Uuid>, event: Event) {
-        let entry = Entry {
-            at: now_ms(),
-            session: session.cloned(),
-            follower,
-            event,
-        };
+    pub fn write(&self, entry: &Entry) {
         // Without a state directory, nothing has been followed yet.
-        if let Err(error) = self.append(&entry)
+        if let Err(error) = self.append(entry)
             && error.kind() != io::ErrorKind::NotFound
         {
             eprintln!("seguimi: could not write the review log: {}", error.kind());
@@ -199,7 +204,7 @@ mod tests {
         let log = Log::new(dir.path());
         let write = || {
             let changed = vec!["focus".to_owned()];
-            log.write(None, None, Event::Configure { changed });
+            log.write(&Entry::new(None, None, Event::Configure { changed }));
         };
         assert!(log.read(0).unwrap().is_empty());
         log.rotate().unwrap();

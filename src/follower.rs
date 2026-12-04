@@ -849,14 +849,19 @@ impl Task {
             .await
     }
 
-    fn log(&self, entry: log::Review) {
+    fn entry(&self, review: log::Review) -> log::Entry {
         let session = SessionKey {
             provider: self.history.file.provider,
             id: self.history.file.id.clone(),
         };
-        self.store
-            .log()
-            .write(Some(&session), Some(self.id), log::Event::Review(entry));
+        log::Entry::new(Some(&session), Some(self.id), log::Event::Review(review))
+    }
+
+    /// The history of the follower has the review already.
+    fn log(&self, review: log::Review) {
+        if !self.store.has_history() {
+            self.store.record(self.entry(review));
+        }
     }
 
     fn record_skipped(
@@ -883,6 +888,7 @@ impl Task {
         entry.outcome = Outcome::Cancelled;
         entry.findings.clear();
         self.log(entry.clone());
+        let removed = self.entry(entry.clone());
         let saving = self.save(|definition| {
             // The conversation can hold a reply that was not recorded.
             definition.raised = None;
@@ -892,7 +898,10 @@ impl Task {
             definition.record_review(entry);
             Ok(Some(()))
         });
-        let recorded = saving.await;
+        let recorded = saving.await.and_then(|saved| match saved {
+            Some(()) => Ok(()),
+            None => self.store.record_removed(&removed),
+        });
         if let Err(error) = recorded {
             eprintln!(
                 "seguimi: could not record a cancelled review of {}: {}",
