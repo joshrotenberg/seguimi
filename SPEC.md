@@ -31,8 +31,8 @@ Four principles decide most design questions:
 
 1. **The session's context is not seguimi's to fill.** Hooks add one line for each item. The
    agent reads the detail when it needs it. Tool replies are compact unless it asks for more.
-2. **Silence is the normal result.** A reviewer reports only what a careful colleague would
-   interrupt the work for. A point that was closed is not raised again without a reason.
+2. **Silence is the normal result.** A reviewer reports a point only when ignoring it would cost
+   something. A point that was closed is not raised again without a reason.
 3. **The agent decides.** An item is a claim to verify. The agent can fix, dismiss or ignore it.
 4. **A reviewer can only read.** Its policy is fixed in the code. No setting, argument or
    project file can weaken it.
@@ -62,7 +62,10 @@ host ── runs ──> seguimi hook ── reads ─────┘
 
 The server and the hooks do not talk to each other. They share the state directory. A hook must
 be fast and must never disturb the session. It opens the journal with a short timeout, prints
-nothing when something is wrong, and always exits with 0.
+nothing when something is wrong, and exits with 0.
+
+The exception is a usage error, which exits with 2. Hosts treat that as blocking. Installed plugins
+run `seguimi hook --provider claude` or `codex`, so these arguments must never be renamed.
 
 The server never writes to the session. Text reaches it only through hook output and tool
 results.
@@ -109,8 +112,8 @@ lists the triggers and the reasons why one waits. These rules decide what happen
 1. A request from `review_now` comes first. It needs only budget.
 2. With `automatic` off, nothing else starts a review.
 3. The end of a turn comes before the number of tool calls, and that before the interval.
-4. After a failure, during the gap, or without budget, the trigger waits. However many triggers
-   come in that time, one review follows.
+4. After a failure, in back-off, during the gap, or without budget, the trigger waits. However
+   many triggers come in that time, one review follows.
 5. If there is nothing new in the transcript or the files, the review is recorded as skipped.
 6. With too little work since the last review, the trigger is dropped. The work stays for a later
    review.
@@ -120,9 +123,11 @@ seguimi's own tool calls are not activity. A turn that only handled items starts
 each review would cause the next one.
 
 **Back-off.** When two reviews in a row were rejected, seguimi starts at most one automatic
-review every 30 minutes. This ends when the session uses an item, gets a new task or sets
-`automatic`. A review is rejected when the session had no use for any of its items. `review_now`
-is not affected.
+review every 30 minutes, counted from the start of the last review that worked. A trigger that
+waits starts a review when that time is over. Back-off ends when the session uses an item, or when
+`configure` sets a new `focus` or `automatic`. A new user request does not end it. The
+[reference](docs/reference.md#pace) says when a review counts as rejected. `review_now` is not
+affected.
 
 A review that failed or was cancelled gives its budget back. `configure` cancels a running review
 and starts it again with the new settings. The times of earlier reviews are saved, so a restart
@@ -156,6 +161,10 @@ Text is redacted before it is cut, so that a cut cannot hide part of a secret fr
 Cuts are marked, and the reviewer is told not to report something as missing from a cut text.
 seguimi's own lines are removed, so that a reviewer does not review them.
 
+A Claude Code slash command can be the latest user request. The record after it decides. A command
+counts when it started work, and not when it only printed something or changed the session. `/goal`
+and `/plan` print something first, and count when they have arguments.
+
 New commits come from the reflog of `HEAD`: commits, amends, cherry-picks, reverts and applied
 patches. What a checkout, pull or rebase brought in is left out.
 
@@ -169,8 +178,10 @@ id_rsa*  id_ecdsa*  id_ed25519*
 ```
 
 Templates such as `.env.example` and source files such as `credentials.rs` are shown. For a
-Claude reviewer, files that its imported deny rules block are withheld too. If those rules cannot
-be read, the contents of all files are withheld.
+Claude reviewer, files that its imported deny rules block are withheld too. All contents are
+withheld when importing the rules fails, or when Git does not name the working tree that they apply
+to. A settings file that cannot be read is not such a failure. Its rules are missing, and the files
+that they would block are shown.
 
 ## Reviewer policy
 
@@ -187,8 +198,8 @@ The table has the purpose of each part. The exact values follow.
 | No network from commands, and no web tools. | What it read could be sent somewhere. |
 | No MCP servers, plugins, hooks or agents. | Each runs outside the sandbox or starts more processes. |
 | No approval prompts. | Nobody is there to answer. A call that needs approval is refused. |
-| User and project settings are not loaded. | They could allow more. |
-| Credentials, histories and transcripts are unreadable. | They are never needed for a review. |
+| User and project settings are not loaded, except Claude deny rules. | They could allow more. |
+| Credentials, key files, histories and transcripts are unreadable. | They are never needed for a review. |
 | The environment is an allowlist. | It often holds secrets. |
 | A Claude reviewer does not start without its sandbox. | The rules for commands would not hold. |
 
@@ -217,8 +228,18 @@ The table has the purpose of each part. The exact values follow.
 ```
 
 The list also has the same Claude Code and Codex files under `CLAUDE_CONFIG_DIR` and `CODEX_HOME`,
-seguimi's state directory and its settings file. `.env`, `.env.*` and `.envrc` are denied at any
-depth. A path that leads to `/dev/null` is skipped, because denying that breaks Git.
+seguimi's state directory and its settings file. A path that leads to `/dev/null` is skipped,
+because denying that breaks Git.
+
+**Private files.** Both providers also deny these names anywhere on the disk:
+
+```text
+.env  .env.*  .envrc  *key*.pem  *.key  *.p12  *.pfx  *.kdbx
+id_rsa*  id_ecdsa*  id_ed25519*
+```
+
+Certificates and a project's `.npmrc` stay readable, because commands that a review needs read
+them. The list is `PRIVATE_PATTERNS` in `src/reviewer.rs`.
 
 A review fails when one of these paths, or the working directory of a Claude reviewer, cannot be
 written as a rule. That is so for paths with `*`, `?`, `[`, `]`, `{`, `}`, `\` or a control
@@ -258,7 +279,7 @@ Reviews use print mode with JSON output and a JSON Schema.
 | `sandbox.enabled`, `sandbox.failIfUnavailable` | `true` |
 | `sandbox.allowUnsandboxedCommands` | `false` |
 | `sandbox.autoAllowBashIfSandboxed` | `true` |
-| `sandbox.filesystem.denyRead` | the private paths and the `.env` patterns |
+| `sandbox.filesystem.denyRead` | the private paths and files |
 | `sandbox.filesystem.denyWrite` | `//**`, the working directory, and `/tmp/claude-UID/-*`, also under `/private/tmp` |
 | `sandbox.network` | no allowed domains, no Unix sockets, no local binding |
 | `permissions.deny` | the imported rules, then the fixed rules |
@@ -266,7 +287,7 @@ Reviews use print mode with JSON output and a JSON Schema.
 The environment also has `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY`
 and `CLAUDE_CODE_DISABLE_CLAUDE_MDS` set to `1`.
 
-**Fixed rules** deny `Read` for the private paths and the `.env` patterns, and the commands
+**Fixed rules** deny `Read` for the private paths and files, and the commands
 `Bash(security:*)`, `Bash(gh auth:*)` and `Bash(git credential:*)`. The command rules match only
 how a command starts. They are a first line of defense and not a barrier.
 
@@ -278,11 +299,11 @@ should not read what the session may not. The import can only make the policy st
   another rule. The fixed rules come last for the same reason.
 - A pattern that is relative to a settings file is rewritten to an absolute path. A bare file name
   also gets copies for any depth, because the sandbox applies it only at the top.
-- An entry that is not a valid rule, and a file that cannot be read, is left out with a warning on
-  the review. So is what exceeds 500 rules or 64 KiB. A directory that the session moved to has
-  the same limits again.
-- If accepted rules exceed these limits, or 1,024 bytes each, once they are rewritten, the review
-  fails. It also fails when all settings together reach 128 KiB.
+- An entry that is not a valid rule is left out with a warning on the review. So are entries beyond
+  500 rules or 64 KiB, and a file that is not valid JSON or has more than 1 MiB. A file that cannot
+  be opened gives no warning. A directory that the session moved to has the same limits again.
+- Rewriting can make rules longer. If one then has more than 1,024 bytes, or all of them more than
+  64 KiB, the review fails. It also fails when all settings together reach 128 KiB.
 
 ### Codex
 
@@ -294,13 +315,22 @@ Reviews use `codex exec` and `codex exec resume` with `--ignore-user-config`, `-
 | Disabled features | `plugins`, `apps`, `hooks`, `multi_agent`, `image_generation`, `browser_use`, `browser_use_external`, `computer_use`, `in_app_browser`, `goals` |
 | `web_search` | `disabled` |
 | `agents.enabled` | `false` |
+| `project_doc_max_bytes` | `0`, so that the project's `AGENTS.md` is not loaded |
+| `skills.include_instructions` | `false` |
 | `approval_policy` | `never` |
-| `permissions.NAME.filesystem` | `:root` is `read`, so nothing can be written. The private paths and `/**/.env`, `/**/.env.*` and `/**/.envrc` are `deny`. |
+| `permissions.NAME.network` | `enabled` is `false` |
+| `permissions.NAME.filesystem` | `:root` is `read`, so nothing can be written. The private paths and files are `deny`. |
 | `default_permissions` | `NAME` |
 
-`NAME` is random for each launch. A project's configuration could otherwise add to a profile of
-the same name. There is no `--sandbox` option. The profile takes its place, because the read-only
-sandbox allows reading the whole disk. Claude deny rules are not imported.
+The user's own `~/.codex/AGENTS.md` is still loaded.
+
+`NAME` is random for each launch. Codex merges profiles of the same name, so a project's
+configuration could add to a known one. In a live test with `--ignore-user-config`, the MCP server
+in a trusted project's `.codex/config.toml` did not start. The random name is a second safeguard,
+in case Codex loads any of that file.
+
+There is no `--sandbox` option. The profile takes its place, because the read-only sandbox allows
+reading the whole disk. Claude deny rules are not imported.
 
 ## Reply
 
@@ -389,8 +419,12 @@ The [reference](docs/reference.md#saved-state) says where the state is.
 - **Retention.** A starting server removes old items and unused followers. `unfollow` only hides
   a follower until then.
 
+**The journal's files.** Only SQLite may open them. When a process closes any handle on one, the
+operating system drops all locks that the process has on it, also SQLite's. Nothing in a server may
+therefore read or copy them directly.
+
 **Upgrades.** The schema version is the database's `user_version`. Only servers migrate it, and
-only forward.
+only forward. A released migration must never change. Add a new one after it.
 
 | Situation | What happens |
 | --- | --- |
@@ -400,8 +434,10 @@ only forward.
 | A session still runs an older server | A prompt brings one line that asks to reload it, at most once an hour. |
 | A server finds follower files of a build without the journal | It imports them and keeps the originals in `followers/imported/`. |
 
-Retired settings are ignored with a warning. Saved followers keep the fields that older builds
-need, so that going back to the previous build works.
+Retired settings are ignored with a warning. `follow` and `configure` reject `profile` and
+`native_args`. Saved followers keep the fields that older builds need, so that going back to the
+previous build works. The settings file is different: an older build does not start when it has a
+setting that the build does not know, such as `automatic`.
 
 Replace the binary by renaming a new file over it, as `cargo install` does. macOS kills programs
 whose file was overwritten in place.
@@ -414,7 +450,10 @@ All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 
 
 - Reviews with both providers in both hosts, and resumed reviewer conversations.
 - Followers that come back after the session is reloaded.
-- The reviewer policy: refused writes, command network access, `.env` files and private paths.
+- The reviewer policy: refused writes, command network access, private paths and private files, and
+  for Codex no project instructions or skills.
+- Back-off with both reviewers.
+- An upgrade from the build before, and a rollback to it.
 - Item lines that reach the agent in Claude Code, and once in the Codex desktop app.
 
 `dev/` has the scripts for live tests. The automated tests use fake CLIs and need no account.
@@ -439,8 +478,8 @@ All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 
 
 ### Untested
 
-- **Linux.** The code compiles there. No review has run with a real CLI. The `.env` rules of both
-  providers and the Codex permissions profile are unverified there.
+- **Linux.** The automated tests pass there. No review has run with a real CLI. The rules for private
+  files of both providers and the Codex permissions profile are unverified there.
 - The error text of each CLI for a rejected option, a missing sandbox and a usage limit.
 - Whether an update of the plugin makes Codex ask to trust the hooks again.
 - A turn that ends at a tool result.
