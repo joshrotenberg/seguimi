@@ -410,8 +410,8 @@ impl Progress {
     /// Adds a user prompt. One that was read before changes nothing.
     pub fn prompted(&mut self, at: u64) {
         let now = storage::now_ms();
-        // The clock may have been ahead.
-        self.prompts = self.prompts.map(|at| at.min(now));
+        // Forget a time from a clock that was ahead.
+        self.prompts = self.prompts.map(|at| if at > now { 0 } else { at });
         let at = at.min(now);
         if !self.prompts.contains(&at) {
             let mut times = [at, self.prompts[0], self.prompts[1]];

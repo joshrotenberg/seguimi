@@ -1110,7 +1110,7 @@ impl App {
                         record.status() == Status::New
                             && record.is_from_current_target(&definition.target.key)
                     }) {
-                        record.pushed(now);
+                        record.set_status(Status::Delivered, now);
                         changed = true;
                     }
                 }

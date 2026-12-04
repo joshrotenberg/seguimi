@@ -210,7 +210,7 @@ pub struct Record {
     recheck_suspended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_at: Option<u64>,
-    /// When a hook or `updates` last put it into the session, in Unix milliseconds.
+    /// When a hook last put it into the session, in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed_at: Option<u64>,
     /// Note creation time in Unix milliseconds.
@@ -290,7 +290,7 @@ impl Record {
         }
     }
 
-    /// Records that a hook or `updates` put it into the session.
+    /// Records that a hook put it into the session.
     pub fn pushed(&mut self, at: u64) {
         self.pushed_at = Some(at);
         self.set_status(Status::Delivered, at);

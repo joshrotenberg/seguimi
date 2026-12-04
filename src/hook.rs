@@ -192,14 +192,20 @@ fn tell(definition: &mut Definition, out: &mut Outgoing) -> bool {
 fn stop(store: &Store, key: &SessionKey) -> Result<()> {
     let mut choices = Vec::new();
     let mut out = Outgoing::new(Hook::Stop);
+    let mut result = Ok(());
     for follower in store.session_followers(key)? {
         let Some(definition) = store.get_readable(follower) else {
             continue;
         };
         if !definition.untold.is_empty() && definition.target.key == *key {
-            store.update(follower, false, |definition| {
+            let before = out.clone();
+            let updated = store.update(follower, false, |definition| {
                 Ok(tell(definition, &mut out).then_some(()))
-            })?;
+            });
+            if let Err(error) = updated {
+                out = before;
+                result = Err(error);
+            }
         }
         if !can_block(&definition, key) || !store.is_leased(follower)? {
             continue;
@@ -215,7 +221,6 @@ fn stop(store: &Store, key: &SessionKey) -> Result<()> {
     }
     choices.sort_by_key(|(severity, _)| Reverse(*severity));
     let mut full = HashSet::new();
-    let mut result = Ok(());
     for (_, id) in choices {
         if full.contains(&id.follower) {
             continue;
