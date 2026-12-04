@@ -3936,10 +3936,9 @@ fn a_session_outside_a_git_repository_is_reviewed_from_its_activity() {
     let prompt = fixture.last_launch("codex").prompt;
     assert!(prompt.contains("Notes are written"));
     assert!(!prompt.contains("UNSEEN FILE"));
-    assert!(prompt.contains("There is no diff, because"));
+    assert!(prompt.contains("No diff was captured"));
     let coverage = &follower["last_review"]["coverage"];
     assert_eq!(coverage["level"], "unknown");
-    assert!(coverage["reason"].as_str().unwrap().contains("no diff"));
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }
@@ -6167,217 +6166,84 @@ fn reviews_follow_a_session_into_another_worktree_and_back() {
     }
 }
 
-/// A repository next to the session's directory, which is in none.
-fn other_repository(fixture: &Fixture, name: &str) -> PathBuf {
-    let tree = fixture.root().join(name);
-    fs::create_dir_all(tree.join("src")).unwrap();
-    fs::write(tree.join("src/a.txt"), "start\n").unwrap();
-    let git = |args: &[&str]| git_in(fixture, &tree, args);
-    git(&["init", "-q"]);
-    git(&["add", "."]);
-    git(&["commit", "-q", "-m", "start"]);
-    tree
-}
-
-fn git_in(fixture: &Fixture, tree: &Path, args: &[&str]) {
-    let tree = ["-C", tree.to_str().unwrap()];
-    snapshot_git(fixture, &[&tree, args].concat(), None);
-}
-
-/// A turn of a session outside Git, with calls that name a file and succeed or not.
-fn append_file_calls(
-    fixture: &Fixture,
-    path: &Path,
-    provider: &str,
-    ask: &str,
-    calls: &[(&str, &Path, bool)],
-) {
-    let cwd = &fixture.cwd;
-    let calls = calls.iter().enumerate();
-    if provider == "codex" {
-        append(
-            path,
-            &[
-                json!({"type":"turn_context","payload":{"cwd":cwd}}),
-                json!({"type":"event_msg","payload":{"type":"task_started"}}),
-            ],
-        );
-        for (index, (name, file, succeeded)) in calls {
-            let id = format!("{ask}-{index}");
-            let mut records = vec![
-                json!({"type":"response_item","payload":{"type":"custom_tool_call","name":name,"call_id":id,"input":file}}),
-            ];
-            let changes = json!({file.to_str().unwrap():{"type":"update","unified_diff":""}});
-            if *name == "Read" {
-            } else if index % 2 == 0 {
-                let status = if *succeeded { "completed" } else { "declined" };
-                records.push(json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":id,"changes":changes,"status":status}}}));
-            } else {
-                records.push(json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":id,"changes":changes,"success":succeeded}}));
-            }
-            append(path, &records);
-        }
-        append(
-            path,
-            &[
-                json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":ask}}),
-            ],
-        );
-        return;
-    }
-    let mut records = vec![claude_prompt(cwd, ask)];
-    for (index, (name, file, succeeded)) in calls {
-        let id = format!("{ask}-{index}");
-        records.push(json!({"type":"assistant","message":{"id":id,"stop_reason":"tool_use","content":[{"type":"tool_use","id":id,"name":name,"input":{"file_path":file}}]}}));
-        records.push(json!({"type":"user","cwd":cwd,"message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":!succeeded,"content":"result"}]}}));
-    }
-    records.push(claude_end(ask));
-    append(path, &records);
-}
-
 #[test]
-fn a_session_outside_git_is_reviewed_with_the_trees_it_edited() {
+fn a_session_put_back_outside_git_is_reviewed_in_its_last_repository() {
     for provider in ["claude", "codex"] {
         let fixture = Fixture::new();
+        // This test needs a real repository, so drop the stand-in for Git.
         fs::remove_file(fixture.root().join("bin/git")).unwrap();
-        let [edited, refused, read] =
-            ["edited", "refused", "read"].map(|name| other_repository(&fixture, name));
-        write_json(
-            &edited.join(".claude/settings.json"),
-            json!({"permissions":{"deny":["Read(./plans/**)"]}}),
-        );
-        write_json(
-            &fixture.cwd.join(".claude/settings.json"),
-            json!({"permissions":{"deny":["Read(notes.txt)"]}}),
-        );
+        let tree = fixture.cwd.join("repository");
+        let other = fixture.root().join("other");
+        for directory in [&tree, &other] {
+            fs::create_dir(directory).unwrap();
+        }
+        let git = |args: &[&str]| {
+            snapshot_git(
+                &fixture,
+                &[&["-C", tree.to_str().unwrap()], args].concat(),
+                None,
+            );
+        };
+        git(&["init", "-q"]);
+        fs::write(tree.join("file.txt"), "start\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "start"]);
+        fs::write(tree.join("file.txt"), "FIRST CHANGE\n").unwrap();
+
         let path = fixture.transcript(provider);
         fixture.hook(provider, "SessionStart");
+        let turn = |cwd: &Path, ask: &str| {
+            if provider == "claude" {
+                append_claude_turn_in(cwd, &path, ask, "Done");
+            } else {
+                append(
+                    &path,
+                    &[json!({"type":"turn_context","payload":{"cwd":cwd}})],
+                );
+                append_provider_turn(&fixture, &path, provider, ask);
+            }
+        };
         let mut peer = Peer::start(&fixture, |_| {});
-        let id = peer.follow(json!({"reviewer":"claude"}));
-
-        // Commits are told apart by the second.
-        thread::sleep(Duration::from_secs(1));
-        for (tree, name) in [(&edited, "EDITED"), (&refused, "REFUSED"), (&read, "READ")] {
-            fs::write(tree.join("src/a.txt"), format!("{name} COMMITTED\n")).unwrap();
-            git_in(&fixture, tree, &["commit", "-qam", "second"]);
-            fs::write(tree.join("src/a.txt"), format!("{name} CHANGE\n")).unwrap();
-        }
-        fs::create_dir(edited.join("plans")).unwrap();
-        for name in [".env", "plans/next.txt", "notes.txt"] {
-            fs::write(edited.join(name), "PRIVATE LINE\n").unwrap();
-        }
-        let file = |tree: &Path| tree.join("src/a.txt");
-        let calls = [
-            ("Edit", &*file(&edited), true),
-            ("Write", &*file(&refused), false),
-            ("Read", &*file(&read), true),
-            ("Write", &*edited.join("notes.txt"), true),
-        ];
-        append_file_calls(&fixture, &path, provider, "First", &calls);
+        let id = peer.follow(json!({"reviewer":"codex","automatic":false}));
+        // The session is in the repository only between reviews.
+        turn(&tree, "In the repository");
+        wait_until(|| peer.follower(&id)["target"]["cwd"] == json!(tree));
+        assert!(fixture.launches("codex").is_empty());
+        peer.tool("configure", json!({"id":id,"automatic":true}));
+        turn(&fixture.cwd, "Put back");
         let view = peer.wait_reviews(&id, 1);
-        assert_eq!(view["target"]["cwd"], json!(fixture.cwd));
-        assert_eq!(view["last_review"]["coverage"]["level"], "unknown");
-        let prompt = fixture.last_launch("claude").prompt;
-        let heading = format!("Working tree {}\n", edited.display());
-        assert_eq!(prompt.matches(&heading).count(), 2, "{prompt}");
-        assert_eq!(prompt.matches("Working tree /").count(), 2);
-        for text in ["+EDITED CHANGE", "+EDITED COMMITTED", "plans/next.txt"] {
-            assert!(prompt.contains(text), "{text} missing");
-        }
-        for text in ["REFUSED C", "READ C", "PRIVATE LINE", "not shown"] {
-            assert!(!prompt.contains(text), "{text} in {prompt}");
-        }
+        assert_eq!(view["target"]["cwd"], json!(tree));
+        let launch = fixture.last_launch("codex");
+        assert_eq!(Path::new(launch.read("native-cwd").trim()), tree);
+        assert!(launch.prompt.contains("+FIRST CHANGE"));
 
-        // Nothing was edited since, so no tree is read.
-        fs::write(file(&edited), "LATER CHANGE\n").unwrap();
-        append_file_calls(&fixture, &path, provider, "Second", &[]);
-        peer.wait_reviews(&id, 2);
-        let prompt = fixture.last_launch("claude").prompt;
-        assert!(!prompt.contains("Working tree /"));
-        assert!(prompt.contains("There is no diff, because"));
-
-        // New commits only, also after a restart.
+        // Also after a restart, with the new commits and in the same conversation.
         assert!(peer.close().unwrap().success());
         thread::sleep(Duration::from_secs(1));
-        git_in(&fixture, &edited, &["commit", "-qam", "third"]);
+        git(&["commit", "-q", "-a", "-m", "second"]);
         let mut peer = Peer::start(&fixture, |_| {});
         wait_until(|| peer.follower(&id)["restored"] == true);
-        append_file_calls(&fixture, &path, provider, "Third", &calls[..1]);
-        peer.wait_reviews(&id, 3);
-        let prompt = fixture.last_launch("claude").prompt;
-        assert!(prompt.contains("+LATER CHANGE"), "{prompt}");
-        assert!(!prompt.contains("+EDITED COMMITTED"));
+        turn(&fixture.cwd, "Still there");
+        let view = peer.wait_reviews(&id, 2);
+        assert_eq!(view["target"]["cwd"], json!(tree));
+        assert_eq!(view["last_review"]["reviewer_start"], "resumed");
+        let prompt = fixture.last_launch("codex").prompt;
+        assert!(prompt.contains("Committed since the last review"));
+        assert!(prompt.contains("+FIRST CHANGE"));
+
+        // Any other directory ends it.
+        for (index, directory) in [&other, &fixture.cwd].into_iter().enumerate() {
+            turn(directory, &format!("Moved {index}"));
+            let view = peer.wait_reviews(&id, index + 3);
+            assert_eq!(view["target"]["cwd"], json!(directory));
+            let reason = &view["last_review"]["coverage"]["reason"];
+            assert!(reason.as_str().unwrap().starts_with("No diff was captured"));
+            let prompt = fixture.last_launch("codex").prompt;
+            assert!(prompt.contains("No diff was captured"));
+        }
         assert!(peer.close().unwrap().success());
-        fixture.assert_stopped("claude");
+        fixture.assert_stopped("codex");
     }
-}
-
-#[test]
-fn trees_that_are_left_out_are_named() {
-    let fixture = Fixture::new();
-    fs::remove_file(fixture.root().join("bin/git")).unwrap();
-    let trees = ["a", "b", "c", "d"].map(|name| other_repository(&fixture, name));
-    let files = trees.each_ref().map(|tree| tree.join("src/a.txt"));
-    for file in &files {
-        let long = "long line\n".repeat(4000);
-        fs::write(file, format!("CHANGE {}\n{long}", file.display())).unwrap();
-    }
-    let home = fixture.root().join("home");
-    fs::create_dir_all(&home).unwrap();
-    git_in(&fixture, &home, &["init", "-q"]);
-    fs::write(home.join("profile"), "HOME CHANGE\n").unwrap();
-    // Git cannot read this one.
-    fs::write(trees[3].join(".git/HEAD"), "broken").unwrap();
-    let path = fixture.transcript("claude");
-    let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({"session":ID,"provider":"claude"}));
-    let mut calls = files
-        .each_ref()
-        .map(|file| ("Edit", &**file, true))
-        .to_vec();
-    let profile = home.join("profile");
-    calls.push(("Edit", &profile, true));
-    append_file_calls(&fixture, &path, "claude", "All", &calls);
-    let view = peer.wait_reviews(&id, 1);
-    let prompt = fixture.last_launch("codex").prompt;
-    let left_out = format!("The changes in {} were left out", trees[0].display());
-    let failed = format!("The changes in {} could not be", trees[3].display());
-    for (file, shown) in files.iter().zip([false, true, true, false]) {
-        let line = format!("+CHANGE {}", file.display());
-        assert_eq!(prompt.contains(&line), shown, "{line}");
-    }
-    let coverage = &view["last_review"]["coverage"];
-    assert_eq!(coverage["level"], "partial");
-    assert!(coverage["reason"].as_str().unwrap().contains(&left_out));
-    let private = format!("The changes in {} were left out", home.display());
-    assert!(
-        [left_out, failed, private]
-            .iter()
-            .all(|it| prompt.contains(it))
-    );
-    assert!(!prompt.contains("HOME CHANGE"));
-    let (_, diff) = prompt.split_once("Tracked diff\n").unwrap();
-    let (diff, _) = diff.split_once("\n\nChanges that are not shown").unwrap();
-    assert!(diff.len() <= 32 * 1024, "{}", diff.len());
-    assert!(peer.close().unwrap().success());
-    fixture.assert_stopped("codex");
-}
-
-#[test]
-fn followers_show_the_directory_of_the_session_before_a_review() {
-    let fixture = Fixture::new();
-    fs::remove_file(fixture.root().join("bin/git")).unwrap();
-    let tree = other_repository(&fixture, "tree");
-    let path = fixture.transcript("claude");
-    fixture.hook("claude", "SessionStart");
-    let mut peer = Peer::start(&fixture, |_| {});
-    let id = peer.follow(json!({"automatic":false}));
-    for directory in [&tree, &fixture.cwd] {
-        append_claude_turn_in(directory, &path, "Move", "Done");
-        wait_until(|| peer.follower(&id)["target"]["cwd"] == json!(directory));
-    }
-    assert!(fixture.launches("codex").is_empty());
-    assert!(peer.close().unwrap().success());
 }
 
 #[test]

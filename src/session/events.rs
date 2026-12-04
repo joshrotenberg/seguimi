@@ -77,11 +77,6 @@ pub enum Event {
         /// Result text or JSON when the transcript carries it.
         output: Option<String>,
     },
-    /// A tool call changed a file.
-    Edited {
-        /// Relative to the session's directory, or absolute.
-        path: PathBuf,
-    },
     /// Text the model wrote between tool calls, before its answer.
     Note {
         /// Record timestamp, if available.
@@ -296,8 +291,6 @@ pub(crate) struct Steps {
     /// Claude Code: the prompt of a slash command, until the next record shows
     /// whether it asked for work.
     command: Option<Event>,
-    /// Claude Code: the calls of the turn that edit a file, by ID.
-    edits: Vec<(String, PathBuf)>,
     ending: Option<Ending>,
     /// Codex: the final answer, for a `task_complete` that carries none.
     last: Option<String>,
@@ -320,7 +313,6 @@ impl Steps {
             pending: None,
             unanswered: Vec::new(),
             command: None,
-            edits: Vec::new(),
             ending: None,
             last: None,
             cwd: None,
@@ -367,7 +359,6 @@ impl Steps {
         let started = pending.as_ref().and_then(|pending| pending.at).or(at);
         self.started_offset = Some(pending.map_or(self.line_offset, |pending| pending.offset));
         self.turns = n;
-        self.edits.clear();
         self.open = Some(Open {
             n,
             started,
@@ -554,16 +545,12 @@ impl Steps {
                     match block {
                         ContentBlock::ToolCall {
                             id, name, input, ..
-                        } => {
-                            let path = input.and_then(|input| claude_edit(name?, input));
-                            self.edits.extend(id.map(str::to_owned).zip(path));
-                            events.push(Event::Tool {
-                                name: name.unwrap_or_default().to_owned(),
-                                at,
-                                id: id.map(str::to_owned),
-                                input: input.filter(|input| !input.is_null()).map(Value::to_string),
-                            });
-                        }
+                        } => events.push(Event::Tool {
+                            name: name.unwrap_or_default().to_owned(),
+                            at,
+                            id: id.map(str::to_owned),
+                            input: input.filter(|input| !input.is_null()).map(Value::to_string),
+                        }),
                         ContentBlock::Text(text) => match &mut self.ending {
                             // Text in the ending message is the answer.
                             Some(ending) if ends.is_some() => ending.texts.push(text.to_owned()),
@@ -593,15 +580,6 @@ impl Steps {
                             id: id.to_owned(),
                             output: tool_value(content),
                         }));
-                        let edit = self
-                            .edits
-                            .iter()
-                            .position(|(id, _)| Some(&**id) == tool_use_id);
-                        if let Some((_, path)) = edit.map(|edit| self.edits.remove(edit))
-                            && !is_error
-                        {
-                            events.push(Event::Edited { path });
-                        }
                     }
                 }
                 // The session goes on after an error.
@@ -711,7 +689,6 @@ impl Steps {
         ) {
             return;
         }
-        events.extend(codex_edits(&entry.payload).map(|path| Event::Edited { path }));
         let at = entry.timestamp.as_deref().and_then(instant);
         match entry.record() {
             Some(SessionRecord::TurnContext { cwd, .. }) => self.note_cwd(cwd.as_deref()),
@@ -815,29 +792,6 @@ impl Steps {
     }
 }
 
-/// The file that a tool call of Claude Code edits.
-fn claude_edit(name: &str, input: &Value) -> Option<PathBuf> {
-    let key = match name {
-        "Edit" | "MultiEdit" | "Write" => "file_path",
-        "NotebookEdit" => "notebook_path",
-        _ => return None,
-    };
-    input[key].as_str().map(PathBuf::from)
-}
-
-/// The files that a patch changed in Codex, in either form that it records.
-fn codex_edits(payload: &Value) -> impl Iterator<Item = PathBuf> {
-    let item = &payload["item"];
-    let changes = match payload["type"].as_str() {
-        Some("patch_apply_end") if payload["success"] == true => payload["changes"].as_object(),
-        Some("item_completed") if item["type"] == "FileChange" && item["status"] == "completed" => {
-            item["changes"].as_object()
-        }
-        _ => None,
-    };
-    changes.into_iter().flatten().map(|(path, _)| path.into())
-}
-
 /// The command and arguments of a slash command record. Only the elements
 /// that open the message count, and only harness output may follow them, so a
 /// user's own text around quoted command tags is kept.
@@ -929,7 +883,6 @@ mod tests {
                 Event::Started { n, .. } => format!("start {n}"),
                 Event::Tool { name, .. } => format!("tool {name}"),
                 Event::ToolResult { id, .. } => format!("tool result {id}"),
-                Event::Edited { path } => format!("edited {}", path.display()),
                 Event::Note { text, .. } => format!("note {text}"),
                 Event::Ended {
                     n, reason, text, ..

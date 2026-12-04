@@ -1585,9 +1585,10 @@ fn follower_document(
         "idle"
     };
     let automatic = definition.settings.automatic;
+    let directory = worker.filter(|_| active).map(Live::directory);
     let target = FollowerTarget {
         session: &definition.target.key,
-        cwd: definition.target.cwd.as_deref(),
+        cwd: directory.as_deref().or(definition.target.cwd.as_deref()),
         transcript_path: detail.then_some(definition.target.transcript_path.as_path()),
     };
     let last_review = definition.last_review.as_ref();

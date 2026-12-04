@@ -35,11 +35,27 @@ async fn working_tree(cwd: &Path, deadline: Instant) -> Option<PathBuf> {
 
 /// The directory to review for a session that is in `named`. Subdirectories of
 /// a working tree are reviewed with it. `None` leaves things as they are.
-pub async fn review_directory(started_in: &Path, current: &Path, named: &Path) -> Option<PathBuf> {
+///
+/// A session that goes back from `latest`, a working tree, to where it started
+/// without Git is still reviewed in that tree. Claude Code can put it back there
+/// at any time.
+pub async fn review_directory(
+    started_in: &Path,
+    current: &Path,
+    latest: &Path,
+    named: &Path,
+) -> Option<PathBuf> {
     let to = named.canonicalize().ok().filter(|to| to.is_dir())?;
     let deadline = Instant::now() + Duration::from_secs(2);
     let tree = working_tree(&to, deadline).await;
+    let went_back = tree.is_none()
+        && started_in
+            .canonicalize()
+            .is_ok_and(|from| to.starts_with(from));
     let mut directory = named;
+    if went_back && working_tree(latest, deadline).await.is_some() {
+        return Some(latest.to_owned());
+    }
     for (candidate, plain) in [(current, false), (started_in, true)] {
         // Without Git, only the first directory keeps its subdirectories.
         if (plain || tree.is_some())
@@ -96,18 +112,13 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-pub async fn capture_diff(
-    cwd: &Path,
-    denied: &DeniedFiles,
-    state: &Path,
-    limit: usize,
-) -> Option<Captured> {
-    let untracked_limit = limit / 4;
+pub async fn capture_diff(cwd: &Path, denied: &DeniedFiles, state: &Path) -> Option<Captured> {
+    const UNTRACKED_LIMIT: usize = 8 * 1024;
     let deadline = Instant::now() + Duration::from_secs(2);
     let status = git_output(
         cwd,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        untracked_limit,
+        UNTRACKED_LIMIT,
         deadline,
     )
     .await;
@@ -118,9 +129,9 @@ pub async fn capture_diff(
     let status_truncated = status.as_ref().is_some_and(|(_, truncated)| *truncated);
     let untracked = !paths.is_empty() || status_truncated;
     let tracked_limit = if !untracked {
-        limit
+        DIFF_LIMIT
     } else {
-        limit - untracked_limit
+        DIFF_LIMIT - UNTRACKED_LIMIT
     };
     let tracked = git_output(
         cwd,
@@ -162,7 +173,7 @@ pub async fn capture_diff(
                 root,
                 state,
                 &paths,
-                untracked_limit,
+                UNTRACKED_LIMIT,
                 status_truncated,
                 &withheld,
             )

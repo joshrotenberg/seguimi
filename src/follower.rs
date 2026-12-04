@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use tokio::{task::JoinError, time::Instant};
@@ -23,7 +24,6 @@ use crate::{
     state::{self, Checkpoint, Definition, FileIdentity, Lease, Raised, Review, SessionKey, Store},
     storage::{CommitMark, ReviewerStart, RotationReason, SavedReviewer},
     text::{self, bounded_redaction},
-    trees::{Missing, Trees},
     turns::{
         ConsumedTrigger, Control, Live, Past, Progress, Record, Request, Response, Turns,
         log_entry, rotation_reason, without_hook_lines,
@@ -31,6 +31,8 @@ use crate::{
 };
 
 const ACTIVITY_LIMIT: usize = 24 * 1024;
+const NO_DIFF: &str = "No diff was captured, because Git found no working tree in the reviewed directory or did not answer in time.";
+
 /// Starts the task of a follower.
 pub fn start(
     launcher: Arc<Launcher>,
@@ -70,9 +72,9 @@ pub fn start(
             history,
             last_diff: None,
             started_in: definition.started_in.clone().unwrap_or_else(|| cwd.clone()),
-            shown: cwd.clone(),
-            named: None,
             cwd,
+            looked_up: None,
+            next_lookup: Instant::now(),
             reviewed: definition.last_review.is_some(),
             last_position,
         };
@@ -87,8 +89,6 @@ pub struct History {
     latest_ask: String,
     ask_cut: bool,
     activity: VecDeque<Activity>,
-    /// The files that tool calls changed since the last review, the latest last.
-    edited: Vec<PathBuf>,
     /// Oldest entries removed from `activity` to keep it within its limit.
     dropped: usize,
     pending_tools: VecDeque<(String, String)>,
@@ -201,7 +201,6 @@ impl History {
             latest_ask: String::new(),
             ask_cut: false,
             activity: VecDeque::new(),
-            edited: Vec::new(),
             dropped: 0,
             pending_tools: VecDeque::new(),
             bytes: 0,
@@ -349,7 +348,6 @@ impl History {
 
     fn clear_activity(&mut self) {
         self.activity.clear();
-        self.edited.clear();
         self.bytes = 0;
         self.dropped = 0;
     }
@@ -405,14 +403,6 @@ impl History {
                     .as_deref()
                     .map_or_else(|| ("(output unavailable)".to_owned(), false), shorten_tool);
                 (format!("Tool result for {name}"), output)
-            }
-            Event::Edited { path } => {
-                let path = self
-                    .cwd()
-                    .map_or_else(|| path.clone(), |cwd| cwd.join(&path));
-                self.edited.retain(|edited| *edited != path);
-                self.edited.push(path);
-                return;
             }
             Event::Note { text, .. } => {
                 let text = without_hook_lines(&text);
@@ -490,10 +480,10 @@ struct Task {
     last_diff: Option<String>,
     /// The directory under review. It replaces the one in the settings.
     cwd: PathBuf,
-    /// The directory in the saved follower. The next review moves to it.
-    shown: PathBuf,
-    /// The session's directory when `shown` was last looked up without a review.
-    named: Option<PathBuf>,
+    /// The session's directory in the last lookup that worked.
+    looked_up: Option<PathBuf>,
+    /// When a lookup that failed can be repeated.
+    next_lookup: Instant,
     started_in: PathBuf,
     reviewed: bool,
     last_position: u64,
@@ -540,16 +530,13 @@ impl Task {
             let trigger = self.turns.trigger(&control, &self.history.progress);
             self.record_held();
             if let Some(reason) = trigger {
-                let directory = self.directory().await?;
-                if directory != self.cwd {
-                    self.cwd = directory;
-                    self.last_diff = None;
-                }
+                self.follow_directory().await?;
                 control.cwd.clone_from(&self.cwd);
                 self.check(&control, reason, position).await?;
-            } else if self.history.cwd() != self.named.as_deref() {
-                self.named = self.history.cwd().map(Path::to_owned);
-                self.directory().await?;
+            } else if self.history.cwd() != self.looked_up.as_deref()
+                && Instant::now() >= self.next_lookup
+            {
+                self.find_directory().await;
             }
         }
         self.record_dropped();
@@ -576,26 +563,37 @@ impl Task {
         });
     }
 
-    /// The directory that a review now would cover. `followers` shows it.
-    async fn directory(&mut self) -> Result<PathBuf> {
-        let mut directory = self.cwd.clone();
-        if let Some(named) = self.history.cwd().filter(|named| *named != self.cwd) {
-            let found = review_directory(&self.started_in, &self.cwd, named);
-            let Some(found) = self.turns.unless_stopped(found).await else {
-                return Ok(directory);
-            };
-            directory = found.unwrap_or(directory);
-        }
-        if directory != self.shown {
+    /// Reviews cover the directory that the session is working in.
+    async fn follow_directory(&mut self) -> Result<()> {
+        let directory = self.find_directory().await;
+        if let Some(directory) = directory.filter(|directory| *directory != self.cwd) {
+            self.cwd = directory;
+            self.last_diff = None;
             self.save(|definition| {
-                definition.target.cwd = Some(directory.clone());
+                definition.target.cwd = Some(self.cwd.clone());
                 definition.started_in = Some(self.started_in.clone());
                 Ok(Some(()))
             })
             .await?;
-            self.shown.clone_from(&directory);
         }
-        Ok(directory)
+        Ok(())
+    }
+
+    /// Finds the directory that a review now would cover.
+    async fn find_directory(&mut self) -> Option<PathBuf> {
+        let named = self.history.cwd()?.to_owned();
+        let mut directory = self.turns.directory.lock().unwrap().clone();
+        if named != self.cwd || directory != self.cwd {
+            let found = review_directory(&self.started_in, &self.cwd, &directory, &named);
+            let Some(found) = self.turns.unless_stopped(found).await? else {
+                self.next_lookup = Instant::now() + Duration::from_secs(30);
+                return None;
+            };
+            self.turns.directory.lock().unwrap().clone_from(&found);
+            directory = found;
+        }
+        self.looked_up = Some(named);
+        Some(directory)
     }
 
     async fn check(
@@ -649,7 +647,7 @@ impl Task {
                 && subject.diffs().is_empty()
                 && !subject.diff_changed,
             diffs: subject.diffs(),
-            missing: subject.missing.as_ref(),
+            no_diff: subject.no_diff,
         };
         let result = self
             .review(control, reason, input, transcript_note, &definition, rotate)
@@ -757,8 +755,8 @@ impl Task {
         let last_review_failed = last_review.is_some_and(|review| review.error.is_some());
         let denied =
             reviewer::denied_files(control.reviewer.provider, &control.cwd, &self.started_in);
-        let mut diff = if control.settings.capture_diff {
-            let capture = capture_diff(&control.cwd, &denied, self.store.root(), DIFF_LIMIT);
+        let diff = if control.settings.capture_diff {
+            let capture = capture_diff(&control.cwd, &denied, self.store.root());
             let Some(captured) = self.turns.unless_stopped(capture).await else {
                 return Ok(None);
             };
@@ -766,23 +764,7 @@ impl Task {
         } else {
             None
         };
-        let mut trees = None;
-        if control.settings.capture_diff && diff.is_none() {
-            let denied = |tree: &Path| {
-                let [first, current] = [&self.started_in, &control.cwd].map(|directory| {
-                    reviewer::denied_files(control.reviewer.provider, tree, directory)
-                });
-                first.and(current)
-            };
-            trees = Trees::new(&control.cwd, &self.history.edited, denied);
-        }
-        if let Some(trees) = &mut trees {
-            let capture = trees.diff(self.store.root());
-            let Some(captured) = self.turns.unless_stopped(capture).await else {
-                return Ok(None);
-            };
-            diff = captured;
-        }
+        let no_diff = diff.is_none();
         let diff_changed = diff.as_ref().is_some_and(|(current, _)| {
             self.last_diff
                 .as_ref()
@@ -819,25 +801,19 @@ impl Task {
             diff_changed,
             committed: None,
             next_mark: None,
-            missing: None,
+            no_diff: (control.settings.capture_diff && no_diff).then_some(NO_DIFF),
         };
         if control.settings.capture_diff
             && let Some(mark) = &definition.commit_mark
         {
             let limit =
                 DIFF_LIMIT.saturating_sub(subject.changed().map_or(0, |(diff, _)| diff.len()));
-            let capture = async {
-                match &mut trees {
-                    Some(trees) => trees.commits(mark, limit).await,
-                    None => capture_commits(&control.cwd, mark, limit, &denied).await,
-                }
-            };
+            let capture = capture_commits(&control.cwd, mark, limit, &denied);
             let Some(captured) = self.turns.unless_stopped(capture).await else {
                 return Ok(None);
             };
             (subject.next_mark, subject.committed) = captured;
         }
-        subject.missing = trees.and_then(|trees| trees.missing());
         Ok(Some(subject))
     }
 
@@ -962,13 +938,12 @@ impl Task {
             focus: &focus,
             ask,
             activity: &activity,
-            diff: diff.map(|(diff, _)| diff.as_str()),
+            diff: diff.map(|(diff, _)| diff.as_str()).or(subject.no_diff),
             catch_up: match &self.history.transcript_note {
                 Some(TranscriptNote::CatchUp(note)) => Some(note),
                 _ => None,
             },
             committed: committed.map(|(diff, _)| diff.as_str()),
-            missing: subject.missing.as_ref().map(|it| it.reason.as_str()),
             shell: reviewer::shell_note(control.reviewer.provider),
         }
         .body();
@@ -1081,8 +1056,8 @@ impl Task {
                 .map(|path| path.to_string_lossy());
                 let said = reply.coverage.take().unwrap_or(Coverage::UNKNOWN);
                 let seen = said.checked(input.empty, path.as_deref());
-                review.coverage = Some(match input.missing {
-                    Some(missing) => seen.without(missing),
+                review.coverage = Some(match input.no_diff {
+                    Some(why) => seen.without_diff(why),
                     None => seen,
                 });
                 reply
@@ -1212,7 +1187,8 @@ struct Subject {
     send_diff: bool,
     committed: Option<Captured>,
     next_mark: Option<CommitMark>,
-    missing: Option<Missing>,
+    /// Why there is no diff, when there should be one.
+    no_diff: Option<&'static str>,
 }
 
 impl Subject {
@@ -1236,7 +1212,7 @@ struct Input<'a> {
     /// What was shortened in it.
     cuts: Option<String>,
     diffs: Vec<&'a str>,
-    missing: Option<&'a Missing>,
+    no_diff: Option<&'static str>,
     /// There was no activity and no diff.
     empty: bool,
 }

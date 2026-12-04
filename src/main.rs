@@ -24,7 +24,6 @@ mod skills;
 mod state;
 mod storage;
 mod text;
-mod trees;
 mod turns;
 
 use std::process::ExitCode;

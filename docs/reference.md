@@ -30,22 +30,12 @@ the name of the transcript file. A unique prefix works too.
 When the session moves to another directory or worktree, its next review uses that
 one, in a fresh reviewer conversation. Moving into a subdirectory of the same
 working tree changes nothing. Claude deny rules of the directory where reviews began
-stay in force. `followers` shows the new directory before that review.
+stay in force. `followers` shows the directory that the next review uses.
 
-### Sessions outside Git
-
-When the session's directory is not in a Git working tree, its reviewers get the
-changes from the working trees that the session edited files in since the last review:
-
-- A review covers the uncommitted changes and new commits of at most three of these
-  trees, the last edited ones. The size limit of a diff is for all of them together.
-- Only successful calls of the edit tools count. A file that was read, or changed by a
-  shell command or a subagent, does not add a tree.
-- Private files and deny rules are handled as in other reviews, with the deny rules of
-  each tree added. A tree that contains the home directory, or a directory such as
-  `~/.claude` or `~/.config`, is left out.
-
-The prompt and `coverage` say which trees were left out or could not be read, and why.
+Claude Code can put a session back into the directory it started in at any time. If that
+directory is not in Git, reviews stay in the last repository that the session was in,
+until it moves to another directory. A session that edits a repository without entering
+it gets no diffs. The prompt and `coverage` then say that there was no diff, and why.
 
 ## MCP tools
 
@@ -134,7 +124,7 @@ changed files and what the focus names.
 | `level` | Meaning |
 | --- | --- |
 | `full` | It saw all it needed. |
-| `partial` | Something it needed stayed unseen. seguimi also records this when a Claude reviewer's read of a changed file, or of a path named in the focus, was denied, and when changes outside the session's directory were left out. |
+| `partial` | Something it needed stayed unseen. seguimi also records this when a Claude reviewer's read of a changed file, or of a path named in the focus, was denied. |
 | `none` | It could not see what the review is about. seguimi also records this when a review had no activity and no diff. |
 | `unknown` | The reply did not say. |
 
@@ -257,8 +247,8 @@ hooks.
   setting sources and `dontAsk` permissions. It requires the sandbox and
   exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The launcher
   imports up to 500 valid deny rules from user and project settings, and up to 500
-  more from a directory the session moved to. Skipped rules and unreadable files
-  produce a review warning. Fixed rules deny access to credential and history files,
+  more from a directory the session moved to. Skipped rules, invalid JSON and files
+  over 1 MiB produce a review warning. A file that cannot be opened does not. Fixed rules deny access to credential and history files,
   `.env`, `.env.*`, `.envrc`, key files (`*key*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx` and SSH
   keys), native transcript directories, and seguimi state and
   configuration. Commands starting with `security`, `gh auth` and `git credential`
