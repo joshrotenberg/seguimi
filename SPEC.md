@@ -307,6 +307,11 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
   turn. No item, status or comment was lost between `f96a420` and the build of
   round A4, in both directions. Between `f16ecb2` and the build of round A5, the
   kind, coverage and new settings were kept too.
+- The separation of the loop from the advisor kept the behaviour of `eb2909e`. The
+  check above passes between both builds. One scenario of 14 reviews, run with
+  each build and both reviewers, gave the same tool schemas, prompts, launch
+  arguments, stored state and review log, apart from times, random names and the
+  build's own version.
 - Tests cover cached context size and missing usage for both reviewers,
   per-review Codex output usage, the deadline after a late resume failure,
   bounded prefix diagnostics, and Codex steer replay.
