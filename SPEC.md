@@ -310,8 +310,8 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
 - The separation of the loop from the advisor kept the behaviour of `eb2909e`. The
   check above passes between both builds. One scenario of 14 reviews, run with
   each build and both reviewers, gave the same tool schemas, prompts, launch
-  arguments, stored state and review log, apart from times, random names and the
-  build's own version.
+  arguments, stored state and review log, apart from values that differ on every
+  run, such as times and random names, and the build's version.
 - Tests cover cached context size and missing usage for both reviewers,
   per-review Codex output usage, the deadline after a late resume failure,
   bounded prefix diagnostics, and Codex steer replay.
@@ -1835,7 +1835,8 @@ four layers, so that a new feature has an obvious place.
   read-only reviewer policy, and no setting loosens it. Imported Claude deny
   rules can only make it stricter.
 
-The interface of the engine is strict about what goes in and what comes out:
+The interface of the engine is designed to be strict about what goes in and what
+comes out. Not all of it is built, as the end of this section says:
 
 | Request | Response |
 | --- | --- |
@@ -1856,13 +1857,15 @@ seguimi does not.
 
 The modules follow this, and none uses a layer above its own. `follower.rs`
 drives the loop: `Turns` in `turns.rs` says when a turn is due, takes it, and
-returns a `Response` for a `Request`. These points differ from the table
-above:
+returns a `Response` for a `Request`. Two parts of the design are not built yet:
 
-- The request carries a finished prompt. `follower.rs` and `prompt.rs` cut each
-  piece of context to its limit.
-- `delivery.rs` has the limits of one hook, and `hook.rs` applies them. The line
-  limits of round A6 belong there too.
+- **Named pieces of context.** The request carries a finished prompt, which
+  includes the event and the standing instructions. `follower.rs` and `prompt.rs`
+  cut each piece of context to its limit. Named pieces with their own limits come
+  when something else uses the engine.
+- **One way into the session.** `delivery.rs` has the limits of one hook, and
+  `hook.rs` applies them, so nothing enforces them yet. Round A6 makes
+  `delivery.rs` the only way into the session and is not done without it.
 
 1. New code follows the layers. Round A6 builds its pacing on `turns.rs`.
 2. The engine becomes a workspace crate when there is a second use for it,
@@ -1886,7 +1889,7 @@ progress.
 | A4. Names and parking | The rename. The `version` field. `text` and `ids` on closing actions (issue 68). The Stop block and rechecks off by default, with the reopen by fingerprint and its limit. |
 | A5. What a follower says | The fixed head and the guard. The instructions and the `Trigger:` line. The reply schema, changed once after a live probe with both CLIs (issue 64). `max_items`. Coverage. The "Already raised" block and the record of dropped repeats. The `items` guide. |
 | Loop | The loop is separated from the advisor, with no change in behaviour (Layers). |
-| A6. When it runs and what arrives | The floor, the gap, the budget and held triggers. The line limits and the waiting line. The first-review line. Back-off. The tuning table in the guides. |
+| A6. When it runs and what arrives | The floor, the gap, the budget and held triggers. The line limits and the waiting line. `delivery.rs` becomes the only way into the session. The first-review line. Back-off. The tuning table in the guides. |
 
 New stored fields are additions to the follower files: the last outcome,
 the failure count and class, condition flags, the reason of a closing

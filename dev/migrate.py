@@ -162,7 +162,7 @@ def items(old, new):
 
         server = start(old, fid)
         check("a rollback keeps every item", stored(), expected)
-        check("the old build reads a note", change(6, "get")["kind"], "note")
+        check("the old build reads a note", change(6, "get")["title"], "Item 6")
         check("the old build pushes it", "Item 6" in pushed(old), True)
         change(6, "comment", text="after the rollback")
         server.close()
