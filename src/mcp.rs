@@ -971,29 +971,32 @@ impl App {
             )
             .into());
         }
-        // Nothing changes when one of them is not an ID.
-        let mut unique = Vec::new();
-        for id in &ids {
-            let id = Id::from_reference(id)?;
-            if !unique.contains(&id) {
-                unique.push(id);
+        let mut items: Vec<ChangedItem> = Vec::new();
+        for reference in ids {
+            let parsed = Id::from_reference(&reference);
+            let name =
+                parsed.map_or_else(|_| crate::text::line(&reference, 200), |id| id.to_string());
+            if items.iter().any(|item| item.id == name) {
+                continue;
             }
-        }
-        let items = unique
-            .into_iter()
-            .map(|id| match self.change_item(id, action, text) {
+            let changed = parsed
+                .map_err(crate::Error::from)
+                .and_then(|id| self.change_item(id, action, text));
+            items.push(match changed {
                 Ok(changed) => ChangedItem {
-                    id: changed.id,
+                    id: name,
                     status: changed.status,
+                    unchanged: changed.unchanged,
                     error: None,
                 },
                 Err(error) => ChangedItem {
-                    id: id.to_string(),
+                    id: name,
                     status: None,
+                    unchanged: false,
                     error: Some(bounded_redaction(&error.to_string(), 1024)),
                 },
-            })
-            .collect();
+            });
+        }
         Ok(serde_json::to_value(ChangedItems { items })?)
     }
 
@@ -1045,6 +1048,10 @@ impl App {
                 record.add_note(bounded_redaction(text, 4096), action.reason(), at);
             }
             let status = record.status();
+            let unchanged = status == before && action != ItemAction::Comment;
+            if unchanged && text.is_some() {
+                record.mark_repeated();
+            }
             if matches!(action, ItemAction::Ack | ItemAction::Resolve) {
                 definition.stop_backing_off(at);
             }
@@ -1055,6 +1062,7 @@ impl App {
                 id: id.to_string(),
                 state: None,
                 status: Some(status),
+                unchanged,
                 updated_at: at,
                 reviewer: None,
                 warnings: None,
@@ -1668,6 +1676,7 @@ fn confirmation(id: Uuid, state: &str) -> Value {
         id: id.to_string(),
         state: Some(state.to_owned()),
         status: None,
+        unchanged: false,
         updated_at: crate::state::now_ms(),
         reviewer: None,
         warnings: None,

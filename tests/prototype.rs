@@ -8719,12 +8719,13 @@ fn several_items_close_in_one_call_with_a_reason() {
     let id = |number| format!("{ID}-{number}");
     let closed = peer.tool(
         "item",
-        json!({"ids":[id(2), format!("seguimi://items/{}", id(1)), id(2), id(9)],"action":"dismiss","text":" Not used "}),
+        json!({"ids":[id(2), "x", format!("seguimi://items/{}", id(1)), id(2), "x", id(9)],"action":"dismiss","text":" Not used "}),
     );
     assert_eq!(
         closed,
         json!({"items":[
             {"id":id(2),"status":"dismissed"},
+            {"id":"x","error":"invalid item ID"},
             {"id":id(1),"status":"dismissed"},
             {"id":id(9),"error":"unknown item ID"}
         ]})
@@ -8739,10 +8740,7 @@ fn several_items_close_in_one_call_with_a_reason() {
         assert_eq!(comments[0]["action"], "dismiss");
     }
     for (input, error) in [
-        (
-            json!({"ids":[id(3), "x"],"action":"ack"}),
-            "invalid item ID",
-        ),
+        (json!({"id":"x","action":"ack"}), "invalid item ID"),
         (json!({"ids":[],"action":"ack"}), "ids takes 1 to 50 items"),
         (
             json!({"ids":[id(3)],"action":"reopen"}),
@@ -8771,6 +8769,22 @@ fn several_items_close_in_one_call_with_a_reason() {
     assert_eq!(peer.follower(ID)["items"]["open"], 2);
     peer.tool("item", json!({"id":id(3),"action":"ack","text":"Later"}));
     assert_eq!(comments(&mut peer, 3)[0]["action"], "ack");
+
+    // An action that changes nothing says so, and so does its comment.
+    for (number, action) in [(3, "ack"), (1, "dismiss"), (4, "reopen")] {
+        let again = peer.tool("item", json!({"id":id(number),"action":action}));
+        assert_eq!(again["unchanged"], true, "{action}");
+    }
+    let again = json!({"ids":[id(3)],"action":"ack","text":"Again"});
+    assert_eq!(
+        peer.tool("item", again),
+        json!({"items":[{"id":id(3),"status":"acked","unchanged":true}]})
+    );
+    let comments = comments(&mut peer, 3);
+    assert!(comments[0].get("repeated").is_none());
+    assert_eq!(comments[1]["repeated"], true);
+    let comment = json!({"id":id(3),"action":"comment","text":"Done"});
+    assert!(peer.tool("item", comment).get("unchanged").is_none());
     assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
 }

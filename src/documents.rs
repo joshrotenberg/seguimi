@@ -409,6 +409,9 @@ pub struct Confirmation {
     /// New item status, when an item changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    /// The item already had this status.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
     /// Change time in Unix milliseconds.
     pub updated_at: u64,
     /// Reviewer chosen by follow or configure.
@@ -431,9 +434,12 @@ pub struct ResolvedReviewer {
 #[derive(Serialize, JsonSchema)]
 pub struct ChangedItem {
     pub id: String,
-    /// New status, when the item changed.
+    /// Its status after the action.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    /// The item already had this status.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
     /// Why the item did not change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
