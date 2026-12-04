@@ -1,11 +1,11 @@
 ---
 name: patterns
-description: Follower settings for common needs.
+description: Reviewer settings for common needs, and how to tune a reviewer.
 ---
 
 # Reviewer patterns
 
-Each example is the arguments of a `follow` call. Settings combine. `configure` accepts the same settings for an existing follower, with its `id`. If the user asks for a setting that your tool definition does not list, pass it anyway, because the definition can be from an older build.
+These are arguments of `follow`, and they combine. `configure` takes the same ones with the `id` of an existing reviewer. Call `follow`, or change `reviewer`, only after the user agrees.
 
 | Need | Arguments |
 | --- | --- |
@@ -13,23 +13,30 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | One concern | `{"focus":"Tests: missing cases and tests that cannot fail"}` |
 | The plan is followed | `{"focus":"Check the work against the plan in PLAN.md"}` |
 | Only important items | `{"min_severity":"high"}` |
-| Review only on request | `{"automatic":false}`, then call `review_now`, with `wait_seconds` to wait for the result |
+| Review only on request | `{"automatic":false}`, then `review_now` |
 | The user hears about every item | `{"tell_user":"detailed"}` |
-| The user hears nothing about reviews | `{"tell_user":"never"}` |
+| The user hears only about decisions | `{"tell_user":"never"}` |
 | Lower cost | `{"effort":"low","reviews_per_hour":4}` |
-| Review by the other provider | `{"reviewer":"other"}` |
+| Review by the other provider, which then gets the session's content | `{"reviewer":"other"}` |
 
-## Writing a focus
+If the user asks for a setting that your tool definition does not list, pass it anyway. The definition can be from an older build.
 
-Name what to check and what to leave out. "Report only problems in the code under `src/`" keeps a reviewer from commenting on notes and reports.
+## Focus
 
-A focus can only use files the reviewer can read. A Claude reviewer can be refused when it searches outside the session's working directory. Opening a file there by its path is not tested. Neither provider's reviewer can read common credential files, `.env` files, most private key files or saved sessions.
+Name what to check and what to leave out, such as "Report only problems in the code under `src/`". Common credential files, `.env` files, most private key files and saved sessions are blocked. Other files with secrets can be readable. A Claude reviewer can be refused when it searches outside the session's directory.
 
-A review without items is only good news if the reviewer saw the work. `followers` shows its `coverage` under `last_review`: `full`, `partial`, `none`, or `unknown` when the reviewer did not say.
+## Several reviewers
+
+Call `follow` once for each, with its own `focus` and `label`. Two or three is usually enough, because each has its own review budget.
+
+- `follow {"label":"Tests","focus":"Missing cases and tests that cannot fail"}`
+- `follow {"label":"Docs","focus":"Claims in the docs that the code contradicts"}`
+
+The label is in the line of each item and in `followers`.
 
 ## Tuning
 
-A follower waits for three tool calls or changed files, and for five minutes after its last review. When its items are not used, it reviews less often. `followers` shows a trigger that is waiting, and why, under `held`.
+A reviewer waits for three tool calls or changed files, and for five minutes after its last review. `followers` shows a review that waits, and why, under `held`.
 
 | Sign | Change with `configure` |
 | --- | --- |
@@ -37,22 +44,9 @@ A follower waits for three tool calls or changed files, and for five minutes aft
 | Too many reviews for the work done | Lower `reviews_per_hour`. |
 | Items arrive after the work is reported | Call `review_now` with `wait_seconds` before reporting. |
 | Reviews wanted only at chosen points | Set `automatic` to `false` and call `review_now`. |
-| A problem was missed | Check `followers` for `coverage`, `held` and `failures` first. Then widen the focus. |
+| A problem was missed | Check `coverage`, `held` and `failures` in `followers` first. Then widen the focus. |
 | No review left (`held` for `budget`) | Raise `reviews_per_hour`, or wait. |
 | No more items are sent | Narrow the focus or raise `min_severity`. `updates` has the rest. |
-| Reviews less often (`held` for `back_off`) | Change the focus, or set `automatic` to `true` again to return to the normal pace. |
+| Reviews less often (`held` for `back_off`) | Its items were not used. Change the focus, or set `automatic` to `true` again to return to the normal pace. |
 
-You can change these settings without asking. Tell the user when you turn off automatic reviews or remove a follower.
-
-## Several reviewers
-
-Call `follow` once for each, with a different `focus`. Two or three is usually enough, because each one uses its own review budget.
-
-Give each one a `label` to tell them apart:
-
-- `follow {"label":"Tests","focus":"Missing cases and tests that cannot fail"}`
-- `follow {"label":"Docs","focus":"Claims in the docs that the code contradicts"}`
-
-An item from the first one arrives as `[seguimi] reviewer finding from "Tests", ...`. `followers` lists each label with its follower ID.
-
-After a reload, all reviewers of a session come back on their own. A new session starts without one.
+You can make these changes without asking. Tell the user when you turn off automatic reviews or remove a reviewer. Inactive reviewers can belong to other sessions. Remove one only if the user agrees, because its items are hidden too.

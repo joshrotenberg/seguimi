@@ -42,6 +42,14 @@ last repository that the session was in. This ends when the session moves anywhe
 **Known limit:** a session that edits a repository only by path, without entering it,
 gets no diff.
 
+### Suggestions
+
+When a session starts work that changes code over more than a few steps, its agent can
+offer a reviewer, once, when it reports the work. It calls `follow` only after you
+agree, or when the project's instructions file asks for a reviewer. To turn
+suggestions off for a project, add a line to its `AGENTS.md` or `CLAUDE.md`: `Do not
+suggest seguimi reviewers in this project.`
+
 ## MCP tools
 
 | Tool | Arguments and behavior |
