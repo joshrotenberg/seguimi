@@ -514,7 +514,8 @@ and status lines), `prompt.rs` (what a reviewer is told), `coverage.rs` (what it
 `findings.rs` (model and reply parsing), `resources.rs` (resources and
 subscriptions), `hook.rs` (hook adapter), `plugin.rs` (installation),
 `skills.rs` (guides), `log.rs` (review log), `report.rs` (`seguimi report`),
-`state.rs` (followers and their store), `storage.rs` (file primitives and
+`state.rs` (followers and their store), `journal.rs` (SQLite database),
+`storage.rs` (file primitives and
 session keys), `text.rs` (redacted and shortened text), `config.rs`
 (configuration), `process.rs` (process identity), `runtime.rs` (ancestor
 breadcrumbs), `documents.rs` (public views and schemas).
@@ -652,7 +653,7 @@ at depth 0 until the record or the reviewer prompt in the first user message is 
 | `review_now` | `id`; optional `wait_seconds`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. With `wait_seconds`, `completed` and the review's reason, time, failure flag and item counts if it ends in time. An exhausted budget reports the next available time, or says the budget is disabled. |
 | `pause`, `resume` | `id`. | Suspends or resumes triggers. A running review finishes. |
 | `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
-| `unfollow` | `id`. | Stops the follower, cancels its active review and deletes its state. An inactive follower is removed if its lease is free, whichever session owns it. |
+| `unfollow` | `id`. | Stops the follower, cancels its active review and removes it from every read. Its items and history are deleted after `retention_days`. An inactive follower is removed if its lease is free, whichever session owns it. |
 
 Compact follower rows include id, state (`idle`, `reviewing`, `paused`,
 `error`, `inactive`, `waiting_for_store`), target provider, id and working directory, focus
@@ -1589,7 +1590,7 @@ from the follower's items. The reason of a closing action is stored on the item.
 | `min_severity` | `low` | `medium`. Lower items are stored and listed by `updates`, and are not pushed. | 42 of 77 saved items were low, under levels that were not defined. The trial counts how many such points are still reported. |
 | Push order | Oldest first | Highest severity first over all followers of a session, then oldest. | None. |
 | After a tool call | Every pushed item can arrive | Unchanged. Holding items below `high` until the next prompt is an option for the trial, judged by the items pushed, by hook event. | 30 of the 35 saved items at `medium` or above were `medium`. |
-| `lines_per_delivery` | 3 per follower per hook | 3 per follower. `lines_per_hook` (new, default 5) limits the item lines of one hook across followers. Each follower has its own value, because hooks read only the follower files. Past either limit, one waiting line follows. | None. |
+| `lines_per_delivery` | 3 per follower per hook | 3 per follower. `lines_per_hook` (new, default 5) limits the item lines of one hook across followers. Each follower has its own value, because a hook reads only what is saved. Past either limit, one waiting line follows. | None. |
 | `lines_per_hour` (new) | None | 12 item lines per follower, Stop blocks included. Past it, that follower's item lines stop and one waiting line an hour replaces them. | None. Settled by the bytes seguimi adds per session hour. |
 | Stop block | As designed | Parked: `stop_block` defaults to off. When on, it blocks once per finding and once more after each reopen. Only findings block. | None. 5 of 77 saved items were `high`. |
 | Item line | `[seguimi] reviewer finding, verify before acting. {severity}: {title} ({uri})` | `[seguimi] reviewer {kind}, verify before acting. {severity}: {title} ({uri})`. An item with no severity leaves out `{severity}:`. | |
@@ -1716,7 +1717,6 @@ it. Both use one JSON line per event:
 | `review` | Time, follower, directory, trigger, tool calls since the last review, whether the trigger was held and why, start and end, outcome, error class, coverage, tokens, prompt size, item count. |
 | `delivery` | Time, follower, hook event, lines, bytes. |
 | `tool` | Time, session, follower when the call names one, tool, lines and bytes of the result. |
-| `configure` | Time, follower, the keys that changed. The journal has this in `follower_events`. |
 
 `seguimi report [--days N] [--json]` prints counts only. The default is 7
 days and at most ten followers, the busiest first, with totals for the rest.
@@ -1844,7 +1844,7 @@ documents. Followers and items have generated columns for what is queried.
   to another folder, install the older build, and move the files in
   `followers/imported/` back to `followers/`. A later upgrade then imports
   them again instead of using the old journal. The followers return as they
-  were at the import. Later changes are lost. `dev/migrate.py journal` tests
+  were at the import, without those that were unfollowed since. Later changes are lost. `dev/migrate.py journal` tests
   this once.
 
 #### Trustworthy silence

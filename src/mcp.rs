@@ -1391,7 +1391,7 @@ impl App {
 
     async fn configure(&self, input: Configure) -> Result<Value> {
         let id = self.mutation_id(&input.id, AccessFollower::Restore).await?;
-        let (keys, response, stopped) = {
+        let (response, stopped) = {
             let live = self.live.lock().unwrap();
             // It can search PATH, which must not keep the store busy. Settings
             // only change under the lock on `live`.
@@ -1429,13 +1429,10 @@ impl App {
                 .followers
                 .get(&id)
                 .map(|follower| follower.configure(changed));
-            (keys, response, stopped)
+            (response, stopped)
         };
         if let Some(stopped) = stopped {
             stopped.await;
-        }
-        if !keys.is_empty() {
-            self.log(Some(id), log::Event::Configure { changed: keys });
         }
         Ok(self.with_reviewer(id, response))
     }
@@ -2250,7 +2247,10 @@ pub async fn serve() -> Result<()> {
         eprintln!("seguimi: server registry unavailable at depth {depth}, using breadcrumb and worker depth: {error}");
         None
     });
-    store.import_followers()?;
+    if let Err(error) = store.import_followers() {
+        // The tools say so too.
+        eprintln!("seguimi: {error}");
+    }
     // A nested server does not know the user's environment.
     if ancestor.is_none() {
         store.remove_old_history(config.retention_days);

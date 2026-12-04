@@ -108,12 +108,9 @@ impl Store {
         })
     }
 
-    /// Records what came into a session, or a change of settings, for the report.
-    /// The review log takes what the journal does not.
+    /// Records what came into a session, for the report. The review log takes what the journal does not.
     pub fn record(&self, entry: Entry) {
         let saved = match self.journal() {
-            // The history of the follower has it.
-            Ok(_) if matches!(entry.event, log::Event::Configure { .. }) => true,
             Ok(journal) => serde_json::to_string(&entry)
                 .is_ok_and(|text| matches!(journal.add_io(entry.at, &text), Ok(Some(())))),
             Err(_) => false,
@@ -222,6 +219,8 @@ impl Store {
     pub fn remove(&self, id: Uuid) -> Result<()> {
         self.journal()?.remove(id)?;
         let _ = remove_file(&self.lease_path(id));
+        // A rollback must not bring it back.
+        let _ = remove_file(&self.followers().join(format!("imported/{id}.json")));
         self.prune_reviewers_logged();
         Ok(())
     }

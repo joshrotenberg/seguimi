@@ -8447,8 +8447,24 @@ fn a_review_that_the_journal_refuses_is_in_the_report() {
     let log = fixture.root().join("state/review-log.jsonl");
     wait_until(|| fs::read_to_string(&log).is_ok_and(|log| log.contains("\"review\"")));
     journal.pragma_update(None, "user_version", 1).unwrap();
-    assert_eq!(log_events(&fixture, "review").len(), 1);
+    let reviews = log_events(&fixture, "review");
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0]["outcome"], "items");
     peer.close().unwrap();
+}
+
+#[test]
+fn a_damaged_journal_is_reported_by_the_tools_and_left_in_place() {
+    let fixture = Fixture::new();
+    fixture.hook("claude", "SessionStart");
+    let file = fixture.root().join("state/journal.db");
+    let content = "not a database ".repeat(100);
+    fs::write(&file, &content).unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let reply = peer.tool_reply("followers", json!({}));
+    assert!(reply.to_string().contains("is damaged"), "{reply}");
+    peer.close().unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), content);
 }
 
 #[test]

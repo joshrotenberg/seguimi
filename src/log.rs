@@ -46,9 +46,6 @@ pub enum Event {
         #[serde(flatten)]
         size: Size,
     },
-    Configure {
-        changed: Vec<String>,
-    },
 }
 
 impl Entry {
@@ -203,15 +200,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = Log::new(dir.path());
         let write = || {
-            let changed = vec!["focus".to_owned()];
-            log.write(&Entry::new(None, None, Event::Configure { changed }));
+            let (tool, size) = ("updates".to_owned(), Size::default());
+            log.write(&Entry::new(None, None, Event::Tool { tool, size }));
         };
         assert!(log.read(0).unwrap().is_empty());
         log.rotate().unwrap();
         write();
         fs::write(
             log.earlier(),
-            "{\"at\":5,\"event\":\"later_build\"}\nnot JSON\n{\"at\":5,\"event\":\"configure\",\"changed\":[]}\n",
+            "{\"at\":5,\"event\":\"later_build\"}\nnot JSON\n{\"at\":5,\"event\":\"tool\",\"tool\":\"item\",\"lines\":1,\"bytes\":1}\n",
         )
         .unwrap();
         assert_eq!(log.read(0).unwrap().len(), 2);

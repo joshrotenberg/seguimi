@@ -652,6 +652,12 @@ impl Task {
         entry.prompt_bytes = completed.review.prompt_bytes;
         entry.coverage = completed.review.coverage.as_ref().map(|seen| seen.level);
         entry.dropped = completed.review.dropped;
+        // Saving corrects it, and can fail.
+        entry.outcome = match completed.failure {
+            Some(_) => Outcome::Failed,
+            None if completed.reply.findings.is_empty() => Outcome::Nothing,
+            None => Outcome::Items,
+        };
         let succeeded = completed.failure.is_none();
         // With nothing saved yet, a restart repeats the activity of a failed
         // review. An archive can only be resumed at its end.

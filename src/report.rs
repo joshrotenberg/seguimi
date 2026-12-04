@@ -182,7 +182,6 @@ impl Counts {
                 self.hooks.size += *size;
             }
             Event::Tool { size, .. } => self.tools.size += *size,
-            Event::Configure { .. } => {}
         }
     }
 

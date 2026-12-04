@@ -508,6 +508,10 @@ fn follower_files_move_into_the_journal() {
     fs::remove_file(&told).unwrap();
     store.session_reloaded(&key).unwrap();
     assert!(!store.should_reload(&key).unwrap());
+
+    let kept = |id| store.followers().join(format!("imported/{id}.json"));
+    store.remove(old.id).unwrap();
+    assert!(!kept(old.id).exists() && kept(used.id).exists());
 }
 
 #[test]
