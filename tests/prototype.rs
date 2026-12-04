@@ -3719,6 +3719,83 @@ native_args = ["--last"]
 }
 
 #[test]
+fn retired_settings_warn_by_name_and_do_not_stop_a_follower() {
+    let fixture = Fixture::new();
+    let config = fixture.root().join("seguimi.toml");
+    let saved = r#"
+[defaults]
+delivery = "offer"
+stop_block = true
+block_severity = "high"
+rechecks = true
+tell_user = "verbose"
+"#;
+    fs::write(&config, saved).unwrap();
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |command| {
+        command
+            .env("SEGUIMI_DELIVERY", "quiet")
+            .env("SEGUIMI_STOP_BLOCK", "perhaps");
+    });
+    let verbose = r#"tell_user "verbose" is retired. It now means "detailed"."#;
+    assert_eq!(
+        peer.tool("followers", json!({}))["warnings"],
+        json!([
+            "Ignored retired config key delivery.",
+            "Ignored retired config key stop_block.",
+            "Ignored retired config key block_severity.",
+            "Ignored retired config key rechecks.",
+            verbose,
+            "Ignored retired environment variable SEGUIMI_DELIVERY.",
+            "Ignored retired environment variable SEGUIMI_STOP_BLOCK.",
+        ])
+    );
+
+    // An agent can have the tool descriptions of an older build.
+    let retired = json!({
+        "delivery":"quiet", "stop_block":true, "block_severity":"high", "rechecks":true
+    });
+    let warnings = json!([
+        "delivery is retired and has no effect.",
+        "stop_block is retired and has no effect.",
+        "block_severity is retired and has no effect.",
+        "rechecks is retired and has no effect."
+    ]);
+    let mut input = retired.clone();
+    input["capture_diff"] = false.into();
+    let follow = peer.tool("follow", input);
+    assert_eq!(follow["warnings"], warnings);
+    let id = follow["id"].as_str().unwrap().to_owned();
+    let settings = peer.follower(&id)["settings"].clone();
+    assert_eq!(settings["tell_user"], "detailed");
+    let mut input = retired.clone();
+    input["id"] = json!(id);
+    input["focus"] = "Error handling".into();
+    assert_eq!(peer.tool("configure", input)["warnings"], warnings);
+    let configured = peer.follower(&id)["settings"].clone();
+    assert_eq!(configured["focus"], "Error handling");
+    for key in retired.as_object().unwrap().keys() {
+        assert!(settings.get(key).is_none() && configured.get(key).is_none());
+    }
+    peer.tool("configure", json!({"id":id,"tell_user":"never"}));
+    let verbose_again = peer.tool("configure", json!({"id":id,"tell_user":"verbose"}));
+    assert_eq!(verbose_again["warnings"], json!([verbose]));
+    assert_eq!(peer.follower(&id)["settings"]["tell_user"], "detailed");
+
+    let tools = peer.call("tools/list", json!({})).to_string();
+    for name in [
+        "verbose",
+        "rechecks",
+        "stop_block",
+        "block_severity",
+        "\"delivery\"",
+    ] {
+        assert!(!tools.contains(name), "{name}");
+    }
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
 fn explicit_follow_reads_working_directories_outside_the_short_transcript_window() {
     for provider in ["claude", "codex"] {
         let fixture = Fixture::new();
@@ -10066,4 +10143,127 @@ fn items_arrive_by_severity_within_the_line_limits() {
     );
     assert!(fixture.hook("claude", "PostToolUse").is_none());
     fixture.assert_no_provider();
+}
+
+/// Followers of the last build with delivery modes, a Stop block and rechecks, as it
+/// saved them: one that pushes, one that offers and one that is quiet.
+fn save_full_scope(fixture: &Fixture) -> [&'static str; 3] {
+    let ids = [
+        "a0000000-0000-4000-8000-000000000001",
+        "a0000000-0000-4000-8000-000000000002",
+        "a0000000-0000-4000-8000-000000000003",
+    ];
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let mut text = include_str!("fixtures/full-scope.json")
+        .replace("$ROOT", fixture.root().to_str().unwrap())
+        .replace("$CWD", fixture.cwd.to_str().unwrap())
+        // Old items expire, so they are from the last hour.
+        .replace("1796411", &(seconds.as_secs() / 1000 - 1).to_string());
+    for (name, id) in ["$PUSH", "$OFFER", "$QUIET"].into_iter().zip(ids) {
+        text = text.replace(name, id);
+    }
+    fixture.transcript("claude");
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    let journal = fixture.journal();
+    let rows = |table: &str| saved[table].as_array().unwrap().clone();
+    for row in rows("followers") {
+        let query =
+            "INSERT INTO followers (id, doc, updated_at, schema_seen) VALUES (?1, ?2, ?3, 1)";
+        let at = row["doc"]["activated_at"].as_i64();
+        journal
+            .execute(query, (row["id"].as_str(), row["doc"].to_string(), at))
+            .unwrap();
+    }
+    for row in rows("items") {
+        let query = "INSERT INTO items (follower, idx, doc) VALUES (?1, ?2, ?3)";
+        let (follower, index) = (row["follower"].as_str(), row["idx"].as_i64());
+        journal
+            .execute(query, (follower, index, row["doc"].to_string()))
+            .unwrap();
+    }
+    for row in rows("reviews") {
+        let query = "INSERT INTO reviews (follower, at, doc) VALUES (?1, ?2, ?3)";
+        let (follower, at) = (row["follower"].as_str(), row["at"].as_i64());
+        journal
+            .execute(query, (follower, at, row["doc"].to_string()))
+            .unwrap();
+    }
+    ids
+}
+
+#[test]
+fn followers_saved_with_removed_settings_load_and_their_backlog_is_not_pushed() {
+    let fixture = Fixture::new();
+    let [push, offer, quiet] = save_full_scope(&fixture);
+    let settings = |id| fixture.state(id)["settings"].clone();
+    let saved = [push, offer, quiet].map(settings);
+
+    // After an install the hooks are new, and the server is still the old one.
+    for event in ["PostToolUse", "Stop"] {
+        assert!(fixture.hook("claude", event).is_none());
+    }
+    fixture.hook("claude", "SessionStart");
+    let mut peer = Peer::start(&fixture, |_| {});
+    for id in [push, offer, quiet] {
+        wait_until(|| peer.follower(id)["active"] == true);
+        assert!(peer.follower(id)["restore_error"].is_null());
+    }
+    assert!(fixture.hook("claude", "PostToolUse").is_none());
+
+    // The items of the one with rechecks, one of them disputed.
+    assert_eq!(peer.follower(push)["settings"]["tell_user"], "detailed");
+    let disputed = format!("{push}-1");
+    let get = |peer: &mut Peer, id: &str| peer.tool("item", json!({"id":id,"action":"get"}));
+    let item = get(&mut peer, &disputed);
+    assert_eq!(item["status"], "delivered");
+    assert_eq!(item["reopens"], 2);
+    assert_eq!(item["comments"].as_array().unwrap().len(), 3);
+    let updates = peer.tool("updates", json!({"id":push,"after":0}));
+    let events: Vec<_> = updates["updates"].as_array().unwrap().iter().collect();
+    let events: Vec<_> = events.iter().map(|update| &update["event"]).collect();
+    assert_eq!(events[..4], ["new"; 4]);
+    assert_eq!(events[4..], ["reopened"; 4]);
+    let closed = peer.tool("item", json!({"id":disputed,"action":"dismiss"}));
+    assert_eq!(closed["status"], "dismissed");
+    assert_eq!(get(&mut peer, &format!("{push}-4"))["status"], "resolved");
+
+    // Waiting items stay readable.
+    for id in [offer, quiet] {
+        assert_eq!(peer.follower(id)["items"]["new"], 3);
+    }
+    let page = peer.tool("updates", json!({"id":offer}));
+    assert_eq!(page["updates"].as_array().unwrap().len(), 3);
+    assert_eq!(get(&mut peer, &format!("{quiet}-1"))["title"], "Point 1");
+
+    // Only what comes later is pushed.
+    fixture.fixture_reply(
+        r#"[{"severity":"high","title":"Later point","detail":"Why","fingerprint":"later"}]"#,
+    );
+    append_claude_turn(&fixture, &fixture.transcript("claude"), "Next ask", "Done.");
+    let review = peer.tool("review_now", json!({"id":quiet,"wait_seconds":20}));
+    assert_eq!(review["review"]["items"], json!({"high":1}), "{review}");
+    let pushed = fixture.hook("claude", "PostToolUse").unwrap();
+    assert!(added_context(&pushed).contains("Later point"));
+    assert!(!added_context(&pushed).contains("Point "));
+    assert!(fixture.hook("claude", "PostToolUse").is_none());
+    let reopened = format!("{quiet}-2");
+    peer.tool("item", json!({"id":reopened,"action":"dismiss"}));
+    peer.tool("item", json!({"id":reopened,"action":"reopen"}));
+    let pushed = fixture.hook("claude", "PostToolUse").unwrap();
+    assert!(added_context(&pushed).contains("Point 2"));
+    assert!(peer.close().unwrap().success());
+
+    // The old build loads this after a rollback, with the settings that it had.
+    for (id, saved) in [push, offer, quiet].into_iter().zip(saved) {
+        let mut state = fixture.state(id);
+        for key in ["delivery", "stop_block", "block_severity", "rechecks"] {
+            assert_eq!(state["settings"][key], saved[key], "{key}");
+        }
+        assert_ne!(state["settings"]["tell_user"], "verbose");
+        for (_, item) in items(&mut state) {
+            assert!(item["offered"].is_boolean());
+            assert_ne!(item["status"], "disputed");
+        }
+    }
+    fixture.assert_stopped("codex");
 }
