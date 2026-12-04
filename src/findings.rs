@@ -282,8 +282,12 @@ impl Record {
         })
     }
 
-    /// Replaces the fields that older builds kept the status in.
-    pub fn upgrade_status(&mut self) {
+    /// Replaces the fields that older builds kept the status in. An item of an
+    /// early build has no time and gets `at`.
+    pub fn upgrade(&mut self, at: u64) {
+        if self.updated_at() == 0 {
+            self.updated_at = Some(at);
+        }
         self.status = Some(self.status());
         self.disposition = None;
         self.delivered = None;
@@ -350,9 +354,9 @@ impl Record {
         self.log(HOOK, "blocked_stop", at);
     }
 
-    /// Whether a new report of a resolved or expired point opens it again.
+    /// Whether a new report of a resolved point opens it again.
     pub fn can_reopen(&self, limit: u32, read_at: u64) -> bool {
-        matches!(self.status(), Status::Resolved | Status::Expired)
+        self.status() == Status::Resolved
             && (limit == 0 || self.reopens < limit)
             && self
                 .resolved_at

@@ -9,8 +9,7 @@ impl Definition {
         let old: Vec<_> = self
             .findings
             .iter()
-            // Items of early builds have no time.
-            .filter(|(_, record)| (1..before).contains(&record.updated_at()))
+            .filter(|(_, record)| record.updated_at() < before)
             .map(|(index, record)| {
                 (
                     *index,
@@ -46,24 +45,32 @@ impl Store {
         let Some(journal) = self.journal()? else {
             return Ok(());
         };
+        let mut deleted = false;
         for id in journal.idle(before)? {
             // A server can run a follower whose session is idle.
             if let Some(_lease) = self.open_lease(id)?
                 && !self.path(id).try_exists()?
+                && journal.delete(id, before)?
             {
-                journal.delete(id, before)?;
                 remove_file(&self.lease_path(id))?;
+                deleted = true;
             }
         }
-        self.prune_reviewers_logged();
-        for id in journal.ids()? {
-            journal.remove_history(id, before, KEPT_REVIEWS, |follower| {
+        if deleted {
+            self.prune_reviewers_logged();
+        }
+        for id in journal.with_old_history(before, KEPT_REVIEWS)? {
+            let removed = journal.remove_history(id, before, KEPT_REVIEWS, |follower| {
                 let mut definition = Definition::from_rows(follower)?;
                 if !definition.expire(before) {
                     return Ok(None);
                 }
                 definition.to_rows().map(Some)
-            })?;
+            });
+            match removed {
+                Err(error) if !is_busy(&error) => log_unreadable(&self.saved_at(id), &error),
+                removed => removed?,
+            }
         }
         Ok(())
     }

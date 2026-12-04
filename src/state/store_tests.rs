@@ -519,7 +519,7 @@ fn a_follower_file_replaces_the_journals_copy() {
 fn old_history_is_removed_and_old_open_items_expire() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path(), true);
-    let used = definition("a", &["open", "closed", "recent", "no time"]);
+    let used = definition("a", &["open", "closed", "recent"]);
     let lease = store.create(&used).unwrap();
     let [idle, removed] = ["b", "c"].map(|session| definition(session, &["one"]));
     drop(store.create(&idle).unwrap());
@@ -531,14 +531,12 @@ fn old_history_is_removed_and_old_open_items_expire() {
             items[0].set_status(Status::Delivered, 5);
             items[1].set_status(Status::Dismissed, 5);
             items[2].updated_at = Some(now_ms() + 120_000);
-            items[3].updated_at = None;
-            items[3].created_at = None;
             Ok(Some(()))
         })
         .unwrap();
     let read = |id| store.get(id).unwrap();
     store.remove_before(5).unwrap();
-    assert_eq!(read(used.id).unwrap().findings.len(), 4);
+    assert_eq!(read(used.id).unwrap().findings.len(), 3);
 
     let active = store.last_active(&read(used.id).unwrap());
     store.remove_before(now_ms() + 60_000).unwrap();
@@ -550,7 +548,7 @@ fn old_history_is_removed_and_old_open_items_expire() {
         .findings
         .iter()
         .map(|(index, item)| (*index, item.status()));
-    let expected = [(0, Status::Expired), (2, Status::New), (3, Status::New)];
+    let expected = [(0, Status::Expired), (2, Status::New)];
     assert!(statuses.eq(expected));
     assert_eq!(kept.next_finding, 7);
     assert_eq!(store.last_active(&kept), active);

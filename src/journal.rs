@@ -25,6 +25,11 @@ use crate::{Result, storage::busy};
 const MIGRATIONS: &[&str] = &[include_str!("journal/v1.sql")];
 const VERSION: i64 = MIGRATIONS.len() as i64;
 
+/// Older than `?1` and not one of the last `?2` answers of its follower.
+const OLD_REVIEW: &str = "at < ?1 AND id NOT IN (SELECT kept.id FROM reviews AS kept \
+    WHERE kept.follower = reviews.follower AND kept.doc IS NOT NULL \
+    ORDER BY kept.id DESC LIMIT ?2)";
+
 const OPEN_WAIT: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_millis(100);
 const HOOK_WAIT: Duration = Duration::from_millis(50);
@@ -308,14 +313,28 @@ impl Journal {
     }
 
     /// Deletes a follower that is still idle, with its history.
-    pub fn delete(&self, id: Uuid, before: u64) -> Result<()> {
-        self.write(true, |transaction| {
-            Ok(Some(transaction.execute(
+    pub fn delete(&self, id: Uuid, before: u64) -> Result<bool> {
+        let deleted = self.write(true, |transaction| {
+            let deleted = transaction.execute(
                 "DELETE FROM followers WHERE id = ?1 AND coalesce(removed_at, updated_at) < ?2",
                 params![id.to_string(), i64::try_from(before)?],
-            )?))
+            )?;
+            Ok((deleted > 0).then_some(()))
+        })?;
+        Ok(deleted.is_some())
+    }
+
+    /// Followers for which `remove_history` has something to do.
+    pub fn with_old_history(&self, before: u64, reviews: u32) -> Result<Vec<Uuid>> {
+        self.read(|transaction| {
+            let mut query = transaction.prepare(&format!(
+                "SELECT id FROM followers WHERE removed_at IS NULL AND id IN (\
+                 SELECT follower FROM items WHERE updated_at < ?1 \
+                 UNION SELECT follower FROM follower_events WHERE at < ?1 \
+                 UNION SELECT follower FROM reviews WHERE {OLD_REVIEW}) ORDER BY id"
+            ))?;
+            uuids(query.query(params![i64::try_from(before)?, reviews])?)
         })
-        .map(drop)
     }
 
     /// Deletes a follower's old events and reviews, except its latest reviews,
@@ -334,14 +353,12 @@ impl Journal {
             };
             let (key, before) = (id.to_string(), i64::try_from(before)?);
             let mut deleted = transaction.execute(
-                "DELETE FROM follower_events WHERE follower = ?1 AND at < ?2",
-                params![key, before],
+                "DELETE FROM follower_events WHERE at < ?1 AND follower = ?2",
+                params![before, key],
             )?;
             deleted += transaction.execute(
-                "DELETE FROM reviews WHERE follower = ?1 AND at < ?2 AND id NOT IN \
-                 (SELECT id FROM reviews WHERE follower = ?1 AND doc IS NOT NULL \
-                 ORDER BY id DESC LIMIT ?3)",
-                params![key, before, reviews],
+                &format!("DELETE FROM reviews WHERE {OLD_REVIEW} AND follower = ?3"),
+                params![before, reviews, key],
             )?;
             let Some(follower) = change(follower)? else {
                 return Ok((deleted > 0).then_some(()));

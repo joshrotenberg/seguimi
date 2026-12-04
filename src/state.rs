@@ -725,7 +725,9 @@ impl Definition {
                     continue;
                 }
                 // The review may not have seen a fix that came after it started.
-                if !rechecks && record.can_reopen(limit, read_at) {
+                if record.status() == Status::Expired
+                    || !rechecks && record.can_reopen(limit, read_at)
+                {
                     let detail = bounded_redaction(&finding.detail, 1600);
                     record.reopen_by_itself(review.completed_at);
                     record.take_over(review, range);
@@ -1722,6 +1724,21 @@ mod tests {
         definition.add(vec![finding("duplicate again")], &review, RANGE, 1000);
         assert_eq!(definition.findings.len(), 1);
         assert_eq!(definition.findings[&0].finding.title, "original");
+    }
+
+    #[test]
+    fn an_expired_point_reopens_at_any_limit() {
+        let mut definition = definition();
+        let review = attribution();
+        definition.settings.max_reopens = 1;
+        definition.add(vec![finding("point")], &review, RANGE, 1000);
+        for at in [2000, 3000] {
+            let record = definition.findings.get_mut(&0).unwrap();
+            record.set_status(Status::Expired, at);
+            let repeats = definition.add(vec![finding("point")], &review, RANGE, 1000);
+            assert_eq!(repeats, 0);
+            assert_eq!(definition.findings[&0].status(), Status::New);
+        }
     }
 
     #[test]

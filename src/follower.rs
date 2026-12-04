@@ -1049,8 +1049,6 @@ impl Task {
         others: &[Definition],
         rotated: bool,
     ) -> Option<Response<ReviewReply>> {
-        let earlier = self.store.recent_reviews(self.id).unwrap_or_default();
-        let earlier = prompt::earlier_reviews(&earlier, state::now_ms());
         let prompt = |resumed: Option<&SavedReviewer>| {
             let known = resumed.map_or(Known::Nothing, |saved| {
                 let raised = definition.raised.as_ref();
@@ -1059,8 +1057,11 @@ impl Task {
                     .map_or(Known::Unsure, |raised| Known::Until(raised.at))
             });
             let raised = prompt::already_raised(definition, others, known);
-            let earlier = earlier.as_ref().filter(|_| resumed.is_none());
-            let known: Vec<_> = earlier.into_iter().chain(&raised).cloned().collect();
+            let earlier = resumed.is_none().then(|| {
+                let reviews = self.store.recent_reviews(self.id).unwrap_or_default();
+                prompt::earlier_reviews(&reviews, state::now_ms())
+            });
+            let known: Vec<_> = earlier.flatten().into_iter().chain(raised).collect();
             let known = (!known.is_empty()).then(|| known.join("\n"));
             prompt::review(control.settings.max_items, known.as_deref(), &input.body)
         };

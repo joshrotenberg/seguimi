@@ -765,6 +765,7 @@ impl App {
         let restored_at = crate::state::now_ms();
         // Only replace activation fields. Hooks may have delivered items while
         // we read the transcript.
+        let keys = changed_keys(&definition.settings, &control.settings);
         let updated = self.store.update(id, true, |stored| {
             stored.version = crate::state::VERSION;
             stored.version_at = Some(restored_at);
@@ -797,7 +798,8 @@ impl App {
             stored.reviewer_timeout = Some(control.timeout);
             stored.error = None;
             stored.restore_error = None;
-            stored.log(if adopt { "adopted" } else { "restored" }, None);
+            let keys = (!keys.is_empty()).then(|| keys.join(", "));
+            stored.log(if adopt { "adopted" } else { "restored" }, keys);
             stored.health.task_started(restored_at);
             if adopt {
                 stored.health.clear_failures(restored_at);
@@ -1513,8 +1515,9 @@ impl App {
             self.claim_process_followers(&self.ordinary_registrations()?)?;
         }
         // The session of a process can change after the startup is complete.
-        let registrations = self.registrations()?;
-        if let [registration] = &*registrations {
+        if self.store.has_history()
+            && let [registration] = &*self.registrations()?
+        {
             self.store.session_reloaded(&registration.target.key)?;
         }
         if attempts.complete
@@ -1527,6 +1530,7 @@ impl App {
         {
             return Ok(StartupProgress::Complete);
         }
+        let registrations = self.registrations()?;
         let Some(target) = Self::current(&registrations)? else {
             return Ok(StartupProgress::WaitingForRegistration);
         };
@@ -2207,7 +2211,10 @@ pub async fn serve() -> Result<()> {
         None
     });
     store.index_saved_followers()?;
-    store.remove_old_history(config.retention_days);
+    // A nested server does not know the user's environment.
+    if ancestor.is_none() {
+        store.remove_old_history(config.retention_days);
+    }
     store.rotate_log();
     let app = Arc::new(App {
         launcher: Arc::new(Launcher::new(
