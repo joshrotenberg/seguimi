@@ -458,12 +458,14 @@ whose file was overwritten in place.
 
 ### Verified
 
-All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 0.173.0:
+All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0.173.0:
 
 - Reviews with both providers in both hosts, and resumed reviewer conversations.
 - Followers that come back after the session is reloaded.
 - The reviewer policy: refused writes, command network access, private paths and private files, and
   for Codex no project instructions or skills.
+- Normal reviews by both providers keep `full` coverage with the `commands` field (Claude Code
+  2.1.337, codex-cli 0.173.0).
 - Back-off with both reviewers.
 - An upgrade from the build before, and a rollback to it.
 - Item lines that reach the agent in Claude Code, and once in the Codex desktop app.
@@ -498,6 +500,7 @@ All live tests ran on macOS, with Claude Code 2.1.335 and 2.1.336 and codex-cli 
 - **Linux.** The automated tests pass there. No review has run with a real CLI. The rules for private
   files of both providers and the Codex permissions profile are unverified there.
 - The error text of each CLI for a rejected option, a missing sandbox and a usage limit.
+- Coverage with a sandbox that starts and cannot run commands.
 - Whether an update of the plugin makes Codex ask to trust the hooks again.
 - A turn that ends at a tool result.
 - ChatGPT desktop.

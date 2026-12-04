@@ -91,8 +91,9 @@ it. Otherwise set it to "full", also when nothing has changed. A private
 file, such as ".env" or a key, is kept from you on purpose and does not lower
 coverage, unless the focus names it. Set "commands" to "none_could_run"
 when you tried shell commands and your shell could not start any of them. A
-command that started counts as "ran", also when it failed. One that a rule or
-policy refused does not count as tried. Give the reason in one line.
+command that started counts as "ran", also when it failed, and so does one that
+was not found. One that a rule or policy refused does not count as tried. Give
+the reason in one line.
 "#;
 
 /// The whole prompt of a review.

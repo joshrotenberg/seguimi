@@ -735,21 +735,19 @@ impl Task {
         Ok(())
     }
 
-    /// Names the repository, when the session is not in it any more.
+    /// Names the repository, when the session is not or may not be in it.
     fn repository_note(&self, control: &Control) -> Option<String> {
         let named = self.history.cwd()?;
-        let left = if self.looked_up.as_deref() == Some(named) {
-            self.turns.directory.lock().unwrap().session.is_some()
+        let (elsewhere, why) = if self.looked_up.as_deref() == Some(named) {
+            let left = self.turns.directory.lock().unwrap().session.is_some();
+            (left, "which the session has left")
         } else {
-            // The lookup failed, so the review stays where the last one was.
-            !named.starts_with(&control.cwd)
+            // The review stays where the last one was.
+            let why = "because the session's directory could not be checked";
+            (named != control.cwd, why)
         };
-        (control.settings.capture_diff && left).then(|| {
-            format!(
-                "The diff is from {}, which the session has left.",
-                control.cwd.display()
-            )
-        })
+        (control.settings.capture_diff && elsewhere)
+            .then(|| format!("The diff is from {}, {why}.", control.cwd.display()))
     }
 
     /// Whether this trigger has to wait, because the last reviews were rejected.
