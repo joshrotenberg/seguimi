@@ -1108,9 +1108,10 @@ impl Task {
                 return Ok(None);
             }
         }
-        let others = self
-            .store
-            .session_followers(&definition.target.key)?
+        // A review can do without them when the store is busy.
+        let followers = self.store.session_followers(&definition.target.key);
+        let others = followers
+            .unwrap_or_default()
             .into_iter()
             .filter(|id| *id != self.id)
             .filter_map(|id| self.store.get_readable(id))
@@ -1281,7 +1282,8 @@ impl Finished<'_> {
             starts.push_back(entry.started_at);
             let limit = definition.settings.reviews_per_hour as usize;
             let spent = frees_at(starts, limit, at).is_some();
-            if definition.health.budget_spent(spent, at) && spent {
+            definition.health.budget_spent(spent, at);
+            if spent {
                 definition.log("budget_spent", None);
             }
         }

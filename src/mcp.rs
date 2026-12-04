@@ -809,8 +809,8 @@ impl App {
             stored.rejections.restarted();
             if adopt {
                 stored.health.clear_failures(restored_at);
+                stored.stop_backing_off(restored_at);
                 stored.health.forget_reviews();
-                stored.rejections.clear();
             }
             Ok(Some(()))
         })?;

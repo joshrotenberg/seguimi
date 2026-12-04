@@ -18,7 +18,7 @@ use crate::{
     health::{Returns, frees_at},
     journal::{Unavailable, Wanted},
     process,
-    state::{Batch, Definition, Owner, SessionKey, Store, Target},
+    state::{Batch, Definition, Owner, SessionKey, Store, Target, is_busy},
 };
 
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
@@ -244,8 +244,8 @@ fn send(
     });
     let (out, result) = match saved {
         Ok(Some(lines)) => lines,
-        Err(error) if !error.is::<Unavailable>() => (start, Err(error)),
-        // Without a journal no follower has anything to say.
+        Err(error) if !error.is::<Unavailable>() && !is_busy(&error) => (start, Err(error)),
+        // Without a journal that it can read, no follower has anything to say.
         _ => (start, Ok(())),
     };
     out.send()?;

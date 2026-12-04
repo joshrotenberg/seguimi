@@ -433,13 +433,13 @@ impl Health {
         self.blind = Condition::default();
     }
 
-    /// Returns whether it changed, like `budget_spent`.
+    /// Returns whether it changed.
     pub fn backed_off(&mut self, active: bool, now: u64) -> bool {
         self.backing_off.set(active, now)
     }
 
-    pub fn budget_spent(&mut self, active: bool, now: u64) -> bool {
-        self.budget.set(active, now)
+    pub fn budget_spent(&mut self, active: bool, now: u64) {
+        self.budget.set(active, now);
     }
 
     pub fn lines_spent(&mut self, active: bool, now: u64) {
