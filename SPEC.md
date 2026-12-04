@@ -388,6 +388,19 @@ attached during the chat.
 - Not covered: whether an update of the package revokes hook trust (issue 77),
   resource subscriptions, and Claude Code as the host (issue 7).
 
+### Live results for follower labels
+
+On 2026-12-04 on macOS, with scratch state and the real CLIs, on `a435921`. Later
+commits changed only which characters a label can have, its tests and the guides.
+
+- A Claude and a Codex reviewer followed one Claude Code session, each with a label.
+  The session got the Codex reviewer's two `high` items in lines with
+  `reviewer finding from "{label}"`. `updates` and `followers` showed the labels.
+- After the host was stopped and the session resumed in a new process, both followers
+  were restored. Both reviewers continued their conversations and reviewed the next turn.
+- `dev/migrate.py items` passed with `5debe7c` as the old build.
+- Not covered: pushed lines in Codex, and a rollback after a label was set.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -532,7 +545,7 @@ refused 88 ms.
 | Deny rules | Whether the shell of a reviewer in an unmoved session is denied a directory named by a bare name, in subdirectories (issue 101). Files are confirmed. |
 | Review behavior | Rotation, the single retry, and recheck verdicts and disputes with the standalone launcher. |
 | Messages to the user | In Codex, whether a hook's `systemMessage` is shown and stays out of the agent's context (`tell_user = "verbose"`). Confirmed for Claude Code in print mode. |
-| Follower labels | A labeled line in both hosts, and a rollback to `5debe7c` after a label was set. |
+| Follower labels | A labeled line in Codex, and a rollback to `5debe7c` after a label was set. |
 | Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
 | Session turns | A tool result with `toolEndsTurn`: no local transcript has one, so the fixture follows the code of CLI 2.1.336. |
 | Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
