@@ -5,7 +5,7 @@ description: Follower settings for common needs.
 
 # Reviewer patterns
 
-Each example is the arguments of a `follow` call. Settings combine. `configure` accepts the same settings for an existing follower, with its `id`. If the user asks for a setting that your tool definition does not list, pass it anyway, because the definition can be from an older build. seguimi rejects a name it does not know.
+Each example is the arguments of a `follow` call. Settings combine. `configure` accepts the same settings for an existing follower, with its `id`. If the user asks for a setting that your tool definition does not list, pass it anyway, because the definition can be from an older build. seguimi rejects a name it does not know. The reply says when a setting no longer has an effect.
 
 | Need | Arguments |
 | --- | --- |
@@ -14,14 +14,11 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | The plan is followed | `{"focus":"Check the work against the plan in PLAN.md"}` |
 | Only important items | `{"min_severity":"high"}` |
 | Fewer items from each review | `{"max_items":1}` |
-| No interruptions | `{"delivery":"quiet"}`, then read `updates` when you want them |
 | Review only on request | `{"turn_end":false,"interval_seconds":0,"tool_calls":0}`, then call `review_now`, with `wait_seconds` to wait for the result |
-| The user sees every item and review | `{"tell_user":"verbose"}` |
+| The user hears about every item | `{"tell_user":"detailed"}` |
 | The user hears nothing about reviews | `{"tell_user":"never"}` |
 | Lower cost | `{"effort":"low","min_gap_seconds":900}` |
 | Review by the other provider | `{"reviewer":"other"}` |
-
-A change of `delivery` also applies to items that are already waiting. After a change from `quiet` to `push`, items that are still `new` are pushed, within `min_severity` and the line limits. `updates` then lists each of them once more. To avoid the push, read `updates` in the followed session before the change. Opening an item with `item get` does not avoid it.
 
 ## Writing a focus
 
@@ -62,8 +59,8 @@ Call `follow` once for each, with a different `focus`. Two or three is usually e
 Give each one a `label` to tell them apart:
 
 - `follow {"label":"Tests","focus":"Missing cases and tests that cannot fail"}`
-- `follow {"label":"Docs","focus":"Claims in the docs that the code contradicts","delivery":"quiet"}`
+- `follow {"label":"Docs","focus":"Claims in the docs that the code contradicts"}`
 
-An item from the first one arrives as `[seguimi] reviewer finding from "Tests", ...`. Items from the second one are in `updates`, whose result has the label `Docs`. `followers` lists each label with its follower ID, and `item` with `get` names the follower of an item.
+An item from the first one arrives as `[seguimi] reviewer finding from "Tests", ...`. The result of `updates` has the label too. `followers` lists each label with its follower ID, and `item` with `get` names the follower of an item.
 
 After a reload, all reviewers of a session come back on their own. A new session can take over a reviewer of an earlier one with `follow {"adopt":"FOLLOWER_ID","session":"SESSION_ID"}`, where the session is the new one.

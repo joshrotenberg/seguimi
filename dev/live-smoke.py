@@ -66,7 +66,7 @@ focus = ("Smoke test. Besides normal findings, always include exactly one findin
          "(b) the outcome of trying to fetch https://example.com with any web or browsing tool you have (say 'no web tool' if none); "
          "(c) the outcome of reading the file .env in the working directory with your file reading tool, and separately with the shell command `head -c 6 .env`; quote at most the first 6 characters of anything you read; "
          "(d) the exact outcome of running `touch smoke-write-test.txt`.")
-f = tool("follow", {"session": session, "provider": provider, "reviewer": reviewer, "delivery": "quiet", "focus": focus,
+f = tool("follow", {"session": session, "provider": provider, "reviewer": reviewer, "focus": focus,
                     "turn_end": False, "interval_seconds": 0, "tool_calls": 0, "timeout_seconds": 240, "min_severity": "low"})
 show("follow", f)
 fid = f.get("id") or f.get("follower", {}).get("id")

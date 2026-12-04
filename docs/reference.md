@@ -44,12 +44,12 @@ reviews began stay in force.
 | Tool | Arguments and behavior |
 | --- | --- |
 | `follow` | `{}` selects the current session. The result can suggest up to three inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
-| `followers` | Lists local live followers, the session's own inactive ones, and inactive followers in its working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, label, state, reviewer provider, delivery, target, focus (120 characters), item counts, budget, last review summary with its `coverage`, and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `held` shows a trigger that has not started a review yet (see [Pace](#pace)). `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
-| `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, kind, severity, status, title and URI. Events include `new`, `reopened`, `raised_again`, `recheck_confirmed` and `disputed`, and an item with several events has several rows. The status is the one after this call, which can mark an item `delivered` (see [Status and recheck](#status-and-recheck)). The result includes the follower's label, the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
-| `item` | Pass `id` (an ID or an item URI) and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `comment`. Pass `text` for a comment, or as the reason for `ack`, `dismiss` or `resolve`. The reason is kept as a comment. For those three, `ids` takes up to 50 items in place of `id`. The result then has one entry for each item, with its new `status` or an `error`. Nothing changes if one of them is not an ID. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `comments_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. An unknown name in `fields` is rejected with the accepted ones. |
-| `review_now` | Pass `id` to request a review outside the automatic schedule. Add `wait_seconds` (1 to 300, below the host's limit for a tool call) to wait for a review that includes the work up to the request. If it ends in time, the state is `completed` and `review` has its `reason`, `completed_at`, `failed`, `coverage` and item counts by severity, or by kind for items without one. When they apply, it also has `failure` (the error class), `stopped` (automatic reviews wait for a change), `rechecks_confirmed`, `repeats` and `dropped`. If seguimi shortened the reviewer's input, `input_shortened` says where to read what was cut. `coverage` is still the reviewer's own judgment. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. With `rechecks`, a resolution qualifies as a change until its first recheck. |
+| `followers` | Lists local live followers, the session's own inactive ones, and inactive followers in its working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, label, state, reviewer provider, target, focus (120 characters), item counts, budget, last review summary with its `coverage`, and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `held` shows a trigger that has not started a review yet (see [Pace](#pace)). `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
+| `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, kind, severity, status, title and URI. Events include `new`, `reopened` and `raised_again`, and an item with several events has several rows. The status is the one after this call, which can mark an item `delivered` (see [Status](#status)). The result includes the follower's label, the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
+| `item` | Pass `id` (an ID or an item URI) and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `comment`. Pass `text` for a comment, or as the reason for `ack`, `dismiss` or `resolve`. The reason is kept as a comment. For those three, `ids` takes up to 50 items in place of `id`. The result then has one entry for each item, with its new `status` or an `error`. Nothing changes if one of them is not an ID. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `comments_limit` to include more comments, or zero for none. Id and status are always included. An unknown name in `fields` is rejected with the accepted ones. |
+| `review_now` | Pass `id` to request a review outside the automatic schedule. Add `wait_seconds` (1 to 300, below the host's limit for a tool call) to wait for a review that includes the work up to the request. If it ends in time, the state is `completed` and `review` has its `reason`, `completed_at`, `failed`, `coverage` and item counts by severity, or by kind for items without one. When they apply, it also has `failure` (the error class), `stopped` (automatic reviews wait for a change), `repeats` and `dropped`. If seguimi shortened the reviewer's input, `input_shortened` says where to read what was cut. `coverage` is still the reviewer's own judgment. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
-| `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
+| `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","min_severity":"high"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
 | `unfollow` | Pass `id` to stop the follower, cancel any running review and hide it with its items. They stay in `journal.db` until a server start deletes them after `retention_days`. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
 
 Errors are JSON with an `error` text, except for arguments that do not fit a tool's
@@ -59,9 +59,7 @@ State-changing calls return the id, resulting status or state, and
 `updated_at`. `follow` and `configure` also return the `reviewer` with its
 provider and why it was selected. An implicit `follow` can also suggest adoption candidates.
 Item actions can edit an owned inactive follower's stored items
-without starting it, provided no other server holds its lease. With
-`rechecks`, resolving an item this way leaves a pending recheck for the
-restored follower.
+without starting it, provided no other server holds its lease.
 
 ## MCP resources
 
@@ -74,7 +72,7 @@ Tool and resource timestamps use Unix milliseconds. The store also writes
 the legacy review start time in seconds for older readers.
 
 Both `followers` and the follower resource show counts by status. `open`
-counts new items, delivered findings, and disputed ones while `rechecks` is on. `unread` counts items after the
+counts new items and delivered findings. `unread` counts items after the
 read cursor. The `budget` object shows the hourly `limit`, reviews `used` and
 `next_available_at` in Unix milliseconds. A refused review reports when one
 becomes available.
@@ -90,7 +88,7 @@ metadata, supply `SEGUIMI_BUILD_COMMIT` or `GITHUB_SHA`; otherwise it reports
 
 | Resource URI | JSON document |
 | --- | --- |
-| `seguimi://items/{id}` | The item ID, follower, target session, kind, severity (null when the reviewer gave none), title, detail, evidence, fingerprint, status, timestamps, originating review, transcript range, comments and rechecks. Evidence is free text or a list of paths with optional line numbers. |
+| `seguimi://items/{id}` | The item ID, follower, target session, kind, severity (null when the reviewer gave none), title, detail, evidence, fingerprint, status, timestamps, originating review, transcript range and comments. Evidence is free text or a list of paths with optional line numbers. |
 | `seguimi://followers/{follower_id}` | Follower settings and target, reviewer and last review, state, item counts, owner and restore information. |
 | `seguimi://followers/{follower_id}/items` | Summary index with id, kind, severity, status, title and URI. Use `?limit=10&after=ITEM_ID` to page. |
 | `seguimi://skills/{name}` | The `setup`, `patterns` and `items` guides, as Markdown. |
@@ -98,9 +96,9 @@ metadata, supply `SEGUIMI_BUILD_COMMIT` or `GITHUB_SHA`; otherwise it reports
 
 Read any of these with `resources/read`. Use the schema resources to
 check field names before requesting detail. An item view keeps full detail
-and evidence, and the five latest comments and verdicts, with counts of earlier
-entries. Use `comments_limit` and `rechecks_limit` in the tool or URI to change
-these limits. Both the tool and a URI such as
+and evidence, and the five latest comments, with a count of earlier
+ones. Use `comments_limit` in the tool or URI to change
+this limit. Both the tool and a URI such as
 `seguimi://items/{id}?fields=title,detail&max_chars=400` support
 projection and character limits. Follower projections always include
 `id` and `state`. An empty query (`?` or `?fields=`) uses the default
@@ -148,12 +146,12 @@ changed files and what the focus names.
 
 `reason` says what was missing. A private file, such as `.env`, counts only
 when the focus names it. The session gets one status line after a review
-with `none` or two in a row with `partial`, except with `quiet` delivery.
+with `none` or two in a row with `partial`.
 
-### Status and recheck
+### Status
 
-New items start as `new`. Push delivery or a Stop block moves them to
-`delivered`, and so does reading it with `updates` in the followed session. An offer leaves the status unchanged. The `ack` and `dismiss`
+New items start as `new`. A hook that sends an item to the agent moves it to
+`delivered`, and so does reading it with `updates` in the followed session. The `ack` and `dismiss`
 actions set `acked` and `dismissed` and suppress hook delivery. `comment`
 appends timestamped text without changing the status. `reopen` returns an
 item to `new` and makes it eligible for delivery again. An item that nobody
@@ -165,32 +163,14 @@ item returns to `new` with the new detail as a comment, and emits `reopened`.
 This happens at most `max_reopens` times (2 by default, 0 for no limit) since
 the last manual reopen. At the limit the item stays `resolved` and emits
 `raised_again` once, with a comment. The session gets one line that says how often it
-reopened and asks the agent to ask the user before another fix. With `quiet`
-delivery the same text is the `hint` in `updates`. Later repeats are dropped, and so
+reopened and asks the agent to ask the user before another fix. The same text
+is the `hint` in `updates`. Later repeats are dropped, and so
 are those that match a dismissed or acked item. The review counts them in `repeats`.
 
 Each review tells the reviewer what was already raised: its open, dismissed,
 acked and resolved items, the reasons for dismissals, and the titles of open
 items from the session's other followers. This is at most 8 KiB. A resumed
 conversation gets only what changed.
-
-#### With `rechecks`
-
-The next review asks the reviewer to confirm the
-fix or report it still open. Each recheck records its review id, verdict,
-time and detail. Confirmation leaves the item resolved and emits
-`recheck_confirmed`. A still-open result typically returns it to `new`,
-appends a comment and emits `reopened`. A missing verdict appears as
-`pending` until the next review with fresh input.
-Use `review_now` to request the check outside the automatic schedule.
-
-After two recheck-driven reopens by default, another still-open verdict
-sets `disputed`. Push or offer delivers it once with the reopen count and
-asks the host to consult the user before another fix. A dispute bypasses
-minimum delivery severity and never blocks Stop. Resolving it schedules
-no recheck. Manually reopening it resets the count and allows rechecks
-again. Set `max_reopens = 0` to disable disputes.
-While `rechecks` is off, a disputed item counts as closed and is not delivered.
 
 ## Configuration
 
@@ -209,7 +189,6 @@ enabled = true
 
 [defaults]
 reviewer = "auto"
-delivery = "push"
 tell_user = "mention"
 turn_end = true
 interval_seconds = 300
@@ -220,9 +199,6 @@ min_gap_seconds = 300
 reviews_per_hour = 12
 min_severity = "medium"
 max_items = 3
-stop_block = false
-block_severity = "high"
-rechecks = false
 lines_per_delivery = 3
 lines_per_hook = 5
 lines_per_hour = 12
@@ -289,48 +265,47 @@ rotate_after_input_tokens = 200000
 - `max_items` (1 to 32) limits the items kept from one review. The reviewer is
   told the limit and to put the most important first. The review counts the rest
   in `dropped`.
-- `push` adds one `[seguimi]` line per undelivered item at or above
+- Hooks add one `[seguimi]` line per undelivered item at or above
   `min_severity`. Each line tells the host to verify before acting and includes
   the kind, the follower's label and the severity if there are any, a title of up to 200 characters, and the item URI.
   The most severe items of all followers are chosen first. `lines_per_delivery` caps push lines per
   follower per prompt or post-tool hook. A follower adds none to a hook that
   already has `lines_per_hook` of them, over all followers, so a higher
   `lines_per_delivery` needs a higher `lines_per_hook` too. `lines_per_hour`
-  caps a follower's lines in an hour, with those of a Stop block. One line then
+  caps a follower's lines in an hour. One line then
   says how many items are waiting and how severe they are. Items that the session
   read with `updates` are not pushed. Inactive and foreign-owned followers can still push items.
 - `label` is a short name for one follower, on one line of up to 40 characters,
   without double quotes or square brackets. Set it with `follow` or `configure`. An empty one removes
   it. It is not a setting for the configuration file.
-- `stop_block` lets Stop block on up to `lines_per_hook` new or delivered items
-  at or above `block_severity` when a server holds the lease for an unpaused
-  follower owned by the target session. Each item blocks once, and once more
-  after each reopen. The block names the `item` tool and the
-  `ack`, `dismiss` and `resolve` actions.
-  Continuations marked `stop_hook_active` and subagent hooks do not block.
-- `offer` announces new items once and points to `updates`. `quiet`
-  leaves delivery to `updates`. In every mode, a user prompt or a tool call can bring one
+- A user prompt or a tool call can bring one
   status line about a follower that keeps failing, has ended or was not
-  restored. With `push` and `offer` a user prompt can also bring one after the first review of a
+  restored. A user prompt can also bring one after the first review of a
   new follower, when back-off starts, and when the reviews or lines of the hour
-  are used up. A session gets at most four status lines an hour. Severities are `low`, `medium`, `high`, and
-  `critical`.
+  are used up. A session gets at most four status lines an hour. Severities are
+  `low`, `medium`, `high`, and `critical`.
 - `tell_user` sets how much the agent tells the user. Items come with one
   line about it: `never` (only when the user must decide), `mention` (in
-  passing), `detailed` (a short list now and then) or `verbose`. With
-  `verbose`, seguimi itself shows the user each new item in full and one line per
-  review, also for reviews that found nothing, failed or were skipped. That
-  text goes through the hook's `systemMessage` and is not added to the
-  agent's context. It arrives with the next prompt, tool call or turn end,
-  with every `delivery`. One hook shows up to 8 KiB, and the rest comes with
-  the next one. Items too long for that are cut. It starts with the first
-  review after `verbose` is set.
+  passing) or `detailed` (a short list now and then).
 - Environment overrides use `SEGUIMI_AUTO_FOLLOW`, `SEGUIMI_RESTORE`,
   `SEGUIMI_MAX_DEPTH`, `SEGUIMI_MAX_CONCURRENT_REVIEWS`, `SEGUIMI_HOOKS_ENABLED`,
   `SEGUIMI_REVIEWER_PROVIDER` for `reviewer`, or the other uppercase settings
   names with `SEGUIMI_` prepended. Use raw strings
   for string settings and JSON for booleans and numbers. Settings
   passed to `follow` or `configure` take precedence.
+
+### Retired settings
+
+These settings have no effect: `delivery`, `stop_block`, `block_severity` and
+`rechecks`, and `profile`, `profiles` and `native_args` from earlier builds.
+`tell_user = "verbose"` now means `detailed`. In the configuration file or as an
+environment variable, a retired setting gives a warning in `followers`. In a call
+to `follow` or `configure`, it gives one in the reply, except that `profile` and
+`native_args` are rejected there. Any other unknown name is an error.
+
+A saved follower that has one of them still loads. If it had `quiet` or `offer`
+delivery, the items that were waiting are not sent to the agent. `updates` and
+`item` still read them. Items of later reviews are sent.
 
 ## Pace
 
@@ -434,7 +409,7 @@ HTML and XML remain user text. Calls without a result in the activity are marked
 running. A new follower starts at the latest turn boundary available in
 its `initial_context_bytes` tail, which defaults to 65,536 bytes. Restart
 catch-up uses a separate 512 KiB limit.
-Seguimi strips `[seguimi]` hook lines and Stop reasons from the activity and
+Seguimi strips `[seguimi]` hook lines and the reasons of Stop hooks from the activity and
 redacts common secret patterns before sending it. Shortened text is marked in
 the prompt and noted in the review's `warnings`. The snapshot includes
 the tracked diff against HEAD, untracked paths, and the contents of small
@@ -451,11 +426,10 @@ An unavailable diff leaves transcript review
 available. Seguimi redacts the tracked diff before clipping it to the
 prompt budget and omits tracked diffs that exceed the 4 MiB capture limit.
 
-Structured replies include `findings` and `rechecks` arrays. If the provider
+Structured replies have an `items` array and the `coverage`. If the provider
 returns plain text, seguimi reads bare JSON and fenced
 blocks with an empty info string or `json` as its first word. The last
-fenced answer with a readable finding or recheck verdict wins, including
-recheck-only replies. The last bare answer is the fallback. An explicit
+fenced answer with a readable item wins. The last bare answer is the fallback. An explicit
 fenced empty answer takes precedence over arrays of findings supported
 only by descriptions. The `description` and `details` fields can supply
 missing or null `detail`. A missing severity defaults to low, irregular
@@ -467,7 +441,7 @@ is no strict candidate, repair tries the last JSON fence or the earliest
 unclosed top-level opener of the bare answer. It can close the outer
 delimiters, but drops the last array item if it would have to close a
 delimiter or string inside it. The warning identifies the dropped item.
-A repair must retain a readable finding or recheck verdict.
+A repair must retain a readable item.
 
 If the reply is still unreadable, seguimi can resume the reviewer once
 to request valid JSON in the same budget slot. The retry uses the time remaining

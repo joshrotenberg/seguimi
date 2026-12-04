@@ -134,8 +134,7 @@ Restart open sessions after editing the file. To change an existing reviewer, us
    reason. If a later review reports a resolved item again, it reopens, at most
    twice.
 
-seguimi does not stop a turn from ending. With `stop_block`, an open item of `high`
-or `critical` severity does so once.
+seguimi does not stop a turn from ending.
 
 A follower belongs to one session. When you resume that session, its
 followers come back with their items and their conversations. When the
@@ -184,12 +183,9 @@ Under `[defaults]`:
 | `reviewer` | `"auto"` | `auto`, `other`, `claude` or `codex`. See [Choosing the reviewer's provider](#choosing-the-reviewers-provider). |
 | `focus` | none | What the reviewer should look for. |
 | `model`, `effort` | provider's default | Model name, and `low`, `medium` or `high` effort. To set them per provider, use `[reviewers.claude]` and `[reviewers.codex]`. |
-| `delivery` | `"push"` | `push` sends items to the agent, `offer` announces them, `quiet` waits for `updates`. |
-| `tell_user` | `"mention"` | What the agent tells you about items: `never`, `mention`, `detailed` or `verbose`. With `verbose`, seguimi also shows you every item and review. |
+| `tell_user` | `"mention"` | What the agent tells you about items: `never`, `mention` or `detailed`. |
 | `min_severity` | `"medium"` | Lowest severity sent with prompts and tool calls. |
 | `max_items` | `3` | Most items kept from one review. |
-| `stop_block` | `false` | Let an open item stop a turn from ending, once, with `push` delivery. |
-| `block_severity` | `"high"` | Lowest severity that `stop_block` applies to. |
 | `turn_end` | `true` | Review when a turn ends. |
 | `tool_calls` | `15` | Review after this many tool calls. `0` turns it off. |
 | `interval_seconds` | `300` | Review at this interval during activity. `0` turns it off. |
