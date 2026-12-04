@@ -12,7 +12,9 @@ categories = ["command-line-utilities", "development-tools"]
 include = [
     "/build",
     "/build.rs",
+    "/docs/privacy.md",
     "/docs/reference.md",
+    "/docs/settings.md",
     "/skills",
     "/src",
     "/tests",
