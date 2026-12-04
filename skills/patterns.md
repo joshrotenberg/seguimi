@@ -32,7 +32,7 @@ A focus can only use files the reviewer can read. What works outside the session
 | Claude | Searches can be refused. Opening a file by its path is not tested. |
 | Codex | Files can be read. |
 
-Neither can read common credential files, `.env` files, shell history, or saved Claude Code and Codex sessions. Excerpts of this session's recent activity are part of each review's prompt. Refused calls appear under `warnings` in `followers` with `detail:true`.
+Neither can read common credential files, `.env` files, `~/.zsh_history`, `~/.bash_history`, or saved Claude Code and Codex sessions. Excerpts of this session's recent activity are part of each review's prompt. Refused calls appear under `warnings` in `followers` with `detail:true`.
 
 A review without items is only good news if the reviewer saw the work. `followers` shows its `coverage` under `last_review`: `full`, `partial`, `none`, or `unknown` when the reviewer did not say.
 
