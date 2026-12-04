@@ -79,7 +79,7 @@ Of the settings for a reviewer that become fixed, only `idle_seconds` was ever c
 | Remove `adopt`? It was to stay if it is needed. | Yes. The cost is that a new session loses the old reviewer's memory. |
 | Remove `auto_follow`? | Yes. |
 | Keep `report`? | Yes, because the trial needs its numbers. |
-| A fresh repository, or this one made public? | A fresh one. |
+| A fresh repository, or this one made public? | This one, with its history. It has been public since 2026-12-04. |
 
 ## Existing reviewers and settings files
 
@@ -90,21 +90,14 @@ Of the settings for a reviewer that become fixed, only `idle_seconds` was ever c
 
 ## The public repository
 
-Making this repository public would expose every issue, pull request and old commit. A check found no real secrets, but some text is better left private, and GitHub keeps old versions after an edit.
+This repository has been public since 2026-12-04, with its history, issues and pull requests. The tag `full-scope` is the last version before the cut, so parked features are easy to find.
 
-1. Tag the last full version here, so parked features are easy to find.
-2. Make the cut here, in reviewed rounds.
-3. Rename this repository to `seguimi-archive` and keep it private.
-4. Create a public `seguimi` repository with the trimmed code as its first commit. Update the Git remotes on each machine.
-5. Turn on CI there, including Linux.
+Before the release:
 
-Before step 4:
-
-- [ ] Find out if a Claude reviewer on macOS can read a keychain password. If it can, close the gap.
-- [ ] Compare the reviewer's instructions with the text of the "You should know" plugin. Rewrite anything that is copied.
-- [ ] Replace the test fixture that follows Claude Code's own code with one based on observed output, or remove it.
-- [ ] Write a shorter `SPEC.md` without issue numbers or private notes.
-- [ ] Search the trimmed code for private details again.
+- [ ] Finish the checks of what a reviewer can read on macOS.
+- [ ] Clean up the code and its comments for readers from outside.
+- [ ] Write a shorter `SPEC.md`.
+- [ ] CI passes on macOS and Linux.
 
 ## Order
 
@@ -113,7 +106,7 @@ Before step 4:
    1. **Delivery:** `quiet` and `offer`, `stop_block`, `rechecks` and `verbose`. This round also makes saved reviewers and settings files with removed settings load.
    2. **Timing:** add `automatic`, remove `pause`, `resume` and the timing settings, and fix the values of the rest.
    3. **The remainder:** `adopt`, `auto_follow`, the parked resources and the environment variables. Shorten the guides.
-3. Go public, and get CI working on macOS and Linux.
+3. Finish the cleanup above and issue 136.
 4. Restart the two-week trial on the trimmed build.
 5. Release version 0.1.0.
 
