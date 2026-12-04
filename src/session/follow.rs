@@ -165,15 +165,13 @@ fn tail(file: &SessionFile, limit: usize, at_turn: bool) -> io::Result<(Vec<u8>,
     let mut last_user = None;
     for line in bytes.split_inclusive(|byte| *byte == b'\n') {
         steps.line_at(&String::from_utf8_lossy(line), position, &mut events);
-        for event in events.drain(..) {
-            if let Event::Prompt {
-                during, tag: None, ..
-            } = event
-            {
-                // A steer belongs to the turn that was open.
-                let turn = during.and(steps.context_offset());
-                last_user = Some(turn.unwrap_or(position));
-            }
+        if events
+            .drain(..)
+            .any(|event| matches!(event, Event::Prompt { tag: None, .. }))
+        {
+            // A prompt in an open turn belongs to that turn.
+            let turn = steps.open_turn().and(steps.context_offset());
+            last_user = Some(turn.unwrap_or(position));
         }
         position += line.len() as u64;
     }
@@ -459,6 +457,16 @@ mod tests {
         const TASK: &str = r#"{"type":"user","message":{"content":"<task-notification>Done</task-notification>"}}"#;
         append(&file, &format!("{END}\n{TASK}\n{TOOL}\n"));
         assert_eq!(replay_turn_tail(&file, 8192).unwrap().1, turn);
+
+        let codex = write(
+            &dir,
+            NAME,
+            &[
+                STARTED, COMPLETE, STARTED, PROMPT, COMPLETE, STARTED, COMPLETE,
+            ],
+        );
+        let turn = (STARTED.len() + COMPLETE.len() + 2) as u64;
+        assert_eq!(replay_turn_tail(&codex, 8192).unwrap().1, turn);
     }
 
     #[test]
