@@ -237,6 +237,9 @@ pub struct Update<'a> {
     pub summary: Summary<'a>,
     /// What changed since the selected cursor.
     pub event: UpdateEvent,
+    /// What to do next, when the item needs the user's decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     /// Reviewer explanation, present when detail is requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<&'a str>,

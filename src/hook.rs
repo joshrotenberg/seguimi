@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Config, Delivery, Settings, Severity, TellUser},
+    config::{self, Config, Delivery, Severity, TellUser},
     delivery::{Hook, MAX_USER_BYTES, Outgoing},
     findings::{Id, Record, Status},
     health::{Returns, frees_at},
@@ -218,6 +218,11 @@ fn needs(definition: &Definition, session: &SessionKey, hook: Hook) -> Wanted {
         let reviews = definition.untold.iter();
         wanted.numbers = reviews.flat_map(|review| review.findings.clone()).collect();
     }
+    if hook != Hook::Stop && !matches!(settings.delivery, Delivery::Quiet) {
+        let raised = definition.raised_again.iter();
+        let untold = raised.filter(|(_, raised)| !raised.told);
+        wanted.numbers.extend(untold.map(|(index, _)| *index));
+    }
     wanted
 }
 
@@ -413,7 +418,7 @@ fn choose(
         definition.target.key == *session && matches!(definition.settings.delivery, Delivery::Push)
     }) {
         for (&index, record) in &definition.findings {
-            if is_due(record, &definition.settings, session) {
+            if is_due(definition, index, session) {
                 let severity = Reverse(record.finding.severity);
                 due.push((severity, record.created_at, follower, index));
             }
@@ -441,8 +446,8 @@ fn choose(
 
 /// Adds the line about a follower's condition, for the session that owns it and
 /// was told `told` of them in the last hour.
-/// `quiet` delivery gets it when the follower no longer works, because nothing
-/// else would report that.
+/// When the follower no longer works, the line also comes after a tool call and with
+/// `quiet` delivery, because nothing else would report that.
 fn status_line(
     definition: &mut Definition,
     session: &SessionKey,
@@ -454,6 +459,8 @@ fn status_line(
     }
     let now = crate::state::now_ms();
     let (id, paused) = (definition.id, definition.paused);
+    let label = definition.settings.shown_label();
+    let name = label.map_or_else(|| id.to_string(), |label| format!("{id} (\"{label}\")"));
     let settings = &definition.settings;
     let quiet = matches!(settings.delivery, Delivery::Quiet);
     let returns = Returns {
@@ -464,17 +471,46 @@ fn status_line(
         ),
         lines: definition.sent.returns_at(settings.lines_per_hour, now),
     };
-    let mut allowed = |line: &str| out.status(id, line, told);
     let health = &mut definition.health;
-    health.tell(id, paused, now, &mut allowed).is_some()
-        || !paused && !quiet && health.notify(id, now, &returns, &mut allowed).is_some()
+    health
+        .tell(&name, paused, now, |line| out.status(id, line, told))
+        .is_some()
+        || !paused
+            && !quiet
+            && out.hook == Hook::Prompt
+            && health
+                .notify(&name, now, &returns, |line| out.status(id, line, told))
+                .is_some()
 }
 
 /// Whether `push` delivery sends an item.
-fn is_due(record: &Record, settings: &Settings, session: &SessionKey) -> bool {
-    record.is_from_current_target(session)
-        && (settings.rechecks && record.pending_dispute()
-            || record.status() == Status::New && record.finding.severity >= settings.min_severity)
+fn is_due(definition: &Definition, index: usize, session: &SessionKey) -> bool {
+    let settings = &definition.settings;
+    definition.findings.get(&index).is_some_and(|record| {
+        record.is_from_current_target(session)
+            && (needs_user(definition, index, record)
+                || record.status() == Status::New
+                    && record.finding.severity >= settings.min_severity)
+    })
+}
+
+/// Whether the session has yet to hear that the user has to decide about an item.
+fn needs_user(definition: &Definition, index: usize, record: &Record) -> bool {
+    definition.settings.rechecks && record.pending_dispute() || definition.asks_user(index)
+}
+
+/// Records that a hook sent an item.
+fn mark_sent(definition: &mut Definition, index: usize, now: u64) {
+    if let Some(record) = definition.findings.get_mut(&index) {
+        if record.status() == Status::New {
+            record.pushed(now);
+        } else {
+            record.notify_dispute(now);
+        }
+    }
+    if let Some(raised) = definition.raised_again.get_mut(&index) {
+        raised.told = true;
+    }
 }
 
 /// Adds the lines of the chosen items, and counts the others for the waiting line.
@@ -487,35 +523,28 @@ fn push(
     out: &mut Outgoing,
 ) -> Result<bool> {
     let (follower, version) = (definition.id, definition.server_version());
-    let settings = &definition.settings;
     let now = crate::state::now_ms();
-    let heading = tell_line(settings.tell_user);
+    let heading = tell_line(definition.settings.tell_user);
     let mut pushed = false;
     for &index in chosen {
-        let Some(record) = definition
-            .findings
-            .get_mut(&index)
-            .filter(|record| is_due(record, settings, session))
-        else {
+        if !is_due(definition, index, session) {
             continue;
-        };
-        let line = record.push_line(Id { follower, index }, version, settings);
+        }
+        let settings = &definition.settings;
+        let line = definition.findings[&index].push_line(Id { follower, index }, version, settings);
         if !out.item(follower, settings, &mut definition.sent, heading, &line) {
             break;
         }
         pushed = true;
-        if record.pending_dispute() {
-            record.notify_dispute(now);
-        } else {
-            record.pushed(now);
-        }
+        mark_sent(definition, index, now);
     }
     let left = definition
         .findings
-        .values()
-        .filter(|record| is_due(record, settings, session))
-        .map(|record| record.finding.severity);
+        .iter()
+        .filter(|(index, _)| is_due(definition, **index, session))
+        .map(|(_, record)| record.finding.severity);
     let (count, highest) = (left.clone().count(), left.max());
+    let settings = &definition.settings;
     // Only a follower that runs in this session answers `updates`.
     let waiting = matches!(&definition.owner, Some(Owner::Session(owner)) if owner == session)
         && highest.is_some()
@@ -535,21 +564,22 @@ fn offer(definition: &mut Definition, session: &SessionKey, out: &mut Outgoing) 
         .updates_after(definition.cursor)
         .map(|(_, index)| index)
         .collect();
-    let settings = &definition.settings;
-    let heading = tell_line(settings.tell_user);
+    let heading = tell_line(definition.settings.tell_user);
     let mut changed = false;
     let mut candidates = Vec::new();
-    for (&index, record) in definition
-        .findings
-        .iter_mut()
-        .filter(|(_, record)| record.is_from_current_target(session))
-    {
-        if settings.rechecks && record.pending_dispute() {
+    let items: Vec<_> = definition.findings.keys().copied().collect();
+    for index in items {
+        let settings = &definition.settings;
+        let record = &definition.findings[&index];
+        if !record.is_from_current_target(session) {
+            continue;
+        }
+        if needs_user(definition, index, record) {
             let line = record.push_line(Id { follower, index }, version, settings);
             if out.reserve(follower, settings, &definition.sent)
                 && out.item(follower, settings, &mut definition.sent, heading, &line)
             {
-                record.notify_dispute(crate::state::now_ms());
+                mark_sent(definition, index, crate::state::now_ms());
                 changed = true;
             }
         } else if unread.contains(&index)
@@ -557,12 +587,14 @@ fn offer(definition: &mut Definition, session: &SessionKey, out: &mut Outgoing) 
             && !record.offered
             && record.finding.severity >= settings.min_severity
         {
-            candidates.push(record);
+            candidates.push(index);
         }
     }
     if !candidates.is_empty() && out.offer(follower, heading, candidates.len()) {
-        for record in candidates {
-            record.offered = true;
+        for index in candidates {
+            if let Some(record) = definition.findings.get_mut(&index) {
+                record.offered = true;
+            }
         }
         changed = true;
     }

@@ -6,7 +6,6 @@ use std::collections::VecDeque;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uuid::Uuid;
 
 use crate::storage::Unknown;
 
@@ -482,7 +481,7 @@ impl Health {
     }
 
     /// The next status line and the condition it reports. Fixed text only.
-    fn due(&mut self, id: Uuid, paused: bool, now: u64) -> Option<(String, &mut Condition)> {
+    fn due(&mut self, follower: &str, paused: bool, now: u64) -> Option<(String, &mut Condition)> {
         let (text, condition) = if self.unrestored.due(now) {
             (
                 "was not restored after a reload".to_owned(),
@@ -502,27 +501,28 @@ impl Health {
             }
             (format!("{state} ({})", failures.class.label()), condition)
         };
-        let line =
-            format!("[seguimi] status, not a review item. Follower {id} {text}. Tell the user.");
+        let line = format!(
+            "[seguimi] status, not a review item. Follower {follower} {text}. Tell the user."
+        );
         Some((line, condition))
     }
 
     /// Takes the next status line when `allowed` accepts it.
     pub fn tell(
         &mut self,
-        id: Uuid,
+        follower: &str,
         paused: bool,
         now: u64,
         allowed: impl FnOnce(&str) -> bool,
     ) -> Option<String> {
-        let (line, condition) = self.due(id, paused, now)?;
+        let (line, condition) = self.due(follower, paused, now)?;
         allowed(&line).then(|| condition.tell(line, now))
     }
 
     /// The same for a follower that works.
     pub fn notify(
         &mut self,
-        id: Uuid,
+        follower: &str,
         now: u64,
         returns: &Returns,
         allowed: impl FnOnce(&str) -> bool,
@@ -556,7 +556,7 @@ impl Health {
         } else {
             return None;
         };
-        let line = format!("[seguimi] status, not a review item. Follower {id} {text}");
+        let line = format!("[seguimi] status, not a review item. Follower {follower} {text}");
         allowed(&line).then(|| condition.tell(line, now))
     }
 }
@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn a_follower_that_came_back_can_be_reported_again_after_an_hour() {
-        let id = Uuid::new_v4();
+        let id = "a";
         let mut health = Health::default();
         health.not_restored();
         assert!(health.tell(id, false, HOUR, |_| true).is_some());
@@ -671,9 +671,7 @@ mod tests {
                 budget: None,
                 lines: None,
             };
-            health
-                .notify(Uuid::nil(), now, &returns, |_| true)
-                .is_some()
+            health.notify("a", now, &returns, |_| true).is_some()
         };
         assert!(!tell(Level::Partial, 1));
         assert!(!tell(Level::Unknown, 2));
@@ -690,7 +688,7 @@ mod tests {
         let mut health = Health::default();
         let mut tell = |class| {
             health.failed(class, 1);
-            health.tell(Uuid::nil(), false, 2, |_| true)
+            health.tell("a", false, 2, |_| true)
         };
         assert!(tell(ErrorClass::Network).is_none());
         assert!(tell(ErrorClass::Network).unwrap().contains("keeps failing"));
@@ -702,7 +700,7 @@ mod tests {
     #[test]
     fn a_condition_is_told_once_and_waits_an_hour_when_it_returns() {
         let mut health = Health::default();
-        let id = Uuid::nil();
+        let id = "a";
         health.failed(ErrorClass::SignIn, 1);
         assert!(health.tell(id, false, 2, |_| true).is_none());
         health.failed(ErrorClass::SignIn, 3);
@@ -710,7 +708,7 @@ mod tests {
         assert!(health.tell(id, false, 4, |_| false).is_none());
         assert_eq!(
             health.tell(id, false, 5, |_| true).unwrap(),
-            "[seguimi] status, not a review item. Follower 00000000-0000-0000-0000-000000000000 stopped after failed reviews (sign-in). Tell the user."
+            "[seguimi] status, not a review item. Follower a stopped after failed reviews (sign-in). Tell the user."
         );
         assert!(health.tell(id, false, 6, |_| true).is_none());
         assert_eq!(health.told_within_hour(6), 1);

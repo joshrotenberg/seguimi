@@ -144,6 +144,10 @@ pub struct Definition {
     pub update_log: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub update_events: BTreeMap<usize, UpdateEvent>,
+    /// Resolved items that were raised again at the reopen limit. Build 4279f24
+    /// keeps it as a field that it does not know.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub raised_again: BTreeMap<usize, RaisedAgain>,
     /// What the current change adds to the follower's history.
     #[serde(skip)]
     pub added: journal::Added,
@@ -158,6 +162,27 @@ pub enum UpdateEvent {
     Reopened,
     RecheckConfirmed,
     Disputed,
+    /// Still reported after it reopened `max_reopens` times. It stays resolved, and
+    /// the user decides. `update_events` never has it, because older builds cannot
+    /// read it.
+    RaisedAgain,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RaisedAgain {
+    /// Its position in the updates.
+    position: usize,
+    /// Whether the session was told.
+    #[serde(default)]
+    pub told: bool,
+}
+
+/// Closed points that a review raised again and that were dropped.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Repeats {
+    pub dropped: usize,
+    /// Those that the reviewer had no reason to raise.
+    pub rejected: usize,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -567,12 +592,14 @@ impl Definition {
         }
         let findings: BTreeSet<_> = review.findings.iter().collect();
         let each = limit.saturating_sub(note.len()) / findings.len().max(1);
-        for record in findings
-            .into_iter()
-            .filter_map(|index| self.findings.get(index))
-        {
+        for index in findings {
+            let Some(record) = self.findings.get(index) else {
+                continue;
+            };
+            let raised_again = self.raised_again.contains_key(index);
+            let limit = each.saturating_sub(1);
             note.push('\n');
-            note.push_str(&record.user_text(review.started_at, each.saturating_sub(1)));
+            note.push_str(&record.user_text(review.started_at, raised_again, limit));
         }
         note
     }
@@ -609,6 +636,10 @@ impl Definition {
     }
 
     pub fn event_at(&self, position: usize, index: usize) -> UpdateEvent {
+        let raised = self.raised_again.get(&index);
+        if raised.is_some_and(|raised| raised.position == position) {
+            return UpdateEvent::RaisedAgain;
+        }
         self.update_events
             .get(&position)
             .copied()
@@ -626,10 +657,29 @@ impl Definition {
     }
 
     fn record_event(&mut self, index: usize, event: UpdateEvent) {
+        if matches!(event, UpdateEvent::Reopened) {
+            self.raised_again.remove(&index);
+        }
+        let position = self.add_update(index);
+        self.update_events.insert(position, event);
+    }
+
+    /// Returns its position.
+    fn add_update(&mut self, index: usize) -> usize {
         self.update_log
             .get_or_insert_with(|| self.findings.keys().copied().collect())
             .push(index);
-        self.update_events.insert(self.update_count(), event);
+        self.update_count()
+    }
+
+    /// Whether the session has yet to hear that the item was raised again.
+    pub fn asks_user(&self, index: usize) -> bool {
+        let raised = self.raised_again.get(&index);
+        raised.is_some_and(|raised| !raised.told)
+            && self
+                .findings
+                .get(&index)
+                .is_some_and(|record| record.status() == Status::Resolved)
     }
 
     /// Its number is not used again.
@@ -642,6 +692,7 @@ impl Definition {
         self.update_log
             .get_or_insert_with(|| self.findings.keys().copied().collect());
         self.findings.remove(&index);
+        self.raised_again.remove(&index);
     }
 
     fn cap_updates(&mut self) {
@@ -678,8 +729,7 @@ impl Definition {
             .collect()
     }
 
-    /// Returns how many closed points were raised again and dropped. `read_at`
-    /// is when the review read the session.
+    /// `read_at` is when the review read the session.
     pub fn apply_review(
         &mut self,
         requested: &[PendingRecheck],
@@ -687,7 +737,7 @@ impl Definition {
         review: &Attribution,
         range: Range,
         read_at: u64,
-    ) -> usize {
+    ) -> Repeats {
         for result in reply.rechecks {
             let Some(request) = requested.iter().find(|request| request.id == result.id) else {
                 continue;
@@ -738,8 +788,8 @@ impl Definition {
         review: &Attribution,
         range: Range,
         read_at: u64,
-    ) -> usize {
-        let mut repeats = 0;
+    ) -> Repeats {
+        let mut repeats = Repeats::default();
         for finding in findings {
             let known = self
                 .findings
@@ -754,21 +804,31 @@ impl Definition {
                 if record.is_open() {
                     continue;
                 }
-                // The review may not have seen a fix that came after it started.
-                if record.status() == Status::Expired
-                    || !rechecks && record.can_reopen(limit, read_at)
-                {
-                    let detail = bounded_redaction(&finding.detail, 1600);
-                    record.reopen_by_itself(review.completed_at);
-                    record.take_over(review, range);
-                    record.add_note(
-                        format!("Review {} reported this again. {detail}", review.id),
-                        None,
-                        review.completed_at,
-                    );
+                let unfixed = !rechecks && record.is_unfixed(read_at);
+                let at_limit = unfixed && limit > 0 && record.reopens >= limit;
+                let reopens = record.status() == Status::Expired || unfixed && !at_limit;
+                if !reopens && (!at_limit || self.raised_again.contains_key(&index)) {
+                    repeats.dropped += 1;
+                    repeats.rejected += usize::from(!at_limit);
+                    continue;
+                }
+                let at = review.completed_at;
+                if reopens {
+                    record.reopen_by_itself(at);
+                } else {
+                    record.raise_again(at);
+                }
+                record.take_over(review, range);
+                let detail = bounded_redaction(&finding.detail, 1600);
+                let note = format!("Review {} reported this again. {detail}", review.id);
+                record.add_note(note, None, at);
+                if reopens {
                     self.record_reopen(index);
                 } else {
-                    repeats += 1;
+                    let position = self.add_update(index);
+                    let told = false;
+                    self.raised_again
+                        .insert(index, RaisedAgain { position, told });
                 }
                 continue;
             }
@@ -1499,6 +1559,7 @@ mod tests {
             update_base: 0,
             update_log: None,
             update_events: Default::default(),
+            raised_again: Default::default(),
             added: Default::default(),
             unknown: Default::default(),
         }
@@ -1633,7 +1694,7 @@ mod tests {
             let record = definition.findings.get_mut(&0).unwrap();
             record.set_status(Status::Expired, at);
             let repeats = definition.add(vec![finding("point")], &review, RANGE, 1000);
-            assert_eq!(repeats, 0);
+            assert_eq!(repeats, Repeats::default());
             assert_eq!(definition.findings[&0].status(), Status::New);
         }
     }
@@ -1651,7 +1712,8 @@ mod tests {
         };
         let report = |definition: &mut Definition, read_at| {
             let repeats = definition.add(vec![finding("again")], &review, RANGE, read_at);
-            (repeats, definition.findings[&0].status())
+            assert_eq!(repeats.rejected, repeats.dropped);
+            (repeats.dropped, definition.findings[&0].status())
         };
         assert_eq!(report(&mut definition, 0), (0, Status::New));
         // The review started before the fix.
@@ -1661,7 +1723,11 @@ mod tests {
         close(&mut definition, Status::Resolved, 6);
         assert_eq!(report(&mut definition, 9), (0, Status::New));
         close(&mut definition, Status::Resolved, 7);
-        assert_eq!(report(&mut definition, 9), (1, Status::Resolved));
+        assert_eq!(report(&mut definition, 6), (1, Status::Resolved));
+        assert_eq!(report(&mut definition, 9), (0, Status::Resolved));
+        assert!(definition.asks_user(0));
+        let again = definition.add(vec![finding("again")], &review, RANGE, 9);
+        assert_eq!((again.dropped, again.rejected), (1, 0));
         definition.settings.max_reopens = 0;
         // Resolved in another session before the follower moved to this one. A
         // later comment does not count as a fix.
@@ -1673,10 +1739,11 @@ mod tests {
         record.add_note("later".into(), None, 12);
         assert_eq!(report(&mut definition, 9), (0, Status::New));
         assert!(definition.findings[&0].is_from_current_target(&definition.target.key));
+        assert!(definition.raised_again.is_empty());
         close(&mut definition, Status::Dismissed, 8);
         assert_eq!(report(&mut definition, 9), (1, Status::Dismissed));
         assert_eq!(definition.findings.len(), 1);
-        assert_eq!(definition.update_count(), 4);
+        assert_eq!(definition.update_count(), 5);
     }
 
     #[test]

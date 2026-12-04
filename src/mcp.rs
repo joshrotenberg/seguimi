@@ -34,7 +34,7 @@ use crate::{
     log::{self, Size},
     process,
     reviewer::Launcher,
-    state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target},
+    state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target, UpdateEvent},
     text::bounded_redaction,
     turns::{Budget, Control, Live, ReviewNow},
 };
@@ -638,6 +638,7 @@ impl App {
             next_finding: 0,
             update_base: 0,
             update_log: None,
+            raised_again: Default::default(),
             update_events: Default::default(),
             added: Default::default(),
             unknown: Default::default(),
@@ -1099,7 +1100,15 @@ impl App {
             let now = crate::state::now_ms();
             let mut changed = definition.cursor != previous;
             if caller.is_some_and(|caller| caller.key == definition.target.key) {
-                for (_, index) in &read {
+                for (position, index) in &read {
+                    if matches!(
+                        definition.event_at(*position, *index),
+                        UpdateEvent::RaisedAgain
+                    ) && let Some(raised) = definition.raised_again.get_mut(index)
+                    {
+                        changed |= !raised.told;
+                        raised.told = true;
+                    }
                     let record = definition.findings.get_mut(index);
                     if let Some(record) = record.filter(|record| {
                         record.status() == Status::New
@@ -1114,9 +1123,13 @@ impl App {
                 .into_iter()
                 .map(|(position, index)| {
                     let record = &definition.findings[&index];
+                    let event = definition.event_at(position, index);
                     Update {
                         summary: Summary::new(definition.finding_id(index), record),
-                        event: definition.event_at(position, index),
+                        event,
+                        hint: (matches!(event, UpdateEvent::RaisedAgain)
+                            && record.status() == Status::Resolved)
+                            .then(|| record.ask_user()),
                         detail: input.detail.then_some(record.finding.detail.as_str()),
                         evidence: input.detail.then_some(&record.finding.evidence),
                     }

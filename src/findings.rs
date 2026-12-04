@@ -387,10 +387,10 @@ impl Record {
         self.log(HOOK, "blocked_stop", at);
     }
 
-    /// Whether a new report of a resolved point opens it again.
-    pub fn can_reopen(&self, limit: u32, read_at: u64) -> bool {
+    /// Whether a new report of a resolved point means that it is not fixed. The
+    /// review may not have seen a fix that came after it started.
+    pub fn is_unfixed(&self, read_at: u64) -> bool {
         self.status() == Status::Resolved
-            && (limit == 0 || self.reopens < limit)
             && self
                 .resolved_at
                 .or(self.updated_at)
@@ -400,6 +400,11 @@ impl Record {
     pub fn reopen_by_itself(&mut self, at: u64) {
         self.reopens = self.reopens.saturating_add(1);
         self.set_status(Status::New, at);
+    }
+
+    /// A resolved item that cannot reopen by itself any more stays resolved.
+    pub fn raise_again(&mut self, at: u64) {
+        self.log(FOLLOWER, "raised_again", at);
     }
 
     pub fn recheck_still_open(&mut self, limit: u32, at: u64) {
@@ -444,6 +449,7 @@ impl Record {
         self.status() == Status::Disputed && !self.disputed_notified
     }
 
+    /// Records that a hook asked for the user's decision about it.
     pub fn notify_dispute(&mut self, at: u64) {
         self.disputed_notified = true;
         self.updated_at = Some(at);
@@ -501,7 +507,7 @@ impl Record {
 
     /// The finding for the user, cut to `limit` bytes. One that a review changed
     /// after `since` names the change.
-    pub fn user_text(&self, since: u64, limit: usize) -> String {
+    pub fn user_text(&self, since: u64, raised_again: bool, limit: usize) -> String {
         let finding = &self.finding;
         let label = match (finding.rating(), finding.kind.as_str()) {
             (Some(severity), FINDING) => severity.label().to_owned(),
@@ -512,6 +518,7 @@ impl Record {
             _ if self.created_at.is_some_and(|at| at >= since) => "",
             Status::New | Status::Delivered => ", reopened",
             Status::Disputed => ", disputed",
+            Status::Resolved if raised_again => ", raised again",
             Status::Acked | Status::Dismissed | Status::Resolved | Status::Expired => ", closed",
         };
         let text = format!(
@@ -547,13 +554,20 @@ impl Record {
                 id.uri()
             }
         );
-        if self.status() == Status::Disputed {
-            line.push_str(&format!(
-                " reopened {} times, ask the user before another fix",
-                self.reopens
-            ));
+        // A resolved one is only sent when it was raised again.
+        if matches!(self.status(), Status::Disputed | Status::Resolved) {
+            line.push(' ');
+            line.push_str(&self.ask_user());
         }
         line
+    }
+
+    /// What to do about an item that cannot reopen by itself any more.
+    pub fn ask_user(&self) -> String {
+        format!(
+            "reopened {} times, ask the user before another fix",
+            self.reopens
+        )
     }
 }
 

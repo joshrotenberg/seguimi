@@ -1248,7 +1248,7 @@ impl Finished<'_> {
         let returned = completed.reply.findings.len();
         let read_at = completed.review.read_at.unwrap_or_default();
         let updates = definition.update_count();
-        entry.repeats = definition.apply_review(
+        let repeats = definition.apply_review(
             self.rechecks,
             completed.reply,
             &completed.attribution,
@@ -1256,6 +1256,7 @@ impl Finished<'_> {
             read_at,
         );
         let at = completed.attribution.completed_at;
+        entry.repeats = repeats.dropped;
         entry.findings = definition
             .updates_after(updates)
             .map(|(_, index)| index)
@@ -1275,9 +1276,13 @@ impl Finished<'_> {
             };
             definition.health.record(outcome, at);
             entry.outcome = outcome;
+            // One that was raised again is up to the user, and says nothing about
+            // the reviewer.
+            let mut judged = entry.findings.clone();
+            judged.retain(|index| !definition.raised_again.contains_key(index));
             definition
                 .rejections
-                .reviewed(returned, &entry.findings, entry.repeats);
+                .reviewed(returned, &judged, repeats.rejected);
             entry.rejected = std::mem::take(&mut definition.rejections.unlogged);
             definition.check_back_off(at);
             let starts = &mut definition.review_starts;
