@@ -314,7 +314,7 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
   reviewer pairs.
 - With the default settings and a gap of 60 seconds, a Claude reviewer of a
   Claude Code session reviewed the first turn. A trigger right after it was held
-  (`gap`) and started a review 62 seconds after the first one ended, while the
+  (`gap`) and started a review about a minute after the first one ended, while the
   session was idle. A turn without work was held (`floor`) and started none. The
   next prompt after the first review had the first-review status line. A Codex
   reviewer of a Codex session also started its second review after the gap.
