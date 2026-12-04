@@ -1,6 +1,6 @@
 # Scope of the first public release
 
-This is a proposal. Nothing is removed until it is agreed, and `SPEC.md` changes with each removal.
+Agreed on 2026-12-04. `SPEC.md` describes the current build and changes with each removal.
 
 ## What the release is
 
@@ -73,7 +73,7 @@ Of the settings for a reviewer that become fixed, only `idle_seconds` was ever c
 
 ## Decisions
 
-| Question | Proposal |
+| Question | Decision |
 | --- | --- |
 | Remove `quiet` delivery? | Yes. It causes the most confusion. |
 | Remove `adopt`? It was to stay if it is needed. | Yes. The cost is that a new session loses the old reviewer's memory. |
@@ -108,8 +108,11 @@ Before step 4:
 
 ## Order
 
-1. Agree on this page.
-2. Make the cut, with a review and an install for each round.
+1. Merge pull request 155, then tag the last full version.
+2. Make the cut in three rounds, each with a review and an install:
+   1. **Delivery:** `quiet` and `offer`, `stop_block`, `rechecks` and `verbose`. This round also makes saved reviewers and settings files with removed settings load.
+   2. **Timing:** add `automatic`, remove `pause`, `resume` and the timing settings, and fix the values of the rest.
+   3. **The remainder:** `adopt`, `auto_follow`, the parked resources and the environment variables. Shorten the guides.
 3. Go public, and get CI working on macOS and Linux.
 4. Restart the two-week trial on the trimmed build.
 5. Release version 0.1.0.
