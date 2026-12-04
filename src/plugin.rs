@@ -48,7 +48,7 @@ pub fn run(command: PluginCommand) -> Result<()> {
         PluginCommand::Install { host, dry_run } => {
             let hosts = Host::select(host)?;
             for host in &hosts {
-                if let Some(path) = host.manual_setup() {
+                if let Some(path) = host.manual_setup().first() {
                     return Err(format!(
                         "seguimi is already set up by hand in {}. Remove its hooks and MCP entry first, or both run twice.",
                         path.display()
@@ -63,6 +63,13 @@ pub fn run(command: PluginCommand) -> Result<()> {
         PluginCommand::Uninstall { host, dry_run } => {
             for host in Host::select(host)? {
                 host.uninstall(dry_run)?;
+                for path in host.manual_setup() {
+                    println!(
+                        "{}: still set up by hand in {}. Remove seguimi's entries there.",
+                        host.name,
+                        path.display()
+                    );
+                }
             }
         }
         PluginCommand::Status { json: true } => {
@@ -258,7 +265,7 @@ impl Host {
             String::from_utf8_lossy(&list).contains(MARKETPLACE)
         });
         if !installed && !registered && !self.root.exists() {
-            println!("{}: not installed", self.name);
+            println!("{}: the plugin is not installed", self.name);
             return Ok(());
         }
         if installed {
@@ -283,7 +290,7 @@ impl Host {
     }
 
     fn status(&self) -> Result<String> {
-        if let Some(path) = self.manual_setup() {
+        if let Some(path) = self.manual_setup().first() {
             return Ok(format!("set up by hand in {}", path.display()));
         }
         let plugin = match self.installed() {
@@ -343,7 +350,7 @@ impl Host {
         if let (Some(version), Ok((current, _))) = (version, self.package()) {
             report["current"] = json!(version == current);
         }
-        if let Some(path) = self.manual_setup() {
+        if let Some(path) = self.manual_setup().first() {
             report["manual_setup"] = json!(path.to_string_lossy());
         }
         report
@@ -351,7 +358,12 @@ impl Host {
 
     /// The host's record of the installed plugin.
     fn installed(&self) -> Result<Option<Value>> {
-        let list: Value = serde_json::from_slice(&self.plugin(&["list", "--json"])?)?;
+        let args: &[&str] = match self.provider {
+            HostProvider::Claude => &["list", "--json"],
+            // Without a marketplace, Codex also loads its remote catalog, which can take minutes.
+            HostProvider::Codex => &["list", "--json", "--marketplace", MARKETPLACE],
+        };
+        let list: Value = serde_json::from_slice(&self.plugin(args)?)?;
         let (rows, id) = match self.provider {
             HostProvider::Claude => (&list, "id"),
             HostProvider::Codex => (&list["installed"], "pluginId"),
@@ -364,34 +376,33 @@ impl Host {
             .cloned())
     }
 
-    /// The host's settings file that has seguimi's hooks or MCP entry without the plugin.
-    fn manual_setup(&self) -> Option<PathBuf> {
+    /// The host's settings files that have seguimi's hooks or MCP entry without the plugin.
+    fn manual_setup(&self) -> Vec<PathBuf> {
+        let file = |key, dir, name| config::home_dir(key, dir).map(|home| home.join(name));
         let (hooks, mcp, servers) = match self.provider {
             HostProvider::Claude => (
-                config::home_dir("CLAUDE_CONFIG_DIR", ".claude")?.join("settings.json"),
-                config::home_dir("CLAUDE_CONFIG_DIR", "")?.join(".claude.json"),
+                file("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
+                file("CLAUDE_CONFIG_DIR", "", ".claude.json"),
                 "mcpServers",
             ),
-            HostProvider::Codex => {
-                let home = config::home_dir("CODEX_HOME", ".codex")?;
-                (
-                    home.join("hooks.json"),
-                    home.join("config.toml"),
-                    "mcp_servers",
-                )
-            }
+            HostProvider::Codex => (
+                file("CODEX_HOME", ".codex", "hooks.json"),
+                file("CODEX_HOME", ".codex", "config.toml"),
+                "mcp_servers",
+            ),
         };
-        if read_settings(&hooks).is_some_and(|settings| has_hook(&settings["hooks"])) {
-            return Some(hooks);
-        }
-        read_settings(&mcp)
-            .is_some_and(|settings| settings[servers]["seguimi"].is_object())
-            .then_some(mcp)
+        let hooks = hooks.filter(|path| {
+            read_settings(path).is_some_and(|settings| has_hook(&settings["hooks"]))
+        });
+        let mcp = mcp.filter(|path| {
+            read_settings(path).is_some_and(|settings| settings[servers]["seguimi"].is_object())
+        });
+        hooks.into_iter().chain(mcp).collect()
     }
 
     fn change(&self, args: &[&str], dry_run: bool) -> Result<()> {
+        println!("run {} plugin {}", self.name, args.join(" "));
         if dry_run {
-            println!("run {} plugin {}", self.name, args.join(" "));
             return Ok(());
         }
         self.plugin(args).map(drop)
