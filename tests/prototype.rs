@@ -6208,11 +6208,18 @@ fn a_session_put_back_outside_git_is_reviewed_in_its_last_repository() {
         // The session is in the repository only between reviews.
         turn(&tree, "In the repository");
         wait_until(|| peer.follower(&id)["target"]["cwd"] == json!(tree));
+        turn(&fixture.cwd, "Put back");
+        wait_until(|| peer.follower(&id)["target"]["repository"] == json!(tree));
         assert!(fixture.launches("codex").is_empty());
         peer.tool("configure", json!({"id":id,"automatic":true}));
-        turn(&fixture.cwd, "Put back");
-        let view = peer.wait_reviews(&id, 1);
-        assert_eq!(view["target"]["cwd"], json!(tree));
+        let in_repository = |view: &Value| {
+            assert_eq!(view["target"]["cwd"], json!(fixture.cwd));
+            assert_eq!(view["target"]["repository"], json!(tree));
+            let reason = view["last_review"]["coverage"]["reason"].as_str().unwrap();
+            let note = format!("The diff is from {}, ", tree.display());
+            assert!(reason.starts_with(&note), "{reason}");
+        };
+        in_repository(&peer.wait_reviews(&id, 1));
         let launch = fixture.last_launch("codex");
         assert_eq!(Path::new(launch.read("native-cwd").trim()), tree);
         assert!(launch.prompt.contains("+FIRST CHANGE"));
@@ -6225,17 +6232,26 @@ fn a_session_put_back_outside_git_is_reviewed_in_its_last_repository() {
         wait_until(|| peer.follower(&id)["restored"] == true);
         turn(&fixture.cwd, "Still there");
         let view = peer.wait_reviews(&id, 2);
-        assert_eq!(view["target"]["cwd"], json!(tree));
+        in_repository(&view);
         assert_eq!(view["last_review"]["reviewer_start"], "resumed");
         let prompt = fixture.last_launch("codex").prompt;
         assert!(prompt.contains("Committed since the last review"));
         assert!(prompt.contains("+FIRST CHANGE"));
 
-        // Any other directory ends it.
-        for (index, directory) in [&other, &fixture.cwd].into_iter().enumerate() {
+        // Any other directory ends it, and so does the end of the repository.
+        let moves = [(&other, false), (&fixture.cwd, false), (&fixture.cwd, true)];
+        for (index, (directory, removed)) in moves.into_iter().enumerate() {
+            if removed {
+                turn(&tree, "Back in the repository");
+                let cwd = json!(tree);
+                wait_until(|| peer.follower(&id)["target"]["cwd"] == cwd);
+                peer.wait_reviews(&id, index + 3);
+                fs::remove_dir_all(&tree).unwrap();
+            }
             turn(directory, &format!("Moved {index}"));
-            let view = peer.wait_reviews(&id, index + 3);
+            let view = peer.wait_reviews(&id, index + 3 + usize::from(removed));
             assert_eq!(view["target"]["cwd"], json!(directory));
+            assert!(view["target"].get("repository").is_none());
             let reason = &view["last_review"]["coverage"]["reason"];
             assert!(reason.as_str().unwrap().starts_with("No diff was captured"));
             let prompt = fixture.last_launch("codex").prompt;

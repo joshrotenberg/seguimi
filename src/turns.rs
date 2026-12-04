@@ -50,11 +50,19 @@ pub struct Live {
     manual_requested: Arc<Notify>,
     reviewing: Arc<AtomicBool>,
     waiting: Arc<AtomicBool>,
-    directory: Arc<Mutex<PathBuf>>,
+    directory: Arc<Mutex<Directory>>,
     stop: watch::Sender<bool>,
     reviewing_process: Arc<AsyncMutex<()>>,
     join: JoinHandle<Result<()>>,
     restored_at: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct Directory {
+    /// What a review now would cover.
+    pub reviewed: PathBuf,
+    /// Where the session is, while reviews stay in its last repository.
+    pub session: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -200,7 +208,10 @@ impl Live {
         restored_at: Option<u64>,
         run: impl FnOnce(Turns) -> F,
     ) -> Self {
-        let directory = Arc::new(Mutex::new(control.cwd.clone()));
+        let directory = Arc::new(Mutex::new(Directory {
+            reviewed: control.cwd.clone(),
+            session: None,
+        }));
         let (control, settings) = watch::channel(control);
         let (stop, stopped) = watch::channel(false);
         let reviewing_process = Arc::new(AsyncMutex::new(()));
@@ -331,8 +342,7 @@ impl Live {
         self.waiting.load(Ordering::Relaxed)
     }
 
-    /// The directory that a review now would cover.
-    pub fn directory(&self) -> PathBuf {
+    pub fn directory(&self) -> Directory {
         self.directory.lock().unwrap().clone()
     }
 
@@ -628,8 +638,7 @@ pub struct Turns {
     reviewing: Arc<AtomicBool>,
     /// Set while the caller waits to save what a turn changed.
     pub waiting: Arc<AtomicBool>,
-    /// The directory that a review now would cover.
-    pub directory: Arc<Mutex<PathBuf>>,
+    pub directory: Arc<Mutex<Directory>>,
     reviewing_process: Arc<AsyncMutex<()>>,
     /// When the activity in memory was read.
     pub read_at: (Instant, u64),

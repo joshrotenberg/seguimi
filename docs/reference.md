@@ -30,12 +30,17 @@ the name of the transcript file. A unique prefix works too.
 When the session moves to another directory or worktree, its next review uses that
 one, in a fresh reviewer conversation. Moving into a subdirectory of the same
 working tree changes nothing. Claude deny rules of the directory where reviews began
-stay in force. `followers` shows the directory that the next review uses.
+stay in force. `followers` shows the directory that the session is in, also before the
+next review.
 
 Claude Code can put a session back into the directory it started in at any time. If that
 directory is not in Git, reviews stay in the last repository that the session was in,
-until it moves to another directory. A session that edits a repository without entering
-it gets no diffs. The prompt and `coverage` then say that there was no diff, and why.
+until it moves to another directory. `followers` shows it as `repository` under
+`target`, and `coverage` names it. Without a repository, the prompt and `coverage` say why
+there is no diff.
+
+**Known limit:** a session that edits a repository only by path, without entering it,
+gets no diff.
 
 ## MCP tools
 

@@ -38,7 +38,7 @@ use crate::{
     session::redact::redact_str,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target, UpdateEvent},
     text::bounded_redaction,
-    turns::{Budget, Control, Live, ReviewNow},
+    turns::{Budget, Control, Directory, Live, ReviewNow},
 };
 
 const STARTUP_WAIT: Duration = Duration::from_secs(30);
@@ -1586,9 +1586,18 @@ fn follower_document(
     };
     let automatic = definition.settings.automatic;
     let directory = worker.filter(|_| active).map(Live::directory);
+    let (cwd, repository) = match &directory {
+        Some(Directory {
+            reviewed,
+            session: Some(session),
+        }) => (Some(session), Some(reviewed)),
+        Some(directory) => (Some(&directory.reviewed), None),
+        None => (definition.target.cwd.as_ref(), None),
+    };
     let target = FollowerTarget {
         session: &definition.target.key,
-        cwd: directory.as_deref().or(definition.target.cwd.as_deref()),
+        cwd: cwd.map(PathBuf::as_path),
+        repository: repository.map(PathBuf::as_path),
         transcript_path: detail.then_some(definition.target.transcript_path.as_path()),
     };
     let last_review = definition.last_review.as_ref();

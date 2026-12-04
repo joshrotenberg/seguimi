@@ -25,8 +25,8 @@ use crate::{
     storage::{CommitMark, ReviewerStart, RotationReason, SavedReviewer},
     text::{self, bounded_redaction},
     turns::{
-        ConsumedTrigger, Control, Live, Past, Progress, Record, Request, Response, Turns,
-        log_entry, rotation_reason, without_hook_lines,
+        ConsumedTrigger, Control, Directory, Live, Past, Progress, Record, Request, Response,
+        Turns, log_entry, rotation_reason, without_hook_lines,
     },
 };
 
@@ -582,18 +582,23 @@ impl Task {
     /// Finds the directory that a review now would cover.
     async fn find_directory(&mut self) -> Option<PathBuf> {
         let named = self.history.cwd()?.to_owned();
-        let mut directory = self.turns.directory.lock().unwrap().clone();
-        if named != self.cwd || directory != self.cwd {
-            let found = review_directory(&self.started_in, &self.cwd, &directory, &named);
+        let latest = self.turns.directory.lock().unwrap().reviewed.clone();
+        let (reviewed, kept) = if named == self.cwd && latest == self.cwd {
+            (latest, false)
+        } else {
+            let found = review_directory(&self.started_in, &self.cwd, &latest, &named);
             let Some(found) = self.turns.unless_stopped(found).await? else {
                 self.next_lookup = Instant::now() + Duration::from_secs(30);
                 return None;
             };
-            self.turns.directory.lock().unwrap().clone_from(&found);
-            directory = found;
-        }
-        self.looked_up = Some(named);
-        Some(directory)
+            found
+        };
+        self.looked_up = Some(named.clone());
+        *self.turns.directory.lock().unwrap() = Directory {
+            reviewed: reviewed.clone(),
+            session: kept.then_some(named),
+        };
+        Some(reviewed)
     }
 
     async fn check(
@@ -647,7 +652,10 @@ impl Task {
                 && subject.diffs().is_empty()
                 && !subject.diff_changed,
             diffs: subject.diffs(),
-            no_diff: subject.no_diff,
+            diff_note: match subject.no_diff {
+                Some(why) => Some(why.to_owned()),
+                None => self.repository_note(control),
+            },
         };
         let result = self
             .review(control, reason, input, transcript_note, &definition, rotate)
@@ -724,6 +732,17 @@ impl Task {
         self.history.progress.unreviewed = 0;
         self.history.progress.turn.dirty = false;
         Ok(())
+    }
+
+    /// Names the repository, when the session is not in it any more.
+    fn repository_note(&self, control: &Control) -> Option<String> {
+        let directory = self.turns.directory.lock().unwrap();
+        (control.settings.capture_diff && directory.session.is_some()).then(|| {
+            format!(
+                "The diff is from {}, the last repository that the session was in.",
+                directory.reviewed.display()
+            )
+        })
     }
 
     /// Whether this trigger has to wait, because the last reviews were rejected.
@@ -1056,8 +1075,8 @@ impl Task {
                 .map(|path| path.to_string_lossy());
                 let said = reply.coverage.take().unwrap_or(Coverage::UNKNOWN);
                 let seen = said.checked(input.empty, path.as_deref());
-                review.coverage = Some(match input.no_diff {
-                    Some(why) => seen.without_diff(why),
+                review.coverage = Some(match &input.diff_note {
+                    Some(note) => seen.with_diff(note),
                     None => seen,
                 });
                 reply
@@ -1212,7 +1231,8 @@ struct Input<'a> {
     /// What was shortened in it.
     cuts: Option<String>,
     diffs: Vec<&'a str>,
-    no_diff: Option<&'static str>,
+    /// Where the diff is from, or why there is none.
+    diff_note: Option<String>,
     /// There was no activity and no diff.
     empty: bool,
 }

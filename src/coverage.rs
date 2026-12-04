@@ -52,10 +52,10 @@ impl Coverage {
         }
     }
 
-    /// Adds why there was no diff.
-    pub fn without_diff(mut self, why: &str) -> Self {
+    /// Adds where the diff is from, or why there is none.
+    pub fn with_diff(mut self, note: &str) -> Self {
         let said = self.reason.unwrap_or_default();
-        self.reason = Some(shortened(format!("{why} {said}").trim_end(), 300));
+        self.reason = Some(shortened(format!("{note} {said}").trim_end(), 300));
         self
     }
 }
