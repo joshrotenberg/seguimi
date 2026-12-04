@@ -13,8 +13,8 @@ use crate::{
     changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, review_directory},
     config::HISTORY_LIMIT,
     coverage::{self, Coverage},
-    findings::{self, Attribution, Range, ReviewReply},
     health::{ErrorClass, Hold, Outcome, frees_at, within_hour},
+    items::{self, Attribution, Range, ReviewReply},
     limits::limits,
     log,
     prompt::{self, Context, Known},
@@ -651,7 +651,7 @@ impl Task {
         // Saving corrects it, and can fail.
         entry.outcome = match completed.failure {
             Some(_) => Outcome::Failed,
-            None if completed.reply.findings.is_empty() => Outcome::Nothing,
+            None if completed.reply.items.is_empty() => Outcome::Nothing,
             None => Outcome::Items,
         };
         let succeeded = completed.failure.is_none();
@@ -1148,7 +1148,7 @@ impl Task {
             rotated,
             prompt: &prompt,
             retry: prompt::retry,
-            schema: &findings::reply_schema().to_string(),
+            schema: &items::reply_schema().to_string(),
             started_in: &self.started_in,
             seen: &seen,
         };
@@ -1158,13 +1158,13 @@ impl Task {
 
 fn read_reply(native: &reviewer::Reply) -> std::result::Result<ReviewReply, String> {
     if let Some(structured) = &native.structured {
-        findings::parse_structured(structured)
+        items::parse_structured(structured)
     } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&native.text)
-        && findings::is_reply(&value)
+        && items::is_reply(&value)
     {
-        findings::parse_structured(&value)
+        items::parse_structured(&value)
     } else {
-        findings::parse(&native.text)
+        items::parse(&native.text)
     }
 }
 
@@ -1230,11 +1230,11 @@ impl Finished {
         let lost = completed.reply.skipped > 0
             || completed.review.dropped > 0
             || !completed.reply.warnings.is_empty();
-        let returned = completed.reply.findings.len();
+        let returned = completed.reply.items.len();
         let read_at = completed.review.read_at.unwrap_or_default();
         let updates = definition.update_count();
         let repeats = definition.add(
-            completed.reply.findings,
+            completed.reply.items,
             &completed.attribution,
             self.range,
             read_at,
@@ -1324,8 +1324,8 @@ impl Finished {
             .collect();
         for index in changed {
             if let Some(record) = definition.findings.get(&index) {
-                let severity = record.finding.rating();
-                let name = severity.map_or(&*record.finding.kind, |severity| severity.label());
+                let severity = record.item.rating();
+                let name = severity.map_or(&*record.item.kind, |severity| severity.label());
                 *review.findings.entry(name.to_owned()).or_default() += 1;
             }
         }

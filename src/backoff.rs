@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::findings::{Record, Status};
+use crate::items::{Record, Status};
 
 /// Rejected reviews in a row that slow a follower down.
 const ROW: u32 = 2;

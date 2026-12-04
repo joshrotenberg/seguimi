@@ -1041,7 +1041,7 @@ impl Peer {
             }
             assert!(
                 Instant::now() < deadline,
-                "expected {count} findings: {follower}"
+                "expected {count} items: {follower}"
             );
             thread::sleep(Duration::from_millis(50));
         }
@@ -2042,7 +2042,7 @@ fn start_reviewed_follower(fixture: &Fixture) -> (Peer, String, PathBuf) {
     (peer, id, path)
 }
 
-fn new_finding_reply(fixture: &Fixture) {
+fn new_item_reply(fixture: &Fixture) {
     fixture.fixture_reply(
         r#"[{"severity":"low","title":"Catch-up finding","detail":"New activity","fingerprint":"catch-up"}]"#,
     );
@@ -2823,7 +2823,7 @@ fn timed_out_reviewer_rotates_and_seeds_a_fresh_conversation() {
     assert_eq!(fixture.state(&id)["transcript"], checkpoint);
     fs::remove_file(hold).unwrap();
 
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     append_claude_turn(&fixture, &path, "Review again", "Next pass");
     peer.tool("review_now", json!({"id":id}));
     wait_until(|| peer.follower(&id)["last_review"]["reviewer_start"] == "rotated");
@@ -2893,7 +2893,7 @@ fn a_failed_review_keeps_activity_and_diff_for_manual_retry_without_spending_int
 }
 
 #[test]
-fn stdio_restores_pause_findings_cursor_and_resumes_from_saved_position() {
+fn stdio_restores_pause_items_cursor_and_resumes_from_saved_position() {
     let fixture = Fixture::new();
     let (mut peer, id, path) = start_reviewed_follower(&fixture);
     let original = peer.tool("updates", json!({"id": id}));
@@ -2914,7 +2914,7 @@ fn stdio_restores_pause_findings_cursor_and_resumes_from_saved_position() {
         "While the server was down",
         "New assistant marker",
     );
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     let mut restarted = Peer::start(&fixture, |_| {});
     wait_until(|| restarted.follower(&id)["restored"] == true);
     let follower = restarted.follower(&id);
@@ -2965,7 +2965,7 @@ fn stdio_restores_pause_findings_cursor_and_resumes_from_saved_position() {
 }
 
 #[test]
-fn stdio_resume_failure_starts_fresh_with_existing_findings() {
+fn stdio_resume_failure_starts_fresh_with_existing_items() {
     let fixture = Fixture::new();
     let (mut peer, id, path) = start_reviewed_follower(&fixture);
     let updates = peer.tool("updates", json!({"id": id}));
@@ -2976,7 +2976,7 @@ fn stdio_resume_failure_starts_fresh_with_existing_findings() {
 
     fs::write(fixture.root().join("codex/fail-resume"), "").unwrap();
     append_claude_turn(&fixture, &path, "After failed resume", "New change");
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     let mut restarted = Peer::start(&fixture, |_| {});
     let follower = restarted.wait_reviews(&id, 2);
     let review = &follower["last_review"];
@@ -3071,7 +3071,7 @@ fn assert_transcript_recovers_from_tail(rotated: bool) {
         "Replacement ask",
         "Replacement activity marker",
     );
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
 
     let mut restarted = Peer::start(&fixture, |_| {});
     let follower = restarted.wait_reviews(&id, 2);
@@ -3163,7 +3163,7 @@ fn a_follower_that_an_older_build_moved_keeps_its_earlier_items() {
     }
 
     append_claude_turn(&fixture, &target, "Next ask", "New activity");
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     let review = peer.wait_reviews(&id, 2)["last_review"].clone();
     assert_eq!(review["reviewer_start"], "resumed");
     payload["hook_event_name"] = json!("PostToolUse");
@@ -3196,7 +3196,7 @@ fn stdio_restores_legacy_followers_and_starts_at_the_end() {
     restarted.tool("configure", json!({"id":OTHER,"automatic":false}));
 
     let position = path.metadata().unwrap().len();
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     append_claude_turn(&fixture, &path, "Next ask", "Next assistant text");
     let follower = restarted.wait_reviews(ID, 2);
     assert_eq!(
@@ -3255,7 +3255,7 @@ fn stdio_failed_first_review_keeps_the_saved_reviewer_for_another_resume_attempt
     };
     assert_eq!(failures(), 1);
 
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     append_claude_turn(&fixture, &path, "Retry", "Retry activity");
     restarted.tool("review_now", json!({"id":id}));
     wait_until(|| {
@@ -3299,7 +3299,7 @@ fn stdio_resumes_a_legacy_reviewer_by_native_id_and_ignores_removed_settings() {
             state[key]["profile"] = json!("retired");
         }
     });
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     append_claude_turn(&fixture, &path, "Same follower", "New activity");
 
     let mut restarted = Peer::start(&fixture, |_| {});
@@ -3328,7 +3328,7 @@ fn a_legacy_saved_id_cannot_be_used_as_a_resume_flag() {
             "worker":{"provider":saved["provider"], "cwd":saved["cwd"]}
         });
     });
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     append_claude_turn(&fixture, &path, "Continue after restart", "Changed code");
     let mut peer = Peer::start(&fixture, |_| {});
     let result = peer.wait_reviews(&id, 2);
@@ -3704,7 +3704,7 @@ fn stdio_rewritten_transcript_is_detected_by_its_saved_bytes() {
         &"replacement activity ".repeat(30),
     );
     assert!(path.metadata().unwrap().len() > saved["position"].as_u64().unwrap());
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     let mut restarted = Peer::start(&fixture, |_| {});
     let follower = restarted.wait_reviews(&id, 2);
     assert_eq!(
@@ -3753,7 +3753,7 @@ fn stdio_rewritten_first_record_is_detected_outside_the_saved_prefix() {
         )
         .unwrap();
         append_claude_turn(&fixture, &path, "After the rewrite", "New activity marker");
-        new_finding_reply(&fixture);
+        new_item_reply(&fixture);
         let mut restarted = Peer::start(&fixture, |_| {});
         let follower = restarted.wait_reviews(&id, 2);
         let turn = fixture.last_launch("codex");
@@ -3919,7 +3919,7 @@ fn a_session_outside_a_git_repository_is_reviewed_from_its_activity() {
 }
 
 #[test]
-fn stdio_seed_keeps_the_most_recent_eligible_findings_within_both_limits() {
+fn stdio_seed_keeps_the_most_recent_eligible_items_within_both_limits() {
     for large in [false, true] {
         let fixture = Fixture::new();
         fixture.seed(90);
@@ -3944,7 +3944,7 @@ fn stdio_seed_keeps_the_most_recent_eligible_findings_within_both_limits() {
         assert!(fixture.hook("claude", "SessionStart").is_none());
         let mut restarted = Peer::start(&fixture, |_| {});
         wait_until(|| restarted.follower(ID)["restored"] == true);
-        new_finding_reply(&fixture);
+        new_item_reply(&fixture);
         append_claude_turn(&fixture, &path, "Fresh seeded reviewer", "New change");
         restarted.wait_reviews(ID, 91);
 
@@ -3974,7 +3974,7 @@ fn stdio_seed_keeps_the_most_recent_eligible_findings_within_both_limits() {
 }
 
 #[test]
-fn stdio_reviews_resume_one_conversation_and_leave_findings_for_tools() {
+fn stdio_reviews_resume_one_conversation_and_leave_items_for_tools() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     append(
@@ -4140,7 +4140,7 @@ fn manual_review_reports_fast_and_deferred_skips_without_spending_budget() {
 
     fs::remove_file(slow).unwrap();
     fs::write(fixture.cwd.join("tracked-diff"), "+New diff only\n").unwrap();
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     assert_eq!(peer.tool("review_now", json!({"id":id}))["state"], "queued");
     peer.wait_reviews(&id, 2);
     assert!(
@@ -4683,7 +4683,7 @@ fn first_manual_review_uses_a_bounded_tail_starting_at_the_latest_turn() {
         "Latest catch-up ask",
         &"later activity ".repeat(80),
     );
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     let mut restarted = Peer::start(&fixture, |_| {});
     restarted.wait_reviews(&id, 2);
     let turn = fixture.last_launch("codex");
@@ -4782,7 +4782,7 @@ fn stdio_catch_up_reports_the_skipped_transcript_range_in_the_next_review() {
     assert_eq!(fixture.state(&id)["transcript"], saved);
     let failed_note = restarted.follower(&id)["last_review"]["transcript_note"].clone();
     assert!(restarted.close().unwrap().success());
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     append_claude_turn(&fixture, &path, "Next ask", "Activity after failure");
     append(&path, &[json!({"type":"system","subtype":"turn_duration"})]);
     let mut restarted = Peer::start(&fixture, |_| {});
@@ -5495,7 +5495,7 @@ fn stdio_status_actions_and_a_reopened_item() {
 
     let before = fixture.written(&follower);
     let history = peer.tool("updates", json!({"id":follower, "after":0}));
-    // Each event has its own row, also when all belong to one finding.
+    // Each event has its own row, also when all belong to one item.
     assert_eq!(history["updates"].as_array().unwrap().len(), 3);
     assert_eq!(history["cursor"], 3);
     assert_eq!(history["more"], 0);
@@ -5824,7 +5824,7 @@ fn any_hook_registers_a_session_that_missed_its_start() {
     busy.lock().unwrap();
     fixture.hook("claude", "SessionStart");
     assert!(fixture.registered().is_empty());
-    // A busy registry does not hold back findings.
+    // A busy registry does not hold back items.
     let mut prompt = fixture.payload("claude", "UserPromptSubmit");
     // A main session started with --agent has a type and no id.
     prompt["agent_type"] = json!("my-agent");
@@ -5860,7 +5860,7 @@ fn any_hook_registers_a_session_that_missed_its_start() {
 }
 
 #[test]
-fn stop_and_subagent_hooks_leave_findings_for_later() {
+fn stop_and_subagent_hooks_leave_items_for_later() {
     let fixture = Fixture::new();
     fixture.seed(2);
     fixture.seed_follower(OTHER, 1);
@@ -6252,7 +6252,7 @@ fn a_session_without_git_is_followed_up_to_a_parent_and_back() {
 }
 
 #[test]
-fn a_turn_that_only_handles_findings_waits_for_the_next_review() {
+fn a_turn_that_only_handles_items_waits_for_the_next_review() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");
     fixture.hook("claude", "SessionStart");
@@ -6299,7 +6299,7 @@ fn a_turn_that_only_handles_findings_waits_for_the_next_review() {
 }
 
 #[test]
-fn a_codex_turn_that_only_handles_findings_waits_for_the_next_review() {
+fn a_codex_turn_that_only_handles_items_waits_for_the_next_review() {
     let fixture = Fixture::new();
     let path = fixture.transcript("codex");
     fixture.limit(json!({"tool_calls":1}));
@@ -7139,7 +7139,7 @@ fn seed_late_followers(fixture: &Fixture) {
 }
 
 #[test]
-fn finding_call_runs_the_entire_late_startup_pass() {
+fn item_call_runs_the_entire_late_startup_pass() {
     let fixture = Fixture::new();
     seed_late_followers(&fixture);
     let log = fixture.root().join("late-restore.log");
@@ -7492,7 +7492,7 @@ fn the_session_is_told_once_about_a_follower_that_was_not_restored() {
 }
 
 #[test]
-fn fenced_empty_findings_with_code_like_prose_complete_a_review() {
+fn fenced_empty_items_with_code_like_prose_complete_a_review() {
     let fixture = Fixture::new();
     let transcript = fixture.transcript("claude");
     fixture.fixture_reply("`args[0]` is bounds-checked. No findings.\n```json\n[]\n```");
@@ -7528,7 +7528,7 @@ fn a_pasted_sentinel_alone_does_not_trigger_the_reviewer_guard() {
 }
 
 #[test]
-fn finding_history_limits_and_resource_defaults() {
+fn item_history_limits_and_resource_defaults() {
     let fixture = Fixture::new();
     fixture.seed(1);
     fixture.set_owner(ID, ID);
@@ -7579,7 +7579,7 @@ fn an_inactive_follower_can_be_edited_without_restoring() {
     fixture.hook("claude", "SessionStart");
     let mut peer = Peer::start(&fixture, |_| {});
     peer.follow(json!({"capture_diff":false}));
-    // This duplicate appears after startup. The live follower has no findings yet.
+    // This duplicate appears after startup. The live follower has no items yet.
     fixture.seed(1);
     fixture.set_owner(ID, ID);
     let inactive_finding = format!("{ID}-1");
@@ -7959,7 +7959,7 @@ fn without_automatic_only_review_now_starts_a_review() {
     let pushed = fixture.hook("claude", "PostToolUse").unwrap();
     assert!(added_context(&pushed).contains(&format!("seguimi://items/{id}-1")));
 
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     append_claude_turn(&fixture, &path, "Wait for automatic", "Done");
     thread::sleep(Duration::from_secs(1));
     assert_eq!(fixture.launches("codex").len(), 2);
@@ -8708,7 +8708,7 @@ fn the_report_adds_the_reviews_of_servers_without_the_journal() {
 }
 
 #[test]
-fn findings_of_several_followers_name_what_to_tell_the_user() {
+fn items_of_several_followers_name_what_to_tell_the_user() {
     let fixture = Fixture::new();
     fixture.seed(1);
     fixture.seed_follower(OTHER, 1);
@@ -9382,7 +9382,7 @@ fn a_turn_below_the_floor_is_reviewed_with_the_next_one() {
     assert!(peer.follower(&id)["held"].is_null());
 
     // `review_now` does not wait for the floor, and the floor can change.
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     append_calls(&fixture, &path, "Ask for a review", 0);
     wait_held(&mut peer, &id, "floor");
     peer.tool("review_now", json!({"id":id}));
@@ -9421,7 +9421,7 @@ fn triggers_inside_the_gap_start_one_review_later_even_after_a_restart() {
     let held = wait_held(&mut peer, &id, "gap");
     assert_eq!(peer.follower(&id)["budget"]["used"], 1);
     assert!(held["until"].as_u64().unwrap().abs_diff(until) < 2000);
-    new_finding_reply(&fixture);
+    new_item_reply(&fixture);
     fixture.limit(json!({"min_gap_seconds":0}));
     peer.tool("configure", json!({"id":id, "min_severity":"low"}));
     peer.wait_reviews(&id, 2);

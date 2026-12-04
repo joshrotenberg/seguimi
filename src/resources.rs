@@ -17,7 +17,7 @@ use super::App;
 use crate::{
     Result,
     documents::{self, View},
-    findings::Id,
+    items::Id,
     skills,
 };
 

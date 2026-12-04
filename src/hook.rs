@@ -14,8 +14,8 @@ use crate::{
     Result,
     config::{self, Config, Severity, TellUser},
     delivery::{Hook, Outgoing},
-    findings::{Id, Status},
     health::{Returns, frees_at},
+    items::{Id, Status},
     journal::{Unavailable, Wanted},
     process,
     state::{Batch, Definition, Owner, SessionKey, Store, Target, is_busy},
@@ -146,7 +146,7 @@ fn infer_provider(path: Option<&std::path::Path>) -> Result<Provider> {
     Ok(file.provider.name().parse()?)
 }
 
-/// The line above findings about what the agent tells the user.
+/// The line above items about what the agent tells the user.
 fn tell_line(level: TellUser) -> &'static str {
     match level {
         TellUser::Never => {
@@ -273,7 +273,7 @@ fn choose(
     {
         for (&index, record) in &definition.findings {
             if is_due(definition, index, session) {
-                let severity = Reverse(record.finding.severity);
+                let severity = Reverse(record.item.severity);
                 due.push((severity, record.created_at, follower, index));
             }
         }
@@ -340,7 +340,7 @@ fn is_due(definition: &Definition, index: usize, session: &SessionKey) -> bool {
             && (definition.asks_user(index)
                 || record.status() == Status::New
                     && !record.held_back
-                    && record.finding.severity >= settings.min_severity)
+                    && record.item.severity >= settings.min_severity)
     })
 }
 
@@ -387,7 +387,7 @@ fn push(
         .findings
         .iter()
         .filter(|(index, _)| is_due(definition, **index, session))
-        .map(|(_, record)| record.finding.severity);
+        .map(|(_, record)| record.item.severity);
     let (count, highest) = (left.clone().count(), left.max());
     // Only a follower that runs in this session answers `updates`.
     let waiting = matches!(&definition.owner, Some(Owner::Session(owner)) if owner == session)

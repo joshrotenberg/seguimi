@@ -8,8 +8,8 @@ use uuid::Uuid;
 use crate::{
     config::{ReviewerSelection, Severity},
     coverage::Coverage,
-    findings::{Attribution, Evidence, Id, Note, Range, Record, Status},
     health::{ErrorClass, Failures, LastOutcome},
+    items::{Attribution, Evidence, Id, Note, Range, Record, Status},
     session::Provider,
     state::{Review, SessionKey, UpdateEvent},
     turns::{Budget, Held, ReviewNow},
@@ -17,7 +17,7 @@ use crate::{
 
 impl Record {
     pub fn document(&self, id: Id, session: &SessionKey, view: &View) -> serde_json::Value {
-        let finding = &self.finding;
+        let item = &self.item;
         let session = self.origin_session.as_ref().unwrap_or(session);
         let notes = &self.notes[self
             .notes
@@ -28,12 +28,12 @@ impl Record {
                 id: id.to_string(),
                 follower: id.follower,
                 session,
-                kind: &finding.kind,
-                severity: finding.rating(),
-                title: &finding.title,
-                detail: &finding.detail,
-                evidence: &finding.evidence,
-                fingerprint: &finding.fingerprint,
+                kind: &item.kind,
+                severity: item.rating(),
+                title: &item.title,
+                detail: &item.detail,
+                evidence: &item.evidence,
+                fingerprint: &item.fingerprint,
                 status: self.status(),
                 created_at: self.created_at,
                 updated_at: self.updated_at,
@@ -44,7 +44,7 @@ impl Record {
                 comments_remaining: self.notes.len() - notes.len(),
                 truncated: None,
             })
-            .expect("finding document is serializable"),
+            .expect("item document is serializable"),
         )
     }
 }
@@ -71,7 +71,6 @@ fn field_name(field: &str) -> &str {
     match field {
         "notes" => "comments",
         "notes_remaining" => "comments_remaining",
-        "findings" => "items",
         field => field,
     }
 }
@@ -191,10 +190,10 @@ impl<'a> Summary<'a> {
     pub fn new(id: Id, record: &'a Record) -> Self {
         Self {
             id: id.to_string(),
-            kind: &record.finding.kind,
-            severity: record.finding.rating(),
+            kind: &record.item.kind,
+            severity: record.item.rating(),
             status: record.status(),
-            title: &record.finding.title,
+            title: &record.item.title,
             uri: id.uri(),
         }
     }

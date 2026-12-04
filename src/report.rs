@@ -363,17 +363,17 @@ fn build(store: &Store, days: u64) -> Result<Report> {
             counts.hours.insert(hour.clone());
         }
     }
-    // Findings are read from the followers that still exist.
+    // Items are read from the followers that still exist.
     for id in store.ids()? {
         let Some(definition) = store.get_readable(id) else {
             continue;
         };
-        let mut findings = Counts::default();
+        let mut counts = Counts::default();
         for (&item, record) in &definition.findings {
             if record.created_at().is_some_and(|at| at >= after) {
-                add(&mut findings.kinds, &record.finding.kind, 1);
-                add(&mut findings.severities, record.finding.rating(), 1);
-                add(&mut findings.statuses, record.status(), 1);
+                add(&mut counts.kinds, &record.item.kind, 1);
+                add(&mut counts.severities, record.item.rating(), 1);
+                add(&mut counts.statuses, record.status(), 1);
             }
             let Some(pushed) = record.pushed_at else {
                 continue;
@@ -384,22 +384,22 @@ fn build(store: &Store, days: u64) -> Result<Report> {
                 .and_then(|reviews| reviews.iter().rfind(|(started, _)| *started <= pushed));
             if let Some((started, trigger)) = review {
                 let seconds = Some((pushed - started) / 1000);
-                if let Some(severity) = text(record.finding.rating()) {
-                    let by_severity = &mut findings.push_seconds_by_severity;
+                if let Some(severity) = text(record.item.rating()) {
+                    let by_severity = &mut counts.push_seconds_by_severity;
                     by_severity.entry(severity).or_default().add(seconds);
                 }
-                let by_trigger = &mut findings.push_seconds_by_trigger;
+                let by_trigger = &mut counts.push_seconds_by_trigger;
                 by_trigger.entry(trigger.clone()).or_default().add(seconds);
             }
         }
-        if !findings.kinds.is_empty() || !findings.push_seconds_by_trigger.is_empty() {
+        if !counts.kinds.is_empty() || !counts.push_seconds_by_trigger.is_empty() {
             let session = session_name(Some(&definition.target.key));
-            sessions.entry(session).or_default().merge(findings.clone());
+            sessions.entry(session).or_default().merge(counts.clone());
             followers
                 .entry(id.to_string())
                 .or_default()
-                .merge(findings.clone());
-            total.merge(findings);
+                .merge(counts.clone());
+            total.merge(counts);
         }
     }
     total.per_hour();

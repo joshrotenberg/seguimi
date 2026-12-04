@@ -28,9 +28,9 @@ use crate::{
         FollowerTarget, FollowersPage, LastReview, PublicReview, ReviewNowConfirmation,
         ReviewSummary, Summary, Update, UpdatesPage, View,
     },
-    findings::{Id, Status},
     follower::{self, History},
     health::Health,
+    items::{Id, Status},
     limits::limits,
     log::{self, Size},
     process,
@@ -907,14 +907,14 @@ impl App {
                     let record = &definition.findings[&index];
                     let event = definition.event_at(position, index);
                     Update {
-                        summary: Summary::new(definition.finding_id(index), record),
+                        summary: Summary::new(definition.item_id(index), record),
                         event,
                         hint: (event == UpdateEvent::RaisedAgain
                             && definition.raised_again.contains_key(&index)
                             && record.status() == Status::Resolved)
                             .then(|| record.ask_user()),
-                        detail: input.detail.then_some(record.finding.detail.as_str()),
-                        evidence: input.detail.then_some(&record.finding.evidence),
+                        detail: input.detail.then_some(record.item.detail.as_str()),
+                        evidence: input.detail.then_some(&record.item.evidence),
                     }
                 })
                 .collect();

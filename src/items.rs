@@ -21,7 +21,7 @@ fn is_finding(kind: &str) -> bool {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct Finding {
+pub struct Item {
     /// What it is, as the reviewer named it. The first release has `finding`
     /// and `note`.
     #[serde(default = "finding_kind", skip_serializing_if = "is_finding")]
@@ -211,7 +211,7 @@ pub struct Note {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Record {
     #[serde(flatten)]
-    pub finding: Finding,
+    pub item: Item,
     // These two fields let existing logs retain their status after an upgrade.
     #[serde(skip_serializing_if = "Option::is_none")]
     disposition: Option<Disposition>,
@@ -252,9 +252,9 @@ pub const HOOK: &str = "hook";
 const SERVER: &str = "server";
 
 impl Record {
-    pub fn new(finding: Finding, review: &Attribution, range: Range) -> Self {
+    pub fn new(item: Item, review: &Attribution, range: Range) -> Self {
         let mut record = Self {
-            finding,
+            item,
             status: Some(Status::New),
             disposition: None,
             delivered: None,
@@ -350,7 +350,7 @@ impl Record {
     pub fn is_open(&self) -> bool {
         match self.status() {
             Status::New => true,
-            Status::Delivered => is_finding(&self.finding.kind),
+            Status::Delivered => is_finding(&self.item.kind),
             _ => false,
         }
     }
@@ -436,19 +436,19 @@ impl Record {
 
     /// The line for the agent. `version` is the one of the saved follower.
     pub fn push_line(&self, id: Id, version: u64, settings: &Settings) -> String {
-        let title = line(&self.finding.title, 200);
+        let title = line(&self.item.title, 200);
         let from = settings
             .shown_label()
             .map(|label| format!(" from \"{label}\""))
             .unwrap_or_default();
         let severity = self
-            .finding
+            .item
             .rating()
             .map(|severity| format!("{}: ", severity.label()))
             .unwrap_or_default();
         let mut line = format!(
             "[seguimi] reviewer {}{from}, verify before acting. {severity}{title} ({})",
-            self.finding.kind,
+            self.item.kind,
             if version == 0 {
                 format!("{OLD_ITEMS}{id}")
             } else {
@@ -474,7 +474,7 @@ impl Record {
 
 #[derive(Debug, Default)]
 pub struct ReviewReply {
-    pub findings: Vec<Finding>,
+    pub items: Vec<Item>,
     pub coverage: Option<Coverage>,
     /// Readable items that were not kept.
     pub dropped: usize,
@@ -486,8 +486,8 @@ pub struct ReviewReply {
 impl ReviewReply {
     /// Keeps the first `limit` items and returns how many are dropped.
     pub fn keep(&mut self, limit: usize) -> usize {
-        self.dropped += self.findings.len().saturating_sub(limit);
-        self.findings.truncate(limit);
+        self.dropped += self.items.len().saturating_sub(limit);
+        self.items.truncate(limit);
         self.dropped
     }
 }
@@ -565,7 +565,7 @@ const ITEM_KEYS: [&str; 2] = ["items", "findings"];
 
 const CORE_FIELDS: [&str; 4] = ["severity", "detail", "evidence", "fingerprint"];
 
-fn weak_finding(value: &serde_json::Value) -> bool {
+fn weak_item(value: &serde_json::Value) -> bool {
     ["description", "details"]
         .iter()
         .any(|key| value.get(key).is_some())
@@ -769,7 +769,7 @@ impl Candidates {
         let Some((reply, weak)) = candidate(value) else {
             return;
         };
-        if reply.findings.is_empty() {
+        if reply.items.is_empty() {
             self.fenced_empty |= fenced;
             if reply.coverage.is_some() || self.empty.is_none() {
                 self.empty = Some(reply);
@@ -938,7 +938,7 @@ fn repair(text: &str) -> Result<ReviewReply, String> {
         repaired.extend(open.iter().rev().map(|open| open.close));
         let value = serde_json::from_str(&repaired).ok()?;
         let (reply, _) = candidate(&value)?;
-        (!reply.findings.is_empty()).then_some(reply)
+        (!reply.items.is_empty()).then_some(reply)
     };
     let open_array = tail
         .stack
@@ -955,7 +955,7 @@ fn repair(text: &str) -> Result<ReviewReply, String> {
             .push(format!("Repaired reviewer JSON: {problem}."));
         return Ok(reply);
     }
-    // Cut at the outer array item boundary so an incomplete finding
+    // Cut at the outer array item boundary so an incomplete item
     // cannot survive by keeping only some of its fields.
     if let Some((index, array)) = open_array {
         let boundary = array.comma.unwrap_or(array.start + 1);
@@ -990,20 +990,20 @@ fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
     } else if let Some(items) = value.as_array() {
         (items.as_slice(), None)
     } else {
-        if weak_finding(value) {
+        if weak_item(value) {
             return None;
         }
-        reply.findings.push(parse_finding(value).ok()?);
+        reply.items.push(parse_item(value).ok()?);
         return Some((reply, false));
     };
     reply.coverage = coverage.and_then(Coverage::parse);
     let mut strong = false;
     for (index, item) in items.iter().enumerate() {
-        match parse_finding(item) {
-            Ok(finding) => {
-                strong |= !weak_finding(item);
-                if reply.findings.len() < 32 {
-                    reply.findings.push(finding);
+        match parse_item(item) {
+            Ok(read) => {
+                strong |= !weak_item(item);
+                if reply.items.len() < 32 {
+                    reply.items.push(read);
                 } else {
                     reply.dropped += 1;
                 }
@@ -1025,10 +1025,10 @@ fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
             }
         }
     }
-    (items.is_empty() || !reply.findings.is_empty()).then_some((reply, !strong))
+    (items.is_empty() || !reply.items.is_empty()).then_some((reply, !strong))
 }
 
-fn parse_finding(value: &serde_json::Value) -> Result<Finding, &'static str> {
+fn parse_item(value: &serde_json::Value) -> Result<Item, &'static str> {
     use serde_json::Value;
 
     let object = value.as_object().ok_or("unreadable item field")?;
@@ -1044,7 +1044,7 @@ fn parse_finding(value: &serde_json::Value) -> Result<Finding, &'static str> {
         .map(|kind| kind.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|kind| !kind.is_empty())
         .map_or_else(finding_kind, |kind| bounded_redaction(&kind, 40));
-    // Preserve irregular fields by normalizing them rather than losing the finding.
+    // Preserve irregular fields by normalizing them rather than losing the item.
     let title = object
         .get("title")
         .and_then(Value::as_str)
@@ -1085,7 +1085,7 @@ fn parse_finding(value: &serde_json::Value) -> Result<Finding, &'static str> {
             }
         }
     }
-    Ok(Finding {
+    Ok(Item {
         kind,
         severity: severity.unwrap_or(Severity::Medium),
         unrated: severity.is_none(),
@@ -1102,7 +1102,7 @@ fn parse_finding(value: &serde_json::Value) -> Result<Finding, &'static str> {
 }
 
 /// Keep a list made only of locations as locations. Anything else becomes
-/// text, one entry per line, so a mixed list never costs the finding.
+/// text, one entry per line, so a mixed list never costs the item.
 fn normalize_evidence(evidence: Option<serde_json::Value>) -> serde_json::Value {
     use serde_json::Value;
 
@@ -1190,7 +1190,7 @@ fn normalize_fingerprint(fingerprint: Option<&serde_json::Value>, title: &str) -
         )
 }
 
-impl Finding {
+impl Item {
     /// The severity, when the reviewer gave one.
     pub fn rating(&self) -> Option<Severity> {
         (!self.unrated).then_some(self.severity)
@@ -1238,65 +1238,65 @@ mod tests {
     use super::*;
     use crate::health::Level;
 
-    const FINDING: &str =
+    const ITEM: &str =
         r#"{"severity":"high","title":"T","detail":"D","evidence":"E","fingerprint":"id"}"#;
 
-    fn assert_only_real_finding(text: &str) {
+    fn assert_only_real_item(text: &str) {
         let reply = parse(text).unwrap();
-        assert_eq!(reply.findings.len(), 1);
-        assert_eq!(reply.findings[0].fingerprint, "id");
+        assert_eq!(reply.items.len(), 1);
+        assert_eq!(reply.items[0].fingerprint, "id");
     }
 
     #[test]
     fn python_fence_is_ignored() {
-        assert_only_real_finding(&format!(
-            "```json\n[{FINDING}]\n```\n```python\nitems = []\nexample = {{\"title\":\"Python\",\"detail\":\"Ignored\"}}\n```"
+        assert_only_real_item(&format!(
+            "```json\n[{ITEM}]\n```\n```python\nitems = []\nexample = {{\"title\":\"Python\",\"detail\":\"Ignored\"}}\n```"
         ));
         assert!(parse("```python\nitems = []\n```").is_err());
     }
 
     #[test]
-    fn fenced_findings_win_over_empty_prose() {
-        assert_only_real_finding(&format!("```json\n[{FINDING}]\n```\nAn empty array is []."));
+    fn fenced_items_win_over_empty_prose() {
+        assert_only_real_item(&format!("```json\n[{ITEM}]\n```\nAn empty array is []."));
     }
 
     #[test]
-    fn bare_findings_win_over_empty_prose() {
-        assert_only_real_finding(&format!("[{FINDING}]\nAn empty array is []."));
+    fn bare_items_win_over_empty_prose() {
+        assert_only_real_item(&format!("[{ITEM}]\nAn empty array is []."));
     }
 
     #[test]
     fn a_fenced_empty_reply_survives_code_like_prose() {
         let reply = parse("`args[0]` is bounds-checked. No findings.\n```JSON\n[]\n```").unwrap();
-        assert!(reply.findings.is_empty() && reply.warnings.is_empty());
+        assert!(reply.items.is_empty() && reply.warnings.is_empty());
     }
 
     #[test]
-    fn unrelated_quoted_object_does_not_replace_findings() {
-        assert_only_real_finding(&format!(
-            r#"[{FINDING}] Example: {{"title":"my-app","version":"1.0"}}"#
+    fn unrelated_quoted_object_does_not_replace_items() {
+        assert_only_real_item(&format!(
+            r#"[{ITEM}] Example: {{"title":"my-app","version":"1.0"}}"#
         ));
     }
 
     #[test]
-    fn the_last_findings_bearing_fence_wins() {
-        assert_only_real_finding(&format!(
-            "Example:\n```json\n{{\"title\":\"Example\",\"severity\":\"high\"}}\n```\nAnswer:\n```\n[{FINDING}]\n```\n```json\n[]\n```"
+    fn the_last_items_bearing_fence_wins() {
+        assert_only_real_item(&format!(
+            "Example:\n```json\n{{\"title\":\"Example\",\"severity\":\"high\"}}\n```\nAnswer:\n```\n[{ITEM}]\n```\n```json\n[]\n```"
         ));
     }
 
     #[test]
-    fn reads_nested_findings() {
-        assert_only_real_finding(&format!(r#"{{"review":{{"findings":[{FINDING}]}}}}"#));
+    fn reads_nested_items() {
+        assert_only_real_item(&format!(r#"{{"review":{{"findings":[{ITEM}]}}}}"#));
     }
 
     #[test]
     fn a_description_alone_is_valid_detail() {
         let reply = parse(r#"[{"title":"X","description":"Explanation"}]"#).unwrap();
-        assert_eq!(reply.findings[0].detail, "Explanation");
+        assert_eq!(reply.items[0].detail, "Explanation");
         let reply =
             parse(r#"[{"title":"Y","detail":null,"details":"Other explanation"}]"#).unwrap();
-        assert_eq!(reply.findings[0].detail, "Other explanation");
+        assert_eq!(reply.items[0].detail, "Other explanation");
     }
 
     #[test]
@@ -1306,31 +1306,31 @@ mod tests {
 
     #[test]
     fn an_empty_array_alone_is_a_success() {
-        assert!(parse("[]").unwrap().findings.is_empty());
+        assert!(parse("[]").unwrap().items.is_empty());
     }
 
     #[test]
     fn closed_and_unterminated_json_fences_keep_the_answer() {
         for input in [
             format!(
-                "```json\n[{FINDING}]\n```\n{}",
+                "```json\n[{ITEM}]\n```\n{}",
                 r#"{"title":"Bare","severity":"high"}"#
             ),
-            format!("```JSON title=x\r\n[{FINDING}]\r\n```\r\n"),
-            format!("````json\n```\n[{FINDING}]\n````"),
-            format!("```json\n[{FINDING}]"),
+            format!("```JSON title=x\r\n[{ITEM}]\r\n```\r\n"),
+            format!("````json\n```\n[{ITEM}]\n````"),
+            format!("```json\n[{ITEM}]"),
         ] {
-            assert_only_real_finding(&input);
+            assert_only_real_item(&input);
         }
         for language in ["json5", "jsonc", "python"] {
-            assert!(parse(&format!("```{language}\n[{FINDING}]\n```")).is_err());
+            assert!(parse(&format!("```{language}\n[{ITEM}]\n```")).is_err());
         }
     }
 
     #[test]
     fn bare_json_survives_unmatched_quotes_in_prose() {
-        assert_only_real_finding(&format!(r#"The 5" case [{FINDING}]"#));
-        assert_only_real_finding(&format!(r#"The "unusual case [{FINDING}]"#));
+        assert_only_real_item(&format!(r#"The 5" case [{ITEM}]"#));
+        assert_only_real_item(&format!(r#"The "unusual case [{ITEM}]"#));
     }
 
     #[test]
@@ -1339,8 +1339,8 @@ mod tests {
             "The range [0, 5) is off by one.",
             "The 5\" case is special.",
         ] {
-            assert_only_real_finding(&format!("{prose}\n[{FINDING}]"));
-            assert_only_real_finding(&format!("{prose}\n```json\n[{FINDING}]\n```"));
+            assert_only_real_item(&format!("{prose}\n[{ITEM}]"));
+            assert_only_real_item(&format!("{prose}\n```json\n[{ITEM}]\n```"));
         }
     }
 
@@ -1353,20 +1353,19 @@ mod tests {
             format!("[{schema}]\n```json\n[]\n```"),
             format!("```json\n`[]`\n```\n```json\n[{schema}]\n```"),
         ] {
-            assert!(parse(&reply).unwrap().findings.is_empty());
+            assert!(parse(&reply).unwrap().items.is_empty());
         }
     }
 
     #[test]
     fn repairs_only_missing_closers() {
-        let reply = parse(&format!(r#"{{"items":[{FINDING}]"#)).unwrap();
-        assert_eq!(reply.findings[0].fingerprint, "id");
+        let reply = parse(&format!(r#"{{"items":[{ITEM}]"#)).unwrap();
+        assert_eq!(reply.items[0].fingerprint, "id");
         assert!(reply.warnings[0].contains("unclosed object"));
-        let truncated = format!(
-            "```json\n[null,{FINDING},{FINDING},{{\"title\":\"Broken\",\"detail\":\"Text\n```"
-        );
+        let truncated =
+            format!("```json\n[null,{ITEM},{ITEM},{{\"title\":\"Broken\",\"detail\":\"Text\n```");
         let reply = parse(&truncated).unwrap();
-        assert_eq!(reply.findings.len(), 2);
+        assert_eq!(reply.items.len(), 2);
         assert!(
             reply
                 .warnings
@@ -1391,11 +1390,11 @@ mod tests {
     fn repair_drops_an_item_that_is_missing_its_closing_delimiter() {
         let cut = r#"{"title":"Cut","severity":"high""#;
         for text in [
-            format!("[{FINDING},{cut}"),
-            format!("Answer:\n[\n{FINDING},\n{cut}"),
+            format!("[{ITEM},{cut}"),
+            format!("Answer:\n[\n{ITEM},\n{cut}"),
         ] {
             let reply = parse(&text).unwrap();
-            assert_eq!(reply.findings.len(), 1);
+            assert_eq!(reply.items.len(), 1);
             assert!(reply.warnings[0].contains(r#"Dropped incomplete array item 2 ("Cut")"#));
         }
         assert!(
@@ -1408,10 +1407,10 @@ mod tests {
     #[test]
     fn repair_starts_at_the_unclosed_bare_array_even_with_items_at_column_zero() {
         let reply = parse(&format!(
-            "Review follows:\n[\n{FINDING},\n{FINDING},\n{{\"title\":\"Cut"
+            "Review follows:\n[\n{ITEM},\n{ITEM},\n{{\"title\":\"Cut"
         ))
         .unwrap();
-        assert_eq!(reply.findings.len(), 2);
+        assert_eq!(reply.items.len(), 2);
         assert!(reply.warnings[0].contains("Dropped incomplete array item 3"));
     }
 
@@ -1423,13 +1422,13 @@ mod tests {
         let reply = "[\n".repeat(32 * 1024);
         assert!(parse(&reply).is_err());
         assert!(start.elapsed() < Duration::from_millis(500));
-        assert_only_real_finding(&format!("{}\n[{FINDING}]", "[)".repeat(64)));
+        assert_only_real_item(&format!("{}\n[{ITEM}]", "[)".repeat(64)));
     }
 
     #[test]
-    fn bare_arrays_keep_readable_findings_and_warn_about_the_rest() {
-        let reply = parse(&format!(r#"[{FINDING},{{"title":"X","version":"1.0"}}]"#)).unwrap();
-        assert_eq!(reply.findings.len(), 1);
+    fn bare_arrays_keep_readable_items_and_warn_about_the_rest() {
+        let reply = parse(&format!(r#"[{ITEM},{{"title":"X","version":"1.0"}}]"#)).unwrap();
+        assert_eq!(reply.items.len(), 1);
         assert_eq!(reply.skipped, 1);
         assert_eq!(
             reply.warnings,
@@ -1450,7 +1449,7 @@ mod tests {
         .unwrap();
         let kinds = |reply: &ReviewReply| {
             reply
-                .findings
+                .items
                 .iter()
                 .map(|item| (item.kind.clone(), item.rating()))
                 .collect::<Vec<_>>()
@@ -1471,7 +1470,7 @@ mod tests {
             })
         );
 
-        let old = parse(&format!(r#"{{"findings":[{FINDING}],"rechecks":[]}}"#)).unwrap();
+        let old = parse(&format!(r#"{{"findings":[{ITEM}],"rechecks":[]}}"#)).unwrap();
         assert_eq!(kinds(&old), [("finding".into(), Some(Severity::High))]);
         assert_eq!(old.coverage, None);
 
@@ -1512,7 +1511,7 @@ mod tests {
         let reply = serde_json::json!([{
             "title": "t".repeat(300), "detail": "d".repeat(2000), "evidence": "e".repeat(2000)
         }]);
-        let item = parse(&reply.to_string()).unwrap().findings.remove(0);
+        let item = parse(&reply.to_string()).unwrap().items.remove(0);
         let Evidence::Text(evidence) = &item.evidence else {
             panic!("text evidence stays text");
         };
@@ -1525,16 +1524,16 @@ mod tests {
     #[test]
     fn an_older_build_can_read_an_item_without_severity() {
         let reply = r#"{"items":[{"kind":"note","title":"N","detail":"D","fingerprint":"n"}]}"#;
-        let item = parse(reply).unwrap().findings.remove(0);
+        let item = parse(reply).unwrap().items.remove(0);
         let stored = serde_json::to_value(&item).unwrap();
         assert_eq!(stored["severity"], "medium");
         assert_eq!(stored["kind"], "note");
-        let read: Finding = serde_json::from_value(stored).unwrap();
+        let read: Item = serde_json::from_value(stored).unwrap();
         assert_eq!(read.rating(), None);
         let old = serde_json::json!({
             "severity":"low","title":"T","detail":"D","evidence":"E","fingerprint":"f"
         });
-        let read: Finding = serde_json::from_value(old.clone()).unwrap();
+        let read: Item = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(
             (read.kind.as_str(), read.rating()),
             ("finding", Some(Severity::Low))
@@ -1543,20 +1542,20 @@ mod tests {
     }
 
     #[test]
-    fn keeps_fingerprintless_findings_and_names_rejected_fields() {
+    fn keeps_fingerprintless_items_and_names_rejected_fields() {
         for text in [
             r#"{"title":"Bare","detail":"D"}"#,
             r#"{"title":"Bare","severity":42}"#,
         ] {
-            let finding = parse(text).unwrap().findings.remove(0);
-            assert_eq!(finding.rating(), None);
-            assert!(finding.fingerprint.starts_with("title-"));
+            let item = parse(text).unwrap().items.remove(0);
+            assert_eq!(item.rating(), None);
+            assert!(item.fingerprint.starts_with("title-"));
         }
         let reply =
             parse(r#"{"findings":[null,{"title":false,"severity":"high"},{"title":"Kept","severity":{}}]}"#)
                 .unwrap();
-        assert_eq!(reply.findings.len(), 1);
-        assert_eq!(reply.findings[0].rating(), None);
+        assert_eq!(reply.items.len(), 1);
+        assert_eq!(reply.items[0].rating(), None);
         assert_eq!(
             reply.warnings,
             [
@@ -1579,7 +1578,7 @@ mod tests {
                 .to_string(),
             )
             .unwrap()
-            .findings
+            .items
             .remove(0)
         };
         assert!(!item("a/b").same_fingerprint(&item("a b")));
@@ -1601,15 +1600,15 @@ mod tests {
     }
 
     #[test]
-    fn keeps_findings_whose_fields_have_other_shapes() {
+    fn keeps_items_whose_fields_have_other_shapes() {
         // Locations and a text note in one list.
         let mixed = r#"[{"severity":"low","title":"No rows","detail":"D",
             "evidence":[{"path":"src/table.rs","line":40},{"path":"tests/table.rs","line":"12"},
                 "Reproduced: (render (rows 0)) => panic"],
             "fingerprint":"no-rows"}]"#;
-        let findings = parse(mixed).unwrap().findings;
-        assert_eq!(findings.len(), 1);
-        let Evidence::Text(text) = &findings[0].evidence else {
+        let items = parse(mixed).unwrap().items;
+        assert_eq!(items.len(), 1);
+        let Evidence::Text(text) = &items[0].evidence else {
             panic!("mixed evidence becomes text");
         };
         assert_eq!(
@@ -1619,28 +1618,28 @@ mod tests {
 
         let locations = r#"[{"severity":"high","title":"T","detail":"D",
             "evidence":[{"path":"a.rs","line":"12"},{"path":"b.rs"}],"fingerprint":"id"}]"#;
-        let findings = parse(locations).unwrap().findings;
-        assert!(matches!(&findings[0].evidence, Evidence::Locations(list) if list.len() == 2));
+        let items = parse(locations).unwrap().items;
+        assert!(matches!(&items[0].evidence, Evidence::Locations(list) if list.len() == 2));
 
         // No detail, an object as evidence, and a fingerprint with other characters.
         let loose = r#"[{"severity":"medium","title":"Loose fields",
             "evidence":{"path":"c.rs","line":3},"fingerprint":"src/c.rs: loose fields"}]"#;
-        let findings = parse(loose).unwrap().findings;
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].detail, "");
-        assert_eq!(findings[0].fingerprint, "src-c.rs:-loose-fields");
-        assert!(matches!(&findings[0].evidence, Evidence::Text(text) if text == "c.rs:3"));
+        let items = parse(loose).unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].detail, "");
+        assert_eq!(items[0].fingerprint, "src-c.rs:-loose-fields");
+        assert!(matches!(&items[0].evidence, Evidence::Text(text) if text == "c.rs:3"));
 
         // A missing fingerprint is derived from the title and is stable.
         let derived = |title: &str| {
             let reply = format!(r#"[{{"severity":"low","title":"{title}"}}]"#);
-            parse(&reply).unwrap().findings.remove(0).fingerprint
+            parse(&reply).unwrap().items.remove(0).fingerprint
         };
         assert_eq!(derived("Same title"), derived("Same title"));
         assert_ne!(derived("Same title"), derived("Other title"));
         assert!(derived("Same title").starts_with("title-"));
 
-        // A finding still needs a title.
+        // An item still needs a title.
         assert!(parse(r#"[{"severity":"low","title":" ","fingerprint":"x"}]"#).is_err());
     }
 }

@@ -335,7 +335,7 @@ pub struct Progress {
     pub last_activity: Option<Instant>,
 }
 
-/// What the current turn did, to tell when it only handled findings.
+/// What the current turn did, to tell when it only handled items.
 #[derive(Default)]
 pub struct TurnWork {
     pub worked: bool,
@@ -428,7 +428,7 @@ impl Progress {
 
     /// Whether there is new activity for a turn with this trigger.
     pub fn is_due(&self, reason: &str) -> bool {
-        // A turn that has only handled findings so far can wait.
+        // A turn that has only handled items so far can wait.
         self.dirty && (reason != "interval" || self.turn.dirty || self.turn.worked)
     }
 }

@@ -41,7 +41,7 @@ impl Definition {
         save_automatic(&mut doc, self.settings.automatic);
         let items = match doc.remove("findings") {
             Some(Value::Object(items)) => items,
-            _ => unreachable!("findings are an object"),
+            _ => unreachable!("items are an object"),
         };
         let mut added = self.added.clone();
         for (index, record) in &self.findings {

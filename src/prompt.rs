@@ -4,7 +4,7 @@
 use serde_json::json;
 
 use crate::{
-    findings::{Record, Status},
+    items::{Record, Status},
     runtime::HEAD,
     state::{Definition, Review},
     text::{bounded_redaction, head},
@@ -270,7 +270,7 @@ pub fn already_raised(
 }
 
 fn title(record: &Record) -> String {
-    bounded_redaction(&record.finding.title, 800)
+    bounded_redaction(&record.item.title, 800)
 }
 
 fn line(record: &Record) -> serde_json::Value {
@@ -285,7 +285,7 @@ fn line(record: &Record) -> serde_json::Value {
     let mut line = json!({
         "status": status,
         "title": title(record),
-        "fingerprint": record.finding.shown_fingerprint(),
+        "fingerprint": record.item.shown_fingerprint(),
     });
     if record.status() == Status::Dismissed
         && let Some(reason) = record.dismissal_reason()
