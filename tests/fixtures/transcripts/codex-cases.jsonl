@@ -1,0 +1,20 @@
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"  <environment_context>x"}]}}
+{"type":"event_msg","timestamp":"2026-11-28T10:00:00.000Z","payload":{"type":"task_started"}}
+{"type":"turn_context","payload":{"cwd":"/work"}}
+{"type":"response_item","timestamp":"2026-11-28T10:00:00.100Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Review the diff."}]}}
+{"type":"response_item","timestamp":"2026-11-28T10:00:01.000Z","payload":{"type":"custom_tool_call","name":"exec"}}
+{"type":"response_item","payload":{"type":"local_shell_call","id":"l1","action":{"command":["ls"]}}}
+{"type":"response_item","payload":{"type":"function_call","name":"lookup","namespace":"mcp__example__","arguments":"{}","call_id":"c1"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"found"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looking."}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Also the docs."}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<hook_prompt id=\"1\">Hook text</hook_prompt>"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"No findings."}]}}
+{"type":"event_msg","timestamp":"2026-11-28T10:00:09.000Z","payload":{"type":"task_complete"}}
+{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}
+{"type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_trigger":"composer"}}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"event_msg","payload":{"type":"turn_aborted"}}
+{"type":"event_msg"}
+{"id":"item_0","type":"message","role":"user","content":[]}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Next."}]}}

@@ -1,0 +1,23 @@
+{"type":"user","timestamp":"2026-11-28T10:00:00.000Z","cwd":"/work","entrypoint":"cli","message":{"content":"Fix the test.\nPlease."}}
+{"type":"assistant","timestamp":"2026-11-28T10:00:02.000Z","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"text","text":"Looking."},{"type":"tool_use","name":"Bash"}]}}
+{"type":"attachment","timestamp":"2026-11-28T10:00:02.200Z","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":[{"type":"text","text":"<system-reminder>From the host.</system-reminder>"},{"type":"image"},{"type":"text","text":"Also the docs."}]}}
+{"type":"user","timestamp":"2026-11-28T10:00:02.500Z","message":{"content":"Also the docs."}}
+{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"peer"},"prompt":"From a peer."}}
+{"type":"user","timestamp":"2026-11-28T10:00:03.000Z","message":{"content":[{"type":"tool_result","content":"ok"},{"type":"tool_result","tool_use_id":"t1"}]}}
+{"type":"user","isSidechain":true,"cwd":"/sidechain","message":{"content":"sub"}}
+{"type":"assistant","timestamp":"2026-11-28T10:00:05.000Z","message":{"id":"m2","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}
+{"type":"assistant","timestamp":"2026-11-28T10:00:05.500Z","cwd":"/work/a","message":{"id":"m2","stop_reason":"end_turn","content":[{"type":"text","text":"All green."}]}}
+{"type":"system","subtype":"x","cwd":"relative"}
+{"type":"user","message":{"content":"<command-name>/model</command-name>\n  <command-args>opus</command-args>"}}
+{"type":"user","message":{"content":"<command-message>review</command-message>\n<command-name>/review</command-name>"}}
+{"type":"user","isMeta":true,"message":{"content":"Text of the CLI."}}
+{"type":"user","isCompactSummary":true,"message":{"content":"A summary."}}
+{"type":"assistant","message":{"id":"m3","stop_reason":null,"content":[{"type":"text","text":"Reviewing."}]}}
+{"type":"user","message":{"content":"[Request interrupted by user]"}}
+{"type":"user","message":{"content":"<task-notification><summary>Build done</summary></task-notification>"}}
+{"type":"assistant","message":{"id":"m4","stop_reason":"max_tokens","content":[]}}
+{"type":"summary","cwd":"/not/read","summary":"A title"}
+{"message":{"content":"No type."}}
+{"type":"user"}
+["type","user"]
+{"type":"user","message":{"content":"Next."}}

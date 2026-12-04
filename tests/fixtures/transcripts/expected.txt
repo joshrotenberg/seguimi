@@ -1,0 +1,867 @@
+
+# claude-2.1.321.jsonl
+record 0
+  at Some(168), cwd None
+record 168
+  Prompt { at: Some(1767225601000), head: "Run the example.", during: None, text: "Run the example.", tag: None, entrypoint: Some("claude-desktop") }
+  at Some(621), cwd Some("/work/example")
+record 621
+  Started { n: 1, at: Some(1767225601000), trigger: None }
+  at Some(1213), cwd Some("/work/example")
+record 1213
+  Tool { name: "Bash", at: Some(1767225603000), input: Some("{\"command\":\"echo one\"}"), id: Some("toolu_1") }
+  at Some(1851), cwd Some("/work/example")
+record 1851
+  ToolResult { id: "toolu_1", output: Some("one") }
+  at Some(2436), cwd Some("/work/example")
+record 2436
+  Prompt { at: Some(1767225605000), head: "Also do this.", during: Some(1), text: "Also do this.", tag: None, entrypoint: Some("claude-desktop") }
+  at Some(2948), cwd Some("/work/example")
+record 2948
+  at Some(3490), cwd Some("/work/example")
+record 3490
+  Tool { name: "mcp__example__lookup", at: Some(1767225607000), input: Some("{\"key\":\"a\"}"), id: Some("toolu_2") }
+  at Some(4137), cwd Some("/work/example/sub")
+record 4137
+  ToolResult { id: "toolu_2", output: Some("[{\"type\":\"text\",\"text\":\"two\"},{\"type\":\"text\",\"text\":\"three\"}]") }
+  at Some(4778), cwd Some("/work/example/sub")
+record 4778
+  Tool { name: "Bash", at: Some(1767225609000), input: Some("{\"command\":\"echo denied\"}"), id: Some("toolu_3") }
+  at Some(5423), cwd Some("/work/example/sub")
+record 5423
+  ToolResult { id: "toolu_3", output: Some("Permission denied.") }
+  at Some(6040), cwd Some("/work/example/sub")
+record 6040
+  at None, cwd Some("/work/example/sub")
+record 6636
+  at None, cwd Some("/work/example/sub")
+record 7202
+  Ended { n: 1, reason: "end_turn", text: Some("Done."), at: Some(1767225612000), took_s: Some(11.0), seen: Some(SystemTime { tv_sec: 0, tv_nsec: 0 }) }
+  at Some(7705), cwd Some("/work/example/sub")
+record 7705
+  Prompt { at: Some(1767225614000), head: "Reminder from the host.", during: None, text: "Reminder from the host.", tag: None, entrypoint: Some("claude-desktop") }
+  at Some(8159), cwd Some("/work/example/sub")
+record 8159
+  Started { n: 2, at: Some(1767225614000), trigger: None }
+  Tool { name: "StructuredOutput", at: Some(1767225615000), input: Some("{\"ok\":true}"), id: Some("toolu_4") }
+  at Some(8802), cwd Some("/work/example/sub")
+record 8802
+  ToolResult { id: "toolu_4", output: Some("Structured output provided.") }
+  Ended { n: 2, reason: "tool", text: Some(""), at: Some(1767225616000), took_s: Some(2.0), seen: Some(SystemTime { tv_sec: 0, tv_nsec: 0 }) }
+  at Some(9399), cwd Some("/work/example/sub")
+record 9399
+  at Some(9899), cwd Some("/work/example/sub")
+record 9899
+  Started { n: 3, at: Some(1767225618000), trigger: None }
+  at None, cwd Some("/work/example/sub")
+record 10518
+  Ended { n: 3, reason: "stop_sequence", text: Some("API error."), at: Some(1767225618000), took_s: Some(0.0), seen: Some(SystemTime { tv_sec: 0, tv_nsec: 0 }) }
+  Prompt { at: Some(1767225619000), head: "Prompt from a program.", during: None, text: "Prompt from a program.", tag: None, entrypoint: Some("claude-desktop") }
+  at Some(10960), cwd Some("/work/example/sub")
+record 10960
+  Started { n: 4, at: Some(1767225619000), trigger: None }
+  Tool { name: "Bash", at: Some(1767225620000), input: Some("{\"command\":\"sleep 60\"}"), id: Some("toolu_5") }
+  at Some(11602), cwd Some("/work/example/sub")
+record 11602
+  Interrupted { n: 4, reason: "interrupted", at: Some(1767225621000), took_s: Some(2.0) }
+  at Some(12049), cwd Some("/work/example/sub")
+record 12049
+  Prompt { at: Some(1767225622000), head: "Try again.", during: None, text: "Try again.", tag: None, entrypoint: Some("claude-desktop") }
+  at Some(12507), cwd Some("/work/example/sub")
+record 12507
+  Started { n: 5, at: Some(1767225622000), trigger: None }
+  Interrupted { n: 5, reason: "interrupted", at: Some(1767225623000), took_s: Some(1.0) }
+  at Some(12941), cwd Some("/work/example/sub")
+settled
+  at Some(12941), cwd Some("/work/example/sub")
+Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 1, open: false, pending: false }
+tail 12941: 0..Some(12941) Some("/work/example/sub") Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 1, open: false, pending: false } Prompt Started Tool ToolResult Prompt Tool ToolResult Tool ToolResult Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+turn 12941: 12049..Some(12941) Some("/work/example/sub") Counts { turns: 1, ended: 0, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Started Interrupted
+replay 12941: 0..12941 Prompt Started Tool ToolResult Prompt Tool ToolResult Tool ToolResult Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+replay turn 12941: 12049..12941 Prompt Started Interrupted
+first prompt Some("Run the example."), cwd Some("/work/example")
+tail 6470: 6636..Some(12941) Some("/work/example/sub") Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+turn 6470: 12049..Some(12941) Some("/work/example/sub") Counts { turns: 1, ended: 0, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Prompt Started Interrupted
+replay 6470: 6636..12941 Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+replay turn 6470: 12049..12941 Prompt Started Interrupted
+first prompt Some("Run the example."), cwd Some("/work/example")
+tail 300: 12941..Some(12941) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 300: 12941..Some(12941) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 300: 12941..12941 
+replay turn 300: 12941..12941 
+first prompt Some("Run the example."), cwd Some("/work/example")
+tail 10: 12941..Some(12941) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 10: 12941..Some(12941) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 10: 12941..12941 
+replay turn 10: 12941..12941 
+first prompt Some("Run the example."), cwd Some("/work/example")
+after 0: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 1: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 168: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 169: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 621: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 622: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 1213: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 1214: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 1851: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 1852: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 2436: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 2437: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 2948: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 2949: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 3490: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 3491: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 4137: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 4138: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 4778: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 4779: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 5423: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 5424: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 6040: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 6041: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 6636: 6636..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 6637: error InvalidData
+after 7202: 7202..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 7203: error InvalidData
+after 7705: 7705..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Prompt Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 7706: error InvalidData
+after 8159: 8159..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Tool ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 8160: error InvalidData
+after 8802: 8802..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } ToolResult Ended Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 8803: error InvalidData
+after 9399: 9399..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 9400: error InvalidData
+after 9899: 9899..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Ended Prompt Started Tool Interrupted Prompt Started Interrupted
+after 9900: error InvalidData
+after 10518: 10518..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Prompt Started Tool Interrupted Prompt Started Interrupted
+after 10519: error InvalidData
+after 10960: 10960..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Tool Interrupted Prompt Started Interrupted
+after 10961: error InvalidData
+after 11602: 11602..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Interrupted Prompt Started Interrupted
+after 11603: error InvalidData
+after 12049: 12049..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Prompt Started Interrupted
+after 12050: error InvalidData
+after 12507: 12507..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } Started Interrupted
+after 12508: error InvalidData
+after 12941: 12941..Some(12941) Counts { turns: 5, ended: 3, interrupted: 2, stray: 0, steers: 0, open: false, pending: false } 
+after 12942: error InvalidData
+
+# claude-cases.jsonl
+record 0
+  Prompt { at: Some(1795860000000), head: "Fix the test.", during: None, text: "Fix the test.\nPlease.", tag: None, entrypoint: Some("cli") }
+  at Some(135), cwd Some("/work")
+record 135
+  Started { n: 1, at: Some(1795860000000), trigger: None }
+  Note { at: Some(1795860002000), text: "Looking." }
+  Tool { name: "Bash", at: Some(1795860002000), input: None, id: None }
+  at Some(322), cwd Some("/work")
+record 322
+  Prompt { at: Some(1795860002200), head: "<system-reminder>From the host.</system-reminder>", during: Some(1), text: "Also the docs.", tag: None, entrypoint: None }
+  at Some(614), cwd Some("/work")
+record 614
+  at Some(708), cwd Some("/work")
+record 708
+  at Some(841), cwd Some("/work")
+record 841
+  ToolResult { id: "t1", output: None }
+  at Some(1000), cwd Some("/work")
+record 1000
+  at Some(1082), cwd Some("/work")
+record 1082
+  at None, cwd Some("/work")
+record 1232
+  at None, cwd Some("/work/a")
+record 1403
+  Ended { n: 1, reason: "end_turn", text: Some("Done.\n\nAll green."), at: Some(1795860005500), took_s: Some(5.5), seen: Some(SystemTime { tv_sec: 0, tv_nsec: 0 }) }
+  at Some(1452), cwd Some("/work/a")
+record 1452
+  Prompt { at: None, head: "<command-name>/model</command-name>", during: None, text: "/model opus", tag: Some("session-command"), entrypoint: None }
+  at Some(1565), cwd Some("/work/a")
+record 1565
+  Prompt { at: None, head: "<command-message>review</command-message>", during: None, text: "/review", tag: None, entrypoint: None }
+  at Some(1685), cwd Some("/work/a")
+record 1685
+  at Some(1756), cwd Some("/work/a")
+record 1756
+  at Some(1831), cwd Some("/work/a")
+record 1831
+  Started { n: 2, at: None, trigger: None }
+  Note { at: None, text: "Reviewing." }
+  at Some(1941), cwd Some("/work/a")
+record 1941
+  Interrupted { n: 2, reason: "interrupted", at: None, took_s: None }
+  at Some(2011), cwd Some("/work/a")
+record 2011
+  Prompt { at: None, head: "<task-notification><summary>Build done</summary></task-notification>", during: None, text: "Build done", tag: Some("task-notification"), entrypoint: None }
+  at Some(2120), cwd Some("/work/a")
+record 2120
+  Started { n: 3, at: None, trigger: None }
+  at None, cwd Some("/work/a")
+record 2203
+  at None, cwd Some("/work/a")
+record 2260
+  at None, cwd Some("/work/a")
+record 2295
+  Ended { n: 3, reason: "max_tokens", text: Some(""), at: None, took_s: None, seen: Some(SystemTime { tv_sec: 0, tv_nsec: 0 }) }
+  at Some(2311), cwd Some("/work/a")
+record 2311
+  at Some(2327), cwd Some("/work/a")
+record 2327
+  Prompt { at: None, head: "Next.", during: None, text: "Next.", tag: None, entrypoint: None }
+  at Some(2373), cwd Some("/work/a")
+settled
+  at Some(2373), cwd Some("/work/a")
+Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 1, open: false, pending: true }
+tail 2373: 0..Some(2373) Some("/work/a") Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 1, open: false, pending: true } Prompt Started Note Tool Prompt ToolResult Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+turn 2373: 2327..Some(2373) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Prompt
+replay 2373: 0..2373 Prompt Started Note Tool Prompt ToolResult Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+replay turn 2373: 2327..2373 Prompt
+first prompt Some("Fix the test.\nPlease."), cwd Some("/work")
+tail 1186: 1232..Some(2373) Some("/work/a") Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+turn 1186: 2327..Some(2373) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Prompt
+replay 1186: 1232..2373 Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+replay turn 1186: 2327..2373 Prompt
+first prompt Some("Fix the test.\nPlease."), cwd Some("/work")
+tail 300: 2120..Some(2373) None Counts { turns: 1, ended: 1, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt
+turn 300: 2327..Some(2373) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Prompt
+replay 300: 2120..2373 Started Ended Prompt
+replay turn 300: 2327..2373 Prompt
+first prompt Some("Fix the test.\nPlease."), cwd Some("/work")
+tail 10: 2373..Some(2373) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 10: 2373..Some(2373) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 10: 2373..2373 
+replay turn 10: 2373..2373 
+first prompt Some("Fix the test.\nPlease."), cwd Some("/work")
+after 0: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 135: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 136: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 322: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 323: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 614: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 615: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 708: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 709: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 841: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 842: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1000: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1001: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1082: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1083: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1232: 1232..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1233: error InvalidData
+after 1403: 1403..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1404: error InvalidData
+after 1452: 1452..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1453: error InvalidData
+after 1565: 1565..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt Started Note Interrupted Prompt Started Ended Prompt
+after 1566: error InvalidData
+after 1685: 1685..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Note Interrupted Prompt Started Ended Prompt
+after 1686: error InvalidData
+after 1756: 1756..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Note Interrupted Prompt Started Ended Prompt
+after 1757: error InvalidData
+after 1831: 1831..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Note Interrupted Prompt Started Ended Prompt
+after 1832: error InvalidData
+after 1941: 1941..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Interrupted Prompt Started Ended Prompt
+after 1942: error InvalidData
+after 2011: 2011..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt Started Ended Prompt
+after 2012: error InvalidData
+after 2120: 2120..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Started Ended Prompt
+after 2121: error InvalidData
+after 2203: 2203..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt
+after 2204: error InvalidData
+after 2260: 2260..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt
+after 2261: error InvalidData
+after 2295: 2295..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt
+after 2296: error InvalidData
+after 2311: 2311..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt
+after 2312: error InvalidData
+after 2327: 2327..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } Prompt
+after 2328: error InvalidData
+after 2373: 2373..Some(2373) Counts { turns: 3, ended: 2, interrupted: 1, stray: 0, steers: 0, open: false, pending: true } 
+after 2374: error InvalidData
+
+# codex-0.167.0.jsonl
+record 0
+  at Some(511), cwd None
+record 511
+  Started { n: 1, at: Some(1796339242913), trigger: Some("exec") }
+  at Some(1007), cwd None
+record 1007
+  at Some(1520), cwd None
+record 1520
+  at Some(2163), cwd Some("/fixture/workspace")
+record 2163
+  Prompt { at: Some(1796339242957), head: "first prompt", during: None, text: "first prompt", tag: None, entrypoint: None }
+  at Some(2921), cwd Some("/fixture/workspace")
+record 2921
+  at Some(3334), cwd Some("/fixture/workspace")
+record 3334
+  Tool { name: "exec_command", at: Some(1796339242970), input: Some("{\"cmd\":\"echo fixture\"}"), id: Some("call_1") }
+  at Some(3693), cwd Some("/fixture/workspace")
+record 3693
+  at Some(4300), cwd Some("/fixture/workspace")
+record 4300
+  ToolResult { id: "call_1", output: Some("Chunk ID: a4a5b1\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nfixture\n") }
+  at Some(4814), cwd Some("/fixture/workspace")
+record 4814
+  Tool { name: "apply_patch", at: Some(1796339243036), input: Some("*** Begin Patch\n*** Add File: fixture.txt\n+fixture\n*** End Patch\n"), id: Some("call_2") }
+  at Some(5158), cwd Some("/fixture/workspace")
+record 5158
+  ToolResult { id: "call_2", output: Some("unsupported custom tool call: apply_patch") }
+  at Some(5603), cwd Some("/fixture/workspace")
+record 5603
+  at Some(5920), cwd Some("/fixture/workspace")
+record 5920
+  at Some(6285), cwd Some("/fixture/workspace")
+record 6285
+  at Some(6659), cwd Some("/fixture/workspace")
+record 6659
+  at Some(6947), cwd Some("/fixture/workspace")
+record 6947
+  at Some(7314), cwd Some("/fixture/workspace")
+record 7314
+  Note { at: Some(1796339243051), text: "fixture answer" }
+  at Some(7889), cwd Some("/fixture/workspace")
+record 7889
+  Ended { n: 1, reason: "task_complete", text: Some("fixture answer"), at: Some(1796339243053), took_s: Some(0.14), seen: Some(SystemTime { tv_sec: 0, tv_nsec: 0 }) }
+  at Some(8234), cwd Some("/fixture/workspace")
+record 8234
+  Started { n: 2, at: Some(1796339243517), trigger: Some("exec") }
+  at Some(8731), cwd Some("/fixture/workspace")
+record 8731
+  at Some(9375), cwd Some("/fixture/workspace")
+record 9375
+  Prompt { at: Some(1796339243521), head: "interrupted prompt", during: None, text: "interrupted prompt", tag: None, entrypoint: None }
+  at Some(10140), cwd Some("/fixture/workspace")
+record 10140
+  at Some(10560), cwd Some("/fixture/workspace")
+record 10560
+  at Some(11247), cwd Some("/fixture/workspace")
+record 11247
+  Interrupted { n: 2, reason: "interrupted", at: Some(1796339243527), took_s: Some(0.01) }
+  at Some(11546), cwd Some("/fixture/workspace")
+settled
+  at Some(11546), cwd Some("/fixture/workspace")
+Counts { turns: 2, ended: 1, interrupted: 1, stray: 0, steers: 0, open: false, pending: false }
+tail 11546: 0..Some(11546) Some("/fixture/workspace") Counts { turns: 2, ended: 1, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Started Prompt Tool ToolResult Tool ToolResult Note Ended Started Prompt Interrupted
+turn 11546: 8234..Some(11546) Some("/fixture/workspace") Counts { turns: 1, ended: 0, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Started Prompt Interrupted
+replay 11546: 0..11546 Started Prompt Tool ToolResult Tool ToolResult Note Ended Started Prompt Interrupted
+replay turn 11546: 8234..11546 Started Prompt Interrupted
+first prompt Some("first prompt"), cwd Some("/fixture/workspace")
+tail 5773: 5920..Some(11546) Some("/fixture/workspace") Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+turn 5773: 8234..Some(11546) Some("/fixture/workspace") Counts { turns: 1, ended: 0, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Started Prompt Interrupted
+replay 5773: 5920..11546 Note Started Prompt Interrupted
+replay turn 5773: 8234..11546 Started Prompt Interrupted
+first prompt Some("first prompt"), cwd Some("/fixture/workspace")
+tail 300: 11247..Some(11546) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 1, steers: 0, open: false, pending: false } 
+turn 300: 11247..Some(11546) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 1, steers: 0, open: false, pending: false } 
+replay 300: 11247..11546 
+replay turn 300: 11247..11546 
+first prompt Some("first prompt"), cwd Some("/fixture/workspace")
+tail 10: 11546..Some(11546) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 10: 11546..Some(11546) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 10: 11546..11546 
+replay turn 10: 11546..11546 
+first prompt Some("first prompt"), cwd Some("/fixture/workspace")
+after 0: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 1: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 511: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 512: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 1007: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 1008: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 1520: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 1521: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 2163: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 2164: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 2921: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 2922: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 3334: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 3335: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 3693: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 3694: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 4300: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 4301: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 4814: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 4815: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 5158: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 5159: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 5603: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 5604: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 5920: 5920..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 5921: error InvalidData
+after 6285: 6285..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 6286: error InvalidData
+after 6659: 6659..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 6660: error InvalidData
+after 6947: 6947..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 6948: error InvalidData
+after 7314: 7314..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Note Started Prompt Interrupted
+after 7315: error InvalidData
+after 7889: 7889..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Started Prompt Interrupted
+after 7890: error InvalidData
+after 8234: 8234..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Started Prompt Interrupted
+after 8235: error InvalidData
+after 8731: 8731..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Prompt Interrupted
+after 8732: error InvalidData
+after 9375: 9375..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Prompt Interrupted
+after 9376: error InvalidData
+after 10140: 10140..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Interrupted
+after 10141: error InvalidData
+after 10560: 10560..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Interrupted
+after 10561: error InvalidData
+after 11247: 11247..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } Interrupted
+after 11248: error InvalidData
+after 11546: 11546..Some(11546) Counts { turns: 1, ended: 0, interrupted: 1, stray: 1, steers: 0, open: false, pending: false } 
+after 11547: error InvalidData
+
+# codex-cases.jsonl
+record 0
+  at Some(136), cwd None
+record 136
+  Started { n: 1, at: Some(1795860000000), trigger: None }
+  at Some(230), cwd None
+record 230
+  at Some(280), cwd Some("/work")
+record 280
+  Prompt { at: Some(1795860000100), head: "Review the diff.", during: None, text: "Review the diff.", tag: None, entrypoint: None }
+  at Some(447), cwd Some("/work")
+record 447
+  Tool { name: "exec", at: Some(1795860001000), input: None, id: None }
+  at Some(563), cwd Some("/work")
+record 563
+  Tool { name: "local_shell_call", at: None, input: Some("{\"command\":[\"ls\"]}"), id: Some("l1") }
+  at Some(664), cwd Some("/work")
+record 664
+  Tool { name: "mcp__example__lookup", at: None, input: Some("{}"), id: Some("c1") }
+  at Some(801), cwd Some("/work")
+record 801
+  ToolResult { id: "c1", output: Some("[{\"type\":\"input_text\",\"text\":\"found\"}]") }
+  at Some(931), cwd Some("/work")
+record 931
+  Note { at: None, text: "Looking." }
+  at Some(1057), cwd Some("/work")
+record 1057
+  Prompt { at: None, head: "Also the docs.", during: Some(1), text: "Also the docs.", tag: None, entrypoint: None }
+  at Some(1183), cwd Some("/work")
+record 1183
+  at Some(1340), cwd Some("/work")
+record 1340
+  at Some(1493), cwd Some("/work")
+record 1493
+  Ended { n: 1, reason: "task_complete", text: Some("No findings."), at: Some(1795860009000), took_s: Some(9.0), seen: Some(SystemTime { tv_sec: 0, tv_nsec: 0 }) }
+  at Some(1588), cwd Some("/work")
+record 1588
+  at Some(1666), cwd Some("/work")
+record 1666
+  Started { n: 2, at: None, trigger: Some("composer") }
+  at Some(1768), cwd Some("/work")
+record 1768
+  Started { n: 3, at: None, trigger: None }
+  at Some(1823), cwd Some("/work")
+record 1823
+  Interrupted { n: 3, reason: "aborted", at: None, took_s: None }
+  at Some(1878), cwd Some("/work")
+record 1878
+  at Some(1899), cwd Some("/work")
+record 1899
+  at Some(1959), cwd Some("/work")
+record 1959
+  Prompt { at: None, head: "Next.", during: None, text: "Next.", tag: None, entrypoint: None }
+  at Some(2076), cwd Some("/work")
+settled
+  at Some(2076), cwd Some("/work")
+Counts { turns: 3, ended: 1, interrupted: 1, stray: 2, steers: 1, open: false, pending: false }
+tail 2076: 0..Some(2076) Some("/work") Counts { turns: 3, ended: 1, interrupted: 1, stray: 2, steers: 1, open: false, pending: false } Started Prompt Tool Tool Tool ToolResult Note Prompt Ended Started Started Interrupted Prompt
+turn 2076: 1768..Some(2076) None Counts { turns: 1, ended: 0, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Started Interrupted Prompt
+replay 2076: 0..2076 Started Prompt Tool Tool Tool ToolResult Note Prompt Ended Started Started Interrupted Prompt
+replay turn 2076: 1768..2076 Started Interrupted Prompt
+first prompt Some("Review the diff."), cwd None
+tail 1038: 1057..Some(2076) None Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+turn 1038: 1768..Some(2076) None Counts { turns: 1, ended: 0, interrupted: 1, stray: 0, steers: 0, open: false, pending: false } Started Interrupted Prompt
+replay 1038: 1057..2076 Prompt Started Started Interrupted Prompt
+replay turn 1038: 1768..2076 Started Interrupted Prompt
+first prompt Some("Review the diff."), cwd None
+tail 300: 1823..Some(2076) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 1, steers: 0, open: false, pending: false } Prompt
+turn 300: 1823..Some(2076) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 1, steers: 0, open: false, pending: false } Prompt
+replay 300: 1823..2076 Prompt
+replay turn 300: 1823..2076 Prompt
+first prompt Some("Review the diff."), cwd None
+tail 10: 2076..Some(2076) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 10: 2076..Some(2076) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 10: 2076..2076 
+replay turn 10: 2076..2076 
+first prompt Some("Review the diff."), cwd None
+after 0: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 1: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 136: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 137: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 230: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 231: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 280: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 281: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 447: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 448: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 563: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 564: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 664: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 665: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 801: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 802: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 931: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 932: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 1057: 1057..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt Started Started Interrupted Prompt
+after 1058: error InvalidData
+after 1183: 1183..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Started Started Interrupted Prompt
+after 1184: error InvalidData
+after 1340: 1340..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Started Started Interrupted Prompt
+after 1341: error InvalidData
+after 1493: 1493..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Started Started Interrupted Prompt
+after 1494: error InvalidData
+after 1588: 1588..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Started Started Interrupted Prompt
+after 1589: error InvalidData
+after 1666: 1666..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Started Started Interrupted Prompt
+after 1667: error InvalidData
+after 1768: 1768..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Started Interrupted Prompt
+after 1769: error InvalidData
+after 1823: 1823..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Interrupted Prompt
+after 1824: error InvalidData
+after 1878: 1878..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt
+after 1879: error InvalidData
+after 1899: 1899..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt
+after 1900: error InvalidData
+after 1959: 1959..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } Prompt
+after 1960: error InvalidData
+after 2076: 2076..Some(2076) Counts { turns: 2, ended: 0, interrupted: 1, stray: 3, steers: 0, open: false, pending: false } 
+after 2077: error InvalidData
+
+# s.jsonl: partial last line
+tail 8192: 0..Some(48) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Prompt
+turn 8192: 0..Some(48) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Prompt
+replay 8192: 0..48 Prompt
+replay turn 8192: 0..48 Prompt
+first prompt Some("Fix it."), cwd None
+added 61
+  Started { n: 1, at: None, trigger: None }
+  at Some(129), cwd None
+added 48
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  at Some(177), cwd None
+
+# s.jsonl: partial last line over the limit
+tail 10: 68..Some(68) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 10: 68..Some(68) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 10: 68..68 
+replay turn 10: 68..68 
+first prompt Some("Fix it."), cwd None
+added 61
+  at Some(129), cwd None
+added 48
+  Prompt { at: None, head: "Fix it.", during: None, text: "Fix it.", tag: None, entrypoint: None }
+  at Some(177), cwd None
+
+# s.jsonl: last record over the limit
+tail 20: 129..Some(129) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 20: 129..Some(129) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 20: 129..129 
+replay turn 20: 129..129 
+first prompt Some("Fix it."), cwd None
+added 48
+  Prompt { at: None, head: "Fix it.", during: None, text: "Fix it.", tag: None, entrypoint: None }
+  at Some(177), cwd None
+added 81
+  Started { n: 1, at: None, trigger: None }
+  at Some(258), cwd None
+
+# s.jsonl: tail on a record boundary
+tail 81: 48..Some(129) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started
+turn 81: 48..Some(129) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started
+replay 81: 48..129 Started
+replay turn 81: 48..129 Started
+first prompt Some("Fix it."), cwd None
+added 48
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  at Some(177), cwd None
+
+# s.jsonl: tail inside a record
+tail 86: 48..Some(129) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started
+turn 86: 48..Some(129) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started
+replay 86: 48..129 Started
+replay turn 86: 48..129 Started
+first prompt Some("Fix it."), cwd None
+added 48
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  at Some(177), cwd None
+
+# s.jsonl: invalid lines
+tail 8192: 0..Some(145) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Prompt Started
+turn 8192: 0..Some(145) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Prompt Started
+replay 8192: 0..145 Prompt Started
+replay turn 8192: 0..145 Prompt Started
+first prompt Some("Fix it."), cwd None
+added 8
+  at Some(153), cwd None
+added 145
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  at Some(298), cwd None
+
+# s.jsonl: non-UTF-8 text
+tail 8192: 0..Some(130) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Prompt Started
+turn 8192: 0..Some(130) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Prompt Started
+replay 8192: 0..130 Prompt Started
+replay turn 8192: 0..130 Prompt Started
+first prompt Some("Fix it."), cwd None
+added 130
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  at Some(260), cwd None
+
+# s.jsonl: record over the read limit
+tail 8192: 0..Some(0) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 8192: 0..Some(0) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 8192: 0..0 
+replay turn 8192: 0..0 
+first prompt None, cwd None
+added 8388744
+  Prompt { at: None, head: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...", during: None, text: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx... 8388787 bytes
+  Started { n: 1, at: None, trigger: None }
+  at Some(8388744), cwd None
+added 48
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  at Some(8388792), cwd None
+
+# s.jsonl: long record in parts
+tail 8192: 0..Some(48) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Prompt
+turn 8192: 0..Some(48) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: true } Prompt
+replay 8192: 0..48 Prompt
+replay turn 8192: 0..48 Prompt
+first prompt Some("Fix it."), cwd None
+added 8388613
+  at Some(48), cwd None
+added 50
+  Prompt { at: None, head: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...", during: None, text: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx... 8388787 bytes
+  at Some(8388711), cwd None
+added 81
+  Started { n: 1, at: None, trigger: None }
+  at Some(8388792), cwd None
+
+# s.jsonl: more than one read without events
+tail 8192: 0..Some(0) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 8192: 0..Some(0) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 8192: 0..0 
+replay turn 8192: 0..0 
+first prompt None, cwd None
+added 10486159
+  at Some(7340221), cwd None
+added 48
+  Prompt { at: None, head: "Fix it.", during: None, text: "Fix it.", tag: None, entrypoint: None }
+  Started { n: 1, at: None, trigger: None }
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  at Some(10486207), cwd None
+
+# s.jsonl: truncated
+  error InvalidData
+  at Some(129), cwd None
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  at Some(225), cwd None
+
+# s.jsonl: replaced by as many bytes
+  at Some(129), cwd None
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  at Some(306), cwd None
+
+# s.jsonl: replaced by more bytes
+  at Some(210), cwd None
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  Prompt { at: None, head: "Fix it.", during: Some(1), text: "Fix it.", tag: None, entrypoint: None }
+  at Some(387), cwd None
+
+# s.jsonl: compressed while followed
+  error NotFound
+  at Some(129), cwd None
+opened again: Some(NotFound)
+
+# rollout-2026-11-28T15-57-33-id.jsonl: partial last line
+tail 8192: 0..Some(55) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started
+turn 8192: 0..Some(55) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started
+replay 8192: 0..55 Started
+replay turn 8192: 0..55 Started
+first prompt None, cwd None
+added 99
+  Prompt { at: None, head: "Review.", during: None, text: "Review.", tag: None, entrypoint: None }
+  at Some(174), cwd None
+added 55
+  Started { n: 2, at: None, trigger: None }
+  at Some(229), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: partial last line over the limit
+tail 10: 75..Some(75) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 10: 75..Some(75) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 10: 75..75 
+replay turn 10: 75..75 
+first prompt None, cwd None
+added 99
+  at Some(174), cwd None
+added 55
+  Started { n: 1, at: None, trigger: None }
+  at Some(229), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: last record over the limit
+tail 20: 174..Some(174) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 20: 174..Some(174) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 20: 174..174 
+replay turn 20: 174..174 
+first prompt Some("Review."), cwd None
+added 55
+  Started { n: 1, at: None, trigger: None }
+  at Some(229), cwd None
+added 119
+  Prompt { at: None, head: "Review.", during: None, text: "Review.", tag: None, entrypoint: None }
+  at Some(348), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: tail on a record boundary
+tail 119: 55..Some(174) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } Prompt
+turn 119: 55..Some(174) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } Prompt
+replay 119: 55..174 Prompt
+replay turn 119: 55..174 Prompt
+first prompt Some("Review."), cwd None
+added 55
+  Started { n: 1, at: None, trigger: None }
+  at Some(229), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: tail inside a record
+tail 124: 55..Some(174) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } Prompt
+turn 124: 55..Some(174) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } Prompt
+replay 124: 55..174 Prompt
+replay turn 124: 55..174 Prompt
+first prompt Some("Review."), cwd None
+added 55
+  Started { n: 1, at: None, trigger: None }
+  at Some(229), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: invalid lines
+tail 8192: 0..Some(190) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started Prompt
+turn 8192: 0..Some(190) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started Prompt
+replay 8192: 0..190 Started Prompt
+replay turn 8192: 0..190 Started Prompt
+first prompt Some("Review."), cwd None
+added 8
+  at Some(198), cwd None
+added 190
+  Started { n: 2, at: None, trigger: None }
+  Prompt { at: None, head: "Review.", during: None, text: "Review.", tag: None, entrypoint: None }
+  at Some(388), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: non-UTF-8 text
+tail 8192: 0..Some(176) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started Prompt
+turn 8192: 0..Some(176) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started Prompt
+replay 8192: 0..176 Started Prompt
+replay turn 8192: 0..176 Started Prompt
+first prompt Some("Re�view."), cwd None
+added 176
+  Started { n: 2, at: None, trigger: None }
+  Prompt { at: None, head: "Re�view.", during: None, text: "Re�view.", tag: None, entrypoint: None }
+  at Some(352), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: record over the read limit
+tail 8192: 0..Some(0) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 8192: 0..Some(0) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 8192: 0..0 
+replay turn 8192: 0..0 
+first prompt None, cwd None
+added 8388850
+  Prompt { at: None, head: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...", during: None, text: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx... 8388784 bytes
+  Prompt { at: None, head: "Review.", during: None, text: "Review.", tag: None, entrypoint: None }
+  at Some(8388850), cwd None
+added 55
+  Started { n: 1, at: None, trigger: None }
+  at Some(8388905), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: long record in parts
+tail 8192: 0..Some(55) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started
+turn 8192: 0..Some(55) None Counts { turns: 1, ended: 0, interrupted: 0, stray: 0, steers: 0, open: true, pending: false } Started
+replay 8192: 0..55 Started
+replay turn 8192: 0..55 Started
+first prompt None, cwd None
+added 8388613
+  at Some(55), cwd None
+added 118
+  Prompt { at: None, head: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...", during: None, text: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx... 8388784 bytes
+  at Some(8388786), cwd None
+added 119
+  Prompt { at: None, head: "Review.", during: Some(1), text: "Review.", tag: None, entrypoint: None }
+  at Some(8388905), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: more than one read without events
+tail 8192: 0..Some(0) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+turn 8192: 0..Some(0) None Counts { turns: 0, ended: 0, interrupted: 0, stray: 0, steers: 0, open: false, pending: false } 
+replay 8192: 0..0 
+replay turn 8192: 0..0 
+first prompt None, cwd None
+added 10486204
+  at Some(7340221), cwd None
+added 55
+  Started { n: 1, at: None, trigger: None }
+  Prompt { at: None, head: "Review.", during: None, text: "Review.", tag: None, entrypoint: None }
+  Started { n: 2, at: None, trigger: None }
+  at Some(10486259), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: truncated
+  error InvalidData
+  at Some(174), cwd None
+  Started { n: 2, at: None, trigger: None }
+  at Some(284), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: replaced by as many bytes
+  at Some(174), cwd None
+  Started { n: 2, at: None, trigger: None }
+  Prompt { at: None, head: "Review.", during: None, text: "Review.", tag: None, entrypoint: None }
+  Started { n: 3, at: None, trigger: None }
+  at Some(403), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: replaced by more bytes
+  Prompt { at: None, head: "Review.", during: Some(1), text: "Review.", tag: None, entrypoint: None }
+  at Some(293), cwd None
+  Started { n: 2, at: None, trigger: None }
+  Prompt { at: None, head: "Review.", during: None, text: "Review.", tag: None, entrypoint: None }
+  Started { n: 3, at: None, trigger: None }
+  at Some(522), cwd None
+
+# rollout-2026-11-28T15-57-33-id.jsonl: compressed while followed
+  error NotFound
+  at Some(174), cwd None
+opened again: Some(NotFound)
+
+# compressed, whole
+tail 11546: error Unsupported
+turn 11546: error Unsupported
+replay 11546: 0..11546 Started Prompt Tool ToolResult Tool ToolResult Note Ended Started Prompt Interrupted
+replay turn 11546: 8234..11546 Started Prompt Interrupted
+first prompt Some("first prompt"), cwd Some("/fixture/workspace")
+tail 5773: error Unsupported
+turn 5773: error Unsupported
+replay 5773: 5920..11546 Note Started Prompt Interrupted
+replay turn 5773: 8234..11546 Started Prompt Interrupted
+first prompt Some("first prompt"), cwd Some("/fixture/workspace")
+tail 10: error Unsupported
+turn 10: error Unsupported
+replay 10: 11546..11546 
+replay turn 10: 11546..11546 
+first prompt Some("first prompt"), cwd Some("/fixture/workspace")
+
+# compressed, partial
+tail 11546: error Unsupported
+turn 11546: error Unsupported
+replay 11546: 0..11537 Started Prompt Tool ToolResult Tool ToolResult Note Ended Started Prompt
+replay turn 11546: 8234..11537 Started Prompt
+first prompt Some("first prompt"), cwd Some("/fixture/workspace")
+tail 5773: error Unsupported
+turn 5773: error Unsupported
+replay 5773: 5920..11537 Note Started Prompt
+replay turn 5773: 8234..11537 Started Prompt
+first prompt Some("first prompt"), cwd Some("/fixture/workspace")
+tail 10: error Unsupported
+turn 10: error Unsupported
+replay 10: 11537..11537 
+replay turn 10: 11537..11537 
+first prompt Some("first prompt"), cwd Some("/fixture/workspace")

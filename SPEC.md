@@ -420,6 +420,9 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs. The live runs used
 - Transcript tests cover messages queued during a Claude Code turn: their text and
   origin, a message stored in two records, the start of the latest turn, a restart
   in the middle of a turn, and a tool result that ends a turn.
+- One test compares the events, counts, offsets and working directory that the
+  session reader gives with recorded results. It covers transcripts of both CLIs,
+  and partial, long, invalid, truncated, replaced and compressed files.
 - A test with a real repository moves a session into another worktree,
   reloads it there and moves it back. Reviews follow each time.
 - Commit snapshot tests cover reflog dates, squash merges, stash and rebase,
