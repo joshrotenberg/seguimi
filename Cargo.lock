@@ -165,9 +165,9 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "claude-wrapper"
-version = "0.14.16"
+version = "0.14.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19cea5d07262925f3a02edfc5f19fb582fe206048a405da2530b94a60fb28e5"
+checksum = "2c32fe2e6d9debb3a29b2b2c4a2a33b22fd73f2dfd4681b1a78a8d79a7d1c76c"
 dependencies = [
  "libc",
  "serde",
@@ -180,12 +180,11 @@ dependencies = [
 
 [[package]]
 name = "codex-wrapper"
-version = "0.5.3"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42e156f1a67157680b7161a6156609d1f1baae6ee2faa0d4dfde406d7c643c0c"
+checksum = "bd264813e37ccc493faf47034f57d1a5cb9d1a21bbdd2f5fe81c0c69a67d3eae"
 dependencies = [
  "libc",
- "ruzstd",
  "serde",
  "serde_json",
  "thiserror",
@@ -656,12 +655,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "ruzstd"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "schemars"
