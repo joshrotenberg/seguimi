@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use tokio::{task::JoinError, time::Instant};
@@ -24,12 +25,14 @@ use crate::{
     storage::{CommitMark, ReviewerStart, RotationReason, SavedReviewer},
     text::{self, bounded_redaction},
     turns::{
-        ConsumedTrigger, Control, Live, Past, Progress, Record, Request, Response, Turns,
-        log_entry, rotation_reason, without_hook_lines,
+        ConsumedTrigger, Control, Directory, Live, Past, Progress, Record, Request, Response,
+        Turns, log_entry, rotation_reason, without_hook_lines,
     },
 };
 
 const ACTIVITY_LIMIT: usize = 24 * 1024;
+const NO_DIFF: &str = "No diff was captured, because Git found no working tree in the reviewed directory or did not answer in time.";
+
 /// Starts the task of a follower.
 pub fn start(
     launcher: Arc<Launcher>,
@@ -70,6 +73,8 @@ pub fn start(
             last_diff: None,
             started_in: definition.started_in.clone().unwrap_or_else(|| cwd.clone()),
             cwd,
+            looked_up: None,
+            next_lookup: Instant::now(),
             reviewed: definition.last_review.is_some(),
             last_position,
         };
@@ -475,6 +480,10 @@ struct Task {
     last_diff: Option<String>,
     /// The directory under review. It replaces the one in the settings.
     cwd: PathBuf,
+    /// The session's directory in the last lookup that worked.
+    looked_up: Option<PathBuf>,
+    /// When a lookup that failed can be repeated.
+    next_lookup: Instant,
     started_in: PathBuf,
     reviewed: bool,
     last_position: u64,
@@ -524,6 +533,10 @@ impl Task {
                 self.follow_directory().await?;
                 control.cwd.clone_from(&self.cwd);
                 self.check(&control, reason, position).await?;
+            } else if self.history.cwd() != self.looked_up.as_deref()
+                && Instant::now() >= self.next_lookup
+            {
+                self.find_directory().await;
             }
         }
         self.record_dropped();
@@ -552,13 +565,7 @@ impl Task {
 
     /// Reviews cover the directory that the session is working in.
     async fn follow_directory(&mut self) -> Result<()> {
-        let Some(named) = self.history.cwd().filter(|named| *named != self.cwd) else {
-            return Ok(());
-        };
-        let found = review_directory(&self.started_in, &self.cwd, named);
-        let Some(directory) = self.turns.unless_stopped(found).await else {
-            return Ok(());
-        };
+        let directory = self.find_directory().await;
         if let Some(directory) = directory.filter(|directory| *directory != self.cwd) {
             self.cwd = directory;
             self.last_diff = None;
@@ -570,6 +577,28 @@ impl Task {
             .await?;
         }
         Ok(())
+    }
+
+    /// Finds the directory that a review now would cover.
+    async fn find_directory(&mut self) -> Option<PathBuf> {
+        let named = self.history.cwd()?.to_owned();
+        let latest = self.turns.directory.lock().unwrap().reviewed.clone();
+        let (reviewed, kept) = if named == self.cwd && latest == self.cwd {
+            (latest, false)
+        } else {
+            let found = review_directory(&self.started_in, &self.cwd, &latest, &named);
+            let Some(found) = self.turns.unless_stopped(found).await? else {
+                self.next_lookup = Instant::now() + Duration::from_secs(30);
+                return None;
+            };
+            found
+        };
+        self.looked_up = Some(named.clone());
+        *self.turns.directory.lock().unwrap() = Directory {
+            reviewed: reviewed.clone(),
+            session: kept.then_some(named),
+        };
+        Some(reviewed)
     }
 
     async fn check(
@@ -623,6 +652,10 @@ impl Task {
                 && subject.diffs().is_empty()
                 && !subject.diff_changed,
             diffs: subject.diffs(),
+            diff_note: match subject.no_diff {
+                Some(why) => Some(why.to_owned()),
+                None => self.repository_note(control),
+            },
         };
         let result = self
             .review(control, reason, input, transcript_note, &definition, rotate)
@@ -701,6 +734,17 @@ impl Task {
         Ok(())
     }
 
+    /// Names the repository, when the session is not in it any more.
+    fn repository_note(&self, control: &Control) -> Option<String> {
+        let directory = self.turns.directory.lock().unwrap();
+        (control.settings.capture_diff && directory.session.is_some()).then(|| {
+            format!(
+                "The diff is from {}, the last repository that the session was in.",
+                directory.reviewed.display()
+            )
+        })
+    }
+
     /// Whether this trigger has to wait, because the last reviews were rejected.
     async fn backs_off(&self, control: &Control, reason: &'static str) -> Result<bool> {
         let prompts = self.history.progress.prompts;
@@ -739,6 +783,7 @@ impl Task {
         } else {
             None
         };
+        let no_diff = diff.is_none();
         let diff_changed = diff.as_ref().is_some_and(|(current, _)| {
             self.last_diff
                 .as_ref()
@@ -775,6 +820,7 @@ impl Task {
             diff_changed,
             committed: None,
             next_mark: None,
+            no_diff: (control.settings.capture_diff && no_diff).then_some(NO_DIFF),
         };
         if control.settings.capture_diff
             && let Some(mark) = &definition.commit_mark
@@ -911,7 +957,7 @@ impl Task {
             focus: &focus,
             ask,
             activity: &activity,
-            diff: diff.map(|(diff, _)| diff.as_str()),
+            diff: diff.map(|(diff, _)| diff.as_str()).or(subject.no_diff),
             catch_up: match &self.history.transcript_note {
                 Some(TranscriptNote::CatchUp(note)) => Some(note),
                 _ => None,
@@ -1028,7 +1074,11 @@ impl Task {
                 )
                 .map(|path| path.to_string_lossy());
                 let said = reply.coverage.take().unwrap_or(Coverage::UNKNOWN);
-                review.coverage = Some(said.checked(input.empty, path.as_deref()));
+                let seen = said.checked(input.empty, path.as_deref());
+                review.coverage = Some(match &input.diff_note {
+                    Some(note) => seen.with_diff(note),
+                    None => seen,
+                });
                 reply
             }
             Err(failed) => {
@@ -1156,6 +1206,8 @@ struct Subject {
     send_diff: bool,
     committed: Option<Captured>,
     next_mark: Option<CommitMark>,
+    /// Why there is no diff, when there should be one.
+    no_diff: Option<&'static str>,
 }
 
 impl Subject {
@@ -1179,6 +1231,8 @@ struct Input<'a> {
     /// What was shortened in it.
     cuts: Option<String>,
     diffs: Vec<&'a str>,
+    /// Where the diff is from, or why there is none.
+    diff_note: Option<String>,
     /// There was no activity and no diff.
     empty: bool,
 }
