@@ -1920,27 +1920,38 @@ fn response<T: Serialize>(result: Result<T>) -> tower_mcp::Result<(String, CallT
     Ok((text, result))
 }
 
+/// With the description of the plugin's skill, all that a session knows about seguimi
+/// before it reads anything.
+const INSTRUCTIONS: &str = "\
+When you start work that changes code over more than a few steps and this session has no \
+reviewer, use the seguimi skill, or read seguimi://skills/setup, to offer the user one. Call \
+follow only after they agree or if the project's instructions file says so. Do not offer one in a \
+subagent or after the user said no.
+
+Read seguimi://skills/items when a line starts with [seguimi], and seguimi://skills/patterns \
+for settings.";
+
 fn router(app: Arc<App>) -> McpRouter {
     resources::templates(server_router(), &app)
         .resource_subscriptions(false)
         .resources_list_changed(false)
         .tools_list_changed(false)
         .mcp_logging(false)
-        .instructions("Attach an independent reviewer with follow. Use followers for reviewer state and updates for its items. Use item to read or change an item. For the first use in a project, read seguimi://skills/setup. seguimi://skills/patterns and seguimi://skills/items cover settings and handling items.")
-        .tool(ToolBuilder::new("follow").description("Follow a provider session with an independent reviewer.")
+        .instructions(INSTRUCTIONS)
+        .tool(ToolBuilder::new("follow").description("Add an independent reviewer to this session. Call it only if the user or the project's instructions file chose one.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<WithSettings<FollowInput>>| async move {
                 let result = app.follow(input.input).await.map(|reply| with_warnings(reply, input.warnings));
                 let follower = result.as_ref().ok().and_then(|value| value["id"].as_str()?.parse().ok());
                 app.respond("follow", follower, result)
             }).build())
-        .tool(ToolBuilder::new("followers").description("List followers. Read seguimi://schemas/follower for field names and detail options.")
+        .tool(ToolBuilder::new("followers").description("List reviewers (followers) and their state. Read seguimi://schemas/follower for field names and detail options.")
             .output_schema(documents::schema::<FollowersPage>())
             .read_only()
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<FollowersInput>| async move {
                 app.respond("followers", None, app.followers(input))
             }).build())
-        .tool(ToolBuilder::new("updates").description("Read the pending item changes and advance the shared cursor. Read seguimi://schemas/update for fields.")
+        .tool(ToolBuilder::new("updates").description("Read a reviewer's pending item changes and advance the shared cursor. Read seguimi://schemas/update for fields.")
             .output_schema(documents::schema::<UpdatesPage>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<Updates>| async move {
                 let follower = input.id.parse().ok();
@@ -1955,21 +1966,21 @@ fn router(app: Arc<App>) -> McpRouter {
                 let result = app.item(input);
                 app.respond("item", follower, result)
             }).build())
-        .tool(ToolBuilder::new("review_now").description("Request a review outside the automatic schedule. Returns nothing_new if the change check quickly finds nothing to review, or queued if a review can still run. With wait_seconds it returns completed and a summary once the review ends. See last_review_skip_at in followers for later skips. The budget still applies.")
+        .tool(ToolBuilder::new("review_now").description("Request a review now, also when automatic is off. The hourly budget applies. Returns nothing_new if there is nothing to review, or queued if a review can still run. With wait_seconds it waits, and returns completed and a summary once the review ends.")
             .output_schema(documents::schema::<ReviewNowConfirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<ReviewNowInput>| async move {
                 let follower = input.id.parse().ok();
                 let result = app.review_now(input).await;
                 app.respond("review_now", follower, result)
             }).build())
-        .tool(ToolBuilder::new("configure").description("Apply settings to one follower.")
+        .tool(ToolBuilder::new("configure").description("Change the settings of one reviewer. Ask the user before you change its provider.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<WithSettings<Configure>>| async move {
                 let follower = input.input.id.parse().ok();
                 let result = app.configure(input.input).await.map(|reply| with_warnings(reply, input.warnings));
                 app.respond("configure", follower, result)
             }).build())
-        .tool(ToolBuilder::new("unfollow").description("Stop a follower, cancel any running review, and hide it with its items. They are deleted after retention_days. Also removes an inactive follower.")
+        .tool(ToolBuilder::new("unfollow").description("Remove a reviewer, cancel its running review, and hide its items. They are deleted after retention_days. Also removes an inactive follower.")
             .output_schema(documents::schema::<Confirmation>())
             .extractor_handler(app, |State(app): State<Arc<App>>, Json(input): Json<FollowerId>| async move {
                 let follower = input.id.parse().ok();
