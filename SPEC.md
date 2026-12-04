@@ -118,9 +118,9 @@ both.
 - Work in scope changes code over more than a few steps. Questions, small edits, reading and planning
   are out of scope.
 - The agent suggests one reviewer once in a session, and does not wait for the answer.
-- The user hears that reviews use their account and which provider gets the session's content. The
-  agent then passes `reviewer`, so that a default in the settings file cannot send it to another one.
-- The `setup` guide has the longer answers.
+- The user hears that reviews use their account. The `setup` guide has the longer answers, such as
+  which provider gets the session's content.
+- The agent passes `reviewer` only if the user names a provider, so that their settings file decides.
 
 `dev/suggest.py` measures this with real sessions.
 

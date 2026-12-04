@@ -8482,16 +8482,16 @@ fn the_skill_and_the_server_give_the_same_rule_for_suggesting_a_reviewer() {
         .lines()
         .find_map(|line| line.strip_prefix("description: "))
         .unwrap();
-    // The skill format allows no more, and the others make it invalid YAML.
-    assert!(description.len() <= 1024, "{}", description.len());
+    // Codex allows 1,024 characters and Claude Code shows 1,536. The others make it invalid YAML.
+    assert!(description.len() < 900, "{}", description.len());
     assert!(!description.contains(": ") && !description.contains(" #"));
 
     let fixture = Fixture::new();
     let mut peer = Peer::start(&fixture, |_| {});
     let (rule, _) = peer.instructions.split_once("\n\n").unwrap();
     assert!(description.starts_with(rule), "{rule}");
-    // Claude Code cuts off longer instructions.
-    assert!(peer.instructions.len() <= 2048);
+    // Claude Code shows 4,096 characters.
+    assert!(peer.instructions.len() <= 4096);
     for name in ["setup", "patterns", "items"] {
         assert!(
             peer.instructions

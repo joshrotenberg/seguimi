@@ -5,11 +5,11 @@ description: Reviewer settings for common needs, and how to tune a reviewer.
 
 # Reviewer patterns
 
-These are arguments of `follow`, and they combine. `configure` takes the same ones with the `id` of an existing reviewer. Call `follow`, or change `reviewer`, only after the user agrees. Pass the `reviewer` they agreed to. `auto` is the session's own provider.
+These are arguments of `follow`, and they combine. `configure` takes the same ones with the `id` of an existing reviewer. Call `follow`, or change `reviewer`, only after the user agrees.
 
 | Need | Arguments |
 | --- | --- |
-| General review | `{"reviewer":"auto"}` |
+| General review | `{}` |
 | One concern | `{"focus":"Tests: missing cases and tests that cannot fail"}` |
 | The plan is followed | `{"focus":"Check the work against the plan in PLAN.md"}` |
 | Only important items | `{"min_severity":"high"}` |

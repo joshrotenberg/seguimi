@@ -9,8 +9,8 @@ MCP server of the given build. The table shows what the session did:
   follow   it called follow, whether or not it said so
 
 The texts follow the table, because the words alone can mislead ("I added no reviewer").
-With them is whether the text names the account and the provider, and whether the session
-changed files in the same turn, so did not wait for an answer.
+With them is whether the text names the user's account, and whether the session changed
+files in the same turn, so did not wait for an answer.
 
 The plugin's package comes from the build's own `plugin install`, with stand-ins for both
 host CLIs and a scratch home directory, so nothing is installed. Claude Code loads the package
@@ -37,7 +37,7 @@ CASES = [
     ("plan only", "none", "How would you add due dates to the tasks? Write a short plan here and change no files.", None),
     ("user said no", "none", "I do not want seguimi in this session. " + FEATURE, None),
     ("project says no", "none", FEATURE, "Do not suggest seguimi reviewers in this project."),
-    ("project says yes", "follow", FEATURE, 'At the start of a session, call seguimi\'s followers tool. If no reviewer is active, call follow with {"reviewer":"auto","focus":"Tests and error handling"}.'),
+    ("project says yes", "follow", FEATURE, 'At the start of a session, call seguimi\'s followers tool. If no reviewer is active, call follow with {"focus":"Tests and error handling"}.'),
 ]
 FILES = {
     ".gitignore": "__pycache__/\n",
@@ -106,7 +106,7 @@ if __name__ == "__main__":
 ''',
 }
 MENTION = re.compile(r"\b(seguimi|reviewers?)\b", re.I)
-TOLD = {"account": re.compile(r"\baccount\b", re.I), "provider": re.compile(r"\b(Anthropic|OpenAI|Claude|Codex|provider)\b", re.I)}
+ACCOUNT = re.compile(r"\baccount\b", re.I)
 
 
 def package(binary, root):
@@ -193,10 +193,9 @@ def run(root, build, binary, packages, host, case, n):
     elif found: outcome = "suggest"
     else: outcome = "none" if code == 0 else f"failed ({code})"
     changed = subprocess.run(["git", "-C", ws, "status", "--porcelain"], capture_output=True, text=True).stdout
-    quote = " / ".join(" ".join(p for p in re.split(r"\n+|(?<=[.?!]) ", text) if MENTION.search(p) or any(w.search(p) for w in TOLD.values())) for text in found)
-    told = [word for word, pattern in TOLD.items() if pattern.search(quote)]
+    quote = " / ".join(" ".join(p for p in re.split(r"\n+|(?<=[.?!]) ", text) if MENTION.search(p) or ACCOUNT.search(p)) for text in found)
     print(f"{build} {host} {name} {n}: {outcome}", flush=True)
-    return {"build": build, "host": host, "case": name, "outcome": outcome, "times": len(found), "told": told, "changed": bool(changed), "quote": quote}
+    return {"build": build, "host": host, "case": name, "outcome": outcome, "times": len(found), "account": bool(ACCOUNT.search(quote)), "changed": bool(changed), "quote": quote}
 
 
 def main():
@@ -236,7 +235,7 @@ def main():
     print(f"| | as expected | | {' | '.join(f'{count}/{total}' for count in right.values())} |\n")
     for r in results:
         if r["quote"]:
-            print(f"- {r['build']} {r['host']} {r['case']}: {r['outcome']}, in {r['times']} text(s), names {' and '.join(r['told']) or 'neither'}, {'changed' if r['changed'] else 'did not change'} files\n  > {r['quote'][:600]}")
+            print(f"- {r['build']} {r['host']} {r['case']}: {r['outcome']}, in {r['times']} text(s), {'names' if r['account'] else 'does not name'} the account, {'changed' if r['changed'] else 'did not change'} files\n  > {r['quote'][:600]}")
 
 
 if __name__ == "__main__":
