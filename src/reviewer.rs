@@ -238,6 +238,8 @@ impl Launcher {
             .disable("goals")
             .config(r#"web_search="disabled""#)
             .config("agents.enabled=false")
+            .config("project_doc_max_bytes=0")
+            .config("skills.include_instructions=false")
             .config(r#"approval_policy="never""#)
             .config(permissions)
             .config(default_permissions);
@@ -894,14 +896,15 @@ fn codex_permissions(
             deny.insert(codex_deny_path(&path)?.to_owned());
         }
     }
-    deny.extend(ENV_PATTERNS.map(|pattern| format!("/{pattern}")));
+    deny.extend(PRIVATE_PATTERNS.map(|pattern| format!("/{pattern}")));
     let profile = format!("seguimi_{}", Uuid::new_v4().simple());
-    let mut filesystem = format!(r#"permissions.{profile}.filesystem={{":root"="read""#);
+    let mut permissions =
+        format!(r#"permissions.{profile}={{network={{enabled=false}},filesystem={{":root"="read""#);
     for path in deny {
-        filesystem.push_str(&format!(r#",{}="deny""#, json!(path)));
+        permissions.push_str(&format!(r#",{}="deny""#, json!(path)));
     }
-    filesystem.push('}');
-    Ok((filesystem, format!(r#"default_permissions="{profile}""#)))
+    permissions.push_str("}}");
+    Ok((permissions, format!(r#"default_permissions="{profile}""#)))
 }
 
 /// The files that the reviewer's imported rules keep it from reading. Codex
@@ -953,7 +956,7 @@ fn claude_settings(
             }
         }
     }
-    for pattern in ENV_PATTERNS {
+    for pattern in PRIVATE_PATTERNS {
         read.push(pattern.to_owned());
         fixed_deny.push(format!("Read({pattern})"));
     }
@@ -1066,7 +1069,21 @@ pub fn claude_path_pattern(path: &Path) -> Result<String> {
 }
 
 const GLOB_CHARACTERS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
-const ENV_PATTERNS: [&str; 3] = ["**/.env", "**/.env.*", "**/.envrc"];
+/// Files that can be anywhere. `.npmrc` and the like are not among them, because
+/// commands that a review needs read them.
+const PRIVATE_PATTERNS: [&str; 11] = [
+    "**/.env",
+    "**/.env.*",
+    "**/.envrc",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.kdbx",
+    "**/id_rsa*",
+    "**/id_ecdsa*",
+    "**/id_ed25519*",
+];
 const PRIVATE_PATHS: &[(&str, bool)] = &[
     (".ssh", true),
     (".aws", true),
