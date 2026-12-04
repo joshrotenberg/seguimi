@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::{
     Result,
     config::{ReviewerPlan, Settings},
-    health::{ErrorClass, Failures, Outcome},
+    health::{ErrorClass, Failures, Hold, Outcome, frees_at, within_hour},
     log,
     reviewer::{Launcher, Reply, Turn},
     session::Event,
@@ -33,7 +33,6 @@ use crate::{
 
 pub const POLL: Duration = Duration::from_millis(200);
 const MANUAL_REPLY_WAIT: Duration = Duration::from_millis(100);
-const HOUR: Duration = Duration::from_secs(3600);
 const RETRY_FLOOR: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
@@ -63,8 +62,37 @@ struct Schedule {
     manual: Option<watch::Sender<bool>>,
     manual_at: Option<Instant>,
     last_review_skip_at: Option<u64>,
-    reviews: VecDeque<ReviewUse>,
-    failures: Option<Failures>,
+    past: Past,
+    held: Option<Held>,
+}
+
+/// What the pace of the next turns depends on. It is saved, so that a restart
+/// does not reset it. Times are Unix milliseconds.
+#[derive(Default)]
+pub struct Past {
+    /// When the turns of the last hour started.
+    pub started: VecDeque<u64>,
+    /// When the last turn ended.
+    pub ended: Option<u64>,
+    pub failures: Option<Failures>,
+}
+
+/// A trigger that has not started a review yet.
+#[derive(Clone, Copy, serde::Serialize, schemars::JsonSchema)]
+pub struct Held {
+    /// What the trigger was.
+    trigger: &'static str,
+    /// What it waits for. `floor` and `back_off` end with a later trigger.
+    reason: Hold,
+    /// When it happened, in Unix milliseconds.
+    since: u64,
+    /// When the wait ends in Unix milliseconds, if that is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until: Option<u64>,
+    /// Whether it starts a review by itself.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pending: bool,
 }
 
 #[derive(Clone, Copy, serde::Serialize, schemars::JsonSchema)]
@@ -73,11 +101,6 @@ pub enum ReviewNow {
     Queued,
     NothingNew,
     Completed,
-}
-
-struct ReviewUse {
-    started: Instant,
-    frees_at: u64,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -102,26 +125,16 @@ impl Budget {
 
 impl Schedule {
     fn budget(&mut self, limit: u32) -> Budget {
-        let now = Instant::now();
-        while self
-            .reviews
-            .front()
-            .is_some_and(|time| now.duration_since(time.started) >= HOUR)
-        {
-            self.reviews.pop_front();
-        }
-        let used = self.reviews.len();
-        let next_available_at = (limit > 0)
-            .then(|| {
-                self.reviews
-                    .get(used.saturating_sub(limit as usize))
-                    .map(|review| review.frees_at)
-            })
-            .flatten();
+        let now = storage::now_ms();
+        let started = &mut self.past.started;
+        started.retain(|at| within_hour(*at, now));
         Budget {
             limit,
-            used,
-            next_available_at,
+            used: started.len(),
+            // Below the limit, it is when the first slot in use frees.
+            next_available_at: (limit > 0)
+                .then(|| frees_at(started, (limit as usize).min(started.len()), now))
+                .flatten(),
         }
     }
 
@@ -129,11 +142,26 @@ impl Schedule {
         self.budget(hourly).used < hourly as usize
     }
 
-    fn record_review(&mut self) {
-        self.reviews.push_back(ReviewUse {
-            started: Instant::now(),
-            frees_at: storage::now_ms().saturating_add(HOUR.as_millis() as u64),
-        });
+    /// Why an automatic turn has to wait, and until when.
+    fn hold(&mut self, settings: &Settings, now: u64) -> Option<(Hold, Option<u64>)> {
+        if let Some(failures) = self.past.failures.filter(|failures| failures.held(now)) {
+            return Some((Hold::Failures, failures.until()));
+        }
+        let gap = u64::from(settings.min_gap_seconds) * 1000;
+        if let Some(ended) = self.past.ended
+            && now.checked_sub(ended).is_some_and(|passed| passed < gap)
+        {
+            return Some((Hold::Gap, Some(ended + gap)));
+        }
+        let budget = self.budget(settings.reviews_per_hour);
+        (budget.used >= budget.limit as usize).then_some((Hold::Budget, budget.next_available_at))
+    }
+
+    /// Looks again at a trigger that waits for a later one.
+    fn reconsider(&mut self) {
+        if let Some(held) = &mut self.held {
+            held.pending = true;
+        }
     }
 }
 
@@ -144,7 +172,7 @@ impl Live {
         follower: Uuid,
         depth: u64,
         control: Control,
-        failures: Option<Failures>,
+        past: Past,
         restored_at: Option<u64>,
         run: impl FnOnce(Turns) -> F,
     ) -> Self {
@@ -152,7 +180,7 @@ impl Live {
         let (stop, stopped) = watch::channel(false);
         let reviewing_process = Arc::new(AsyncMutex::new(()));
         let schedule = Arc::new(Mutex::new(Schedule {
-            failures,
+            past,
             ..Schedule::default()
         }));
         let manual_requested = Arc::new(Notify::new());
@@ -227,12 +255,18 @@ impl Live {
         self.schedule.lock().unwrap().budget(limit)
     }
 
+    /// The trigger that waits, if there is one.
+    pub fn held(&self) -> Option<Held> {
+        self.schedule.lock().unwrap().held
+    }
+
     pub fn set_paused(&self, paused: bool) {
         let mut schedule = self.schedule.lock().unwrap();
         if paused {
             schedule.manual = None;
         } else {
-            schedule.failures = None;
+            schedule.past.failures = None;
+            schedule.reconsider();
         }
         drop(schedule);
         self.control.send_modify(|control| {
@@ -251,7 +285,8 @@ impl Live {
         if !schedule.available(control.settings.reviews_per_hour) {
             schedule.manual = None;
         }
-        schedule.failures = None;
+        schedule.past.failures = None;
+        schedule.reconsider();
         drop(schedule);
         self.control.send_replace(control);
         let reviewing_process = self.reviewing_process.clone();
@@ -283,6 +318,12 @@ pub struct Progress {
     /// Whether the session is in a turn.
     pub running: bool,
     pub tools: u32,
+    /// How many of them were there when a trigger was last passed over.
+    passed_over: u32,
+    /// Tool calls since the last review that worked.
+    pub unreviewed: u32,
+    /// The last two user prompts, newest first, in Unix milliseconds.
+    pub prompts: [u64; 2],
     pub turn: TurnWork,
     pub last_activity: Option<Instant>,
 }
@@ -303,6 +344,9 @@ impl Progress {
             ended: false,
             running: false,
             tools: 0,
+            passed_over: 0,
+            unreviewed: 0,
+            prompts: [0; 2],
             // The start of the first turn may not be in what is read.
             turn: TurnWork {
                 worked: true,
@@ -325,11 +369,16 @@ impl Progress {
             Event::Prompt {
                 text, tag: None, ..
             }
-            | Event::Note { text, .. } => {
-                if without_hook_lines(text).trim().is_empty() {
-                    return;
-                }
+            | Event::Note { text, .. }
+                if without_hook_lines(text).trim().is_empty() =>
+            {
+                return;
             }
+            Event::Prompt { at, tag: None, .. } => {
+                let at = at.and_then(|at| at.try_into().ok());
+                self.prompted(at.unwrap_or_else(storage::now_ms));
+            }
+            Event::Note { .. } => {}
             Event::Tool { name, input, .. } => {
                 if is_own_call(name, input.as_deref()) {
                     self.turn.handled = true;
@@ -337,6 +386,7 @@ impl Progress {
                     // Claude Code searches for a tool before its first use.
                     self.turn.worked = true;
                     self.tools = self.tools.saturating_add(1);
+                    self.unreviewed = self.unreviewed.saturating_add(1);
                 }
             }
             Event::ToolResult { .. } => {}
@@ -353,6 +403,15 @@ impl Progress {
                 self.ended = true;
             }
             self.turn.dirty = self.dirty;
+        }
+    }
+
+    /// Adds a user prompt. One that was read before changes nothing.
+    pub fn prompted(&mut self, at: u64) {
+        if !self.prompts.contains(&at) {
+            let mut times = [at, self.prompts[0], self.prompts[1]];
+            times.sort_by_key(|at| std::cmp::Reverse(*at));
+            self.prompts = [times[0], times[1]];
         }
     }
 
@@ -567,39 +626,65 @@ impl Turns {
         }
     }
 
-    /// The trigger that makes a turn due now.
+    /// The trigger that makes a turn due now. One that has to wait is kept and
+    /// starts a single turn later.
     pub fn trigger(&self, control: &Control, progress: &Progress) -> Option<&'static str> {
         let settings = &control.settings;
         let mut schedule = self.schedule.lock().unwrap();
-        if control.paused || !schedule.available(settings.reviews_per_hour) {
+        if control.paused {
             return None;
         }
-        if schedule.manual.is_some() {
+        if schedule.manual.is_some() && schedule.available(settings.reviews_per_hour) {
             return Some("manual");
         }
-        if schedule
-            .failures
-            .is_some_and(|failures| failures.held(storage::now_ms()))
-        {
-            return None;
-        }
+        let waiting = schedule.held.filter(|held| held.pending);
+        let trigger = self
+            .automatic(settings, progress)
+            .or(waiting.map(|held| held.trigger))?;
+        let now = storage::now_ms();
+        let Some((reason, until)) = schedule.hold(settings, now) else {
+            return Some(trigger);
+        };
+        schedule.held = Some(Held {
+            trigger,
+            reason,
+            since: waiting.map_or(now, |held| held.since),
+            until,
+            pending: true,
+        });
+        None
+    }
+
+    fn automatic(&self, settings: &Settings, progress: &Progress) -> Option<&'static str> {
         let now = Instant::now();
         if settings.turn_end && progress.ended {
             return Some("turn_end");
         }
-        if settings.tool_calls > 0 && progress.tools >= settings.tool_calls {
+        if settings.tool_calls > 0
+            && progress.tools.saturating_sub(progress.passed_over) >= settings.tool_calls
+        {
             return Some("tool_calls");
         }
-        if settings.interval_seconds > 0
+        (settings.interval_seconds > 0
             && now.duration_since(self.last_check)
                 >= Duration::from_secs(u64::from(settings.interval_seconds))
             && progress.last_activity.is_some_and(|last| {
                 now.duration_since(last) <= Duration::from_secs(u64::from(settings.idle_seconds))
-            })
-        {
-            return Some("interval");
-        }
-        None
+            }))
+        .then_some("interval")
+    }
+
+    /// Leaves the activity to the turn of a later trigger.
+    pub fn pass_over(&self, trigger: &'static str, reason: Hold, progress: &mut Progress) {
+        progress.ended = false;
+        progress.passed_over = progress.tools;
+        self.schedule.lock().unwrap().held = Some(Held {
+            trigger,
+            reason,
+            since: storage::now_ms(),
+            until: None,
+            pending: false,
+        });
     }
 
     /// Waits for a free slot. A queued turn does not spend its timeout or budget
@@ -640,7 +725,9 @@ impl Turns {
     /// Uses the trigger and one turn of the hourly budget.
     pub fn begin(&mut self, reason: &str, progress: &mut Progress) -> (ConsumedTrigger, Reviewing) {
         let trigger = self.consume_trigger(reason, false, progress);
-        self.schedule.lock().unwrap().record_review();
+        let mut schedule = self.schedule.lock().unwrap();
+        schedule.past.started.push_back(storage::now_ms());
+        drop(schedule);
         self.reviewing.store(true, Ordering::Relaxed);
         (trigger, Reviewing(self.reviewing.clone()))
     }
@@ -648,10 +735,11 @@ impl Turns {
     /// Settles the budget and the schedule after a recorded turn.
     pub fn finish(&mut self, control: &Control, failures: Option<Failures>, succeeded: bool) {
         let mut schedule = self.schedule.lock().unwrap();
-        schedule.failures = failures;
+        schedule.past.failures = failures;
+        schedule.past.ended = Some(storage::now_ms());
         if !succeeded {
             // The next review covers the same activity, so this one is free.
-            schedule.reviews.pop_back();
+            schedule.past.started.pop_back();
             return;
         }
         if !schedule.available(control.settings.reviews_per_hour) {
@@ -667,8 +755,8 @@ impl Turns {
         skipped: bool,
         progress: &mut Progress,
     ) -> ConsumedTrigger {
+        let mut schedule = self.schedule.lock().unwrap();
         let manual = if reason == "manual" {
-            let mut schedule = self.schedule.lock().unwrap();
             // A later request stays, because this check did not read the work before it.
             let read = schedule.manual_at.is_none_or(|at| at <= self.read_at.0);
             let manual = schedule.manual.take_if(|_| read);
@@ -680,8 +768,10 @@ impl Turns {
         } else {
             false
         };
+        progress.passed_over = 0;
         ConsumedTrigger {
             manual,
+            held: schedule.held.take().filter(|held| held.pending),
             ended: std::mem::take(&mut progress.ended),
             tools: std::mem::take(&mut progress.tools),
         }
@@ -700,7 +790,8 @@ impl Turns {
         }
         let mut schedule = self.schedule.lock().unwrap();
         // The review runs again, so the cancelled launch does not count.
-        schedule.reviews.pop_back();
+        schedule.past.started.pop_back();
+        schedule.held = trigger.held;
         if trigger.manual && schedule.available(latest.settings.reviews_per_hour) {
             schedule
                 .manual
@@ -892,6 +983,7 @@ impl Turns {
 
 pub struct ConsumedTrigger {
     manual: bool,
+    held: Option<Held>,
     ended: bool,
     tools: u32,
 }
@@ -900,6 +992,10 @@ pub fn log_entry(control: &Control, reason: &str, trigger: &ConsumedTrigger) -> 
     log::Review {
         trigger: reason.to_owned(),
         tool_calls: trigger.tools,
+        held: trigger
+            .held
+            .filter(|_| !trigger.manual)
+            .map(|held| held.reason),
         directory: control.cwd.clone(),
         started_at: storage::now_ms(),
         duration_ms: 0,
@@ -911,6 +1007,7 @@ pub fn log_entry(control: &Control, reason: &str, trigger: &ConsumedTrigger) -> 
         coverage: None,
         dropped: 0,
         repeats: 0,
+        rejected: 0,
         findings: Vec::new(),
     }
 }

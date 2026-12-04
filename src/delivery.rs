@@ -1,20 +1,247 @@
-//! The limits on what one hook adds to a session and shows the user.
+//! The only way into a session: what one hook adds to its context and shows the
+//! user. Each kind of line has a function here that checks its limits.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{self, Write},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    config::Settings,
+    health::{frees_at, within_hour},
+    log::{self, Log, Size},
+    storage::{SessionKey, now_ms},
+};
 
 /// What a hook adds to the session's context.
-pub const MAX_CONTEXT_BYTES: usize = 8 * 1024;
+const MAX_CONTEXT_BYTES: usize = 8 * 1024;
 /// What a hook shows the user.
 pub const MAX_USER_BYTES: usize = 8 * 1024;
 /// Status lines of all of a session's followers.
-pub const STATUS_LINES_PER_HOUR: usize = 4;
+const STATUS_LINES_PER_HOUR: usize = 4;
+/// Room for the waiting line.
+const RESERVED_BYTES: usize = 100;
+const CLOSE_ITEMS: &str = "[seguimi] Use the `item` tool with each item ID and an action of `ack`, `dismiss` or `resolve` before stopping.";
 
-/// Adds a note on its own line if it fits, and returns whether it did.
-pub fn append_note(notes: &mut String, note: &str, limit: usize) -> bool {
-    if notes.len() + usize::from(!notes.is_empty()) + note.len() > limit {
+/// What a follower sent to its session in the last hour, saved with it.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Sent {
+    /// When its item lines were sent, in Unix milliseconds.
+    lines: VecDeque<u64>,
+    /// When a waiting line last replaced them.
+    waiting_at: Option<u64>,
+}
+
+impl Sent {
+    /// When the next item line is possible, if the hourly limit is spent.
+    pub fn returns_at(&self, limit: usize, now: u64) -> Option<u64> {
+        frees_at(&self.lines, limit, now)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Hook {
+    Prompt,
+    Tool,
+    Stop,
+}
+
+impl Hook {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Prompt => "UserPromptSubmit",
+            Self::Tool => "PostToolUse",
+            Self::Stop => "Stop",
+        }
+    }
+}
+
+/// What one hook sends.
+pub struct Outgoing {
+    hook: Hook,
+    context: String,
+    user: String,
+    /// The last line about what the agent tells the user.
+    heading: Option<&'static str>,
+    has_status: bool,
+    /// Items that did not fit.
+    waiting: usize,
+    added: BTreeMap<Option<Uuid>, (usize, Size)>,
+}
+
+impl Outgoing {
+    pub fn new(hook: Hook) -> Self {
+        Self {
+            hook,
+            context: String::new(),
+            user: String::new(),
+            heading: None,
+            has_status: false,
+            waiting: 0,
+            added: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, follower: Option<Uuid>, items: usize, text: &str, limit: usize) -> bool {
+        if !append(&mut self.context, text, limit) {
+            return false;
+        }
+        let (count, size) = self.added.entry(follower).or_default();
+        *count += items;
+        size.bytes += usize::from(size.lines > 0);
+        *size += Size::of(text);
+        true
+    }
+
+    /// Adds a line about items. `heading` comes first, unless it is the last one.
+    fn add_under(
+        &mut self,
+        heading: &'static str,
+        follower: Uuid,
+        items: usize,
+        line: &str,
+    ) -> bool {
+        let limit = MAX_CONTEXT_BYTES - RESERVED_BYTES;
+        let added = if self.heading == Some(heading) {
+            self.add(Some(follower), items, line, limit)
+        } else {
+            self.add(Some(follower), items, &format!("{heading}\n{line}"), limit)
+        };
+        if added {
+            self.heading = Some(heading);
+        }
+        added
+    }
+
+    fn items(&self) -> usize {
+        self.added.values().map(|(items, _)| items).sum()
+    }
+
+    /// Adds the line of an item, if the follower's limits allow one more.
+    pub fn item(
+        &mut self,
+        follower: Uuid,
+        settings: &Settings,
+        sent: &mut Sent,
+        heading: &'static str,
+        line: &str,
+    ) -> bool {
+        let now = now_ms();
+        let own = self
+            .added
+            .get(&Some(follower))
+            .map_or(0, |(items, _)| *items);
+        if self.hook != Hook::Stop && own >= settings.lines_per_delivery
+            || self.items() >= settings.lines_per_hook
+            || sent.returns_at(settings.lines_per_hour, now).is_some()
+        {
+            return false;
+        }
+        let added = self.add_under(heading, follower, 1, line);
+        if added {
+            sent.lines.retain(|at| within_hour(*at, now));
+            sent.lines.push_back(now);
+        }
+        added
+    }
+
+    /// Counts items that `item` refused, for the waiting line. A follower that has
+    /// spent its hourly limit gets one such line an hour. Returns whether it counts.
+    pub fn wait(&mut self, count: usize, settings: &Settings, sent: &mut Sent) -> bool {
+        let now = now_ms();
+        if count == 0 {
+            return false;
+        }
+        if sent.returns_at(settings.lines_per_hour, now).is_some() {
+            if sent.waiting_at.is_some_and(|at| within_hour(at, now)) {
+                return false;
+            }
+            sent.waiting_at = Some(now);
+        }
+        self.waiting += count;
+        true
+    }
+
+    /// Adds a status line. They come with a prompt, one at a time. `told` is how many
+    /// the session got in the last hour.
+    pub fn status(&mut self, follower: Uuid, line: &str, told: impl FnOnce() -> usize) -> bool {
+        let added = self.hook == Hook::Prompt
+            && !self.has_status
+            && told() < STATUS_LINES_PER_HOUR
+            && self.add(Some(follower), 0, line, MAX_CONTEXT_BYTES - RESERVED_BYTES);
+        self.has_status |= added;
+        added
+    }
+
+    /// Adds the line of a follower with `offer` delivery.
+    pub fn offer(&mut self, follower: Uuid, heading: &'static str, count: usize) -> bool {
+        let line = format!(
+            "[seguimi] {count} new item(s). Call updates with follower ID {follower} to read them."
+        );
+        self.add_under(heading, follower, 0, &line)
+    }
+
+    /// Shows the user a note.
+    pub fn show(&mut self, note: &str) -> bool {
+        append(&mut self.user, note, MAX_USER_BYTES)
+    }
+
+    /// Writes the output of the hook, and records its size.
+    pub fn send(mut self, log: &Log, session: &SessionKey) -> io::Result<()> {
+        if self.hook == Hook::Stop && self.items() > 0 {
+            self.add(None, 0, CLOSE_ITEMS, usize::MAX);
+        } else if self.hook != Hook::Stop && self.waiting > 0 {
+            let line = format!(
+                "[seguimi] status, not a review item. {} item(s) waiting. Call updates.",
+                self.waiting
+            );
+            self.add(None, 0, &line, MAX_CONTEXT_BYTES);
+        }
+        for (follower, (findings, size)) in &self.added {
+            let event = log::Event::Delivery {
+                hook: self.hook.name().to_owned(),
+                findings: *findings,
+                size: *size,
+            };
+            log.write(Some(session), *follower, event);
+        }
+        match self.output() {
+            Some(output) => writeln!(io::stdout().lock(), "{output}"),
+            None => Ok(()),
+        }
+    }
+
+    fn output(self) -> Option<Value> {
+        let mut output = if self.context.is_empty() {
+            json!({})
+        } else if self.hook == Hook::Stop {
+            json!({"decision": "block", "reason": self.context})
+        } else {
+            json!({"hookSpecificOutput": {
+                "hookEventName": self.hook.name(),
+                "additionalContext": self.context,
+            }})
+        };
+        if !self.user.is_empty() {
+            output["systemMessage"] = self.user.into();
+        }
+        (output != json!({})).then_some(output)
+    }
+}
+
+/// Adds a text on its own line if it fits, and returns whether it did.
+fn append(to: &mut String, text: &str, limit: usize) -> bool {
+    if to.len() + usize::from(!to.is_empty()) + text.len() > limit {
         return false;
     }
-    if !notes.is_empty() {
-        notes.push('\n');
+    if !to.is_empty() {
+        to.push('\n');
     }
-    notes.push_str(note);
+    to.push_str(text);
     true
 }

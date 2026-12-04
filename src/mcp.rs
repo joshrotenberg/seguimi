@@ -30,6 +30,7 @@ use crate::{
     },
     findings::{Id, Status},
     follower::{self, History},
+    health::Health,
     log::{self, Size},
     process,
     reviewer::Launcher,
@@ -624,7 +625,10 @@ impl App {
             paused: false,
             error: None,
             restore_error: None,
-            health: Default::default(),
+            health: Health::new(),
+            review_starts: Default::default(),
+            rejections: Default::default(),
+            sent: Default::default(),
             last_review: None,
             untold: Vec::new(),
             cursor: 0,
@@ -797,7 +801,8 @@ impl App {
             stored.health.task_started(restored_at);
             if adopt {
                 stored.health.clear_failures(restored_at);
-                stored.health.forget_coverage();
+                stored.health.forget_reviews();
+                stored.rejections.clear();
             }
             Ok(Some(()))
         })?;
@@ -1222,6 +1227,9 @@ impl App {
                 record.add_note(bounded_redaction(text, 4096), action.reason(), at);
             }
             let status = record.status();
+            if matches!(action, ItemAction::Ack | ItemAction::Resolve) {
+                definition.stop_backing_off(at);
+            }
             if before != Status::New && status == Status::New {
                 definition.record_reopen(id.index);
             }
@@ -1336,7 +1344,9 @@ impl App {
         let response = self.update(id, |definition| {
             definition.paused = paused;
             if !paused {
-                definition.health.clear_failures(crate::state::now_ms());
+                let now = crate::state::now_ms();
+                definition.health.clear_failures(now);
+                definition.stop_backing_off(now);
             }
             Ok(confirmation(id, if paused { "paused" } else { "idle" }))
         })?;
@@ -1367,7 +1377,11 @@ impl App {
                 }
                 definition.reviewer = changed.reviewer.clone();
                 definition.reviewer_timeout = Some(changed.timeout);
-                definition.health.clear_failures(crate::state::now_ms());
+                let now = crate::state::now_ms();
+                definition.health.clear_failures(now);
+                if keys.iter().any(|key| key == "focus") {
+                    definition.stop_backing_off(now);
+                }
                 control = Some(changed);
                 Ok(confirmation(
                     id,
@@ -1814,6 +1828,9 @@ fn follower_document(
         },
         last_outcome: definition.health.last_outcome,
         failures,
+        held: worker
+            .filter(|worker| worker.active() && !definition.paused)
+            .and_then(Live::held),
         last_review_skip_at: worker.and_then(Live::last_review_skip_at),
         items: item_counts(definition),
         budget: worker.filter(|worker| worker.active()).map_or_else(

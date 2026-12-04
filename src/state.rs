@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -15,10 +15,12 @@ use uuid::Uuid;
 
 use crate::{
     Result,
+    backoff::Rejections,
     config::{ReviewerPlan, ReviewerSelection, Settings, TellUser},
     coverage::Coverage,
+    delivery::Sent,
     findings::{Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict},
-    health::{Health, Level, Outcome},
+    health::{Health, Hold, Level, Outcome},
     log::{self, Log},
     process::{self, Identity},
     storage::{
@@ -119,6 +121,14 @@ pub struct Definition {
     pub restore_error: Option<String>,
     #[serde(default)]
     pub health: Health,
+    /// When the reviews of the last hour started, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub review_starts: VecDeque<u64>,
+    #[serde(default)]
+    pub rejections: Rejections,
+    /// What hooks put into the session.
+    #[serde(default)]
+    pub sent: Sent,
     pub cursor: usize,
     #[serde(deserialize_with = "records")]
     pub findings: BTreeMap<usize, Record>,
@@ -450,6 +460,12 @@ pub struct Registration {
 }
 
 impl Definition {
+    /// The session used an item, or wants reviews at the normal pace.
+    pub fn stop_backing_off(&mut self, now: u64) {
+        self.rejections.clear();
+        self.health.backed_off(false, now);
+    }
+
     pub fn finding_id(&self, index: usize) -> Id {
         Id {
             follower: self.id,
@@ -495,6 +511,9 @@ impl Definition {
             review.duration_ms.div_ceil(1000)
         );
         match (review.outcome, review.error) {
+            (Outcome::Skipped, _) if review.held == Some(Hold::BackOff) => {
+                note.push_str("skipped, earlier items were not used");
+            }
             (Outcome::Skipped, _) => note.push_str("skipped, nothing had changed"),
             (Outcome::Cancelled, _) => note.push_str("cancelled"),
             (_, Some(class)) => {
@@ -1431,6 +1450,9 @@ mod tests {
             commit_mark: None,
             started_in: None,
             attempted_rechecks: Default::default(),
+            review_starts: Default::default(),
+            rejections: Default::default(),
+            sent: Default::default(),
             paused: false,
             last_review: None,
             untold: Vec::new(),

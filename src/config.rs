@@ -79,12 +79,16 @@ pub struct Settings {
     pub turn_end: bool,
     pub interval_seconds: u32,
     pub tool_calls: u32,
+    pub min_tool_calls: u32,
+    pub min_gap_seconds: u32,
     pub min_severity: Severity,
     pub block_severity: Severity,
     pub reviews_per_hour: u32,
     // Stored under the old name, because build f96a420 shares the files.
     #[serde(rename = "notes_per_delivery", alias = "lines_per_delivery")]
     pub lines_per_delivery: usize,
+    pub lines_per_hook: usize,
+    pub lines_per_hour: usize,
     pub max_items: usize,
     pub stop_block: bool,
     pub rechecks: bool,
@@ -264,6 +268,10 @@ pub struct Patch {
     pub interval_seconds: Option<u32>,
     /// Review after this many tool calls. 0 turns it off.
     pub tool_calls: Option<u32>,
+    /// No automatic review before this many tool calls, unless files changed.
+    pub min_tool_calls: Option<u32>,
+    /// No automatic review this soon after the last one.
+    pub min_gap_seconds: Option<u32>,
     /// Lowest severity sent to the agent.
     pub min_severity: Option<Severity>,
     /// Lowest severity that can block the end of a turn, with `stop_block`.
@@ -273,6 +281,10 @@ pub struct Patch {
     /// Item lines sent at once, from 1 to 20.
     #[serde(alias = "notes_per_delivery")]
     pub lines_per_delivery: Option<usize>,
+    /// The same for all followers of the session, from 1 to 20.
+    pub lines_per_hook: Option<usize>,
+    /// Item lines sent in an hour, from 1 to 1000.
+    pub lines_per_hour: Option<usize>,
     /// Items kept from one review, from 1 to 32.
     pub max_items: Option<usize>,
     /// Block the end of a turn once for each open item.
@@ -333,10 +345,14 @@ impl Default for Settings {
             turn_end: true,
             interval_seconds: 300,
             tool_calls: 15,
-            min_severity: Severity::Low,
+            min_tool_calls: 3,
+            min_gap_seconds: 300,
+            min_severity: Severity::Medium,
             block_severity: Severity::High,
-            reviews_per_hour: 6,
+            reviews_per_hour: 12,
             lines_per_delivery: 3,
+            lines_per_hook: 5,
+            lines_per_hour: 12,
             max_items: 3,
             stop_block: false,
             rechecks: false,
@@ -371,10 +387,14 @@ impl Settings {
             turn_end,
             interval_seconds,
             tool_calls,
+            min_tool_calls,
+            min_gap_seconds,
             min_severity,
             block_severity,
             reviews_per_hour,
             lines_per_delivery,
+            lines_per_hook,
+            lines_per_hour,
             max_items,
             stop_block,
             rechecks,
@@ -419,6 +439,8 @@ impl Settings {
             return Err("initial_context_bytes must be at most 524288".into());
         }
         if !(1..=20).contains(&self.lines_per_delivery)
+            || !(1..=20).contains(&self.lines_per_hook)
+            || !(1..=1000).contains(&self.lines_per_hour)
             || !(1..=32).contains(&self.max_items)
             || [self.timeout_seconds, self.tool_reviewer.timeout_seconds]
                 .into_iter()
@@ -428,7 +450,7 @@ impl Settings {
             || self.reviews_per_hour > 3600
             || self.focus.len() > 4096
         {
-            return Err("invalid settings: lines_per_delivery must be 1 to 20, max_items 1 to 32, timeout_seconds 1 to 3600, idle_seconds positive, reviews_per_hour at most 3600, and focus at most 4096 bytes".into());
+            return Err("invalid settings: lines_per_delivery and lines_per_hook must be 1 to 20, lines_per_hour 1 to 1000, max_items 1 to 32, timeout_seconds 1 to 3600, idle_seconds positive, reviews_per_hour at most 3600, and focus at most 4096 bytes".into());
         }
         Ok(())
     }

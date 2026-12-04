@@ -1,7 +1,7 @@
 //! `seguimi report`: counts from the review log, without any text from reviews.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write,
 };
 
@@ -53,6 +53,10 @@ struct Counts {
     outcomes: Tally,
     triggers: Tally,
     errors: Tally,
+    /// Triggers that waited or were skipped, by reason.
+    held: Tally,
+    /// Reviews whose items were not used.
+    rejected: usize,
     /// Tool calls that the finished reviews covered.
     tool_calls: Mean,
     input_tokens: Mean,
@@ -64,6 +68,9 @@ struct Counts {
     statuses: Tally,
     /// Items that hooks put into sessions, by hook event.
     pushed: Tally,
+    /// Seconds from the start of a review to the push of its items.
+    push_seconds_by_severity: BTreeMap<String, Mean>,
+    push_seconds_by_trigger: BTreeMap<String, Mean>,
     hooks: Added,
     tools: Added,
     /// Clock hours in which a session had an entry.
@@ -71,7 +78,7 @@ struct Counts {
     hours: BTreeSet<(String, u64)>,
 }
 
-/// The average per finished review.
+/// An average.
 #[derive(Clone, Copy, Default)]
 struct Mean {
     sum: u64,
@@ -84,6 +91,11 @@ impl Mean {
             self.sum += value;
             self.count += 1;
         }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.sum += other.sum;
+        self.count += other.count;
     }
 
     fn value(self) -> Option<u64> {
@@ -114,11 +126,16 @@ fn length<S: Serializer>(
 }
 
 fn add(tally: &mut Tally, name: impl Serialize, count: usize) {
-    let name = match serde_json::to_value(name) {
-        Ok(serde_json::Value::String(name)) => name,
-        _ => return,
-    };
-    *tally.entry(name).or_default() += count;
+    if let Some(name) = text(name) {
+        *tally.entry(name).or_default() += count;
+    }
+}
+
+fn text(name: impl Serialize) -> Option<String> {
+    match serde_json::to_value(name) {
+        Ok(serde_json::Value::String(name)) => Some(name),
+        _ => None,
+    }
 }
 
 impl Counts {
@@ -127,6 +144,10 @@ impl Counts {
             Event::Review(review) => {
                 add(&mut self.outcomes, review.outcome, 1);
                 add(&mut self.triggers, &review.trigger, 1);
+                if let Some(reason) = review.held {
+                    add(&mut self.held, reason, 1);
+                }
+                self.rejected += review.rejected;
                 if let Some(error) = review.error {
                     add(&mut self.errors, error, 1);
                 }
@@ -181,6 +202,7 @@ impl Counts {
             ("reviews", &self.outcomes),
             ("triggers", &self.triggers),
             ("errors", &self.errors),
+            ("held triggers", &self.held),
             ("coverage", &self.coverage),
             ("item kinds", &self.kinds),
             ("item severities", &self.severities),
@@ -193,6 +215,25 @@ impl Counts {
                     .map(|(name, count)| format!("{name} {count}"))
                     .collect();
                 let _ = writeln!(out, "  {name}: {}", parts.join(", "));
+            }
+        }
+        if self.rejected > 0 {
+            let _ = writeln!(out, "  rejected reviews: {}", self.rejected);
+        }
+        for (name, means) in [
+            ("severity", &self.push_seconds_by_severity),
+            ("trigger", &self.push_seconds_by_trigger),
+        ] {
+            if !means.is_empty() {
+                let parts: Vec<_> = means
+                    .iter()
+                    .map(|(name, mean)| format!("{name} {} s", number(mean.value())))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "  from review start to push, by {name}: {}",
+                    parts.join(", ")
+                );
             }
         }
         if self.tool_calls.count > 0 {
@@ -255,6 +296,7 @@ impl Counts {
             (&mut self.outcomes, other.outcomes),
             (&mut self.triggers, other.triggers),
             (&mut self.errors, other.errors),
+            (&mut self.held, other.held),
             (&mut self.coverage, other.coverage),
             (&mut self.kinds, other.kinds),
             (&mut self.severities, other.severities),
@@ -271,9 +313,23 @@ impl Counts {
             (&mut self.output_tokens, other.output_tokens),
             (&mut self.prompt_bytes, other.prompt_bytes),
         ] {
-            into.sum += from.sum;
-            into.count += from.count;
+            into.merge(from);
         }
+        for (into, from) in [
+            (
+                &mut self.push_seconds_by_severity,
+                other.push_seconds_by_severity,
+            ),
+            (
+                &mut self.push_seconds_by_trigger,
+                other.push_seconds_by_trigger,
+            ),
+        ] {
+            for (name, mean) in from {
+                into.entry(name).or_default().merge(mean);
+            }
+        }
+        self.rejected += other.rejected;
         self.hooks.size += other.hooks.size;
         self.tools.size += other.tools.size;
         self.hours.extend(other.hours);
@@ -284,9 +340,16 @@ fn build(store: &Store, days: u64) -> Result<Report> {
     let after = now_ms().saturating_sub(days * 24 * HOUR);
     let (mut followers, mut sessions) = (Group::default(), Group::default());
     let mut total = Counts::default();
+    let mut reviews: HashMap<_, Vec<(u64, String)>> = HashMap::new();
     for entry in store.log().read(after)? {
         let session = session_name(entry.session.as_ref());
         let hour = (session.clone(), entry.at / HOUR);
+        if let (Some(id), Event::Review(review)) = (entry.follower, &entry.event) {
+            for &item in &review.findings {
+                let start = (review.started_at, review.trigger.clone());
+                reviews.entry((id, item)).or_default().push(start);
+            }
+        }
         let follower = entry.follower.map(|id| id.to_string());
         let groups = [
             follower.map(|id| followers.entry(id).or_default()),
@@ -304,14 +367,30 @@ fn build(store: &Store, days: u64) -> Result<Report> {
             continue;
         };
         let mut findings = Counts::default();
-        for record in definition.findings.values() {
+        for (&item, record) in &definition.findings {
             if record.created_at().is_some_and(|at| at >= after) {
                 add(&mut findings.kinds, &record.finding.kind, 1);
                 add(&mut findings.severities, record.finding.rating(), 1);
                 add(&mut findings.statuses, record.status(), 1);
             }
+            let Some(pushed) = record.pushed_at else {
+                continue;
+            };
+            // A reopened item has more than one review.
+            let review = reviews
+                .get(&(id, item))
+                .and_then(|reviews| reviews.iter().rfind(|(started, _)| *started <= pushed));
+            if let Some((started, trigger)) = review {
+                let seconds = Some((pushed - started) / 1000);
+                if let Some(severity) = text(record.finding.rating()) {
+                    let by_severity = &mut findings.push_seconds_by_severity;
+                    by_severity.entry(severity).or_default().add(seconds);
+                }
+                let by_trigger = &mut findings.push_seconds_by_trigger;
+                by_trigger.entry(trigger.clone()).or_default().add(seconds);
+            }
         }
-        if !findings.kinds.is_empty() {
+        if !findings.kinds.is_empty() || !findings.push_seconds_by_trigger.is_empty() {
             let session = session_name(Some(&definition.target.key));
             sessions.entry(session).or_default().merge(findings.clone());
             followers
