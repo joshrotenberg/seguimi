@@ -202,7 +202,7 @@ The policy is fixed. No setting weakens it.
 
 | A reviewer can | A reviewer cannot |
 | --- | --- |
-| Read files. | Read common credential files, `.env` files, key files, `~/.zsh_history`, `~/.bash_history`, or saved Claude Code and Codex sessions. |
+| Read files. | Read common credential files, `.env` files, most private key files, `~/.zsh_history`, `~/.bash_history`, or saved Claude Code and Codex sessions. |
 | Run commands in a read-only sandbox. | Write files or use the network from a command. |
 | Report findings. | Use MCP servers, start other agents or run hooks. |
 

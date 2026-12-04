@@ -955,10 +955,13 @@ fn claude_settings(
             }
         }
     }
-    // With two slashes, a pattern is not limited to the working directory.
-    for pattern in PRIVATE_PATTERNS.map(|pattern| format!("//{pattern}")) {
-        fixed_deny.push(format!("Read({pattern})"));
-        read.push(pattern);
+    // Only the form with two slashes covers files outside the working directory.
+    // Searches and the sandbox on Linux may need the other one.
+    for pattern in PRIVATE_PATTERNS {
+        for pattern in [pattern.to_owned(), format!("//{pattern}")] {
+            fixed_deny.push(format!("Read({pattern})"));
+            read.push(pattern);
+        }
     }
     fixed_deny.extend(
         [

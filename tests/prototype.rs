@@ -2470,8 +2470,12 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
         deny.extend(paths.iter().zip(&read).map(|((_, tree), pattern)| {
             format!("Read({pattern}{})", if *tree { "/**" } else { "" })
         }));
-        read.extend(PRIVATE_PATTERNS.map(|pattern| format!("//{pattern}")));
-        deny.extend(PRIVATE_PATTERNS.map(|pattern| format!("Read(//{pattern})")));
+        for pattern in PRIVATE_PATTERNS {
+            for pattern in [pattern.to_owned(), format!("//{pattern}")] {
+                deny.push(format!("Read({pattern})"));
+                read.push(pattern);
+            }
+        }
         deny.extend(
             [
                 "Bash(security:*)",
