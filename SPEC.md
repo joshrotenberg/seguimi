@@ -380,7 +380,7 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
 Measured on 2026-12-03 on macOS with an optimized build of the `feat/journal`
 branch, one follower with items of 1,500 bytes, and 40 runs of `seguimi hook` per
 case. Times are medians in milliseconds and include starting the process. The
-worst run of a case without a lock was 7.7 ms slower than its median at most.
+slowest run of each case took at most 4 ms more.
 
 | Case | Files, 500 items | Journal, 500 items | Journal, 3,000 items |
 | --- | --- | --- | --- |
@@ -1802,10 +1802,9 @@ JSON documents. Followers and items have generated columns for what is queried.
   often, so registrations do not move in the same change.
 - **Hooks.** A hook opens the journal without creating or migrating it. It
   reads only the items that it can print, through an index, because a follower
-  can have thousands. It
-  writes only when it prints something, or drops reviews that the user no
-  longer wants to see, in one `BEGIN IMMEDIATE` transaction with a 50 ms busy
-  timeout. If the journal is absent, older, newer or busy, the hook prints no
+  can have thousands. It writes only when it prints something, or drops reviews
+  that the user no longer wants to see, in one `BEGIN IMMEDIATE` transaction
+  with a 50 ms busy timeout. If the journal is absent, older, newer or busy, the hook prints no
   item lines and exits 0. The reload line of the upgrade table is the one
   exception. A `UserPromptSubmit` hook sends it at most once an hour per
   session, and a file in `reload-told/` records when. A session
