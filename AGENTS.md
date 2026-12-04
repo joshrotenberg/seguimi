@@ -40,7 +40,8 @@ cargo +1.90 check --all-targets
 - **Tests never touch the real machine.** They do not read or write `~/.claude`, `~/.codex`,
   `~/.config`, `~/.local/state` or `~/.local/share`, and do not start a real `claude` or `codex`. Use
   temporary directories and the fake CLIs. For live tests, point `SEGUIMI_STATE_DIR`,
-  `SEGUIMI_CONFIG` and `SEGUIMI_RUNTIME_DIR` at a scratch directory.
+  `SEGUIMI_CONFIG` and `SEGUIMI_RUNTIME_DIR` at a scratch directory. The last one needs a build with
+  debug assertions, as `cargo build` makes. A release build ignores it.
 - **Tool outputs are compact.** IDs, statuses, titles and counts come first. Long text is cut and
   marked. Lists have small pages, and more detail is an option. Every document that a tool returns
   has a schema.

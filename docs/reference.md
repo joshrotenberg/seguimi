@@ -183,6 +183,9 @@ Host registrations and follower state live under `SEGUIMI_STATE_DIR` or
 items and reviews are in `journal.db`, a SQLite database that needs a local disk.
 Hooks skip a busy database.
 
+Uninstalling keeps this state, the [settings file](settings.md), and the reviewer conversations in
+the history of Claude Code or Codex.
+
 The journal also records the times, counts, sizes, IDs and directories of reviews,
 hook output and tool results. `seguimi report [--days N] [--json]` counts them, for 7
 days by default. When the journal is busy, they go to `review-log.jsonl`. `unfollow`
@@ -198,6 +201,9 @@ A new server restores every follower of its session with its ID, settings, items
 read position and reviewer conversation. It catches up on at most 512 KiB of the
 transcript, and the next review's `transcript_note` says when that skipped something
 or when the transcript was replaced.
+
+When several Codex sessions share a process, a session's followers can return only after its
+first seguimi call.
 
 Each active follower holds a lease. While another server has it, `followers` shows
 `leased_elsewhere`, and the new server keeps trying. After three failed attempts for

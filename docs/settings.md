@@ -39,7 +39,7 @@ effort = "low"
 | `automatic` | `true` | Review on its own. With it off, only `review_now` starts a review. Items of earlier reviews still reach the session. Passing it to `configure` also ends [back-off](reference.md#pace). |
 | `reviews_per_hour` | `12` | Limit for each follower. Zero turns off all reviews, also from `review_now`. |
 | `min_severity` | `medium` | `low`, `medium`, `high` or `critical`. Items below it are only in `updates`. |
-| `capture_diff` | `true` | Whether the reviewer gets diffs of the code changes. `SEGUIMI_CAPTURE_DIFF`, set to `true` or `false`, replaces the value in the settings file for new followers. |
+| `capture_diff` | `true` | Whether the reviewer gets diffs of the code changes. [Other text of the changes](privacy.md#what-is-left-out) can still be sent. `SEGUIMI_CAPTURE_DIFF`, set to `true` or `false`, replaces the value in the settings file for new followers. |
 | `label` | none | A name that shows which reviewer an item is from. Up to 40 characters without double quotes or square brackets. An empty one removes it. Only `follow` and `configure` accept it. |
 
 ## For seguimi

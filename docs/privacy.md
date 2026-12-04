@@ -5,24 +5,36 @@ Reviews send parts of your session to the reviewer's provider. The
 
 ## What a review sends
 
-| Sent | Not sent |
+| Sent | Details |
 | --- | --- |
-| The latest user request and the focus | The whole session. A new follower starts at the latest turn in the last 65,536 bytes of the transcript. |
-| Recent messages of the agent, tool calls and their results | Work inside subagents |
-| Uncommitted and new committed changes, and small untracked text files. [`capture_diff`](settings.md) turns these off. | Changes to files with [private names](../SPEC.md#prompt), such as `.env` or keys. They are listed by name only. |
+| The focus and the latest user request | At most 4 KiB and 8 KiB. |
+| Recent activity: the agent's messages, tool calls and their results | At most 24 KiB. It can contain the text of edits and the contents of files. |
+| Code changes: uncommitted changes, new commits and small untracked text files | At most 32 KiB. |
+| Earlier reviews | When they ran and how they ended. |
+| Earlier items | Titles, short names and statuses, and the reasons for dismissals. Also the titles of open items from the session's other followers, which can use the other provider. |
+| What the reviewer opens: files, and the output of its commands | seguimi does not remove secrets from it. |
 
-- **Limits:** a review gets at most 24 KiB of activity and 32 KiB of changes. Shortened text is
-  marked, and the review's `warnings` say so.
-- **Secrets:** common secret shapes are removed first. Not every secret is recognized.
-- **Private files can still be in the activity.** If the session reads or writes such a file, the
-  tool call is sent, with the same secret removal. A copy under another name is sent like any file.
+From everything else in this table, seguimi removes common secret shapes first. Not every secret is
+recognized. Shortened text is marked, and the review's `warnings` say so.
+
+## What is left out
+
+| Left out | Still sent |
+| --- | --- |
+| Changes to files with [private names](../SPEC.md#prompt), such as `.env` or keys. Only the file name is sent. | Tool calls of the session that read or write such a file, with their results. A copy under another name, if Git does not report it as a copy. |
+| Changes to files that your Claude Code deny rules block, for a Claude reviewer | These changes, for a Codex reviewer |
+| All code changes, with [`capture_diff`](settings.md) set to `false` | The text of edits in tool calls, and files that the reviewer opens |
+| Activity inside subagents | Their file changes |
+| Activity before a new follower's start. It starts at the latest turn in the last 65,536 bytes of the transcript. | Files that the reviewer opens |
 
 ## Who gets it
 
-Claude reviews go to Anthropic and Codex reviews to OpenAI. By default that is the company the
-session already uses. Endpoint variables in the environment, such as `ANTHROPIC_BASE_URL` or
-`OPENAI_BASE_URL`, are passed on and change it. Provider settings in Codex's `config.toml` are not
-used.
+| Reviewer | Goes to |
+| --- | --- |
+| Claude | Anthropic |
+| Claude, with `CLAUDE_CODE_USE_BEDROCK` or `CLAUDE_CODE_USE_VERTEX` on in the environment | AWS or Google |
+| Codex | OpenAI. Provider settings in Codex's `config.toml` are not used, so this can be another company than the session's. |
+| Either, with an endpoint variable in the environment, such as `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` | That endpoint. A URL that contains a password is ignored. |
 
 Reviewer conversations stay in the session history of Claude Code or Codex.
 
@@ -32,9 +44,10 @@ A reviewer can open files itself, and reads are not limited to the repository.
 
 | | Claude reviewer | Codex reviewer |
 | --- | --- | --- |
-| Common credential files, `.env` files, most private key files, shell history, saved sessions | Denied | Denied |
+| Common credential files, `.env` files, most private key files, saved sessions | Denied | Denied |
+| `~/.zsh_history` and `~/.bash_history` | Denied | Denied |
 | Other files | Yes. A search outside the session's directory can be refused, which the review's `warnings` list. | Yes |
-| Deny rules in your Claude Code settings | Followed. Rules in a file that cannot be read are missing. | Not followed |
+| Deny rules in your Claude Code settings | Followed. Rules in a file that cannot be opened are missing. Invalid rules and those over the [limits](../SPEC.md#claude-code) are skipped with a warning. | Not followed |
 | The project's instructions and skills | Not loaded | Not loaded |
 | Your own `~/.codex/AGENTS.md` | Not loaded | Loaded |
 

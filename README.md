@@ -46,13 +46,14 @@ changes. Then:
 1. Open a session in a Git repository and ask it: *Call seguimi's follow tool with {}.*
    This attaches one reviewer, called a follower, to the session.
 2. Give the session a task that edits a file. It is reviewed when the turn ends, or
-   sooner after 15 tool calls.
+   sooner after 15 tool calls. The next automatic review waits five minutes.
 3. Keep working. New items reach the agent with your next prompt or its next tool
    call. Many reviews have none.
 4. To see what happened, ask for `followers`, and for `updates` with the follower's ID.
-   If a review failed, `followers` with `detail:true` has the reason.
+   `coverage` in `followers` says whether the reviewer saw what it needed. If a review
+   failed, `detail:true` adds the reason.
 
-Reviewers come back when you resume the session. A new session starts without one.
+Reviewers [come back](docs/reference.md#restart) when you resume the session. A new session starts without one.
 
 `seguimi skills list` shows guides for choosing reviewers and handling items. The
 agent can read them too.
@@ -114,14 +115,15 @@ No setting weakens this policy.
 
 | A reviewer can | A reviewer cannot |
 | --- | --- |
-| Read files, **also outside the repository** | Read common credential files, `.env` files, most private key files, shell history, or saved sessions |
+| Read files, **also outside the repository** | Read common credential files, `.env` files, most private key files, `~/.zsh_history`, `~/.bash_history`, or saved sessions |
 | Run commands in a read-only sandbox | Write files, or use the network from a command |
 | Report items | Use MCP servers, start agents or run hooks |
 
 - **What is sent:** your latest request, recent messages and tool results, and changed
   code. Common secret patterns are removed, but not every secret is recognized.
+- **What the reviewer opens is sent too:** files and command output, with no secrets removed.
 - **Who gets it:** the reviewer's provider. Claude reviews go to Anthropic and Codex
-  reviews to OpenAI, unless endpoint variables in the environment say otherwise.
+  reviews to OpenAI, unless [variables in the environment](docs/privacy.md#who-gets-it) say otherwise.
 - **Usage:** reviews use your own sign-in or API key and count toward its usage.
 - **Keychain:** on macOS, a Claude reviewer can reach the keychain service. In a test it
   read an item's metadata. Whether it can read a secret is not known.
