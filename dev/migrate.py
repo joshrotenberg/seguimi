@@ -6,7 +6,8 @@ migrate.py items OLD NEW
     followers in the journal. The old build creates a follower, then both
     builds change its items in turn: a session that has not reloaded, the new
     build, the old build after a rollback, and the new build again. Every item,
-    status and comment must still be there.
+    status and comment must still be there, and automatic reviews must stay on
+    or off.
 
 migrate.py journal OLD NEW
     Runs without a reviewer, in a temporary directory. OLD keeps followers in
@@ -20,6 +21,9 @@ migrate.py phase1|phase2 BINARY CWD SESSION PROVIDER REVIEWER LABEL [SECOND_TURN
     build should restore the follower on its own (it adopts it if not), runs a
     review after the second-turn script, and reports whether the reviewer
     resumed the old conversation.
+
+items and journal need builds with debug assertions, as `cargo build` makes
+them. A release build ignores the limits that these modes set.
 
 Each server runs for a session that was registered through `seguimi hook`, as
 a host would at SessionStart."""
@@ -66,6 +70,13 @@ class Server:
         try: return json.loads(res["content"][0]["text"])
         except Exception: return res
 
+    def off(self):
+        """Arguments of follow that turn automatic reviews off, for any build."""
+        tools = self.rpc("tools/list", {})["result"]["tools"]
+        follow = next(tool for tool in tools if tool["name"] == "follow")
+        if "automatic" in follow["inputSchema"]["properties"]: return {"automatic": False}
+        return {"turn_end": False, "interval_seconds": 0, "tool_calls": 0}
+
     def follower(self, fid, all_=False):
         d = self.tool("followers", {"detail": True, "all": all_})
         return next((x for x in d.get("followers", []) if x.get("id") == fid), d)
@@ -85,6 +96,13 @@ def check(name, got, expected):
 SESSION = "deadbeef-0000-0000-0000-000000000000"
 
 
+REMOVED = (
+    "delivery", "stop_block", "block_severity", "rechecks", "turn_end", "tool_calls", "interval_seconds", "min_tool_calls",
+    "min_gap_seconds", "idle_seconds", "lines_per_delivery", "lines_per_hook", "lines_per_hour", "max_items", "max_reopens",
+    "initial_context_bytes", "rotate_after_input_tokens", "timeout_seconds",
+)
+
+
 def prepare(root):
     """A home directory, a working directory and an environment for the builds."""
     cwd, transcript = root / "work", root / f"home/.claude/projects/test/{SESSION}.jsonl"
@@ -97,7 +115,9 @@ def prepare(root):
         (root / "bin" / name).write_text(f'#!/bin/sh\necho "$0 $*" >> "{root}/started"\nexit 1\n')
         (root / "bin" / name).chmod(0o755)
     (root / "config.toml").write_text("")
-    env = {"HOME": str(root / "home"), "PATH": f"{root}/bin:/usr/bin:/bin", "SEGUIMI_STATE_DIR": str(root / "state"), "SEGUIMI_CONFIG": str(root / "config.toml"), "SEGUIMI_RUNTIME_DIR": str(root / "runtime")}
+    # Builds with the settings of round 2 and later take this limit from here.
+    (root / "limits.json").write_text('{"lines_per_delivery": 1}')
+    env = {"SEGUIMI_TEST_LIMITS": str(root / "limits.json"), "HOME": str(root / "home"), "PATH": f"{root}/bin:/usr/bin:/bin", "SEGUIMI_STATE_DIR": str(root / "state"), "SEGUIMI_CONFIG": str(root / "config.toml"), "SEGUIMI_RUNTIME_DIR": str(root / "runtime")}
     return cwd, transcript, env
 
 
@@ -135,17 +155,33 @@ def items(old, new):
             journal.close()
             return rows
 
+        def saved_settings():
+            return json.loads(sql("SELECT doc FROM followers WHERE id = ?", fid)[0][0])["settings"]
+
+        def automatic(binary, change=None):
+            """Whether a build starts reviews by itself, before a change."""
+            server = start(binary, fid)
+            follower = server.follower(fid)
+            settings = follower["settings"]
+            if change is not None: server.tool("configure", {"id": fid, "automatic": change})
+            server.close()
+            if "turn_end" not in settings: return settings["automatic"]
+            return follower["state"] != "paused" and any(settings[key] for key in ("turn_end", "interval_seconds", "tool_calls"))
+
         server = start(old)
         print("old build", server.version, flush=True)
-        reply = server.tool("follow", {"turn_end": False, "interval_seconds": 0, "tool_calls": 0, "lines_per_delivery": 1})
+        off = server.off()
+        reply = server.tool("follow", off)
         fid = reply.get("id") or sys.exit(f"follow: {reply}")
         server.close()
+        # Builds with this setting read it here.
+        sql("UPDATE followers SET doc = json_set(doc, '$.settings.notes_per_delivery', 1) WHERE id = ?", fid)
         for n in range(6): sql("INSERT INTO items (follower, idx, doc) VALUES (?, ?, ?)", fid, n, json.dumps(item(n + 1)))
 
         server = start(old, fid)
         # Newer builds show a value in place of a null, and do not show removed settings.
-        removed = ("delivery", "stop_block", "block_severity", "rechecks")
-        settings = {key: value for key, value in server.follower(fid)["settings"].items() if value is not None and key not in removed}
+        settings = {key: value for key, value in server.follower(fid)["settings"].items() if value is not None and key not in (*REMOVED, "automatic")}
+        saved = saved_settings()
         change = lambda number, action, **more: server.tool("item", {"id": f"{fid}-{number}", "action": action, **more})
         change(1, "ack")
         change(2, "dismiss", text="from the old build")
@@ -164,7 +200,7 @@ def items(old, new):
         kept = server.follower(fid)["settings"]
         check("the new build keeps every setting", {key: kept.get(key) for key in settings}, settings)
         check("the new build pushes", "Item 5" in pushed(new), True)
-        server.tool("configure", {"id": fid, "max_items": 2, "min_gap_seconds": 60})
+        server.tool("configure", {"id": fid, "reviews_per_hour": 9, "min_severity": "low"})
         server.close()
         # What a review by the new build adds. No reviewer runs here.
         coverage = {"level": "partial", "reason": "r"}
@@ -192,10 +228,18 @@ def items(old, new):
         server = start(new, fid)
         check("the next upgrade keeps every item", stored(), expected)
         follower = server.follower(fid)
-        check("new settings survived the rollback", [follower["settings"][key] for key in ("max_items", "min_gap_seconds")], [2, 60])
+        check("new settings survived the rollback", [follower["settings"][key] for key in ("reviews_per_hour", "min_severity")], [9, "low"])
         check("the coverage survived the rollback", follower["last_review"].get("coverage"), coverage)
         check("an item without a severity still has none", change(6, "get").get("severity"), None)
         server.close()
+        if ("automatic" in kept) != ("automatic" in off):
+            # `with_switch` has the setting, and `without` has the settings that it replaced.
+            with_switch, without = (new, old) if "automatic" in kept else (old, new)
+            now = saved_settings()
+            check("the saved values of removed settings are unchanged", {key: now[key] for key in REMOVED if key in saved}, {key: saved[key] for key in REMOVED if key in saved})
+            check("automatic reviews are off in both builds", (automatic(without), automatic(with_switch, True)), (False, False))
+            check("they are on in both after they were turned on", (automatic(without), automatic(with_switch, False)), (True, True))
+            check("and off in both after they were turned off", (automatic(without), automatic(with_switch)), (False, False))
         check("no reviewer was started", (root / "started").exists(), False)
         print("all checks passed", flush=True)
 
@@ -237,7 +281,8 @@ def journal(old, new):
             return [entry["title"] for entry in server.tool("updates", {"id": fid, "limit": 2})["updates"]]
 
         def follow(server):
-            reply = server.tool("follow", {"turn_end": False, "interval_seconds": 0, "tool_calls": 0, "lines_per_delivery": 1})
+            off = server.off()
+            reply = server.tool("follow", off if "automatic" in off else {**off, "lines_per_delivery": 1})
             return reply.get("id") or sys.exit(f"follow: {reply}")
 
         server = start(old)
@@ -334,7 +379,7 @@ def phase(phase, binary, cwd, session, provider, reviewer, label, second=None):
 
     idfile = f"{W}/follower-{label}.id"
     if phase == "phase1":
-        f = tool("follow", {"reviewer": reviewer, "turn_end": False, "interval_seconds": 0, "tool_calls": 0, "timeout_seconds": 240})
+        f = tool("follow", {"reviewer": reviewer, **server.off()})
         print("follow", json.dumps(f)[:300], flush=True); fid = f["id"]; open(idfile, "w").write(fid)
         print("review_now", json.dumps(tool("review_now", {"id": fid}))[:200], flush=True)
         print("after review:", json.dumps(pick(wait(fid, None)), indent=1), flush=True)

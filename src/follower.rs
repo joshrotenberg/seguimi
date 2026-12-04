@@ -15,6 +15,7 @@ use crate::{
     coverage::{self, Coverage},
     findings::{self, Attribution, Range, ReviewReply},
     health::{ErrorClass, Hold, Outcome, frees_at, within_hour},
+    limits::limits,
     log,
     prompt::{self, Context, Known},
     reviewer::{self, Launcher},
@@ -534,6 +535,14 @@ impl Task {
                 self.check(&control, reason, position).await?;
             }
         }
+        // The caller of `review_now` was told that it is queued.
+        if let Some(control) = self.turns.dropped_request() {
+            let progress = &mut self.history.progress;
+            let trigger = self.turns.consume_trigger("manual", false, progress);
+            let mut entry = log_entry(&control, "manual", &trigger);
+            entry.outcome = Outcome::Cancelled;
+            self.record(entry);
+        }
         Ok(())
     }
 
@@ -595,7 +604,7 @@ impl Task {
         }
         let last_review = definition.last_review.as_ref();
         let rotate = last_review.and_then(|last| {
-            let threshold = control.settings.rotate_after_input_tokens;
+            let threshold = limits().rotate_after_input_tokens;
             rotation_reason(last.timed_out, last.input_tokens, threshold)
         });
         self.turns.last_check = Instant::now();
@@ -638,7 +647,7 @@ impl Task {
         entry.duration_ms = state::now_ms().saturating_sub(entry.started_at);
         let Some(completed) = completed else {
             self.turns
-                .restore_trigger(control, trigger, &mut self.history.progress);
+                .restore_trigger(trigger, &mut self.history.progress);
             self.record_cancelled(entry).await;
             return Ok(());
         };
@@ -681,7 +690,7 @@ impl Task {
         let committed = saving.await;
         if let Ok(None) = committed {
             self.turns
-                .restore_trigger(control, trigger, &mut self.history.progress);
+                .restore_trigger(trigger, &mut self.history.progress);
             self.record_cancelled(entry).await;
             return Ok(());
         }
@@ -772,7 +781,7 @@ impl Task {
         let unreviewed = self.history.progress.unreviewed;
         // After a restart, an unchanged tree cannot be told from a changed one.
         let changed = diff_changed && (self.last_diff.is_some() || unreviewed > 0);
-        if reason != "manual" && unreviewed < control.settings.min_tool_calls && !changed {
+        if reason != "manual" && unreviewed < limits().min_tool_calls && !changed {
             if !self.turns.reconfigured() {
                 self.turns
                     .pass_over(reason, Hold::Floor, &mut self.history.progress);
@@ -856,6 +865,10 @@ impl Task {
         let mut entry = log_entry(control, reason, trigger);
         entry.held = held.or(entry.held);
         entry.outcome = Outcome::Skipped;
+        self.record(entry);
+    }
+
+    fn record(&self, entry: log::Review) {
         // It does not wait for the store, because the review log can take it.
         let recorded = self.store.update(self.id, false, |definition| {
             definition.record_review(entry.clone());
@@ -1026,7 +1039,7 @@ impl Task {
         let mut failure = None;
         let reply = match response.reply {
             Ok(mut reply) => {
-                review.dropped = reply.keep(control.settings.max_items);
+                review.dropped = reply.keep(limits().max_items);
                 if reply.skipped > 0 {
                     review
                         .warnings
@@ -1126,7 +1139,7 @@ impl Task {
             });
             let known: Vec<_> = earlier.flatten().into_iter().chain(raised).collect();
             let known = (!known.is_empty()).then(|| known.join("\n"));
-            prompt::review(control.settings.max_items, known.as_deref(), &input.body)
+            prompt::review(limits().max_items, known.as_deref(), &input.body)
         };
         let seen = |id: &str| {
             let key = SessionKey {

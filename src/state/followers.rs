@@ -4,6 +4,32 @@ use super::*;
 use crate::journal::{Event, Follower, Rows, Wanted};
 use crate::log::Entry;
 
+/// Whether every retired trigger of a saved follower is off. One that is missing is on.
+fn triggers_off(doc: &Unknown) -> bool {
+    let trigger = |key| doc.get("settings")?.get(key);
+    TRIGGERS
+        .into_iter()
+        .all(|key| trigger(key).is_some_and(|value| *value == false || *value == 0))
+}
+
+/// Whether a saved follower starts reviews by itself. It is saved as `paused` and the
+/// retired triggers, so that older builds act on it too.
+fn is_automatic(doc: &Unknown) -> bool {
+    doc.get("paused") != Some(&true.into()) && !triggers_off(doc)
+}
+
+/// Leaves what an older build saved as it is, unless that has another meaning.
+fn save_automatic(doc: &mut Unknown, automatic: bool) {
+    if !doc.contains_key("paused") || is_automatic(doc) != automatic {
+        doc.insert("paused".into(), (!automatic).into());
+    }
+    let keep_triggers = !automatic || !triggers_off(doc);
+    if let Some(settings) = doc.get_mut("settings").and_then(Value::as_object_mut) {
+        settings.remove("automatic");
+        settings.retain(|key, _| keep_triggers || !TRIGGERS.contains(&&**key));
+    }
+}
+
 /// A fresh reviewer conversation is told about these reviews.
 pub(super) const KEPT_REVIEWS: u32 = 10;
 
@@ -12,6 +38,7 @@ impl Definition {
         let Value::Object(mut doc) = serde_json::to_value(self)? else {
             unreachable!("a definition is an object");
         };
+        save_automatic(&mut doc, self.settings.automatic);
         let items = match doc.remove("findings") {
             Some(Value::Object(items)) => items,
             _ => unreachable!("findings are an object"),
@@ -34,6 +61,15 @@ impl Definition {
         })
     }
 
+    /// Reads the document of a follower, which older builds saved in a file.
+    pub(super) fn from_doc(mut doc: Unknown) -> Result<Self> {
+        let automatic = is_automatic(&doc);
+        if let Some(settings) = doc.get_mut("settings").and_then(Value::as_object_mut) {
+            settings.insert("automatic".into(), automatic.into());
+        }
+        Ok(serde_json::from_value(doc.into())?)
+    }
+
     pub(super) fn from_rows(follower: Follower) -> Result<Self> {
         let mut doc = follower.doc;
         let items = follower.items.into_iter();
@@ -44,7 +80,7 @@ impl Definition {
                 .collect(),
         );
         doc.insert("last_review".into(), follower.last_review.into());
-        let mut definition: Self = serde_json::from_value(doc.into())?;
+        let mut definition = Self::from_doc(doc)?;
         definition.added = follower.added;
         Ok(definition)
     }

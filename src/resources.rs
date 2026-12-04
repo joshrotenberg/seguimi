@@ -464,6 +464,8 @@ fn static_base(uri: &str) -> Option<String> {
 
 enum Request {
     Other,
+    /// A call of a tool that no longer exists, and the value of `automatic` for it.
+    Retired(&'static str, bool),
     List(bool),
     ReadQuery(String, Uri, String),
     /// A read under another form of the URI, which the reply keeps.
@@ -533,7 +535,11 @@ impl TowerService<RouterRequest> for Service {
                 if params.name == "finding" {
                     params.name = "item".into();
                 }
-                Request::Other
+                match &*params.name {
+                    "pause" => Request::Retired("pause", false),
+                    "resume" => Request::Retired("resume", true),
+                    _ => Request::Other,
+                }
             }
             McpRequest::ListTools(_) | McpRequest::ListResourceTemplates(_) => Request::Other,
             _ => return self.router.call(request),
@@ -550,6 +556,16 @@ impl TowerService<RouterRequest> for Service {
             let mut response = router.call(request).await?;
             match operation {
                 Request::Other => {}
+                // A resumed session keeps the tool definitions of an older build.
+                Request::Retired(tool, automatic) => {
+                    let error = format!(
+                        "{tool} no longer exists. Use configure with automatic set to {automatic}."
+                    );
+                    response.inner = app
+                        .respond::<Value>(tool, None, Err(error.into()))
+                        .map(McpResponse::CallTool)
+                        .map_err(|error| internal(&error.into()));
+                }
                 Request::StaticRead(uri) => {
                     if let Ok(McpResponse::ReadResource(result)) = &mut response.inner {
                         for content in &mut result.contents {

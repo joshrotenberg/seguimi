@@ -70,6 +70,10 @@ fn definition(session: &str, findings: &[&str]) -> Definition {
     .unwrap()
 }
 
+fn automatic(store: &Store, id: Uuid) -> bool {
+    store.get(id).unwrap().unwrap().settings.automatic
+}
+
 fn document(definition: &Definition) -> Value {
     serde_json::to_value(definition).unwrap()
 }
@@ -128,7 +132,7 @@ fn a_change_is_kept_only_when_it_returns_a_value() {
     let written = definition("a", &[]);
     store.create(&written).unwrap();
     let dropped = store.update(written.id, true, |definition| {
-        definition.paused = true;
+        definition.settings.automatic = false;
         Ok(None::<()>)
     });
     assert!(dropped.unwrap().is_none());
@@ -139,13 +143,13 @@ fn a_change_is_kept_only_when_it_returns_a_value() {
             })
             .is_err()
     );
-    assert!(!store.get(written.id).unwrap().unwrap().paused);
+    assert!(automatic(&store, written.id));
     let kept = store.update(written.id, true, |definition| {
-        definition.paused = true;
+        definition.settings.automatic = false;
         Ok(Some(7))
     });
     assert_eq!(kept.unwrap(), Some(7));
-    assert!(store.get(written.id).unwrap().unwrap().paused);
+    assert!(!automatic(&store, written.id));
     assert!(
         store
             .update(Uuid::new_v4(), true, |_| Ok(Some(())))
@@ -260,10 +264,10 @@ fn a_store_call_inside_a_change_reads_the_last_commit() {
     let written = definition("a", &[]);
     store.create(&written).unwrap();
     let seen = store.update(written.id, true, |definition| {
-        definition.paused = true;
-        Ok(store.get(written.id)?.map(|saved| saved.paused))
+        definition.settings.automatic = false;
+        Ok(store.get(written.id)?.map(|saved| saved.settings.automatic))
     });
-    assert_eq!(seen.unwrap(), Some(false));
+    assert_eq!(seen.unwrap(), Some(true));
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         store.update(written.id, true, |_| -> Result<Option<()>> {
             panic!("in a change")
@@ -345,7 +349,7 @@ fn a_batch_keeps_the_changes_that_return_a_value() {
                 Ok(None::<()>)
             })?;
             batch.update(ids[0], |definition| {
-                definition.paused = true;
+                definition.settings.automatic = false;
                 Ok(Some(definition.cursor))
             })
         },
@@ -356,7 +360,7 @@ fn a_batch_keeps_the_changes_that_return_a_value() {
         // A hook does not need to read the items it keeps.
         assert_eq!((saved.cursor, saved.findings.len()), (5, 2));
     }
-    assert!(store.get(ids[0]).unwrap().unwrap().paused);
+    assert!(!automatic(&store, ids[0]));
 }
 
 #[test]
@@ -591,4 +595,159 @@ fn old_history_is_removed_and_old_open_items_expire() {
         let rows: i64 = journal.query_row(&query, [], |row| row.get(0)).unwrap();
         assert_eq!(rows, 0, "{table}");
     }
+}
+
+/// Whether a build before `automatic` starts reviews for a saved follower.
+fn older_build_reviews(doc: &Value) -> bool {
+    let settings = &doc["settings"];
+    let off = |key: &str| settings[key] == false || settings[key] == 0;
+    doc["paused"] == false
+        && !["turn_end", "interval_seconds", "tool_calls"]
+            .iter()
+            .all(|it| off(it))
+}
+
+#[test]
+fn older_builds_and_this_one_agree_on_automatic_reviews() {
+    let off = json!({"turn_end":false, "interval_seconds":0, "tool_calls":0, "max_items":9});
+    for (paused, settings, expected) in [
+        (false, json!({}), true),
+        (true, json!({}), false),
+        (false, off.clone(), false),
+        (true, off, false),
+        (false, json!({"turn_end":false, "interval_seconds":0}), true),
+        (
+            false,
+            json!({"turn_end":false, "interval_seconds":0, "tool_calls":5}),
+            true,
+        ),
+        (true, json!({"turn_end":true, "max_items":9}), false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = open(root.path());
+        let id = {
+            let written = definition("a", &[]);
+            store.create(&written).unwrap();
+            written.id
+        };
+        let journal = rusqlite::Connection::open(store.journal_path()).unwrap();
+        let saved = || {
+            let doc: String = journal
+                .query_row("SELECT doc FROM followers", [], |row| row.get(0))
+                .unwrap();
+            serde_json::from_str::<Value>(&doc).unwrap()
+        };
+        let mut old = saved();
+        old["paused"] = paused.into();
+        old["settings"] = settings.clone();
+        journal
+            .execute("UPDATE followers SET doc = ?1", [old.to_string()])
+            .unwrap();
+        assert_eq!(automatic(&store, id), expected, "{paused} {settings}");
+
+        store.update(id, true, |_| Ok(Some(()))).unwrap();
+        let kept = saved();
+        assert_eq!(kept["paused"], paused);
+        for (key, value) in settings.as_object().unwrap() {
+            assert_eq!(kept["settings"][key], *value, "{paused} {settings}");
+        }
+        for switched in [!expected, expected] {
+            let switch = |definition: &mut Definition| {
+                definition.settings.automatic = switched;
+                Ok(Some(()))
+            };
+            store.update(id, true, switch).unwrap();
+            assert_eq!(automatic(&store, id), switched);
+            let saved = saved();
+            assert_eq!(older_build_reviews(&saved), switched, "{saved}");
+            assert!(saved["settings"].get("automatic").is_none());
+            assert_eq!(
+                saved["settings"].get("max_items"),
+                settings.get("max_items")
+            );
+        }
+    }
+}
+
+/// A follower as an older server left it.
+fn left_by(version: u64, changes: &Value) -> Definition {
+    let mut doc = document(&definition("a", &["waiting"]));
+    doc["version"] = version.into();
+    doc["version_at"] = doc["activated_at"].clone();
+    for (key, value) in changes.as_object().unwrap() {
+        match (value.as_object(), doc[key].as_object_mut()) {
+            (Some(new), Some(old)) => old.extend(new.clone()),
+            _ => doc[key] = value.clone(),
+        }
+    }
+    let Value::Object(doc) = doc else {
+        unreachable!()
+    };
+    Definition::from_doc(doc).unwrap()
+}
+
+#[test]
+fn notices_that_quiet_kept_back_can_be_raised_again() {
+    let untold = json!({"active":true, "told":false});
+    let left = |delivery| {
+        let mut definition = left_by(
+            0,
+            &json!({
+                "settings":{"delivery":delivery}, "health":{"blind":untold},
+                "raised_again":{"0":{"position":1,"told":false}, "1":{"position":2,"told":true}},
+            }),
+        );
+        definition.take_over();
+        document(&definition)
+    };
+    let quiet = left("quiet");
+    assert_eq!(
+        quiet["raised_again"],
+        json!({"1":{"position":2,"told":true}})
+    );
+    assert_eq!(quiet["health"]["blind"]["active"], false);
+    assert_eq!(quiet["health"]["blind"]["told"], false);
+    let offered = left("offer");
+    assert_eq!(offered["raised_again"]["0"]["told"], false);
+    assert_eq!(offered["health"]["blind"]["active"], true);
+}
+
+#[test]
+fn items_that_the_last_build_held_back_stay_held_back() {
+    for (version, delivery, before, after) in [
+        (0, "offer", false, true),
+        (0, "push", false, false),
+        (2, "offer", true, true),
+        (2, "offer", false, false),
+    ] {
+        let settings = json!({"settings":{"delivery":delivery}});
+        let mut definition = left_by(version, &settings);
+        definition.findings.get_mut(&0).unwrap().held_back = before;
+        definition.take_over();
+        assert_eq!(
+            definition.findings[&0].held_back, after,
+            "{version} {delivery}"
+        );
+    }
+}
+
+#[test]
+fn a_follower_names_the_retired_settings_that_it_was_saved_with() {
+    let warning = |version, changes: Value| left_by(version, &changes).take_over();
+    assert_eq!(
+        warning(2, json!({"settings":{"turn_end":true, "max_items":3}})),
+        None
+    );
+    let text = warning(2, json!({"settings":{"tool_calls":5, "max_items":9}})).unwrap();
+    assert!(
+        text.contains("retired settings: max_items, tool_calls."),
+        "{text}"
+    );
+    assert!(text.ends_with("automatic is true instead."), "{text}");
+    let text = warning(2, json!({"reviewer_timeout":{"secs":60,"nanos":0}})).unwrap();
+    assert!(
+        text.contains("retired settings: timeout_seconds."),
+        "{text}"
+    );
+    assert_eq!(warning(VERSION, json!({"settings":{"max_items":9}})), None);
 }

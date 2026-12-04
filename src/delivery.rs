@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    config::{Settings, Severity},
+    config::Severity,
     health::{frees_at, within_hour},
+    limits::limits,
     log::{self, Entry, Size},
     storage::{SessionKey, now_ms},
 };
@@ -37,8 +38,8 @@ pub struct Sent {
 
 impl Sent {
     /// When the next item line is possible, if the hourly limit is spent.
-    pub fn returns_at(&self, limit: usize, now: u64) -> Option<u64> {
-        frees_at(&self.lines, limit, now)
+    pub fn returns_at(&self, now: u64) -> Option<u64> {
+        frees_at(&self.lines, limits().lines_per_hour, now)
     }
 }
 
@@ -103,16 +104,17 @@ impl Outgoing {
     }
 
     /// Reserves the line of an item, if the limits allow one more.
-    pub fn reserve(&mut self, follower: Uuid, settings: &Settings, sent: &Sent) -> bool {
+    pub fn reserve(&mut self, follower: Uuid, sent: &Sent) -> bool {
         let now = now_ms();
         let all = self.reserved.values().sum::<usize>();
         let own = self.reserved.get(&follower).copied().unwrap_or_default();
         // Lines that were added are in `sent` already.
         let open = own - self.own_items(follower);
         let recent = sent.lines.iter().filter(|at| within_hour(**at, now));
-        if own >= settings.lines_per_delivery
-            || all >= settings.lines_per_hook
-            || recent.count() + open >= settings.lines_per_hour
+        let limits = limits();
+        if own >= limits.lines_per_delivery
+            || all >= limits.lines_per_hook
+            || recent.count() + open >= limits.lines_per_hour
         {
             return false;
         }
@@ -125,7 +127,6 @@ impl Outgoing {
     pub fn item(
         &mut self,
         follower: Uuid,
-        settings: &Settings,
         sent: &mut Sent,
         heading: &'static str,
         line: &str,
@@ -133,9 +134,7 @@ impl Outgoing {
         let now = now_ms();
         let reserved = self.reserved.get(&follower).copied().unwrap_or_default();
         // Another hook may have used the hour's lines since.
-        if self.own_items(follower) >= reserved
-            || sent.returns_at(settings.lines_per_hour, now).is_some()
-        {
+        if self.own_items(follower) >= reserved || sent.returns_at(now).is_some() {
             return false;
         }
         let limit = MAX_CONTEXT_BYTES - RESERVED_BYTES;
@@ -154,15 +153,9 @@ impl Outgoing {
 
     /// Counts items that `item` refused, for the waiting line. A follower that has
     /// spent its hourly limit gets one such line an hour. Returns whether it counts.
-    pub fn wait(
-        &mut self,
-        count: usize,
-        highest: Severity,
-        settings: &Settings,
-        sent: &mut Sent,
-    ) -> bool {
+    pub fn wait(&mut self, count: usize, highest: Severity, sent: &mut Sent) -> bool {
         let now = now_ms();
-        if sent.returns_at(settings.lines_per_hour, now).is_some() {
+        if sent.returns_at(now).is_some() {
             if sent.waiting_at.is_some_and(|at| within_hour(at, now)) {
                 return false;
             }
