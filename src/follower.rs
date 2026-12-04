@@ -798,7 +798,7 @@ struct ConsumedTrigger {
 
 impl Task {
     async fn run(mut self, _lease: Lease) -> Result<()> {
-        let (store, id) = (self.store.clone(), self.id);
+        let (store, id, stopped) = (self.store.clone(), self.id, self.stopped.clone());
         let reviewing = self.reviewing.clone();
         let ended = tokio::spawn(async move { self.poll().await }).await;
         reviewing.store(false, Ordering::Relaxed);
@@ -807,7 +807,7 @@ impl Task {
         };
         let error = bounded_redaction(&error, 1024);
         let recorded = store
-            .update_patiently(id, |definition| {
+            .update_when_free(id, stopped, |definition| {
                 definition.error = Some(error.clone());
                 definition.health.task_ended();
                 Ok(Some(()))
@@ -863,12 +863,12 @@ impl Task {
         if let Some(directory) = directory.filter(|directory| *directory != self.cwd) {
             self.cwd = directory;
             self.last_diff = None;
-            let moved = self.store.update_patiently(self.id, |definition| {
+            self.save(|definition| {
                 definition.target.cwd = Some(self.cwd.clone());
                 definition.started_in = Some(self.started_in.clone());
                 Ok(Some(()))
-            });
-            unless_busy(self.id, moved.await)?;
+            })
+            .await?;
         }
         Ok(())
     }
@@ -913,7 +913,11 @@ impl Task {
         reason: &'static str,
         position: u64,
     ) -> Result<()> {
-        let Some(definition) = unless_busy(self.id, self.store.get(self.id))?.flatten() else {
+        let saved = match self.store.get(self.id) {
+            Err(error) if state::is_busy(&error) => return Ok(()),
+            saved => saved?,
+        };
+        let Some(definition) = saved else {
             return Ok(());
         };
         if definition.review_generation != control.generation {
@@ -1063,93 +1067,87 @@ impl Task {
         };
         let mut failures = None;
         let read_at = completed.review.read_at.unwrap_or_default();
-        let saved = self.store.update_patiently(self.id, |definition| {
-            if definition.review_generation != control.generation {
-                return Ok(None);
-            }
-            let updates = definition.update_count();
-            entry.repeats = definition.apply_review(
-                &rechecks,
-                completed.reply,
-                &completed.attribution,
-                range,
-                read_at,
-            );
-            let at = completed.attribution.completed_at;
-            entry.findings = definition
-                .updates_after(updates)
-                .map(|(_, index)| index)
-                .collect();
-            if let Some(class) = completed.failure {
-                definition.health.failed(class, at);
-                entry.outcome = Outcome::Failed;
-            } else {
-                definition.health.clear_failures(at);
-                let outcome = if definition.update_count() > updates {
-                    Outcome::Items
-                } else {
-                    Outcome::Nothing
-                };
-                definition.health.record(outcome, at);
-                entry.outcome = outcome;
-            }
-            definition.tell_later(entry.clone());
-            failures = definition.health.failures;
-            if completed.review.reviewer_session.is_some() {
-                let fresh = matches!(
-                    completed.review.reviewer_start,
-                    Some(
-                        ReviewerStart::Fresh
-                            | ReviewerStart::FreshAfterRestart
-                            | ReviewerStart::Rotated
-                    )
+        let committed = self
+            .save(|definition| {
+                if definition.review_generation != control.generation {
+                    return Ok(None);
+                }
+                let updates = definition.update_count();
+                entry.repeats = definition.apply_review(
+                    &rechecks,
+                    completed.reply,
+                    &completed.attribution,
+                    range,
+                    read_at,
                 );
-                if !fresh || succeeded || definition.saved_session.is_none() {
-                    definition.reviewer_reviews = if fresh {
-                        1
+                let at = completed.attribution.completed_at;
+                entry.findings = definition
+                    .updates_after(updates)
+                    .map(|(_, index)| index)
+                    .collect();
+                if let Some(class) = completed.failure {
+                    definition.health.failed(class, at);
+                    entry.outcome = Outcome::Failed;
+                } else {
+                    definition.health.clear_failures(at);
+                    let outcome = if definition.update_count() > updates {
+                        Outcome::Items
                     } else {
-                        definition.reviewer_reviews.saturating_add(1)
+                        Outcome::Nothing
                     };
+                    definition.health.record(outcome, at);
+                    entry.outcome = outcome;
                 }
-            }
-            if succeeded {
-                definition.saved_session = completed.saved;
-                if next_mark.is_some() {
-                    definition.commit_mark = next_mark;
+                definition.tell_later(entry.clone());
+                failures = definition.health.failures;
+                if completed.review.reviewer_session.is_some() {
+                    let fresh = matches!(
+                        completed.review.reviewer_start,
+                        Some(
+                            ReviewerStart::Fresh
+                                | ReviewerStart::FreshAfterRestart
+                                | ReviewerStart::Rotated
+                        )
+                    );
+                    if !fresh || succeeded || definition.saved_session.is_none() {
+                        definition.reviewer_reviews = if fresh {
+                            1
+                        } else {
+                            definition.reviewer_reviews.saturating_add(1)
+                        };
+                    }
                 }
-            }
-            if (succeeded || definition.transcript.is_none())
-                && let Ok(checkpoint) = checkpoint
-            {
-                definition.transcript = Some(checkpoint);
-            }
-            definition
-                .attempted_rechecks
-                .clone_from(&self.attempted_rechecks);
-            if succeeded {
+                if succeeded {
+                    definition.saved_session = completed.saved;
+                    if next_mark.is_some() {
+                        definition.commit_mark = next_mark;
+                    }
+                }
+                if (succeeded || definition.transcript.is_none())
+                    && let Ok(checkpoint) = checkpoint
+                {
+                    definition.transcript = Some(checkpoint);
+                }
                 definition
                     .attempted_rechecks
-                    .extend(rechecks.iter().map(|recheck| recheck.token));
-            }
-            let mut review = completed.review;
-            review.repeats = entry.repeats;
-            for index in entry.findings.iter().collect::<BTreeSet<_>>() {
-                if let Some(record) = definition.findings.get(index) {
-                    let severity = record.finding.severity.label().to_owned();
-                    *review.findings.entry(severity).or_default() += 1;
+                    .clone_from(&self.attempted_rechecks);
+                if succeeded {
+                    definition
+                        .attempted_rechecks
+                        .extend(rechecks.iter().map(|recheck| recheck.token));
                 }
-            }
-            definition.last_review = Some(review);
-            Ok(Some(()))
-        });
-        let Some(committed) = unless_busy(self.id, saved.await)? else {
-            // The next review covers the same activity. This one still counts,
-            // so a store that stays busy cannot start one after another.
-            entry.outcome = Outcome::Failed;
-            entry.error.get_or_insert(ErrorClass::Other);
-            self.log(entry);
-            return Ok(());
-        };
+                let mut review = completed.review;
+                review.repeats = entry.repeats;
+                for index in entry.findings.iter().collect::<BTreeSet<_>>() {
+                    if let Some(record) = definition.findings.get(index) {
+                        let severity = record.finding.severity.label().to_owned();
+                        *review.findings.entry(severity).or_default() += 1;
+                    }
+                }
+                definition.last_review = Some(review);
+                Ok(Some(()))
+            })
+            .await?;
         if committed.is_none() {
             self.restore_trigger(control, trigger);
             self.record_cancelled(entry).await;
@@ -1182,6 +1180,14 @@ impl Task {
         Ok(())
     }
 
+    async fn save<T>(
+        &self,
+        change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let stopped = self.stopped.clone();
+        self.store.update_when_free(self.id, stopped, change).await
+    }
+
     fn log(&self, entry: log::Review) {
         let session = SessionKey {
             provider: self.history.file.provider,
@@ -1208,15 +1214,16 @@ impl Task {
     async fn record_cancelled(&self, mut entry: log::Review) {
         entry.outcome = Outcome::Cancelled;
         entry.findings.clear();
-        let recorded = self.store.update_patiently(self.id, |definition| {
-            definition
-                .health
-                .record(Outcome::Cancelled, state::now_ms());
-            definition.tell_later(entry.clone());
-            Ok(Some(()))
-        });
-        let recorded = recorded.await;
-        self.log(entry);
+        self.log(entry.clone());
+        let recorded = self
+            .save(|definition| {
+                definition
+                    .health
+                    .record(Outcome::Cancelled, state::now_ms());
+                definition.tell_later(entry);
+                Ok(Some(()))
+            })
+            .await;
         if let Err(error) = recorded {
             eprintln!(
                 "seguimi: could not record a cancelled review of {}: {}",
@@ -1441,15 +1448,17 @@ impl Task {
         let rotated = review.rotation_reason.is_some();
         if rotated {
             // Discard the old conversation even if this launch fails.
-            let cleared = self.store.update_patiently(self.id, |definition| {
-                if definition.review_generation != control.generation {
-                    return Ok(None);
-                }
-                definition.saved_session = None;
-                definition.reviewer_reviews = 0;
-                Ok(Some(()))
-            });
-            if unless_busy(self.id, cleared.await)?.flatten().is_none() {
+            let cleared = self
+                .save(|definition| {
+                    if definition.review_generation != control.generation {
+                        return Ok(None);
+                    }
+                    definition.saved_session = None;
+                    definition.reviewer_reviews = 0;
+                    Ok(Some(()))
+                })
+                .await?;
+            if cleared.is_none() {
                 return Ok(None);
             }
         }
@@ -1652,17 +1661,6 @@ struct CompletedReview {
 }
 
 /// Why a follower's task ended, unless it was asked to stop.
-/// A busy store does not end the follower. `None` means that nothing was saved.
-fn unless_busy<T>(id: Uuid, result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Err(error) if state::is_busy(&error) => {
-            eprintln!("seguimi: follower {id} could not save its state: {error}");
-            Ok(None)
-        }
-        result => result.map(Some),
-    }
-}
-
 fn end_error(ended: std::result::Result<Result<()>, JoinError>) -> Option<String> {
     match ended {
         Ok(result) => result.err().map(|error| error.to_string()),

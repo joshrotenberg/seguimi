@@ -1700,21 +1700,21 @@ JSON documents with generated columns for what is queried.
   today. Session identity is the class of defect that has returned most
   often, so registrations do not move in the same change.
 - **Hooks.** A hook opens the journal without creating or migrating it. It
-  writes only when it prints something, in one `BEGIN IMMEDIATE` transaction
-  with a 50 ms busy timeout. If the journal is absent, older, newer or busy,
-  the hook prints no item lines and exits 0. The reload line of the upgrade
-  table is the one exception: the file that records status lines for the
-  session records that it was sent, and it is sent at most once an hour per
-  session. A session with a reviewer record gets no output when the journal
-  cannot be read. The follower's server counts user prompts since an item was
-  pushed, from the transcript.
+  writes only when it prints something, or drops reviews that the user no
+  longer wants to see, in one `BEGIN IMMEDIATE` transaction with a 50 ms busy
+  timeout. If the journal is absent, older, newer or busy, the hook prints no
+  item lines and exits 0. The reload line of the upgrade table is the one
+  exception: the file that records status lines for the session records that
+  it was sent, and it is sent at most once an hour per session. A session
+  with a reviewer record gets no output when the journal cannot be read. The
+  follower's server counts user prompts since an item was pushed, from the
+  transcript.
 - **Servers.** A server runs on one thread, so a single attempt waits at most
-  100 ms for the store. The follower task retries a busy store for up to 5
-  seconds without blocking, and does not end. A review that still cannot be
-  saved counts against `reviews_per_hour`, and the next one covers the same
-  activity. A tool call reports that the store is busy. The import and the
-  retention pass commit one follower at a time. Hook time under a held write
-  lock is measured and recorded under Status.
+  100 ms for the store. The follower task keeps a finished review and tries a
+  busy store again every second, until it is free or the follower is stopped.
+  The server does other work in between. A tool call reports that the store
+  is busy. The import and the retention pass commit one follower at a time.
+  Hook time under a held write lock is measured and recorded under Status.
 - **Files.** `journal.db` and its `-wal` and `-shm` files have mode 0600, like
   the follower files. A damaged journal is left in place, and the error says
   how to move it aside and how to bring back imported followers.

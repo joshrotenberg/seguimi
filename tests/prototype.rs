@@ -8318,7 +8318,7 @@ fn pausing_during_the_first_reviewer_turn_suppresses_the_json_retry() {
 
 #[test]
 fn a_busy_store_delays_a_review_and_does_not_end_the_follower() {
-    for (hold, reviews) in [(1, 1), (7, 2)] {
+    for released in [true, false] {
         let fixture = Fixture::new();
         let transcript = fixture.transcript("claude");
         let provider = fixture.root().join("codex");
@@ -8329,22 +8329,13 @@ fn a_busy_store_delays_a_review_and_does_not_end_the_follower() {
         wait_until(|| fixture.launches("codex").len() == 1);
         let held = fixture.hold_store(&id);
         fs::write(provider.join("release-review"), "").unwrap();
-        thread::sleep(Duration::from_secs(hold));
-        drop(held);
-        if reviews == 2 {
-            // It gave up after 5 seconds, and the next review covers the same work.
-            assert_eq!(peer.follower(&id)["active"], true);
-            assert_eq!(peer.follower(&id)["items"]["total"], 0);
-            append_claude_turn(&fixture, &transcript, "Go on", "Second pass");
+        thread::sleep(Duration::from_secs(2));
+        if released {
+            drop(held);
+            peer.wait_reviews(&id, 1);
+            assert_eq!(fixture.launches("codex").len(), 1);
         }
-        peer.wait_reviews(&id, 1);
-        assert_eq!(fixture.launches("codex").len(), reviews);
-        assert!(
-            fixture
-                .last_launch("codex")
-                .read("stdin")
-                .contains("First pass")
-        );
+        // A server that still waits can stop.
         assert!(peer.close().unwrap().success());
         fixture.assert_stopped("codex");
     }
@@ -8368,7 +8359,12 @@ fn a_hook_without_a_usable_journal_says_nothing_and_leaves_it_alone() {
     fs::remove_file(record).unwrap();
     assert!(hook().is_none());
     assert_eq!(fixture.registered().len(), 1);
-    assert!(!fixture.root().join("state/journal.db").exists());
+    let file = fixture.root().join("state/journal.db");
+    assert!(!file.exists());
+    // A server has created it and not yet set it up.
+    fs::write(&file, "").unwrap();
+    assert!(hook().is_none());
+    assert_eq!(fs::metadata(&file).unwrap().len(), 0);
 
     fixture.seed("push", 1);
     let journal = fixture.journal();
@@ -8390,7 +8386,11 @@ fn a_hook_without_a_usable_journal_says_nothing_and_leaves_it_alone() {
     let held = fixture.hold_store(ID);
     assert!(hook().is_none());
     drop(held);
+    drop(journal);
     assert!(added_context(&hook().unwrap()).contains("Marker 01"));
+    // The last connection left the log for a server.
+    let log = fixture.root().join("state/journal.db-wal");
+    assert!(fs::metadata(log).unwrap().len() > 0);
 }
 
 /// A host CLI that records its plugin commands and lists what they installed.

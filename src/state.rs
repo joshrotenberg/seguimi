@@ -11,7 +11,7 @@ use crate::session::Provider;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tempfile::NamedTempFile;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::{
@@ -1537,22 +1537,28 @@ impl Store {
         Ok(result)
     }
 
-    /// Like `update`, but waits for a busy store without holding the thread.
-    pub async fn update_patiently<T>(
+    /// Like `update`, but tries a busy store again until it is free or the
+    /// follower is stopped, which returns `None`. Other work of the server goes
+    /// on in between.
+    pub async fn update_when_free<T>(
         &self,
         id: Uuid,
+        mut stopped: watch::Receiver<bool>,
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        const PATIENCE: Duration = Duration::from_secs(5);
-        let deadline = Instant::now() + PATIENCE;
+        // An attempt can block the server for 100 ms.
+        const PAUSE: Duration = Duration::from_secs(1);
         let mut change = Some(change);
         loop {
             let result = self.update(id, true, |definition| {
                 change.take().expect("runs once")(definition)
             });
             match result {
-                Err(error) if is_busy(&error) && change.is_some() && Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                Err(error) if is_busy(&error) && change.is_some() => {
+                    let stop = stopped.wait_for(|stopped| *stopped);
+                    if tokio::time::timeout(PAUSE, stop).await.is_ok() {
+                        return Ok(None);
+                    }
                 }
                 result => return result,
             }
