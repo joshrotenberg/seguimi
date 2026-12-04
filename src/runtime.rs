@@ -1,7 +1,7 @@
 use crate::{
     Result,
     process::{self, Identity},
-    state,
+    storage,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -299,7 +299,7 @@ pub struct Registration(PathBuf);
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let _ = state::remove_file(&self.0);
+        let _ = storage::remove_file(&self.0);
     }
 }
 
@@ -323,7 +323,7 @@ pub fn publish(
             let entry = entry?;
             let name = entry.file_name();
             let stale = name.to_str().is_some_and(|name| {
-                if let Some(identity) = state::registration_host(name)
+                if let Some(identity) = storage::registration_host(name)
                     && path_for(&dir, identity) == entry.path()
                 {
                     return !process::live(identity);
@@ -337,11 +337,11 @@ pub fn publish(
                         .is_some_and(|age| age.as_secs() >= 300)
             });
             if stale {
-                let _ = state::remove_file(&entry.path());
+                let _ = storage::remove_file(&entry.path());
             }
         }
         let path = path_for(&dir, identity);
-        state::write(
+        storage::write(
             &path,
             &Breadcrumb {
                 identity,
@@ -385,15 +385,15 @@ mod tests {
         let identity = Identity { pid: 17, start: 21 };
         let path = path_for(&servers, identity);
         assert!(paths.prepare_breadcrumbs(false).is_err());
-        state::write(&path, &serde_json::json!({"depth":2,"max_depth":7})).unwrap();
+        storage::write(&path, &serde_json::json!({"depth":2,"max_depth":7})).unwrap();
         let ancestor = find_ancestor(&paths, std::iter::once(identity)).unwrap();
         assert_eq!((ancestor.depth, ancestor.max_depth), (2, 7));
         assert_eq!(ancestor.state_dir, paths.legacy);
 
-        state::write(&path, &2).unwrap();
+        storage::write(&path, &2).unwrap();
         let ancestor = find_ancestor(&paths, std::iter::once(identity)).unwrap();
         assert_eq!((ancestor.depth, ancestor.max_depth), (2, 1));
-        state::write(&path.with_extension("limit"), &9).unwrap();
+        storage::write(&path.with_extension("limit"), &9).unwrap();
         let ancestor = find_ancestor(&paths, std::iter::once(identity)).unwrap();
         assert_eq!((ancestor.depth, ancestor.max_depth), (2, 9));
         assert_eq!(read_record::<u64>(&path).unwrap(), Some(2));

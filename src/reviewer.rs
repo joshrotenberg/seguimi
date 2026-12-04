@@ -23,7 +23,7 @@ use crate::{
     config::{self, Effort, ReviewerPlan, validate_model},
     deny::{DeniedFiles, ImportedRules},
     session::{self, Provider},
-    state::{SessionKey, Store},
+    storage::{ReviewProcesses, SessionKey},
     text,
 };
 
@@ -53,7 +53,7 @@ pub fn exec_registered_review() -> Option<Result<()>> {
     (args.next()? == REVIEW_EXEC).then(|| {
         let registration = args.next().ok_or("Missing reviewer launch registration.")?;
         let launch: ReviewLaunch = serde_json::from_slice(registration.as_encoded_bytes())?;
-        let store = Store::new(std::ffi::OsString::from_vec(launch.state_dir).into());
+        let store = ReviewProcesses::new(std::ffi::OsString::from_vec(launch.state_dir).as_ref());
         store.register_review_process(launch.follower, launch.ticket, launch.parent)?;
         let binary = std::ffi::OsString::from_vec(launch.binary);
         // Exec preserves the registered PID, start time and process group.
@@ -127,7 +127,7 @@ impl Launcher {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Review cancelled.".into());
         }
-        let store = Store::new(self.state_dir.clone());
+        let store = ReviewProcesses::new(&self.state_dir);
         // On Linux, the path no longer exists after the running binary is
         // replaced. The review then runs without a process record.
         let shim = std::env::current_exe()

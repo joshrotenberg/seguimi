@@ -14,7 +14,7 @@ use tokio::{io::AsyncReadExt, process::Command, time::Instant};
 use crate::{
     deny::DeniedFiles,
     session::redact,
-    state::{self, CommitMark},
+    storage::{self, CommitMark},
     text::{self, bounded_redaction},
 };
 
@@ -189,7 +189,7 @@ fn commits_since<'a>(reflog: &'a str, mark: &CommitMark) -> Vec<&'a str> {
     let position = mark.reflog_entry.and_then(|saved| {
         reflog
             .lines()
-            .position(|line| state::content_hash(line.as_bytes()) == saved)
+            .position(|line| storage::content_hash(line.as_bytes()) == saved)
     });
     let mut commits = Vec::new();
     let mut amended = false;
@@ -275,9 +275,9 @@ pub async fn capture_commits(
     };
 
     let next_mark = CommitMark {
-        at: state::now_ms() / 1000,
+        at: storage::now_ms() / 1000,
         commit: Some(head.to_owned()),
-        reflog_entry: Some(state::content_hash(first.as_bytes())),
+        reflog_entry: Some(storage::content_hash(first.as_bytes())),
     };
     let commits = commits_since(text, mark);
     let shown = committed_diff(cwd, &commits, limit, deadline, denied).await;

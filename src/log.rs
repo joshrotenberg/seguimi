@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     health::{ErrorClass, Level, Outcome},
-    state::{SessionKey, now_ms},
+    storage::{SessionKey, now_ms},
 };
 
 /// The earlier file is kept until the next change, so this is half of the limit.

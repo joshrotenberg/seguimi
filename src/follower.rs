@@ -29,8 +29,9 @@ use crate::{
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
         self, Checkpoint, Definition, FileIdentity, Lease, PendingRecheck, Raised, Review,
-        ReviewerStart, RotationReason, SavedReviewer, SessionKey, Store,
+        SessionKey, Store,
     },
+    storage::{ReviewerStart, RotationReason, SavedReviewer},
     text::{self, bounded_redaction},
 };
 

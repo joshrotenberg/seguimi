@@ -18,6 +18,7 @@ mod runtime;
 mod session;
 mod skills;
 mod state;
+mod storage;
 mod text;
 
 use std::process::ExitCode;

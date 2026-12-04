@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::{
     config::Severity,
     coverage::Coverage,
-    state::{ReviewerStart, SessionKey, Unknown},
+    storage::{ReviewerStart, SessionKey, Unknown},
     text::{CUT, bounded_redaction, head, shortened},
 };
 
