@@ -1,5 +1,5 @@
-//! The only way into a session: what one hook adds to its context and shows the
-//! user. Each kind of line has a function here that checks its limits.
+//! The only way into a session: what one hook adds to its context. Each kind of line
+//! has a function here that checks its limits.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -19,14 +19,11 @@ use crate::{
 
 /// What a hook adds to the session's context.
 const MAX_CONTEXT_BYTES: usize = 8 * 1024;
-/// What a hook shows the user.
-pub const MAX_USER_BYTES: usize = 8 * 1024;
 /// Status lines of all of a session's followers.
 const STATUS_LINES_PER_HOUR: usize = 4;
 /// Room for the waiting line.
 const RESERVED_BYTES: usize = 100;
 const RELOAD: &str = "[seguimi] status, not a review item. This session runs an older seguimi, so its reviews are not shown. Reload the session to show them. Tell the user.";
-const CLOSE_ITEMS: &str = "[seguimi] Use the `item` tool with each item ID and an action of `ack`, `dismiss` or `resolve` before stopping.";
 
 /// What a follower sent to its session in the last hour, saved with it.
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -49,7 +46,6 @@ impl Sent {
 pub enum Hook {
     Prompt,
     Tool,
-    Stop,
 }
 
 impl Hook {
@@ -57,7 +53,6 @@ impl Hook {
         match self {
             Self::Prompt => "UserPromptSubmit",
             Self::Tool => "PostToolUse",
-            Self::Stop => "Stop",
         }
     }
 }
@@ -67,7 +62,6 @@ impl Hook {
 pub struct Outgoing {
     pub hook: Hook,
     context: String,
-    user: String,
     /// The last line about what the agent tells the user.
     heading: Option<&'static str>,
     has_status: bool,
@@ -83,7 +77,6 @@ impl Outgoing {
         Self {
             hook,
             context: String::new(),
-            user: String::new(),
             heading: None,
             has_status: false,
             waiting: None,
@@ -103,26 +96,6 @@ impl Outgoing {
         true
     }
 
-    /// Adds a line about items. `heading` comes first, unless it is the last one.
-    fn add_under(
-        &mut self,
-        heading: &'static str,
-        follower: Uuid,
-        items: usize,
-        line: &str,
-    ) -> bool {
-        let limit = MAX_CONTEXT_BYTES - RESERVED_BYTES;
-        let added = if self.heading == Some(heading) {
-            self.add(Some(follower), items, line, limit)
-        } else {
-            self.add(Some(follower), items, &format!("{heading}\n{line}"), limit)
-        };
-        if added {
-            self.heading = Some(heading);
-        }
-        added
-    }
-
     fn own_items(&self, follower: Uuid) -> usize {
         self.added
             .get(&Some(follower))
@@ -137,7 +110,7 @@ impl Outgoing {
         // Lines that were added are in `sent` already.
         let open = own - self.own_items(follower);
         let recent = sent.lines.iter().filter(|at| within_hour(**at, now));
-        if self.hook != Hook::Stop && own >= settings.lines_per_delivery
+        if own >= settings.lines_per_delivery
             || all >= settings.lines_per_hook
             || recent.count() + open >= settings.lines_per_hour
         {
@@ -147,11 +120,8 @@ impl Outgoing {
         true
     }
 
-    fn items(&self) -> usize {
-        self.added.values().map(|(items, _)| items).sum()
-    }
-
-    /// Adds the line of an item that has a reservation.
+    /// Adds the line of an item that has a reservation. `heading` comes first, unless
+    /// it is the last one.
     pub fn item(
         &mut self,
         follower: Uuid,
@@ -168,8 +138,14 @@ impl Outgoing {
         {
             return false;
         }
-        let added = self.add_under(heading, follower, 1, line);
+        let limit = MAX_CONTEXT_BYTES - RESERVED_BYTES;
+        let added = if self.heading == Some(heading) {
+            self.add(Some(follower), 1, line, limit)
+        } else {
+            self.add(Some(follower), 1, &format!("{heading}\n{line}"), limit)
+        };
         if added {
+            self.heading = Some(heading);
             sent.lines.retain(|at| within_hour(*at, now));
             sent.lines.push_back(now);
         }
@@ -212,24 +188,9 @@ impl Outgoing {
         self.has_status = self.add(None, 0, RELOAD, MAX_CONTEXT_BYTES);
     }
 
-    /// Adds the line of a follower with `offer` delivery.
-    pub fn offer(&mut self, follower: Uuid, heading: &'static str, count: usize) -> bool {
-        let line = format!(
-            "[seguimi] {count} new item(s). Call updates with follower ID {follower} to read them."
-        );
-        self.add_under(heading, follower, 0, &line)
-    }
-
-    /// Shows the user a note.
-    pub fn show(&mut self, note: &str) -> bool {
-        append(&mut self.user, note, MAX_USER_BYTES)
-    }
-
     /// Adds the last line, and returns what to record about the output.
     pub fn finish(&mut self, session: &SessionKey) -> Vec<Entry> {
-        if self.hook == Hook::Stop && self.items() > 0 {
-            self.add(None, 0, CLOSE_ITEMS, usize::MAX);
-        } else if let Some((count, severity)) = self.waiting {
+        if let Some((count, severity)) = self.waiting {
             let line = format!(
                 "[seguimi] status, not a review item. {count} item(s) waiting, highest severity {}. Call updates.",
                 severity.label()
@@ -255,20 +216,12 @@ impl Outgoing {
     }
 
     fn output(self) -> Option<Value> {
-        let mut output = if self.context.is_empty() {
-            json!({})
-        } else if self.hook == Hook::Stop {
-            json!({"decision": "block", "reason": self.context})
-        } else {
+        (!self.context.is_empty()).then(|| {
             json!({"hookSpecificOutput": {
                 "hookEventName": self.hook.name(),
                 "additionalContext": self.context,
             }})
-        };
-        if !self.user.is_empty() {
-            output["systemMessage"] = self.user.into();
-        }
-        (output != json!({})).then_some(output)
+        })
     }
 }
 

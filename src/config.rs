@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -7,8 +8,8 @@ use std::{
 };
 
 use regex::Regex;
-use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize};
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{Result, session::Provider, storage::Unknown, text::line};
@@ -32,13 +33,82 @@ fn ends_label(character: char) -> bool {
         || !character.is_ascii() && format.is_match(character.encode_utf8(&mut [0; 4]))
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Delivery {
-    #[default]
-    Push,
-    Offer,
-    Quiet,
+/// Where a retired key was valid.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Place {
+    /// The top of the configuration file.
+    Top,
+    /// Every table of the configuration file.
+    Tables,
+    /// `[defaults]`, an environment variable, `follow` and `configure`.
+    Setting,
+}
+
+/// Keys of older builds. They are ignored with a warning, and other unknown keys
+/// are errors.
+const RETIRED: [(&str, Place); 7] = [
+    ("profiles", Place::Top),
+    ("profile", Place::Tables),
+    ("native_args", Place::Tables),
+    ("delivery", Place::Setting),
+    ("stop_block", Place::Setting),
+    ("block_severity", Place::Setting),
+    ("rechecks", Place::Setting),
+];
+
+fn retired_settings() -> impl Iterator<Item = &'static str> {
+    RETIRED
+        .into_iter()
+        .filter(|(_, place)| *place == Place::Setting)
+        .map(|(key, _)| key)
+}
+
+/// `tell_user` had a fourth value.
+const VERBOSE: &str = "verbose";
+const VERBOSE_WARNING: &str = "tell_user \"verbose\" is retired. It now means \"detailed\".";
+
+/// The input of a tool that takes settings. An agent can have the tool definitions of
+/// an older build, so retired settings are not errors.
+pub struct WithSettings<T> {
+    pub input: T,
+    /// What was ignored.
+    pub warnings: Vec<String>,
+}
+
+/// The schema of the input, which has no retired settings.
+impl<T: JsonSchema> JsonSchema for WithSettings<T> {
+    fn inline_schema() -> bool {
+        T::inline_schema()
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        T::schema_name()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        T::schema_id()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        T::json_schema(generator)
+    }
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for WithSettings<T> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        let mut input = serde_json::Map::deserialize(input)?;
+        let mut warnings: Vec<_> = retired_settings()
+            .filter(|key| input.remove(*key).is_some())
+            .map(|key| format!("{key} is retired and has no effect."))
+            .collect();
+        if input.get("tell_user").and_then(Value::as_str) == Some(VERBOSE) {
+            warnings.push(VERBOSE_WARNING.into());
+        }
+        Ok(Self {
+            input: serde_json::from_value(input.into()).map_err(serde::de::Error::custom)?,
+            warnings,
+        })
+    }
 }
 
 #[derive(
@@ -72,9 +142,8 @@ pub enum TellUser {
     Never,
     #[default]
     Mention,
+    #[serde(alias = "verbose")]
     Detailed,
-    /// seguimi also shows the user each item and one line per review.
-    Verbose,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
@@ -97,7 +166,6 @@ pub struct Settings {
     /// Build 5debe7c keeps it as a field that it does not know.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub label: String,
-    pub delivery: Delivery,
     pub tell_user: TellUser,
     pub turn_end: bool,
     pub interval_seconds: u32,
@@ -105,7 +173,6 @@ pub struct Settings {
     pub min_tool_calls: u32,
     pub min_gap_seconds: u32,
     pub min_severity: Severity,
-    pub block_severity: Severity,
     pub reviews_per_hour: u32,
     // Stored under the old name, because build f96a420 shares the files.
     #[serde(rename = "notes_per_delivery", alias = "lines_per_delivery")]
@@ -113,8 +180,6 @@ pub struct Settings {
     pub lines_per_hook: usize,
     pub lines_per_hour: usize,
     pub max_items: usize,
-    pub stop_block: bool,
-    pub rechecks: bool,
     pub timeout_seconds: Option<u32>,
     pub idle_seconds: u32,
     pub capture_diff: bool,
@@ -293,8 +358,6 @@ pub struct Patch {
     pub focus: Option<String>,
     /// A short name for this follower, shown with its items. Empty removes it.
     pub label: Option<String>,
-    /// `push` sends items to the agent, `quiet` waits for `updates`.
-    pub delivery: Option<Delivery>,
     /// How much the agent tells the user about items.
     pub tell_user: Option<TellUser>,
     /// Review when a turn ends.
@@ -309,8 +372,6 @@ pub struct Patch {
     pub min_gap_seconds: Option<u32>,
     /// Lowest severity sent to the agent.
     pub min_severity: Option<Severity>,
-    /// Lowest severity that can block the end of a turn, with `stop_block`.
-    pub block_severity: Option<Severity>,
     /// Limit for this follower. 0 turns off reviews.
     pub reviews_per_hour: Option<u32>,
     /// Item lines sent at once, from 1 to 20.
@@ -322,10 +383,6 @@ pub struct Patch {
     pub lines_per_hour: Option<usize>,
     /// Items kept from one review, from 1 to 32.
     pub max_items: Option<usize>,
-    /// Block the end of a turn once for each open item.
-    pub stop_block: Option<bool>,
-    /// Check each resolved item again.
-    pub rechecks: Option<bool>,
     /// Time limit for one review. Null uses the configured one.
     #[serde(default, deserialize_with = "nullable")]
     pub timeout_seconds: Option<Option<u32>>,
@@ -376,7 +433,6 @@ impl Default for Settings {
             effort: None,
             focus: String::new(),
             label: String::new(),
-            delivery: Delivery::Push,
             tell_user: TellUser::default(),
             turn_end: true,
             interval_seconds: 300,
@@ -384,14 +440,11 @@ impl Default for Settings {
             min_tool_calls: 3,
             min_gap_seconds: 300,
             min_severity: Severity::Medium,
-            block_severity: Severity::High,
             reviews_per_hour: 12,
             lines_per_delivery: 3,
             lines_per_hook: 5,
             lines_per_hour: 12,
             max_items: 3,
-            stop_block: false,
-            rechecks: false,
             timeout_seconds: None,
             idle_seconds: 300,
             capture_diff: true,
@@ -418,7 +471,6 @@ impl Settings {
             model,
             effort,
             focus,
-            delivery,
             tell_user,
             turn_end,
             interval_seconds,
@@ -426,14 +478,11 @@ impl Settings {
             min_tool_calls,
             min_gap_seconds,
             min_severity,
-            block_severity,
             reviews_per_hour,
             lines_per_delivery,
             lines_per_hook,
             lines_per_hour,
             max_items,
-            stop_block,
-            rechecks,
             timeout_seconds,
             idle_seconds,
             capture_diff,
@@ -586,57 +635,64 @@ impl Config {
                 .into_string()
                 .map_err(|_| "config override is not UTF-8")?;
             *value = match key.as_str() {
-                "reviewer" | "delivery" | "tell_user" | "focus" | "model" | "effort"
-                | "min_severity" | "block_severity" => Value::String(raw),
+                "reviewer" | "tell_user" | "focus" | "model" | "effort" | "min_severity" => {
+                    Value::String(raw)
+                }
                 _ => serde_json::from_str(&raw)?,
             };
         }
         config.defaults = serde_json::from_value(Value::Object(settings))?;
         config.defaults.validate()?;
+        config.warn_about_env();
         Ok(config)
+    }
+
+    fn warn_about_env(&mut self) {
+        let variables = retired_settings()
+            .map(|key| format!("SEGUIMI_{}", key.to_ascii_uppercase()))
+            .filter(|name| env::var_os(name).is_some())
+            .map(|name| format!("Ignored retired environment variable {name}."));
+        self.warnings.extend(variables);
+        if env::var_os("SEGUIMI_TELL_USER").is_some_and(|value| value == VERBOSE)
+            && !self.warnings.iter().any(|it| it == VERBOSE_WARNING)
+        {
+            self.warnings.push(VERBOSE_WARNING.into());
+        }
     }
 
     fn parse(contents: &str) -> Result<Self> {
         let mut table: toml::Table = toml::from_str(contents)?;
-        let profiles = table.remove("profiles").is_some();
-        let mut retired = [false; 2];
-        let mut remove_retired = |table: &mut toml::Table| {
-            for (present, name) in retired.iter_mut().zip(["profile", "native_args"]) {
-                *present |= table.remove(name).is_some();
+        let mut warnings = Vec::new();
+        for (key, place) in RETIRED {
+            let tables: &[&[&str]] = match place {
+                Place::Top => &[&[]],
+                Place::Tables => &[
+                    &[],
+                    &["defaults"],
+                    &["reviewers", "claude"],
+                    &["reviewers", "codex"],
+                ],
+                Place::Setting => &[&["defaults"]],
+            };
+            let mut found = false;
+            for path in tables {
+                let table = path.iter().try_fold(&mut table, |table, name| {
+                    table.get_mut(*name).and_then(toml::Value::as_table_mut)
+                });
+                found |= table.is_some_and(|table| table.remove(key).is_some());
             }
-        };
-        remove_retired(&mut table);
-        if let Some(defaults) = table
-            .get_mut("defaults")
-            .and_then(toml::Value::as_table_mut)
-        {
-            remove_retired(defaults);
+            if found {
+                warnings.push(format!("Ignored retired config key {key}."));
+            }
         }
-        if let Some(reviewers) = table
-            .get_mut("reviewers")
-            .and_then(toml::Value::as_table_mut)
-        {
-            for provider in ["claude", "codex"] {
-                if let Some(settings) = reviewers
-                    .get_mut(provider)
-                    .and_then(toml::Value::as_table_mut)
-                {
-                    remove_retired(settings);
-                }
-            }
+        let told = table
+            .get("defaults")
+            .and_then(|defaults| defaults.get("tell_user"));
+        if told.and_then(toml::Value::as_str) == Some(VERBOSE) {
+            warnings.push(VERBOSE_WARNING.into());
         }
         let mut config: Self = toml::Value::Table(table).try_into()?;
-        for (present, name) in [profiles, retired[0], retired[1]].into_iter().zip([
-            "profiles",
-            "profile",
-            "native_args",
-        ]) {
-            if present {
-                config
-                    .warnings
-                    .push(format!("Ignored retired config key {name}."));
-            }
-        }
+        config.warnings = warnings;
         Ok(config)
     }
 
@@ -756,7 +812,7 @@ fn read_text(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-fn env_json<T: serde::de::DeserializeOwned>(name: &str) -> Result<Option<T>> {
+fn env_json<T: DeserializeOwned>(name: &str) -> Result<Option<T>> {
     env::var_os(format!("SEGUIMI_{name}"))
         .map(|value| {
             let value = value

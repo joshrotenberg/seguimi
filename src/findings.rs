@@ -77,11 +77,12 @@ pub struct Location {
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     New,
+    // Older builds had a status for an item that failed its rechecks.
+    #[serde(alias = "disputed")]
     Delivered,
     Acked,
     Dismissed,
     Resolved,
-    Disputed,
     /// Nobody dealt with it in time.
     Expired,
 }
@@ -95,7 +96,6 @@ impl Status {
             Self::Acked => "acked",
             Self::Dismissed => "dismissed",
             Self::Resolved => "resolved",
-            Self::Disputed => "disputed",
             Self::Expired => "expired",
         }
     }
@@ -216,16 +216,12 @@ pub struct Record {
     delivered: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<Status>,
-    pub offered: bool,
+    /// It waits for `updates`, because it is from a time when hooks did not push the
+    /// follower's items. Build 188d07d cannot read an item without this field.
+    #[serde(rename = "offered")]
+    pub held_back: bool,
     #[serde(default)]
     pub reopens: u32,
-    #[serde(default)]
-    disputed_notified: bool,
-    /// It has blocked a Stop since it was last opened.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub stop_blocked: bool,
-    #[serde(default)]
-    recheck_suspended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_at: Option<u64>,
     /// When a hook last put it into the session, in Unix milliseconds.
@@ -240,11 +236,6 @@ pub struct Record {
     pub origin_session: Option<SessionKey>,
     #[serde(default)]
     pub notes: Vec<Note>,
-    pub pending_recheck: Option<Uuid>,
-    #[serde(default)]
-    pub rechecks: Vec<Recheck>,
-    #[serde(default)]
-    pub pending_recheck_at: Option<u64>,
     /// What the current change adds to the item's history, and who made it.
     #[serde(skip)]
     pub events: Vec<(&'static str, journal::Event)>,
@@ -264,11 +255,8 @@ impl Record {
             status: Some(Status::New),
             disposition: None,
             delivered: None,
-            offered: false,
+            held_back: false,
             reopens: 0,
-            disputed_notified: false,
-            stop_blocked: false,
-            recheck_suspended: false,
             resolved_at: None,
             pushed_at: None,
             created_at: Some(review.completed_at),
@@ -277,9 +265,6 @@ impl Record {
             review: Some(review.clone()),
             origin_session: None,
             notes: Vec::new(),
-            pending_recheck: None,
-            rechecks: Vec::new(),
-            pending_recheck_at: None,
             events: Vec::new(),
             unknown: Unknown::default(),
         };
@@ -325,7 +310,6 @@ impl Record {
             Status::Acked => (SESSION, "acked"),
             Status::Dismissed => (SESSION, "dismissed"),
             Status::Resolved => (SESSION, "resolved"),
-            Status::Disputed => (FOLLOWER, "disputed"),
             Status::Expired => (SERVER, "expired"),
         };
         self.log(actor, name, at);
@@ -334,16 +318,8 @@ impl Record {
         self.delivered = None;
         self.updated_at = Some(at);
         self.resolved_at = (status == Status::Resolved).then_some(at);
-        self.recheck_suspended |= previous == Status::Disputed || status == Status::Disputed;
-        let recheck = status == Status::Resolved && is_finding(&self.finding.kind);
-        self.pending_recheck = (recheck && !self.recheck_suspended).then(Uuid::new_v4);
-        self.pending_recheck_at = self.pending_recheck.map(|_| at);
-        if status == Status::Disputed {
-            self.disputed_notified = false;
-        }
         if status == Status::New {
-            self.offered = false;
-            self.stop_blocked = false;
+            self.held_back = false;
         }
     }
 
@@ -363,7 +339,6 @@ impl Record {
     pub fn reopen(&mut self, at: u64) {
         self.reopens = 0;
         self.set_status(Status::New, at);
-        self.recheck_suspended = false;
         self.updated_at = Some(at);
     }
 
@@ -375,16 +350,6 @@ impl Record {
             Status::Delivered => is_finding(&self.finding.kind),
             _ => false,
         }
-    }
-
-    /// Whether the parked Stop block applies to it.
-    pub fn can_block(&self) -> bool {
-        self.is_open() && is_finding(&self.finding.kind) && !self.stop_blocked
-    }
-
-    pub fn block_stop(&mut self, at: u64) {
-        self.stop_blocked = true;
-        self.log(HOOK, "blocked_stop", at);
     }
 
     /// Whether a new report of a resolved point means that it is not fixed. The
@@ -407,51 +372,8 @@ impl Record {
         self.log(FOLLOWER, "raised_again", at);
     }
 
-    pub fn recheck_still_open(&mut self, limit: u32, at: u64) {
-        if limit > 0 && self.reopens >= limit {
-            self.set_status(Status::Disputed, at);
-        } else {
-            self.reopen_by_itself(at);
-        }
-    }
-
-    /// Leaves out the recheck that resolving asks for.
-    pub fn skip_recheck(&mut self) {
-        self.pending_recheck = None;
-        self.pending_recheck_at = None;
-    }
-
-    pub fn finish_recheck(&mut self, result: &RecheckResult, review: &Attribution) {
-        self.pending_recheck = None;
-        self.pending_recheck_at = None;
-        self.updated_at = Some(review.completed_at);
-        let verdict = match result.verdict {
-            Verdict::Confirmed => "recheck_confirmed",
-            _ => "recheck_still_open",
-        };
-        self.log(FOLLOWER, verdict, review.completed_at);
-        self.rechecks.push(Recheck {
-            review: Some(review.id),
-            verdict: result.verdict,
-            at: review.completed_at,
-            detail: result
-                .detail
-                .as_deref()
-                .map(|detail| bounded_redaction(detail, 1600)),
-        });
-    }
-
-    pub fn last_recheck_at(&self) -> Option<u64> {
-        self.rechecks.last().map(|recheck| recheck.at)
-    }
-
-    pub fn pending_dispute(&self) -> bool {
-        self.status() == Status::Disputed && !self.disputed_notified
-    }
-
-    /// Records that a hook asked for the user's decision about it.
-    pub fn notify_dispute(&mut self, at: u64) {
-        self.disputed_notified = true;
+    /// Records that a hook sent it again, to ask for the user's decision.
+    pub fn sent_again(&mut self, at: u64) {
         self.updated_at = Some(at);
         self.log(HOOK, "delivered", at);
     }
@@ -505,34 +427,6 @@ impl Record {
             .is_none_or(|origin| origin == target)
     }
 
-    /// The finding for the user, cut to `limit` bytes. One that a review changed
-    /// after `since` names the change.
-    pub fn user_text(&self, since: u64, raised_again: bool, limit: usize) -> String {
-        let finding = &self.finding;
-        let label = match (finding.rating(), finding.kind.as_str()) {
-            (Some(severity), FINDING) => severity.label().to_owned(),
-            (Some(severity), kind) => format!("{} {kind}", severity.label()),
-            (None, kind) => kind.to_owned(),
-        };
-        let change = match self.status() {
-            _ if self.created_at.is_some_and(|at| at >= since) => "",
-            Status::New | Status::Delivered => ", reopened",
-            Status::Disputed => ", disputed",
-            Status::Resolved if raised_again => ", raised again",
-            Status::Acked | Status::Dismissed | Status::Resolved | Status::Expired => ", closed",
-        };
-        let text = format!(
-            "{label}{change}: {}\n{}\n{}",
-            finding.title, finding.detail, finding.evidence
-        );
-        // It goes to the user's terminal, so escape sequences are left out.
-        let text: String = text
-            .chars()
-            .filter(|char| *char == '\n' || !char.is_control())
-            .collect();
-        shortened(&text, limit)
-    }
-
     /// The line for the agent. `version` is the one of the saved follower.
     pub fn push_line(&self, id: Id, version: u64, settings: &Settings) -> String {
         let title = line(&self.finding.title, 200);
@@ -555,7 +449,7 @@ impl Record {
             }
         );
         // A resolved one is only sent when it was raised again.
-        if matches!(self.status(), Status::Disputed | Status::Resolved) {
+        if self.status() == Status::Resolved {
             line.push(' ');
             line.push_str(&self.ask_user());
         }
@@ -571,38 +465,9 @@ impl Record {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Verdict {
-    Confirmed,
-    StillOpen,
-    Pending,
-}
-
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
-pub struct Recheck {
-    /// Review that returned the verdict, or null while pending.
-    #[schemars(with = "Option<String>")]
-    pub review: Option<Uuid>,
-    /// Whether the reviewer confirmed the fix or found it still open.
-    pub verdict: Verdict,
-    /// Unix milliseconds when the verdict or recheck request was recorded.
-    pub at: u64,
-    /// Reviewer explanation, when provided.
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct RecheckResult {
-    pub id: String,
-    pub verdict: Verdict,
-    pub detail: Option<String>,
-}
-
 #[derive(Debug, Default)]
 pub struct ReviewReply {
     pub findings: Vec<Finding>,
-    pub rechecks: Vec<RecheckResult>,
     pub coverage: Option<Coverage>,
     /// Readable items that were not kept.
     pub dropped: usize,
@@ -622,10 +487,10 @@ impl ReviewReply {
 
 /// The reply format. Both providers accept this subset of JSON Schema. It is
 /// strict: every property is required, and an optional one can be null.
-pub fn reply_schema(rechecks: bool) -> serde_json::Value {
+pub fn reply_schema() -> serde_json::Value {
     use serde_json::json;
 
-    let mut schema = json!({
+    json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["items", "coverage"],
@@ -671,24 +536,7 @@ pub fn reply_schema(rechecks: bool) -> serde_json::Value {
                 }
             }
         }
-    });
-    if rechecks {
-        schema["required"] = json!(["items", "coverage", "rechecks"]);
-        schema["properties"]["rechecks"] = json!({
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id", "verdict", "detail"],
-                "properties": {
-                    "id": {"type": "string"},
-                    "verdict": {"type": "string", "enum": ["confirmed", "still_open"]},
-                    "detail": {"type": ["string", "null"]}
-                }
-            }
-        });
-    }
-    schema
+    })
 }
 
 /// Whether the value has the shape of a whole reply.
@@ -914,7 +762,7 @@ impl Candidates {
         let Some((reply, weak)) = candidate(value) else {
             return;
         };
-        if reply.findings.is_empty() && reply.rechecks.is_empty() {
+        if reply.findings.is_empty() {
             self.fenced_empty |= fenced;
             if reply.coverage.is_some() || self.empty.is_none() {
                 self.empty = Some(reply);
@@ -948,9 +796,7 @@ impl Candidates {
         }
         Err(match self.malformed {
             Some((_, reason)) => format!("Malformed JSON in reviewer reply: {reason}"),
-            None if self.saw_json => {
-                "JSON in reviewer reply contained no readable items or recheck verdicts".into()
-            }
+            None if self.saw_json => "JSON in reviewer reply contained no readable items".into(),
             None => "No JSON in reviewer reply".into(),
         })
     }
@@ -1063,9 +909,7 @@ fn repair(text: &str) -> Result<ReviewReply, String> {
     let error = match serde_json::from_str::<Value>(text) {
         // Strict scanning already found this JSON, but it did not qualify.
         Ok(_) => {
-            return Err(
-                "JSON in reviewer reply contained no readable items or recheck verdicts".into(),
-            );
+            return Err("JSON in reviewer reply contained no readable items".into());
         }
         Err(error) => error,
     };
@@ -1087,7 +931,7 @@ fn repair(text: &str) -> Result<ReviewReply, String> {
         repaired.extend(open.iter().rev().map(|open| open.close));
         let value = serde_json::from_str(&repaired).ok()?;
         let (reply, _) = candidate(&value)?;
-        (!reply.findings.is_empty() || !reply.rechecks.is_empty()).then_some(reply)
+        (!reply.findings.is_empty()).then_some(reply)
     };
     let open_array = tail
         .stack
@@ -1104,8 +948,8 @@ fn repair(text: &str) -> Result<ReviewReply, String> {
             .push(format!("Repaired reviewer JSON: {problem}."));
         return Ok(reply);
     }
-    // Cut at the outer array item boundary so an incomplete finding or
-    // verdict cannot survive by keeping only some of its fields.
+    // Cut at the outer array item boundary so an incomplete finding
+    // cannot survive by keeping only some of its fields.
     if let Some((index, array)) = open_array {
         let boundary = array.comma.unwrap_or(array.start + 1);
         if let Some(mut reply) = closed_candidate(&text[..boundary], &tail.stack[..=index]) {
@@ -1134,17 +978,10 @@ fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
     use serde_json::Value;
     let mut reply = ReviewReply::default();
     let coverage = value.get("coverage");
-    let (items, rechecks, coverage, has_items) = if let Some((items, container)) = wrapped(value) {
-        (
-            items,
-            container.get("rechecks").or_else(|| value.get("rechecks")),
-            container.get("coverage").or(coverage),
-            true,
-        )
+    let (items, coverage) = if let Some((items, container)) = wrapped(value) {
+        (items, container.get("coverage").or(coverage))
     } else if let Some(items) = value.as_array() {
-        (items.as_slice(), None, None, true)
-    } else if let Some(rechecks) = value.get("rechecks") {
-        (&[][..], Some(rechecks), coverage, false)
+        (items.as_slice(), None)
     } else {
         if weak_finding(value) {
             return None;
@@ -1153,15 +990,7 @@ fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
         return Some((reply, false));
     };
     reply.coverage = coverage.and_then(Coverage::parse);
-    if let Some(rechecks) = rechecks.and_then(Value::as_array) {
-        reply.rechecks = rechecks
-            .iter()
-            .filter_map(|verdict| serde_json::from_value::<RecheckResult>(verdict.clone()).ok())
-            .filter(|verdict| !matches!(verdict.verdict, Verdict::Pending))
-            .take(32)
-            .collect();
-    }
-    let mut strong = !reply.rechecks.is_empty();
+    let mut strong = false;
     for (index, item) in items.iter().enumerate() {
         match parse_finding(item) {
             Ok(finding) => {
@@ -1189,10 +1018,7 @@ fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
             }
         }
     }
-    let empty = has_items
-        && items.is_empty()
-        && rechecks.is_none_or(|value| value.as_array().is_some_and(Vec::is_empty));
-    (empty || !reply.findings.is_empty() || !reply.rechecks.is_empty()).then_some((reply, !strong))
+    (items.is_empty() || !reply.findings.is_empty()).then_some((reply, !strong))
 }
 
 fn parse_finding(value: &serde_json::Value) -> Result<Finding, &'static str> {
@@ -1477,22 +1303,6 @@ mod tests {
     }
 
     #[test]
-    fn recheck_only_reply_is_findings_bearing() {
-        let text =
-            r#"{"review":{"items":[],"rechecks":[{"id":"b","verdict":"confirmed"}]}} then []"#;
-        let reply = parse(text).unwrap();
-        assert!(reply.findings.is_empty());
-        assert_eq!(reply.rechecks[0].id, "b");
-        assert!(parse(r#"{"findings":[],"rechecks":[{"id":"b","verdict":"pending"}]}"#).is_err());
-        assert!(
-            parse(r#"{"findings":[],"rechecks":[]}"#)
-                .unwrap()
-                .rechecks
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn closed_and_unterminated_json_fences_keep_the_answer() {
         for input in [
             format!(
@@ -1542,9 +1352,8 @@ mod tests {
 
     #[test]
     fn repairs_only_missing_closers() {
-        let truncated = r#"{"rechecks":[{"id":"x","verdict":"confirmed"}]"#;
-        let reply = parse(truncated).unwrap();
-        assert_eq!(reply.rechecks[0].id, "x");
+        let reply = parse(&format!(r#"{{"items":[{FINDING}]"#)).unwrap();
+        assert_eq!(reply.findings[0].fingerprint, "id");
         assert!(reply.warnings[0].contains("unclosed object"));
         let truncated = format!(
             "```json\n[null,{FINDING},{FINDING},{{\"title\":\"Broken\",\"detail\":\"Text\n```"
@@ -1558,14 +1367,14 @@ mod tests {
                 .any(|warning| warning.contains("Dropped incomplete array item 4"))
         );
         assert!(
-            parse(r#"{"findings":[],"rechecks":["#)
+            parse(r#"{"coverage":null,"findings":["#)
                 .unwrap_err()
                 .starts_with("Malformed JSON")
         );
-        let error = parse(r#"{"findings":[],"rechecks":[{"id":}]}"#).unwrap_err();
+        let error = parse(r#"{"findings":[{"id":}]}"#).unwrap_err();
         assert!(error.starts_with("Malformed JSON") && error.contains("expected value"));
         assert!(
-            parse(r#"{"findings":[],"rechecks":"#)
+            parse(r#"{"findings":[],"coverage":"#)
                 .unwrap_err()
                 .contains("unclosed object")
         );
@@ -1688,11 +1497,7 @@ mod tests {
                 strict(option);
             }
         }
-        for rechecks in [false, true] {
-            let schema = reply_schema(rechecks);
-            strict(&schema);
-            assert_eq!(schema["properties"]["rechecks"].is_object(), rechecks);
-        }
+        strict(&reply_schema());
     }
 
     #[test]

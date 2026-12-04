@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::{App, page_limit};
 use crate::{
     Result,
-    documents::{self, IndexEntry, ItemsIndex, Summary, View},
+    documents::{self, ItemsIndex, Summary, View},
     findings::{ITEMS, Id},
     skills,
     state::Definition,
@@ -114,13 +114,10 @@ impl Uri {
                 let items = entries
                     .by_ref()
                     .take(page_limit(options.limit)?)
-                    .map(|(&index, record)| IndexEntry {
-                        summary: Summary::new(definition.finding_id(index), record),
-                        last_recheck_at: record.last_recheck_at(),
-                    })
+                    .map(|(&index, record)| Summary::new(definition.finding_id(index), record))
                     .collect::<Vec<_>>();
                 let next_after = if entries.next().is_some() {
-                    items.last().map(|entry| entry.summary.id.clone())
+                    items.last().map(|summary| summary.id.clone())
                 } else {
                     None
                 };
@@ -187,9 +184,8 @@ impl Options {
                 ("comments_limit" | "notes_limit", Uri::Item(_)) => {
                     options.view.comments_limit = Some(value.parse()?)
                 }
-                ("rechecks_limit", Uri::Item(_)) => {
-                    options.view.rechecks_limit = Some(value.parse()?)
-                }
+                // An agent can know it from an older build.
+                ("rechecks_limit", Uri::Item(_)) => {}
                 ("limit", Uri::Index(_)) => {
                     options.limit = Some(value.parse()?);
                 }

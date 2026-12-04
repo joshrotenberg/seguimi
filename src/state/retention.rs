@@ -10,15 +10,10 @@ impl Definition {
             .findings
             .iter()
             .filter(|(_, record)| record.updated_at() < before)
-            .map(|(index, record)| {
-                (
-                    *index,
-                    record.is_open() || record.status() == Status::Disputed,
-                )
-            })
+            .map(|(index, record)| (*index, record.is_open()))
             .collect();
-        for (index, waits) in &old {
-            if !waits {
+        for (index, open) in &old {
+            if !open {
                 self.remove_item(*index);
             } else if let Some(record) = self.findings.get_mut(index) {
                 record.set_status(Status::Expired, now_ms());

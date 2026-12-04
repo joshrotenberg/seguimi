@@ -143,8 +143,9 @@ def items(old, new):
         for n in range(6): sql("INSERT INTO items (follower, idx, doc) VALUES (?, ?, ?)", fid, n, json.dumps(item(n + 1)))
 
         server = start(old, fid)
-        # Newer builds show a value in place of a null.
-        settings = {key: value for key, value in server.follower(fid)["settings"].items() if value is not None}
+        # Newer builds show a value in place of a null, and do not show removed settings.
+        removed = ("delivery", "stop_block", "block_severity", "rechecks")
+        settings = {key: value for key, value in server.follower(fid)["settings"].items() if value is not None and key not in removed}
         change = lambda number, action, **more: server.tool("item", {"id": f"{fid}-{number}", "action": action, **more})
         change(1, "ack")
         change(2, "dismiss", text="from the old build")
@@ -333,7 +334,7 @@ def phase(phase, binary, cwd, session, provider, reviewer, label, second=None):
 
     idfile = f"{W}/follower-{label}.id"
     if phase == "phase1":
-        f = tool("follow", {"reviewer": reviewer, "delivery": "quiet", "turn_end": False, "interval_seconds": 0, "tool_calls": 0, "timeout_seconds": 240})
+        f = tool("follow", {"reviewer": reviewer, "turn_end": False, "interval_seconds": 0, "tool_calls": 0, "timeout_seconds": 240})
         print("follow", json.dumps(f)[:300], flush=True); fid = f["id"]; open(idfile, "w").write(fid)
         print("review_now", json.dumps(tool("review_now", {"id": fid}))[:200], flush=True)
         print("after review:", json.dumps(pick(wait(fid, None)), indent=1), flush=True)

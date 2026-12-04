@@ -475,6 +475,19 @@ impl Health {
         self.blind = Condition::default();
     }
 
+    /// Leaves out what `notify` has not told the session yet.
+    pub fn skip_notices(&mut self) {
+        for condition in [
+            &mut self.blind,
+            &mut self.backing_off,
+            &mut self.budget,
+            &mut self.lines,
+            &mut self.first,
+        ] {
+            condition.told = condition.active;
+        }
+    }
+
     /// Returns whether it changed.
     pub fn backed_off(&mut self, active: bool, now: u64) -> bool {
         self.backing_off.set(active, now)
