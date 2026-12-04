@@ -5,6 +5,20 @@ description = "Session reviewers for Claude Code and Codex"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/joshrotenberg/seguimi"
+readme = "README.md"
+keywords = ["claude-code", "codex", "code-review", "mcp", "agent"]
+categories = ["command-line-utilities", "development-tools"]
+include = [
+    "/build",
+    "/build.rs",
+    "/docs/reference.md",
+    "/skills",
+    "/src",
+    "/tests",
+    "/LICENSE-*",
+    "/README.md",
+]
 publish = false
 
 [dependencies]
