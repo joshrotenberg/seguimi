@@ -77,7 +77,7 @@ pub struct SessionFile {
     pub archived: bool,
 }
 
-/// `2026-11-28T15-57-33`, the time in a Codex file name.
+/// `2026-11-28T10-00-00`, the time in a Codex file name.
 const CODEX_TIME: &[u8] = b"dddd-dd-ddTdd-dd-dd";
 
 /// The thread id in a Codex file name: what follows `rollout-<time>-`, up
@@ -393,10 +393,10 @@ mod tests {
     use super::*;
     use crate::session::testdir::TestDir;
 
-    const CLAUDE_ID: &str = "f9a6880b-48aa-4aa3-a81b-f6e7f07c8fb1";
-    const CODEX_ID_1: &str = "01a22497-bb5c-75e3-848e-ac796bcf919b";
-    const CODEX_ID_2: &str = "01a22498-08ef-7fe2-90db-a865a9d19863";
-    const ARCHIVED_ID: &str = "019fab57-70f4-75d3-9afb-c904fc16e3de";
+    const CLAUDE_ID: &str = "c1a0de00-1111-4111-8111-111111111111";
+    const CODEX_ID_1: &str = "01a00001-0000-7000-8000-000000000001";
+    const CODEX_ID_2: &str = "01a00002-0000-7000-8000-000000000002";
+    const ARCHIVED_ID: &str = "01900000-0000-7000-8000-000000000003";
 
     /// One Claude Code session, two Codex sessions of the same minute, one
     /// of them compressed, and one archived Codex thread.
@@ -412,18 +412,18 @@ mod tests {
         );
         dir.write(".claude/projects/-work-app/notes.txt", b"not a session\n");
         dir.write(
-            &format!(".codex/sessions/2026/11/28/rollout-2026-11-28T15-57-33-{CODEX_ID_1}.jsonl"),
+            &format!(".codex/sessions/2026/11/28/rollout-2026-11-28T10-00-00-{CODEX_ID_1}.jsonl"),
             b"{}\n",
         );
         dir.write(
             &format!(
-                ".codex/sessions/2026/11/28/rollout-2026-11-28T15-57-53-{CODEX_ID_2}.jsonl.zst"
+                ".codex/sessions/2026/11/28/rollout-2026-11-28T10-00-20-{CODEX_ID_2}.jsonl.zst"
             ),
             b"",
         );
         dir.write(
             &format!(
-                ".codex/archived_sessions/rollout-2026-07-28T17-47-42-{ARCHIVED_ID}.jsonl.zst"
+                ".codex/archived_sessions/rollout-2026-07-28T10-00-00-{ARCHIVED_ID}.jsonl.zst"
             ),
             b"",
         );
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn a_codex_file_ends_in_its_id() {
         let file = SessionFile::from_path(format!(
-            "/x/sessions/2026/11/28/rollout-2026-11-28T15-57-33-{CODEX_ID_1}.jsonl"
+            "/x/sessions/2026/11/28/rollout-2026-11-28T10-00-00-{CODEX_ID_1}.jsonl"
         ))
         .expect("a session file");
         assert_eq!(file.provider, Provider::Codex);
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn a_compressed_archived_codex_file_says_so() {
         let file = SessionFile::from_path(format!(
-            "/x/archived_sessions/rollout-2026-07-28T17-47-42-{ARCHIVED_ID}.jsonl.zst"
+            "/x/archived_sessions/rollout-2026-07-28T10-00-00-{ARCHIVED_ID}.jsonl.zst"
         ))
         .expect("a session file");
         assert_eq!(file.id, ARCHIVED_ID);
@@ -470,15 +470,15 @@ mod tests {
             "/x/.jsonl",
             "/x/rollout-.jsonl",
             // no time before the id
-            "/x/rollout-01a22497-bb5c-75e3-848e-ac796bcf919b.jsonl",
-            "/x/rollout-2026-11-28T15-57-33.jsonl",
-            "/x/rollout-2026-11-28T15-57-33-.jsonl",
+            "/x/rollout-01a00001-0000-7000-8000-000000000001.jsonl",
+            "/x/rollout-2026-11-28T10-00-00.jsonl",
+            "/x/rollout-2026-11-28T10-00-00-.jsonl",
             "/x/rollout-2026-11-28 15-57-33-id.jsonl",
             // a rollout id with no thread id, or a thread id with no rollout id
-            "/x/rollout-2026-11-28T15-57-33-_01a22497.jsonl",
-            "/x/rollout-2026-11-28T15-57-33-01a22497_.jsonl",
+            "/x/rollout-2026-11-28T10-00-00-_01a00001.jsonl",
+            "/x/rollout-2026-11-28T10-00-00-01a00001_.jsonl",
             // Claude Code does not compress
-            "/x/projects/-work/f9a6880b-48aa-4aa3-a81b-f6e7f07c8fb1.jsonl.zst",
+            "/x/projects/-work/c1a0de00-1111-4111-8111-111111111111.jsonl.zst",
         ] {
             assert_eq!(SessionFile::from_path(name), None, "{name}");
         }
@@ -497,15 +497,15 @@ mod tests {
         let (dir, roots) = machine();
         dir.write(
             &format!(
-                ".codex/sessions/2026/11/28/rollout-2026-11-28T15-57-33-{CODEX_ID_1}.jsonl.zst"
+                ".codex/sessions/2026/11/28/rollout-2026-11-28T10-00-00-{CODEX_ID_1}.jsonl.zst"
             ),
             b"",
         );
         dir.write(
-            &format!(".codex/archived_sessions/rollout-2026-11-28T15-57-33-{CODEX_ID_1}.jsonl.zst"),
+            &format!(".codex/archived_sessions/rollout-2026-11-28T10-00-00-{CODEX_ID_1}.jsonl.zst"),
             b"",
         );
-        for id in [CODEX_ID_1, "01a22497"] {
+        for id in [CODEX_ID_1, "01a00001"] {
             let found = find(&roots, id).expect("one session");
             assert_eq!(found.id, CODEX_ID_1);
             assert!(!found.compressed, "{id}: the plain file is the session's");
@@ -517,14 +517,14 @@ mod tests {
     fn a_link_counts_as_what_it_leads_to_and_other_things_are_passed_over() {
         let (dir, roots) = machine();
         let project = dir.path().join(".claude/projects/-work-app");
-        let linked = "0b1e2f3a-48aa-4aa3-a81b-f6e7f07c8fb1";
+        let linked = "0a000000-1111-4111-8111-111111111111";
         std::os::unix::fs::symlink(
             project.join(format!("{CLAUDE_ID}.jsonl")),
             project.join(format!("{linked}.jsonl")),
         )
         .expect("a link");
         // A directory with a session file's name is not a file.
-        std::fs::create_dir(project.join("1c2d3e4f-48aa-4aa3-a81b-f6e7f07c8fb1.jsonl"))
+        std::fs::create_dir(project.join("1a000000-1111-4111-8111-111111111111.jsonl"))
             .expect("a directory");
         let ids: Vec<String> = all(&roots)
             .into_iter()
@@ -552,13 +552,13 @@ mod tests {
     fn a_reverted_codex_thread_is_found_by_its_thread_id_in_its_newest_file() {
         let (dir, roots) = machine();
         let reverted = format!(
-            ".codex/sessions/2026/11/29/rollout-2026-11-29T09-00-00-{CODEX_ID_1}_019fab57-0000-7000-8000-000000000001.jsonl"
+            ".codex/sessions/2026/11/29/rollout-2026-11-29T09-00-00-{CODEX_ID_1}_01900000-0000-7000-8000-000000000004.jsonl"
         );
         let path = dir.write(&reverted, b"{}\n");
         let file = SessionFile::from_path(&path).expect("a session file");
         assert_eq!(file.id, CODEX_ID_1);
         assert!(!file.archived && !file.compressed);
-        for id in [CODEX_ID_1, "01a22497"] {
+        for id in [CODEX_ID_1, "01a00001"] {
             let found = find(&roots, id).expect("one session");
             assert_eq!(found.path, path, "{id}: the file Codex writes after revert");
             assert_eq!(
@@ -571,7 +571,7 @@ mod tests {
         // An archived copy, even a later one, does not supersede the active file.
         dir.write(
             &format!(
-                ".codex/archived_sessions/rollout-2026-11-30T09-00-00-{CODEX_ID_1}_019fab57-0000-7000-8000-000000000002.jsonl"
+                ".codex/archived_sessions/rollout-2026-11-30T09-00-00-{CODEX_ID_1}_01900000-0000-7000-8000-000000000005.jsonl"
             ),
             b"{}\n",
         );
@@ -589,9 +589,9 @@ mod tests {
     fn find_takes_a_full_id_or_a_start_only_one_session_has() {
         let (_dir, roots) = machine();
         assert_eq!(find(&roots, CLAUDE_ID).expect("found").id, CLAUDE_ID);
-        assert_eq!(find(&roots, "f9a6").expect("found").id, CLAUDE_ID);
-        assert_eq!(find(&roots, "01a22498").expect("found").id, CODEX_ID_2);
-        assert!(find(&roots, "019fab57").expect("found").archived);
+        assert_eq!(find(&roots, "c1a0").expect("found").id, CLAUDE_ID);
+        assert_eq!(find(&roots, "01a00002").expect("found").id, CODEX_ID_2);
+        assert!(find(&roots, "01900000").expect("found").archived);
     }
 
     #[test]
@@ -602,11 +602,11 @@ mod tests {
         assert_eq!(none.to_string(), "No session starts with ffff.");
 
         // Codex ids begin with the time: two sessions of one minute share it.
-        let several = find(&roots, "01a2249").expect_err("two sessions");
+        let several = find(&roots, "01a0000").expect_err("two sessions");
         assert_eq!(several.matches, [CODEX_ID_1, CODEX_ID_2]);
         assert_eq!(
             several.to_string(),
-            format!("2 sessions start with 01a2249. Candidates: {CODEX_ID_1}, {CODEX_ID_2}")
+            format!("2 sessions start with 01a0000. Candidates: {CODEX_ID_1}, {CODEX_ID_2}")
         );
 
         assert!(find(&roots, "").is_err());

@@ -71,8 +71,7 @@ pub struct Launcher {
 /// What a reviewer has to know about its own shell to read command results.
 pub fn shell_note(provider: Provider) -> &'static str {
     match provider {
-        // Claude Code runs `COMMAND && pwd -P >| MARKER`, and the sandbox denies
-        // the write. A command that fails never gets that far.
+        // The sandbox denies a write to that path after a command that succeeded.
         Provider::Claude => concat!(
             " Your shell is read-only. After a command that succeeded, its result can end with ",
             "`operation not permitted: /tmp/claude-.../cwd-...` and exit code 1. ",
@@ -238,6 +237,8 @@ impl Launcher {
             .disable("goals")
             .config(r#"web_search="disabled""#)
             .config("agents.enabled=false")
+            .config("project_doc_max_bytes=0")
+            .config("skills.include_instructions=false")
             .config(r#"approval_policy="never""#)
             .config(permissions)
             .config(default_permissions);
@@ -894,14 +895,15 @@ fn codex_permissions(
             deny.insert(codex_deny_path(&path)?.to_owned());
         }
     }
-    deny.extend(ENV_PATTERNS.map(|pattern| format!("/{pattern}")));
+    deny.extend(PRIVATE_PATTERNS.map(|pattern| format!("/{pattern}")));
     let profile = format!("seguimi_{}", Uuid::new_v4().simple());
-    let mut filesystem = format!(r#"permissions.{profile}.filesystem={{":root"="read""#);
+    let mut permissions =
+        format!(r#"permissions.{profile}={{network={{enabled=false}},filesystem={{":root"="read""#);
     for path in deny {
-        filesystem.push_str(&format!(r#",{}="deny""#, json!(path)));
+        permissions.push_str(&format!(r#",{}="deny""#, json!(path)));
     }
-    filesystem.push('}');
-    Ok((filesystem, format!(r#"default_permissions="{profile}""#)))
+    permissions.push_str("}}");
+    Ok((permissions, format!(r#"default_permissions="{profile}""#)))
 }
 
 /// The files that the reviewer's imported rules keep it from reading. Codex
@@ -953,9 +955,13 @@ fn claude_settings(
             }
         }
     }
-    for pattern in ENV_PATTERNS {
-        read.push(pattern.to_owned());
-        fixed_deny.push(format!("Read({pattern})"));
+    // Only the form with two slashes covers files outside the working directory.
+    // Searches and the sandbox on Linux may need the other one.
+    for pattern in PRIVATE_PATTERNS {
+        for pattern in [pattern.to_owned(), format!("//{pattern}")] {
+            fixed_deny.push(format!("Read({pattern})"));
+            read.push(pattern);
+        }
     }
     fixed_deny.extend(
         [
@@ -1066,7 +1072,21 @@ pub fn claude_path_pattern(path: &Path) -> Result<String> {
 }
 
 const GLOB_CHARACTERS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
-const ENV_PATTERNS: [&str; 3] = ["**/.env", "**/.env.*", "**/.envrc"];
+/// Files that can be anywhere. `.npmrc` and certificates are not among them, because
+/// commands that a review needs read them.
+const PRIVATE_PATTERNS: [&str; 11] = [
+    "**/.env",
+    "**/.env.*",
+    "**/.envrc",
+    "**/*key*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.kdbx",
+    "**/id_rsa*",
+    "**/id_ecdsa*",
+    "**/id_ed25519*",
+];
 const PRIVATE_PATHS: &[(&str, bool)] = &[
     (".ssh", true),
     (".aws", true),

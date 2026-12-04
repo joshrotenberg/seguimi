@@ -22,8 +22,8 @@ use crate::{
     config::{ReviewerPlan, ReviewerSelection, Settings, TRIGGERS},
     coverage::Coverage,
     delivery::Sent,
-    findings::{Attribution, Finding, Id, Range, Record, Status},
     health::Health,
+    items::{Attribution, Id, Item, Range, Record, Status},
     journal::{self, Journal},
     limits::limits,
     log::{self, Log},
@@ -150,8 +150,8 @@ pub struct Definition {
     pub update_log: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub update_events: BTreeMap<usize, UpdateEvent>,
-    /// Resolved items that were raised again at the reopen limit. Build 4279f24
-    /// keeps it as a field that it does not know.
+    /// Resolved items that were raised again at the reopen limit. Older
+    /// builds keep it as a field that they do not know.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub raised_again: BTreeMap<usize, RaisedAgain>,
     /// The updates that say so. They stay when the item reopens or is raised again in
@@ -513,6 +513,17 @@ impl Definition {
         self.check_back_off(now);
     }
 
+    /// Whether the session that it follows also owns it.
+    pub fn is_own(&self) -> bool {
+        matches!(&self.owner, Some(Owner::Session(owner)) if *owner == self.target.key)
+    }
+
+    /// When the last review that worked started, while rejected reviews slow it down.
+    pub fn backs_off(&self) -> Option<u64> {
+        let active = self.is_own() && self.rejections.is_active();
+        self.review_starts.back().copied().filter(|_| active)
+    }
+
     /// Records whether rejected reviews now slow it down.
     pub fn check_back_off(&mut self, now: u64) {
         let active = self.settings.automatic && self.rejections.is_active();
@@ -526,7 +537,7 @@ impl Definition {
         }
     }
 
-    pub fn finding_id(&self, index: usize) -> Id {
+    pub fn item_id(&self, index: usize) -> Id {
         Id {
             follower: self.id,
             index,
@@ -744,17 +755,17 @@ impl Definition {
     /// Adds what a review returned. `read_at` is when it read the session.
     pub fn add(
         &mut self,
-        findings: Vec<Finding>,
+        items: Vec<Item>,
         review: &Attribution,
         range: Range,
         read_at: u64,
     ) -> Repeats {
         let mut repeats = Repeats::default();
-        for finding in findings {
+        for item in items {
             let known = self
                 .findings
                 .iter()
-                .filter(|(_, record)| finding.same_fingerprint(&record.finding))
+                .filter(|(_, record)| item.same_fingerprint(&record.item))
                 .max_by_key(|(_, record)| record.is_open())
                 .map(|(index, _)| *index);
             if let Some(index) = known {
@@ -781,7 +792,7 @@ impl Definition {
                     record.raise_again(at);
                 }
                 record.take_over(review, range);
-                let detail = bounded_redaction(&finding.detail, 1600);
+                let detail = bounded_redaction(&item.detail, 1600);
                 let note = format!("Review {} reported this again. {detail}", review.id);
                 record.add_note(note, None, at);
                 if reopens {
@@ -805,7 +816,7 @@ impl Definition {
                 log.push(index);
             }
             self.findings
-                .insert(index, Record::new(finding, review, range));
+                .insert(index, Record::new(item, review, range));
         }
         repeats
     }
@@ -1516,14 +1527,14 @@ mod tests {
         assert!(record.leader.is_none());
     }
 
-    fn finding(title: &str) -> Finding {
-        Finding {
+    fn item(title: &str) -> Item {
+        Item {
             kind: "finding".into(),
             unrated: false,
             severity: crate::config::Severity::High,
             title: title.into(),
             detail: String::new(),
-            evidence: crate::findings::Evidence::Text(String::new()),
+            evidence: crate::items::Evidence::Text(String::new()),
             fingerprint: "same".into(),
             original_fingerprint: None,
         }
@@ -1553,10 +1564,10 @@ mod tests {
         let mut definition = definition();
         let review = attribution();
         for (number, original) in ["a \u{2014} b", &"long ".repeat(50)].iter().enumerate() {
-            let mut first = finding("first");
+            let mut first = item("first");
             first.original_fingerprint = Some((*original).to_owned());
             first.fingerprint = format!("clean-{number}");
-            let mut again = finding("again");
+            let mut again = item("again");
             again.original_fingerprint = Some(first.shown_fingerprint());
             assert_ne!(again.original_fingerprint, first.original_fingerprint);
             definition.add(vec![first, again], &review, RANGE, 1000);
@@ -1567,7 +1578,7 @@ mod tests {
     #[test]
     fn only_the_reason_of_a_dismissal_is_given() {
         let mut definition = definition();
-        definition.add(vec![finding("original")], &attribution(), RANGE, 1000);
+        definition.add(vec![item("original")], &attribution(), RANGE, 1000);
         let record = definition.findings.get_mut(&0).unwrap();
         record.add_note("It was wrong".into(), Some("dismiss"), 1);
         assert_eq!(record.dismissal_reason(), Some("It was wrong"));
@@ -1576,29 +1587,29 @@ mod tests {
     }
 
     #[test]
-    fn dedupes_current_and_previous_findings_by_fingerprint() {
+    fn dedupes_current_and_previous_items_by_fingerprint() {
         let mut definition = definition();
         let review = attribution();
         definition.add(
-            vec![finding("original"), finding("duplicate")],
+            vec![item("original"), item("duplicate")],
             &review,
             RANGE,
             1000,
         );
-        definition.add(vec![finding("duplicate again")], &review, RANGE, 1000);
+        definition.add(vec![item("duplicate again")], &review, RANGE, 1000);
         assert_eq!(definition.findings.len(), 1);
-        assert_eq!(definition.findings[&0].finding.title, "original");
+        assert_eq!(definition.findings[&0].item.title, "original");
     }
 
     #[test]
     fn an_expired_point_reopens_at_any_limit() {
         let mut definition = definition();
         let review = attribution();
-        definition.add(vec![finding("point")], &review, RANGE, 1000);
+        definition.add(vec![item("point")], &review, RANGE, 1000);
         for at in [2000, 3000, 4000] {
             let record = definition.findings.get_mut(&0).unwrap();
             record.set_status(Status::Expired, at);
-            let repeats = definition.add(vec![finding("point")], &review, RANGE, 1000);
+            let repeats = definition.add(vec![item("point")], &review, RANGE, 1000);
             assert_eq!(repeats, Repeats::default());
             assert_eq!(definition.findings[&0].status(), Status::New);
         }
@@ -1616,7 +1627,7 @@ mod tests {
                 .set_status(status, at)
         };
         let report = |definition: &mut Definition, read_at| {
-            let repeats = definition.add(vec![finding("again")], &review, RANGE, read_at);
+            let repeats = definition.add(vec![item("again")], &review, RANGE, read_at);
             assert!(!repeats.at_limit || repeats.dropped == 0);
             (repeats.dropped, definition.findings[&0].status())
         };
@@ -1631,7 +1642,7 @@ mod tests {
         assert_eq!(report(&mut definition, 6), (1, Status::Resolved));
         assert_eq!(report(&mut definition, 9), (0, Status::Resolved));
         assert!(definition.asks_user(0));
-        let again = definition.add(vec![finding("again")], &review, RANGE, 9);
+        let again = definition.add(vec![item("again")], &review, RANGE, 9);
         assert_eq!((again.dropped, again.at_limit), (1, true));
         // Resolved in another session before the follower moved to this one. A
         // later comment does not count as a fix.
@@ -1654,7 +1665,7 @@ mod tests {
     fn removed_items_keep_stable_ids_and_cursors() {
         let mut definition = definition();
         let add = |definition: &mut Definition, name: &str| {
-            let mut item = finding("item");
+            let mut item = item("item");
             item.fingerprint = name.into();
             definition.add(vec![item], &attribution(), RANGE, 1000);
         };

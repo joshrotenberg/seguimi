@@ -162,7 +162,7 @@ fn tail(file: &SessionFile, mut reader: Lines, at_turn: bool) -> io::Result<Tail
         {
             // A prompt in an open turn belongs to that turn.
             let turn = steps.open_turn().and(steps.context_offset());
-            last_user = Some(turn.unwrap_or(*offset));
+            last_user = turn.or(steps.pending_offset()).or(Some(*offset));
         }
     }
     // A harness-only turn can begin after the last genuine ask.
@@ -452,6 +452,28 @@ mod tests {
         assert!(start > saved);
         assert!(events.is_empty());
         assert!(Follow::open_tail_after(&file, 8192, saved - 1).is_err());
+    }
+
+    #[test]
+    fn a_claude_command_waits_for_its_next_record_also_after_a_restart() {
+        const COMMAND: &str =
+            r#"{"type":"user","message":{"content":"<command-name>/any</command-name>"}}"#;
+        const EXPANDED: &str =
+            r#"{"type":"user","isMeta":true,"message":{"content":"Do the work."}}"#;
+        let dir = TestDir::new();
+        let file = write(&dir, "s.jsonl", &[P1, END, COMMAND]);
+        let command = (P1.len() + END.len() + 2) as u64;
+        let saved = file.path.metadata().unwrap().len();
+        let (mut live, _, _) = Follow::open_tail(&file, 8192).unwrap();
+        assert!(live.next().unwrap().is_none());
+        assert_eq!(live.position(), Some(saved));
+
+        append(&file, &format!("{EXPANDED}\n"));
+        let asked = |event: &Event| matches!(event, Event::Prompt { text, tag: None, .. } if text == "/any");
+        assert!(asked(&live.next().unwrap().unwrap()));
+        let (_, events, _) = Follow::open_tail_after(&file, 8192, saved).unwrap();
+        assert!(matches!(events.as_slice(), [event] if asked(event)));
+        assert_eq!(replay_turn_tail(&file, 8192).unwrap().1, command);
     }
 
     #[test]

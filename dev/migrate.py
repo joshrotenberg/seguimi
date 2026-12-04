@@ -12,8 +12,8 @@ migrate.py items OLD NEW
 
 migrate.py journal OLD NEW
     Runs without a reviewer, in a temporary directory. OLD keeps followers in
-    files and NEW in the journal. Checks each row of the upgrade table in
-    SPEC.md, then a rollback and a second upgrade.
+    files and NEW in the journal. Checks each case of the upgrade,
+    then a rollback and a second upgrade.
 
 migrate.py phase1|phase2 BINARY CWD SESSION PROVIDER REVIEWER LABEL [SECOND_TURN_SCRIPT]
     Runs real reviews. Set SMOKE_DIR (scratch directory with config.toml) and
@@ -119,7 +119,7 @@ def prepare(root):
         (root / "bin" / name).write_text(f'#!/bin/sh\necho "$0 $*" >> "{root}/started"\nexit 1\n')
         (root / "bin" / name).chmod(0o755)
     (root / "config.toml").write_text("")
-    # Builds with the settings of round 2 and later take this limit from here.
+    # Builds without a setting for this limit take it from here.
     (root / "limits.json").write_text('{"lines_per_delivery": 1}')
     env = {"SEGUIMI_TEST_LIMITS": str(root / "limits.json"), "HOME": str(root / "home"), "PATH": f"{root}/bin:/usr/bin:/bin", "SEGUIMI_STATE_DIR": str(root / "state"), "SEGUIMI_CONFIG": str(root / "config.toml"), "SEGUIMI_RUNTIME_DIR": str(root / "runtime")}
     return cwd, transcript, env

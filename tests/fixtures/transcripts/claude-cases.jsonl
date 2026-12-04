@@ -21,3 +21,5 @@
 {"type":"user"}
 ["type","user"]
 {"type":"user","message":{"content":"Next."}}
+{"type":"assistant","message":{"id":"m5","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t2","name":"StructuredOutput","input":{"ok":true}}]}}
+{"type":"user","toolEndsTurn":true,"message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"Received."}]}}

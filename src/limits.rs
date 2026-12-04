@@ -18,6 +18,8 @@ pub struct Limits {
     pub min_tool_calls: u32,
     /// No automatic review this soon after the last one.
     pub min_gap_seconds: u64,
+    /// The least time between the starts of two reviews while a follower backs off.
+    pub back_off_seconds: u64,
     /// For one review.
     pub timeout_seconds: u64,
     /// Reviews that one server runs at the same time.
@@ -47,6 +49,7 @@ impl Default for Limits {
             tool_calls: 15,
             min_tool_calls: 3,
             min_gap_seconds: 300,
+            back_off_seconds: 1800,
             timeout_seconds: 120,
             concurrent_reviews: 2,
             initial_context_bytes: 65_536,

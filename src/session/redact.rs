@@ -169,10 +169,10 @@ pub fn redact_keys(map: &mut serde_json::Map<String, Value>) {
 /// Redacts every string in a JSON value in place, and every object key.
 ///
 /// JSON keeps a name and its value in separate strings, so the assignment rule, which needs
-/// `NAME=value` in one string, never saw `{"DB_PASSWORD": "hunter2hunter2"}`. Every string
+/// `NAME=value` in one string, misses `{"DB_PASSWORD": "hunter2hunter2"}`. Every string
 /// under a key that names a secret, including inside arrays and objects below it, is
 /// therefore redacted whole, with the rule's exceptions (see `looks_like_a_value`). Keys are
-/// redacted too, since JSON a worker wrote can use a token as a key.
+/// redacted too, since a tool call can use a token as a key.
 pub fn redact_value(v: &mut Value) {
     redact_within(v, false);
 }
@@ -345,8 +345,8 @@ mod tests {
     #[test]
     fn ids_hashes_paths_and_token_counts_are_left_alone() {
         for s in [
-            "27d1f434-b559-4583-8026-7c2ba30ac060",
-            "commit 3214f33a9c0e1b2d4f5a6b7c8d9e0f1a2b3c4d5e",
+            "1a2b3c4d-1111-4222-8333-123456789abc",
+            "commit 0123456789abcdef0123456789abcdef01234567",
             "/workspace/src/redact.rs",
             "max_tokens: 4000",
             "TOKEN_COUNT=123456",

@@ -28,9 +28,9 @@ use crate::{
         FollowerTarget, FollowersPage, LastReview, PublicReview, ReviewNowConfirmation,
         ReviewSummary, Summary, Update, UpdatesPage, View,
     },
-    findings::{Id, Status},
     follower::{self, History},
     health::Health,
+    items::{Id, Status},
     limits::limits,
     log::{self, Size},
     process,
@@ -642,7 +642,6 @@ impl App {
             let keys = (!keys.is_empty()).then(|| keys.join(", "));
             stored.log("restored", keys);
             stored.health.task_started(restored_at);
-            stored.rejections.restarted();
             Ok(Some(()))
         })?;
         if updated.is_none() {
@@ -908,14 +907,14 @@ impl App {
                     let record = &definition.findings[&index];
                     let event = definition.event_at(position, index);
                     Update {
-                        summary: Summary::new(definition.finding_id(index), record),
+                        summary: Summary::new(definition.item_id(index), record),
                         event,
                         hint: (event == UpdateEvent::RaisedAgain
                             && definition.raised_again.contains_key(&index)
                             && record.status() == Status::Resolved)
                             .then(|| record.ask_user()),
-                        detail: input.detail.then_some(record.finding.detail.as_str()),
-                        evidence: input.detail.then_some(&record.finding.evidence),
+                        detail: input.detail.then_some(record.item.detail.as_str()),
+                        evidence: input.detail.then_some(&record.item.evidence),
                     }
                 })
                 .collect();
@@ -1085,6 +1084,11 @@ impl App {
             });
             Ok(Some(()))
         })?;
+        if matches!(action, ItemAction::Ack | ItemAction::Resolve)
+            && let Some(follower) = live.followers.get(&id.follower)
+        {
+            follower.stop_backing_off();
+        }
         confirmation.ok_or_else(|| "unknown item ID".into())
     }
 
@@ -1217,7 +1221,10 @@ impl App {
                 Ok(confirmation(id, "idle"))
             })?;
             let follower = live.followers.get(&id);
-            let stopped = follower.map(|follower| follower.configure(changed, backs_off));
+            if !backs_off && let Some(follower) = follower {
+                follower.stop_backing_off();
+            }
+            let stopped = follower.map(|follower| follower.configure(changed));
             if follower.is_some_and(Live::requested) {
                 response["state"] = json!("queued");
             }

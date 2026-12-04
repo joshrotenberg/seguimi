@@ -221,7 +221,7 @@ pub struct Settings {
     pub model: Option<String>,
     pub effort: Option<Effort>,
     pub focus: String,
-    /// Build 5debe7c keeps it as a field that it does not know.
+    /// Older builds keep it as a field that they do not know.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub label: String,
     pub tell_user: TellUser,

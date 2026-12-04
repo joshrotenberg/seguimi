@@ -159,7 +159,7 @@ fn a_change_is_kept_only_when_it_returns_a_value() {
 }
 
 #[test]
-fn findings_can_be_added_changed_and_removed() {
+fn items_can_be_added_changed_and_removed() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path());
     let written = definition("a", &["one", "two"]);
@@ -168,7 +168,7 @@ fn findings_can_be_added_changed_and_removed() {
     for step in 0..2 {
         let change = |definition: &mut Definition| {
             if step == 0 {
-                definition.findings.get_mut(&1).unwrap().finding.title = "changed".into();
+                definition.findings.get_mut(&1).unwrap().item.title = "changed".into();
             } else {
                 definition.findings.remove(&0);
                 let record = serde_json::from_value(item("three")).unwrap();
@@ -453,7 +453,7 @@ fn follower_files_move_into_the_journal() {
     let imported = read(old.id);
     assert_eq!(imported.findings[&0].status(), Status::Dismissed);
     assert!(document(&imported)["findings"]["0"]["disposition"].is_null());
-    assert_eq!(imported.findings[&1].finding.title, "two");
+    assert_eq!(imported.findings[&1].item.title, "two");
     assert_eq!(store.last_active(&imported), 7000);
     let key = key("a");
     assert_eq!(store.session_followers(&key).unwrap(), [old.id]);

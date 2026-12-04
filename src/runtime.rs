@@ -362,7 +362,7 @@ mod tests {
     }
 }
 
-/// The old marker remains readable for hooks launched by mixed installations.
+/// Reviewers that the first builds started have the second variable.
 fn worker_depth() -> u64 {
     ["SEGUIMI_REVIEWER_DEPTH", "DUE_WORKER_DEPTH"]
         .into_iter()
