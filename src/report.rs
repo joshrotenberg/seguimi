@@ -57,7 +57,7 @@ struct Counts {
     held: Tally,
     /// Reviews whose items were not used.
     rejected: usize,
-    /// Tool calls that the finished reviews covered.
+    // These are averages over the successful reviews. A failed one has no tokens.
     tool_calls: Mean,
     input_tokens: Mean,
     output_tokens: Mean,
@@ -160,6 +160,7 @@ impl Counts {
                         self.tool_calls.sum += u64::from(review.tool_calls);
                         return;
                     }
+                    Outcome::Failed => return,
                     _ => {}
                 }
                 if let Some(coverage) = review.coverage {
@@ -240,7 +241,7 @@ impl Counts {
         if self.tool_calls.count > 0 {
             let _ = writeln!(
                 out,
-                "  per finished review: {} tool calls, {} input and {} output tokens, {} prompt bytes",
+                "  per successful review: {} tool calls, {} input and {} output tokens, {} prompt bytes",
                 number(self.tool_calls.value()),
                 number(self.input_tokens.value()),
                 number(self.output_tokens.value()),

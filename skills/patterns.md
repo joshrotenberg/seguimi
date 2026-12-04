@@ -21,6 +21,8 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | Lower cost | `{"effort":"low","min_gap_seconds":900}` |
 | Review by the other provider | `{"reviewer":"other"}` |
 
+A change of `delivery` also applies to items that are already waiting. After a change from `quiet` to `push`, items that were not read yet are pushed, within `min_severity` and the line limits. `updates` then lists each of them once more. To avoid the push, read `updates` in the followed session before the change.
+
 ## Writing a focus
 
 Name what to check and what to leave out. "Report only problems in the code under `src/`" keeps a reviewer from commenting on notes and reports.

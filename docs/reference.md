@@ -46,8 +46,8 @@ reviews began stay in force.
 | `follow` | `{}` selects the current session. The result can suggest up to three inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
 | `followers` | Lists local live followers, the session's own inactive ones, and inactive followers in its working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, label, state, reviewer provider, delivery, target, focus (120 characters), item counts, budget, last review summary with its `coverage`, and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `held` shows a trigger that has not started a review yet (see [Pace](#pace)). `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
 | `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, kind, severity, status, title and URI. Events include `new`, `reopened`, `raised_again`, `recheck_confirmed` and `disputed`, and an item with several events has several rows. The status is the one after this call, which can mark an item `delivered` (see [Status and recheck](#status-and-recheck)). The result includes the follower's label, the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
-| `item` | Pass `id` (an ID or an item URI) and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `comment`. Pass `text` for a comment, or as the reason for `ack`, `dismiss` or `resolve`. The reason is kept as a comment. For those three, `ids` takes up to 50 items in place of `id`. The result then has one entry for each item, with its new `status` or an `error`. Nothing changes if one of them is not an ID. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `comments_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. |
-| `review_now` | Pass `id` to request a review outside the automatic schedule. Add `wait_seconds` (1 to 300, below the host's limit for a tool call) to wait for a review that includes the work up to the request. If it ends in time, the state is `completed` and `review` has its `reason`, `completed_at`, `failed`, `coverage` and item counts by severity, or by kind for items without one. If seguimi shortened the reviewer's input, `input_shortened` says where to read what was cut. `coverage` is still the reviewer's own judgment. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. With `rechecks`, a resolution qualifies as a change until its first recheck. |
+| `item` | Pass `id` (an ID or an item URI) and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `comment`. Pass `text` for a comment, or as the reason for `ack`, `dismiss` or `resolve`. The reason is kept as a comment. For those three, `ids` takes up to 50 items in place of `id`. The result then has one entry for each item, with its new `status` or an `error`. Nothing changes if one of them is not an ID. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `comments_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. An unknown name in `fields` is rejected with the accepted ones. |
+| `review_now` | Pass `id` to request a review outside the automatic schedule. Add `wait_seconds` (1 to 300, below the host's limit for a tool call) to wait for a review that includes the work up to the request. If it ends in time, the state is `completed` and `review` has its `reason`, `completed_at`, `failed`, `coverage` and item counts by severity, or by kind for items without one. When they apply, it also has `failure` (the error class), `stopped` (automatic reviews wait for a change), `rechecks_confirmed`, `repeats` and `dropped`. If seguimi shortened the reviewer's input, `input_shortened` says where to read what was cut. `coverage` is still the reviewer's own judgment. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. With `rechecks`, a resolution qualifies as a change until its first recheck. |
 | `pause`, `resume` | Pass `id` to suspend or resume review triggers. A running review can finish while paused. |
 | `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","delivery":"quiet"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
 | `unfollow` | Pass `id` to stop the follower, cancel any running review and hide it with its items. They stay in `journal.db` until a server start deletes them after `retention_days`. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
@@ -258,7 +258,8 @@ rotate_after_input_tokens = 200000
 - Model, effort and timeout use tool arguments first, then the resolved
   provider's table, then `[defaults]`. A model in `[defaults]` applies to
   both providers as a fallback. Effort accepts `low`, `medium` or `high`.
-  The default timeout is 120 seconds. The follower reports the resolved
+  The default timeout is 120 seconds. `settings` in `followers` with
+  `detail:true` shows the values in force. The follower reports the resolved
   model and effort with `model_source` and `effort_source`. Old
   `profile`, `[profiles]` and `native_args` entries are ignored, with one
   warning per key in `followers`. Other unknown keys in the file are errors.
@@ -492,7 +493,7 @@ file is over 8 MiB, the next server that starts renames it to
 
 `seguimi report [--days N] [--json]` counts all of them, for 7 days by default.
 It lists the ten busiest followers and sessions, with totals for the rest.
-Averages are per finished review. An hour counts when the session has an entry
+Averages are per successful review. An hour counts when the session has an entry
 in it. Items come from the followers that still exist, so `unfollow` leaves
 out theirs.
 
@@ -565,6 +566,7 @@ a provider refusal records `resume_error` and starts a fresh seeded
 conversation with the rest of the review timeout, or half of it if less is left. A failed review preserves
 a saved ID for the next attempt unless the conversation was rotated.
 Look in `last_review` for `reviewer_start` (`resumed`, `fresh_after_restart`,
-`fresh` when first opened, or `rotated`). A failed native resume records
+`fresh` when first opened, or `rotated`). It is null when a review timed out before
+the CLI confirmed the conversation it was asked to resume. A failed native resume records
 `resume_error`. Rotation records `rotation_reason` (`input_tokens` or
 `timeout`).

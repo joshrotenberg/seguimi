@@ -174,7 +174,12 @@ impl Options {
             match (key, uri) {
                 ("fields", _) if value.is_empty() => {}
                 ("fields", Uri::Item(_) | Uri::Follower(_)) => {
-                    options.view.fields = Some(value.split(',').map(str::to_owned).collect());
+                    let schema = match uri {
+                        Uri::Item(_) => "item",
+                        _ => "follower",
+                    };
+                    let fields = value.split(',').map(str::to_owned).collect();
+                    options.view.select(schema, fields)?;
                 }
                 ("max_chars", Uri::Item(_) | Uri::Follower(_)) => {
                     options.view.max_chars = Some(value.parse()?);

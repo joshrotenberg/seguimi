@@ -21,7 +21,7 @@ use crate::{
     session::{Event, Follow, SessionFile, redact, replay_tail, replay_turn_tail},
     state::{
         self, Checkpoint, Definition, FileIdentity, Lease, Owner, PendingRecheck, Raised, Review,
-        SessionKey, Store,
+        SessionKey, Store, UpdateEvent,
     },
     storage::{CommitMark, ReviewerStart, RotationReason, SavedReviewer},
     text::{self, bounded_redaction},
@@ -1035,6 +1035,7 @@ impl Task {
             coverage: None,
             repeats: 0,
             dropped: 0,
+            rechecks_confirmed: 0,
             findings: Default::default(),
             timed_out: record.timed_out,
             rotation_reason: rotate,
@@ -1342,8 +1343,16 @@ impl Finished<'_> {
         }
         let mut review = completed.review;
         review.repeats = entry.repeats;
-        for index in entry.findings.iter().collect::<BTreeSet<_>>() {
-            if let Some(record) = definition.findings.get(index) {
+        let mut changed = BTreeSet::new();
+        for (position, index) in definition.updates_after(updates) {
+            if definition.event_at(position, index) == UpdateEvent::RecheckConfirmed {
+                review.rechecks_confirmed += 1;
+            } else {
+                changed.insert(index);
+            }
+        }
+        for index in changed {
+            if let Some(record) = definition.findings.get(&index) {
                 let severity = record.finding.rating();
                 let name = severity.map_or(&*record.finding.kind, |severity| severity.label());
                 *review.findings.entry(name.to_owned()).or_default() += 1;

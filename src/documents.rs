@@ -9,7 +9,7 @@ use crate::{
     config::{Delivery, ReviewerSelection, Severity},
     coverage::Coverage,
     findings::{Attribution, Evidence, Id, Note, Range, Recheck, Record, Status, Verdict},
-    health::{Failures, LastOutcome},
+    health::{ErrorClass, Failures, LastOutcome},
     session::Provider,
     state::{Review, SessionKey, UpdateEvent},
     turns::{Budget, Held, ReviewNow},
@@ -86,20 +86,37 @@ fn cut(value: &mut Value, limit: usize) -> Option<usize> {
     Some(length)
 }
 
+/// The names before round A4 still select their field.
+fn field_name(field: &str) -> &str {
+    match field {
+        "notes" => "comments",
+        "notes_remaining" => "comments_remaining",
+        "findings" => "items",
+        field => field,
+    }
+}
+
 impl View {
+    /// Selects fields of the document that has this schema.
+    pub fn select(&mut self, schema: &str, fields: Vec<String>) -> crate::Result<()> {
+        let schema = named_schema(schema);
+        let known = schema["properties"].as_object().expect("schema has fields");
+        if let Some(field) = fields
+            .iter()
+            .find(|field| !known.contains_key(field_name(field)))
+        {
+            let known: Vec<_> = known.keys().map(|name| format!("`{name}`")).collect();
+            let known = known.join(", ");
+            return Err(format!("unknown field `{field}`, expected one of {known}").into());
+        }
+        self.fields = Some(fields);
+        Ok(())
+    }
+
     pub fn apply(&self, mut document: Value) -> Value {
         let object = document.as_object_mut().expect("document is an object");
         if let Some(fields) = &self.fields {
-            // The names before round A4 still select their field.
-            let fields: Vec<_> = fields
-                .iter()
-                .map(|field| match field.as_str() {
-                    "notes" => "comments",
-                    "notes_remaining" => "comments_remaining",
-                    "findings" => "items",
-                    field => field,
-                })
-                .collect();
+            let fields: Vec<_> = fields.iter().map(|field| field_name(field)).collect();
             object.retain(|key, _| {
                 matches!(key.as_str(), "id" | "status" | "state")
                     || fields.contains(&key.as_str())
@@ -410,7 +427,8 @@ pub struct FollowerDetail {
     pub error: Option<String>,
     /// Resolved reviewer provider and settings with their sources.
     pub reviewer: Value,
-    /// Persisted follower settings.
+    /// The settings in force, with the effective model, effort and timeout. A null
+    /// model or effort is left to the reviewer CLI.
     pub settings: Value,
     /// Server version and build commit.
     pub build: Value,
@@ -485,6 +503,12 @@ pub struct ReviewOutcome {
     /// Completion time in Unix milliseconds.
     pub completed_at: Option<u64>,
     pub failed: bool,
+    /// Why it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ErrorClass>,
+    /// Automatic reviews wait for `configure`, `resume` or `review_now`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     /// Whether the reviewer saw what the review is about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Coverage>,
@@ -493,6 +517,15 @@ pub struct ReviewOutcome {
     pub input_shortened: Option<&'static str>,
     /// Items it added or changed, by severity, or by kind without one.
     pub items: BTreeMap<String, usize>,
+    /// Resolved items whose fix it confirmed.
+    #[serde(skip_serializing_if = "crate::state::is_zero")]
+    pub rechecks_confirmed: usize,
+    /// Closed points that it raised again and that were dropped.
+    #[serde(skip_serializing_if = "crate::state::is_zero")]
+    pub repeats: usize,
+    /// Items beyond `max_items` that were dropped.
+    #[serde(skip_serializing_if = "crate::state::is_zero")]
+    pub dropped: usize,
 }
 
 #[derive(Serialize, JsonSchema)]

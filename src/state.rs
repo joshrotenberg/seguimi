@@ -155,7 +155,7 @@ pub struct Definition {
     pub unknown: Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateEvent {
     New,
@@ -236,7 +236,11 @@ pub struct Review {
     /// Items beyond `max_items` that were dropped.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: usize,
+    /// Resolved items whose fix it confirmed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rechecks_confirmed: usize,
     /// Items the review added or changed, by severity, or by kind without one.
+    /// Confirmed fixes are left out.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(rename = "items")]
     pub findings: BTreeMap<String, usize>,
@@ -502,6 +506,13 @@ pub struct Registration {
 }
 
 impl Definition {
+    /// The time limit of a review.
+    pub fn timeout(&self) -> Duration {
+        self.reviewer_timeout.unwrap_or_else(|| {
+            Duration::from_secs(self.settings.timeout_seconds.unwrap_or(120).into())
+        })
+    }
+
     /// The session used an item, or wants reviews at the normal pace.
     pub fn stop_backing_off(&mut self, now: u64) {
         self.rejections.clear();

@@ -126,6 +126,32 @@ impl ErrorClass {
     }
 }
 
+/// What to keep of a reviewer's error text.
+pub fn summary(error: &str) -> String {
+    const UNKNOWN_MODEL: &[&str] = &["unrecognized_model", "issue with the selected model"];
+    let mut text = diagnostics(error);
+    if text.lines().count() < 2 {
+        // A result without an error text can still say why it ended.
+        error
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["type"] == "result")
+            .filter_map(|event| {
+                let reason = event["terminal_reason"].as_str();
+                reason.or(event["subtype"].as_str()).map(str::to_owned)
+            })
+            .for_each(|reason| push_line(&reason, &mut text));
+    }
+    if UNKNOWN_MODEL.iter().any(|sign| text.contains(sign)) {
+        text.insert_str(
+            0,
+            "The reviewer CLI does not know the model in the `model` setting.\n",
+        );
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
 /// Leave out everything but the errors from lines that are JSON events. The
 /// rest can quote files and command output the reviewer read.
 fn diagnostics(error: &str) -> String {
