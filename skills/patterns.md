@@ -23,7 +23,7 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 
 Name what to check and what to leave out. "Report only problems in the code under `src/`" keeps a reviewer from commenting on notes and reports.
 
-A focus can only use files the reviewer can read. A Claude reviewer can be refused when it searches outside the session's working directory. Opening a file there by its path is not tested. Neither provider's reviewer can read common credential files, `.env` files or saved sessions.
+A focus can only use files the reviewer can read. A Claude reviewer can be refused when it searches outside the session's working directory. Opening a file there by its path is not tested. Neither provider's reviewer can read common credential files, `.env` files, key files or saved sessions.
 
 A review without items is only good news if the reviewer saw the work. `followers` shows its `coverage` under `last_review`: `full`, `partial`, `none`, or `unknown` when the reviewer did not say.
 
