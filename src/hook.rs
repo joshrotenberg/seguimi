@@ -1,21 +1,21 @@
 use std::{
-    collections::BTreeMap,
-    io::{self, Read, Write},
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    io::{self, Read},
     path::PathBuf,
 };
 
 use crate::session::Provider;
 use clap::ValueEnum;
 use serde::Deserialize;
-use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     Result,
-    config::{self, Config, Delivery, TellUser},
-    delivery::{MAX_CONTEXT_BYTES, MAX_USER_BYTES, STATUS_LINES_PER_HOUR, append_note},
-    findings::{Id, Status},
-    log::{self, Size},
+    config::{self, Config, Delivery, Settings, TellUser},
+    delivery::{Hook, MAX_USER_BYTES, Outgoing},
+    findings::{Id, Record, Status},
+    health::{Returns, frees_at},
     process,
     state::{Definition, Owner, SessionKey, Store, Target},
 };
@@ -60,37 +60,33 @@ enum Event {
 }
 
 pub fn run(provider: Option<HostProvider>) {
-    match handle(io::stdin().lock(), provider) {
-        Ok(Some(output)) => {
-            let _ = writeln!(io::stdout().lock(), "{output}");
-        }
-        Err(error) => eprintln!(
+    if let Err(error) = handle(io::stdin().lock(), provider) {
+        eprintln!(
             "seguimi hook: {}",
             crate::text::bounded_redaction(&error.to_string(), 256)
-        ),
-        Ok(None) => {}
+        );
     }
 }
 
-fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Value>> {
+fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<()> {
     let mut body = Vec::new();
     input.take(MAX_PAYLOAD_BYTES + 1).read_to_end(&mut body)?;
     if body.len() as u64 > MAX_PAYLOAD_BYTES {
-        return Ok(None);
+        return Ok(());
     }
     let Ok(payload) = serde_json::from_slice::<Payload>(&body) else {
-        return Ok(None);
+        return Ok(());
     };
     if payload.agent_id.is_some_and(|id| !id.is_empty())
         || matches!(payload.hook_event_name, Event::Stop) && payload.stop_hook_active
     {
-        return Ok(None);
+        return Ok(());
     }
     if !SessionKey::valid_id(&payload.session_id)
         || !payload.cwd.is_absolute()
         || !Config::load()?.hooks.enabled
     {
-        return Ok(None);
+        return Ok(());
     }
     let key = SessionKey {
         provider: match provider {
@@ -113,7 +109,7 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Val
         Event::SessionStart | Event::SessionEnd
     ) && store.reviewer_depth(&key)?.is_some()
     {
-        return Ok(None);
+        return Ok(());
     }
     // A session whose SessionStart hook was missed is registered by the next one.
     if !matches!(payload.hook_event_name, Event::SessionEnd)
@@ -129,15 +125,15 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Val
         );
     }
     match payload.hook_event_name {
-        Event::SessionStart => Ok(None),
+        Event::SessionStart => Ok(()),
         Event::SessionEnd => {
             if let Some(host) = process::host() {
                 store.unregister(host, &key)?;
             }
-            Ok(None)
+            Ok(())
         }
-        Event::UserPromptSubmit => deliver(&store, &key, "UserPromptSubmit"),
-        Event::PostToolUse => deliver(&store, &key, "PostToolUse"),
+        Event::UserPromptSubmit => deliver(&store, &key, Hook::Prompt),
+        Event::PostToolUse => deliver(&store, &key, Hook::Tool),
         Event::Stop => stop(&store, &key),
     }
 }
@@ -179,7 +175,7 @@ fn tell_line(level: TellUser) -> &'static str {
 }
 
 /// Adds what `verbose` shows the user, and returns whether the follower changed.
-fn tell(definition: &mut Definition, text: &mut String) -> bool {
+fn tell(definition: &mut Definition, out: &mut Outgoing) -> bool {
     let mut reviews = std::mem::take(&mut definition.untold);
     if definition.settings.tell_user != TellUser::Verbose {
         return !reviews.is_empty();
@@ -187,35 +183,29 @@ fn tell(definition: &mut Definition, text: &mut String) -> bool {
     // What does not fit waits for the next hook.
     let shown = reviews
         .iter()
-        .take_while(|review| {
-            let note = definition.user_note(review, MAX_USER_BYTES);
-            append_note(text, &note, MAX_USER_BYTES)
-        })
+        .take_while(|review| out.show(&definition.user_note(review, MAX_USER_BYTES)))
         .count();
     definition.untold = reviews.split_off(shown);
     shown > 0
 }
 
-fn with_user_text(output: Option<Value>, text: String) -> Option<Value> {
-    if text.is_empty() {
-        return output;
-    }
-    let mut output = output.unwrap_or_else(|| json!({}));
-    output["systemMessage"] = text.into();
-    Some(output)
-}
-
-fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
+fn stop(store: &Store, key: &SessionKey) -> Result<()> {
     let mut choices = Vec::new();
-    let mut user = String::new();
+    let mut out = Outgoing::new(Hook::Stop);
+    let mut result = Ok(());
     for follower in store.session_followers(key)? {
         let Some(definition) = store.get_readable(follower) else {
             continue;
         };
         if !definition.untold.is_empty() && definition.target.key == *key {
-            store.update(follower, false, |definition| {
-                Ok(tell(definition, &mut user).then_some(()))
-            })?;
+            let before = out.clone();
+            let updated = store.update(follower, false, |definition| {
+                Ok(tell(definition, &mut out).then_some(()))
+            });
+            if let Err(error) = updated {
+                out = before;
+                result = Err(error);
+            }
         }
         if !can_block(&definition, key) || !store.is_leased(follower)? {
             continue;
@@ -229,252 +219,260 @@ fn stop(store: &Store, key: &SessionKey) -> Result<Option<Value>> {
             }
         }
     }
-    choices.sort_by_key(|(severity, _)| std::cmp::Reverse(*severity));
-    let mut reason = String::new();
-    let mut selected = 0;
-    let mut level = None;
-    let mut added = BTreeMap::<Uuid, (usize, Size)>::new();
+    choices.sort_by_key(|(severity, _)| Reverse(*severity));
+    let mut full = HashSet::new();
     for (_, id) in choices {
-        store.update(id.follower, false, |definition| {
+        if full.contains(&id.follower) {
+            continue;
+        }
+        let before = out.clone();
+        let updated = store.update(id.follower, false, |definition| {
             if !can_block(definition, key) || !store.is_leased(id.follower)? {
                 return Ok(None);
             }
             let version = definition.server_version();
+            let settings = &definition.settings;
             let Some(record) = definition.findings.get_mut(&id.index).filter(|record| {
                 record.can_block()
                     && record.is_from_current_target(key)
-                    && record.finding.severity >= definition.settings.block_severity
+                    && record.finding.severity >= settings.block_severity
             }) else {
                 return Ok(None);
             };
-            let tell_user = definition.settings.tell_user;
-            record.stop_blocked = true;
-            let mut note = record.push_line(id, version);
-            if level != Some(tell_user) {
-                note = format!("{}\n{note}", tell_line(tell_user));
-            }
-            if !append_note(&mut reason, &note, MAX_CONTEXT_BYTES) {
+            let heading = tell_line(settings.tell_user);
+            let line = record.push_line(id, version);
+            if !out.reserve(id.follower, settings, &definition.sent)
+                || !out.item(id.follower, settings, &mut definition.sent, heading, &line)
+            {
+                full.insert(id.follower);
                 return Ok(None);
             }
-            level = Some(tell_user);
-            selected += 1;
-            let (findings, size) = added.entry(id.follower).or_default();
-            *findings += 1;
-            *size += Size::of(&note);
-            if record.status() == Status::New {
-                record.set_status(Status::Delivered, crate::state::now_ms());
-            }
+            record.stop_blocked = true;
+            record.pushed(crate::state::now_ms());
             Ok(Some(()))
-        })?;
-        if selected == 5 {
-            break;
+        });
+        if let Err(error) = updated {
+            out = before;
+            result = Err(error);
         }
     }
-    if selected == 0 {
-        return Ok(with_user_text(None, user));
-    }
-    const ACTIONS: &str = "[seguimi] Use the `item` tool with each item ID and an action of `ack`, `dismiss` or `resolve` before stopping.";
-    reason.push('\n');
-    reason.push_str(ACTIONS);
-    for (follower, (findings, size)) in added {
-        log_delivery(store, key, Some(follower), "Stop", findings, size);
-    }
-    log_delivery(store, key, None, "Stop", 0, Size::of(ACTIONS));
-    Ok(with_user_text(
-        Some(json!({"decision":"block", "reason":reason})),
-        user,
-    ))
+    out.send(&store.log(), key)?;
+    result
 }
 
-fn log_delivery(
-    store: &Store,
-    session: &SessionKey,
-    follower: Option<Uuid>,
-    hook: &str,
-    findings: usize,
-    size: Size,
-) {
-    let event = log::Event::Delivery {
-        hook: hook.to_owned(),
-        findings,
-        size,
-    };
-    store.log().write(Some(session), follower, event);
-}
-
-fn deliver(store: &Store, key: &SessionKey, event: &str) -> Result<Option<Value>> {
-    let mut notes = String::new();
+fn deliver(store: &Store, key: &SessionKey, hook: Hook) -> Result<()> {
+    let mut out = Outgoing::new(hook);
     let followers = store.session_followers(key)?;
-    let mut told = event != "UserPromptSubmit";
-    let mut level = None;
-    let mut user = String::new();
-    for &id in &followers {
-        let remaining =
-            MAX_CONTEXT_BYTES.saturating_sub(notes.len() + usize::from(!notes.is_empty()));
-        let Some((note, findings)) = store.update(id, false, |definition| {
+    let (order, mut chosen) = choose(store, key, &followers, &mut out);
+    let mut result = Ok(());
+    for id in order {
+        let items = chosen.remove(&id).unwrap_or_default();
+        let before = out.clone();
+        let updated = store.update(id, false, |definition| {
             if definition.target.key != *key {
                 return Ok(None);
             }
-            let status = (!told)
-                .then(|| status_line(store, definition, key, &followers, remaining))
-                .flatten();
-            told |= status.is_some();
-            let remaining =
-                remaining.saturating_sub(status.as_ref().map_or(0, |status| status.len() + 1));
-            let tell_user = definition.settings.tell_user;
-            let line = (level != Some(tell_user)).then(|| tell_line(tell_user));
-            let remaining = remaining.saturating_sub(line.map_or(0, |line| line.len() + 1));
-            let (items, findings) = note_for(definition, key, remaining).unzip();
-            let line = line.filter(|_| items.is_some());
-            if items.is_some() {
-                level = Some(tell_user);
-            }
-            let note = [status, line.map(str::to_owned), items]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join("\n");
-            let changed = tell(definition, &mut user) || !note.is_empty();
-            Ok(changed.then_some((note, findings.unwrap_or(0))))
-        })?
-        else {
-            continue;
-        };
-        if note.is_empty() {
-            continue;
+            let status =
+                hook == Hook::Prompt && status_line(store, definition, key, &followers, &mut out);
+            let items = match definition.settings.delivery {
+                Delivery::Push => push(store, definition, key, &items, &mut out)?,
+                Delivery::Offer => offer(definition, key, &mut out),
+                Delivery::Quiet => false,
+            };
+            let told = tell(definition, &mut out);
+            Ok((status || items || told).then_some(()))
+        });
+        if let Err(error) = updated {
+            // What is not saved is not sent, and the other followers go on.
+            out = before;
+            result = Err(error);
         }
-        log_delivery(store, key, Some(id), event, findings, Size::of(&note));
-        if !notes.is_empty() {
-            notes.push('\n');
-        }
-        notes.push_str(&note);
     }
-    let output = (!notes.is_empty()).then(|| {
-        json!({
-            "hookSpecificOutput": { "hookEventName": event, "additionalContext": notes }
-        })
-    });
-    Ok(with_user_text(output, user))
+    out.send(&store.log(), key)?;
+    result
 }
 
-/// The line about a follower that does not work as it should, for the session
-/// that owns it. `quiet` delivery gets it when the follower no longer works,
-/// because nothing else would report that.
+/// Chooses the items to push, the most severe of all followers first and then the
+/// oldest. Returns the followers too, those with the most severe items first.
+fn choose(
+    store: &Store,
+    session: &SessionKey,
+    followers: &[Uuid],
+    out: &mut Outgoing,
+) -> (Vec<Uuid>, HashMap<Uuid, Vec<usize>>) {
+    let definitions: HashMap<_, _> = followers
+        .iter()
+        .filter_map(|id| Some((*id, store.get_readable(*id)?)))
+        .filter(|(_, definition)| {
+            definition.target.key == *session
+                && matches!(definition.settings.delivery, Delivery::Push)
+        })
+        .collect();
+    let mut due = Vec::new();
+    for (&follower, definition) in &definitions {
+        for (&index, record) in &definition.findings {
+            if is_due(record, &definition.settings, session) {
+                let severity = Reverse(record.finding.severity);
+                due.push((severity, record.created_at, follower, index));
+            }
+        }
+    }
+    due.sort_unstable();
+    let mut order = Vec::new();
+    let mut chosen: HashMap<_, Vec<_>> = HashMap::new();
+    for (_, _, follower, index) in due {
+        let definition = &definitions[&follower];
+        if out.reserve(follower, &definition.settings, &definition.sent) {
+            if !order.contains(&follower) {
+                order.push(follower);
+            }
+            chosen.entry(follower).or_default().push(index);
+        }
+    }
+    for id in followers {
+        if !order.contains(id) {
+            order.push(*id);
+        }
+    }
+    (order, chosen)
+}
+
+/// Adds the line about a follower's condition, for the session that owns it.
+/// `quiet` delivery gets it when the follower no longer works, because nothing
+/// else would report that.
 fn status_line(
     store: &Store,
     definition: &mut Definition,
     session: &SessionKey,
     followers: &[Uuid],
-    limit: usize,
-) -> Option<String> {
+    out: &mut Outgoing,
+) -> bool {
     if !matches!(&definition.owner, Some(Owner::Session(owner)) if owner == session) {
-        return None;
+        return false;
     }
     let now = crate::state::now_ms();
     let (id, paused) = (definition.id, definition.paused);
+    let settings = &definition.settings;
+    let quiet = matches!(settings.delivery, Delivery::Quiet);
+    let returns = Returns {
+        budget: frees_at(
+            &definition.review_starts,
+            settings.reviews_per_hour as usize,
+            now,
+        ),
+        lines: definition.sent.returns_at(settings.lines_per_hour, now),
+    };
     let own = definition.health.told_within_hour(now);
-    let quiet = matches!(definition.settings.delivery, Delivery::Quiet);
-    let allowed = |line: &str| {
-        let others = followers
-            .iter()
-            .filter(|other| **other != id)
-            .filter_map(|other| store.get_readable(*other))
-            .map(|other| other.health.told_within_hour(now));
-        line.len() <= limit && own + others.sum::<usize>() < STATUS_LINES_PER_HOUR
+    let mut allowed = |line: &str| {
+        out.status(id, line, || {
+            let others = followers
+                .iter()
+                .filter(|other| **other != id)
+                .filter_map(|other| store.get_readable(*other))
+                .map(|other| other.health.told_within_hour(now));
+            own + others.sum::<usize>()
+        })
     };
     let health = &mut definition.health;
-    health.tell(id, paused, now, allowed).or_else(|| {
-        (!paused && !quiet)
-            .then(|| health.tell_coverage(id, now, allowed))
-            .flatten()
-    })
+    health.tell(id, paused, now, &mut allowed).is_some()
+        || !paused && !quiet && health.notify(id, now, &returns, &mut allowed).is_some()
 }
 
-/// The text about findings, and how many of them it holds.
-fn note_for(
+/// Whether `push` delivery sends an item.
+fn is_due(record: &Record, settings: &Settings, session: &SessionKey) -> bool {
+    record.is_from_current_target(session)
+        && (settings.rechecks && record.pending_dispute()
+            || record.status() == Status::New && record.finding.severity >= settings.min_severity)
+}
+
+/// Adds the lines of the chosen items, and counts the others for the waiting line.
+/// Returns whether the follower changed.
+fn push(
+    store: &Store,
     definition: &mut Definition,
-    key: &SessionKey,
-    limit: usize,
-) -> Option<(String, usize)> {
+    session: &SessionKey,
+    chosen: &[usize],
+    out: &mut Outgoing,
+) -> Result<bool> {
+    let (follower, version) = (definition.id, definition.server_version());
     let settings = &definition.settings;
-    let follower = definition.id;
-    let (version, rechecks) = (definition.server_version(), settings.rechecks);
-    let mut pushed = 0;
-    match settings.delivery {
-        Delivery::Push => {
-            let mut notes = String::new();
-            let at = crate::state::now_ms();
-            for (&index, record) in definition
-                .findings
-                .iter_mut()
-                .filter(|(_, record)| {
-                    record.is_from_current_target(key)
-                        && (rechecks && record.pending_dispute()
-                            || record.status() == Status::New
-                                && record.finding.severity >= settings.min_severity)
-                })
-                .take(settings.lines_per_delivery)
-            {
-                let note = record.push_line(Id { follower, index }, version);
-                if !append_note(&mut notes, &note, limit) {
-                    break;
-                }
-                pushed += 1;
-                if record.pending_dispute() {
-                    record.notify_dispute(at);
-                } else {
-                    record.set_status(Status::Delivered, at);
-                }
-            }
-            (!notes.is_empty()).then_some((notes, pushed))
+    let now = crate::state::now_ms();
+    let heading = tell_line(settings.tell_user);
+    let mut pushed = false;
+    for &index in chosen {
+        let Some(record) = definition
+            .findings
+            .get_mut(&index)
+            .filter(|record| is_due(record, settings, session))
+        else {
+            continue;
+        };
+        let line = record.push_line(Id { follower, index }, version);
+        if !out.item(follower, settings, &mut definition.sent, heading, &line) {
+            break;
         }
-        Delivery::Offer if limit >= 128 => {
-            let at = crate::state::now_ms();
-            let mut notes = String::new();
-            for (&index, record) in definition
-                .findings
-                .iter_mut()
-                .filter(|(_, record)| {
-                    rechecks && record.pending_dispute() && record.is_from_current_target(key)
-                })
-                .take(settings.lines_per_delivery)
-            {
-                let note = record.push_line(Id { follower, index }, version);
-                if !append_note(&mut notes, &note, limit) {
-                    break;
-                }
-                pushed += 1;
-                record.notify_dispute(at);
-            }
-            let unread: std::collections::HashSet<_> = definition
-                .updates_after(definition.cursor)
-                .map(|(_, index)| index)
-                .collect();
-            let candidates = definition
-                .findings
-                .iter_mut()
-                .filter(|(index, record)| {
-                    unread.contains(index)
-                        && record.status() == Status::New
-                        && record.is_from_current_target(key)
-                        && !record.offered
-                        && record.finding.severity >= settings.min_severity
-                })
-                .map(|(_, record)| record)
-                .collect::<Vec<_>>();
-            if !candidates.is_empty() {
-                let count = candidates.len();
-                let note = format!(
-                    "[seguimi] {count} new item(s). Call updates with follower ID {follower} to read them."
-                );
-                if append_note(&mut notes, &note, limit) {
-                    for record in candidates {
-                        record.offered = true;
-                    }
-                }
-            }
-            (!notes.is_empty()).then_some((notes, pushed))
+        pushed = true;
+        if record.pending_dispute() {
+            record.notify_dispute(now);
+        } else {
+            record.pushed(now);
         }
-        _ => None,
     }
+    let left = definition
+        .findings
+        .values()
+        .filter(|record| is_due(record, settings, session))
+        .map(|record| record.finding.severity);
+    let (count, highest) = (left.clone().count(), left.max());
+    // Only a follower that runs in this session answers `updates`.
+    let waiting = matches!(&definition.owner, Some(Owner::Session(owner)) if owner == session)
+        && highest.is_some()
+        && store.is_leased(follower)?
+        && highest.is_some_and(|highest| out.wait(count, highest, settings, &mut definition.sent));
+    let spent = definition.sent.returns_at(settings.lines_per_hour, now);
+    if waiting || spent.is_none() {
+        definition.health.lines_spent(spent.is_some(), now);
+    }
+    Ok(pushed || waiting)
+}
+
+/// The parked `offer` delivery: one line for all new items.
+fn offer(definition: &mut Definition, session: &SessionKey, out: &mut Outgoing) -> bool {
+    let (follower, version) = (definition.id, definition.server_version());
+    let unread: HashSet<_> = definition
+        .updates_after(definition.cursor)
+        .map(|(_, index)| index)
+        .collect();
+    let settings = &definition.settings;
+    let heading = tell_line(settings.tell_user);
+    let mut changed = false;
+    let mut candidates = Vec::new();
+    for (&index, record) in definition
+        .findings
+        .iter_mut()
+        .filter(|(_, record)| record.is_from_current_target(session))
+    {
+        if settings.rechecks && record.pending_dispute() {
+            let line = record.push_line(Id { follower, index }, version);
+            if out.reserve(follower, settings, &definition.sent)
+                && out.item(follower, settings, &mut definition.sent, heading, &line)
+            {
+                record.notify_dispute(crate::state::now_ms());
+                changed = true;
+            }
+        } else if unread.contains(&index)
+            && record.status() == Status::New
+            && !record.offered
+            && record.finding.severity >= settings.min_severity
+        {
+            candidates.push(record);
+        }
+    }
+    if !candidates.is_empty() && out.offer(follower, heading, candidates.len()) {
+        for record in candidates {
+            record.offered = true;
+        }
+        changed = true;
+    }
+    changed
 }

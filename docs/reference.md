@@ -44,7 +44,7 @@ reviews began stay in force.
 | Tool | Arguments and behavior |
 | --- | --- |
 | `follow` | `{}` selects the current session. The result can suggest up to three inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
-| `followers` | Lists local live followers, the session's own inactive ones, and inactive followers in its working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, state, target, focus (120 characters), item counts, budget, last review summary with its `coverage`, and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
+| `followers` | Lists local live followers, the session's own inactive ones, and inactive followers in its working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, state, target, focus (120 characters), item counts, budget, last review summary with its `coverage`, and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `held` shows a trigger that has not started a review yet (see [Pace](#pace)). `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
 | `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, kind, severity, status, title and URI. Events include `new`, `reopened`, `recheck_confirmed` and `disputed`, and an item with several events has several rows. The result includes the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
 | `item` | Pass `id` (an ID or an item URI) and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `comment`. Pass `text` for a comment, or as the reason for `ack`, `dismiss` or `resolve`. The reason is kept as a comment. For those three, `ids` takes up to 50 items in place of `id`. The result then has one entry for each item, with its new `status` or an `error`. Nothing changes if one of them is not an ID. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `comments_limit` and `rechecks_limit` to include more history, or zero for none. Id and status are always included. |
 | `review_now` | Pass `id` to request a review outside the automatic schedule. Add `wait_seconds` (1 to 300, below the host's limit for a tool call) to wait for a review that includes the work up to the request. If it ends in time, the state is `completed` and `review` has its `reason`, `completed_at`, `failed`, `coverage` and item counts by severity, or by kind for items without one. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. A paused follower or an exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. With `rechecks`, a resolution qualifies as a change until its first recheck. |
@@ -150,7 +150,7 @@ with `none` or two in a row with `partial`, except with `quiet` delivery.
 ### Status and recheck
 
 New items start as `new`. Push delivery or a Stop block moves them to
-`delivered`. An offer leaves the status unchanged. The `ack` and `dismiss`
+`delivered`, and so does reading it with `updates` in the followed session. An offer leaves the status unchanged. The `ack` and `dismiss`
 actions set `acked` and `dismissed` and suppress hook delivery. `comment`
 appends timestamped text without changing the status. `reopen` returns an
 item to `new` and makes it eligible for delivery again.
@@ -206,13 +206,17 @@ turn_end = true
 interval_seconds = 300
 idle_seconds = 300
 tool_calls = 15
-reviews_per_hour = 6
-min_severity = "low"
+min_tool_calls = 3
+min_gap_seconds = 300
+reviews_per_hour = 12
+min_severity = "medium"
 max_items = 3
 stop_block = false
 block_severity = "high"
 rechecks = false
 lines_per_delivery = 3
+lines_per_hook = 5
+lines_per_hour = 12
 capture_diff = true
 initial_context_bytes = 65536
 max_reopens = 2
@@ -274,9 +278,14 @@ rotate_after_input_tokens = 200000
 - `push` adds one `[seguimi]` line per undelivered item at or above
   `min_severity`. Each line tells the host to verify before acting and includes
   the kind, the severity if there is one, a title of up to 200 characters, and the item URI.
-  `lines_per_delivery` caps push lines per follower per prompt or post-tool
-  hook. Inactive and foreign-owned followers can still push items.
-- `stop_block` lets Stop block on up to five new or delivered items
+  The most severe items of all followers are chosen first. `lines_per_delivery` caps push lines per
+  follower per prompt or post-tool hook. A follower adds none to a hook that
+  already has `lines_per_hook` of them, over all followers, so a higher
+  `lines_per_delivery` needs a higher `lines_per_hook` too. `lines_per_hour`
+  caps a follower's lines in an hour, with those of a Stop block. One line then
+  says how many items are waiting and how severe they are. Items that the session
+  read with `updates` are not pushed. Inactive and foreign-owned followers can still push items.
+- `stop_block` lets Stop block on up to `lines_per_hook` new or delivered items
   at or above `block_severity` when a server holds the lease for an unpaused
   follower owned by the target session. Each item blocks once, and once more
   after each reopen. The block names the `item` tool and the
@@ -284,7 +293,10 @@ rotate_after_input_tokens = 200000
   Continuations marked `stop_hook_active` and subagent hooks do not block.
 - `offer` announces new items once and points to `updates`. `quiet`
   leaves delivery to `updates`. In every mode, a user prompt can bring one
-  status line about a follower that keeps failing, has ended or was not restored. Severities are `low`, `medium`, `high`, and
+  status line about a follower that keeps failing, has ended or was not
+  restored. With `push` and `offer` there is also one after the first review of a
+  new follower, when back-off starts, and when the reviews or lines of the hour
+  are used up. A session gets at most four status lines an hour. Severities are `low`, `medium`, `high`, and
   `critical`.
 - `tell_user` sets how much the agent tells the user. Items come with one
   line about it: `never` (only when the user must decide), `mention` (in
@@ -302,6 +314,31 @@ rotate_after_input_tokens = 200000
   names with `SEGUIMI_` prepended. Use raw strings
   for string settings and JSON for booleans and numbers. Settings
   passed to `follow` or `configure` take precedence.
+
+## Pace
+
+A trigger is the end of a turn, `tool_calls` tool calls or an interval. It does
+not always start a review. `held` in `followers` then has the trigger, the
+reason, when it happened (`since`) and, if it is known, when the wait ends
+(`until`).
+
+| `reason` | Meaning | What happens next |
+| --- | --- | --- |
+| `floor` | Fewer than `min_tool_calls` tool calls since the last review, and no changed files. | A later trigger reviews the work too. |
+| `gap` | The last review ended less than `min_gap_seconds` ago. | One review starts when the gap ends. |
+| `budget` | `reviews_per_hour` reviews ran in the last hour. | One review starts when the next is possible. |
+| `failures` | The last review failed. | One review starts after the delay, or after `configure` or `resume` if the follower stopped. |
+| `back_off` | Earlier reviews were rejected. | A later trigger reviews the work too. |
+
+seguimi's own tool calls do not count. `review_now` waits only for the budget.
+A restart does not reset the gap or the budget.
+
+A review is rejected when all its items were dismissed, were repeats of closed
+items, or were findings that nobody touched through two later user prompts. After
+three rejected reviews in a row, the follower skips one trigger before each
+review, then 2, 4, 8 and 16. An item that is acknowledged or resolved, a new
+focus and `resume` end this. A review without items takes one step back. It
+applies only to a follower of its own session.
 
 ## Reviewer policy
 

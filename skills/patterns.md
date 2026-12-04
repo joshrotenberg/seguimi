@@ -18,7 +18,7 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 | Review only on request | `{"turn_end":false,"interval_seconds":0,"tool_calls":0}`, then call `review_now`, with `wait_seconds` to wait for the result |
 | The user sees every item and review | `{"tell_user":"verbose"}` |
 | The user hears nothing about reviews | `{"tell_user":"never"}` |
-| Lower cost | `{"effort":"low","reviews_per_hour":3}` |
+| Lower cost | `{"effort":"low","min_gap_seconds":900}` |
 | Review by the other provider | `{"reviewer":"other"}` |
 
 ## Writing a focus
@@ -35,6 +35,23 @@ A focus can only use files the reviewer can read. What works outside the session
 Neither reads credentials, `.env` files or session transcripts. Refused calls appear under `warnings` in `followers` with `detail:true`.
 
 A review without items is only good news if the reviewer saw the work. `followers` shows its `coverage` under `last_review`: `full`, `partial`, `none`, or `unknown` when the reviewer did not say.
+
+## Tuning
+
+A follower waits for three tool calls or changed files, and for five minutes after its last review. When its items are not used, it reviews less often. `followers` shows a trigger that is waiting, and why, under `held`.
+
+| Sign | Change with `configure` |
+| --- | --- |
+| Items about things that do not matter | Narrow the focus. Raise `min_severity`. Lower `max_items`. |
+| Too many reviews for the work done | Raise `min_gap_seconds` or `min_tool_calls`. Turn off `turn_end`. |
+| Items arrive after the work is reported | Lower `tool_calls` or `min_gap_seconds`. |
+| Reviews wanted only at chosen points | Turn off every automatic trigger and call `review_now`. |
+| A problem was missed | Check `followers` for `coverage`, `held` and `failures` first. Then widen the focus. |
+| No review left (`held` for `budget`) | Raise `reviews_per_hour`, or raise `min_gap_seconds` so that it lasts the hour. |
+| No more items are sent | Narrow the focus, or raise `lines_per_hour`. `updates` has the rest. |
+| Reviews less often (`held` for `back_off`) | Change the focus, or call `resume` to return to the normal pace. |
+
+You can change these settings without asking. Tell the user when you pause or remove a follower.
 
 ## Several reviewers
 

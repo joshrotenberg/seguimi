@@ -30,12 +30,13 @@ use crate::{
     },
     findings::{Id, Status},
     follower::{self, History},
+    health::Health,
     log::{self, Size},
     process,
     reviewer::Launcher,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target},
     text::bounded_redaction,
-    turns::{Control, Live, ReviewNow},
+    turns::{Budget, Control, Live, ReviewNow},
 };
 
 const STARTUP_WAIT: Duration = Duration::from_secs(30);
@@ -624,7 +625,10 @@ impl App {
             paused: false,
             error: None,
             restore_error: None,
-            health: Default::default(),
+            health: Health::new(),
+            review_starts: Default::default(),
+            rejections: Default::default(),
+            sent: Default::default(),
             last_review: None,
             untold: Vec::new(),
             cursor: 0,
@@ -777,6 +781,7 @@ impl App {
                 stored.commit_mark = None;
                 stored.started_in = None;
                 stored.untold.clear();
+                stored.sent = Default::default();
             }
             stored.target = target;
             stored.settings = control.settings.clone();
@@ -795,9 +800,11 @@ impl App {
             stored.error = None;
             stored.restore_error = None;
             stored.health.task_started(restored_at);
+            stored.rejections.restarted();
             if adopt {
                 stored.health.clear_failures(restored_at);
-                stored.health.forget_coverage();
+                stored.health.forget_reviews();
+                stored.rejections.clear();
             }
             Ok(Some(()))
         })?;
@@ -1055,6 +1062,8 @@ impl App {
             .mutation_id(&input.id, AccessFollower::LiveOnly)
             .await?;
         let limit = page_limit(input.limit)?;
+        let registrations = self.registrations().unwrap_or_default();
+        let caller = Self::current(&registrations).ok().flatten();
         let mut response = None;
         self.store.update(id, true, |definition| {
             let previous = definition.cursor;
@@ -1063,11 +1072,13 @@ impl App {
                 return Err("cursor is beyond the end of this follower's items".into());
             }
             let mut entries = definition.updates_after(after).peekable();
+            let mut read = Vec::new();
             let page = entries
                 .by_ref()
                 .take(limit)
                 .map(|(position, index)| {
                     let record = &definition.findings[&index];
+                    read.push(index);
                     Update {
                         summary: Summary::new(definition.finding_id(index), record),
                         event: definition.event_at(position, index),
@@ -1089,7 +1100,22 @@ impl App {
             if after <= previous {
                 definition.cursor = previous.max(cursor);
             }
-            Ok((definition.cursor != previous).then_some(()))
+            // The session has seen these, so hooks do not send them.
+            let now = crate::state::now_ms();
+            let mut changed = definition.cursor != previous;
+            if caller.is_some_and(|caller| caller.key == definition.target.key) {
+                for index in read {
+                    let record = definition.findings.get_mut(&index);
+                    if let Some(record) = record.filter(|record| {
+                        record.status() == Status::New
+                            && record.is_from_current_target(&definition.target.key)
+                    }) {
+                        record.set_status(Status::Delivered, now);
+                        changed = true;
+                    }
+                }
+            }
+            Ok(changed.then_some(()))
         })?;
         response.ok_or_else(|| "unknown follower ID".into())
     }
@@ -1222,6 +1248,9 @@ impl App {
                 record.add_note(bounded_redaction(text, 4096), action.reason(), at);
             }
             let status = record.status();
+            if matches!(action, ItemAction::Ack | ItemAction::Resolve) {
+                definition.stop_backing_off(at);
+            }
             if before != Status::New && status == Status::New {
                 definition.record_reopen(id.index);
             }
@@ -1336,7 +1365,9 @@ impl App {
         let response = self.update(id, |definition| {
             definition.paused = paused;
             if !paused {
-                definition.health.clear_failures(crate::state::now_ms());
+                let now = crate::state::now_ms();
+                definition.health.clear_failures(now);
+                definition.stop_backing_off(now);
             }
             Ok(confirmation(id, if paused { "paused" } else { "idle" }))
         })?;
@@ -1367,7 +1398,11 @@ impl App {
                 }
                 definition.reviewer = changed.reviewer.clone();
                 definition.reviewer_timeout = Some(changed.timeout);
-                definition.health.clear_failures(crate::state::now_ms());
+                let now = crate::state::now_ms();
+                definition.health.clear_failures(now);
+                if keys.iter().any(|key| key == "focus") {
+                    definition.stop_backing_off(now);
+                }
                 control = Some(changed);
                 Ok(confirmation(
                     id,
@@ -1814,10 +1849,18 @@ fn follower_document(
         },
         last_outcome: definition.health.last_outcome,
         failures,
+        held: worker
+            .filter(|worker| worker.active() && !definition.paused)
+            .and_then(Live::held),
         last_review_skip_at: worker.and_then(Live::last_review_skip_at),
         items: item_counts(definition),
         budget: worker.filter(|worker| worker.active()).map_or_else(
-            || crate::turns::Budget::empty(definition.settings.reviews_per_hour),
+            || {
+                Budget::new(
+                    definition.settings.reviews_per_hour,
+                    &definition.review_starts,
+                )
+            },
             Live::budget,
         ),
         detail: detail.then(|| FollowerDetail {

@@ -1,6 +1,8 @@
 //! How a follower's reviews end, when a failed one runs again, and what the
 //! session is told about it.
 
+use std::collections::VecDeque;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -183,14 +185,42 @@ impl Failures {
         if self.class.permanent() {
             return self.stopped;
         }
-        let delay = match self.count {
-            1 => 5,
-            2 => 15,
-            _ => 60,
-        };
         now.checked_sub(self.at)
-            .is_some_and(|elapsed| elapsed < delay * MINUTE)
+            .is_some_and(|elapsed| elapsed < self.delay())
     }
+
+    fn delay(self) -> u64 {
+        match self.count {
+            1 => 5 * MINUTE,
+            2 => 15 * MINUTE,
+            _ => HOUR,
+        }
+    }
+
+    /// When a wait ends by itself.
+    pub fn until(self) -> Option<u64> {
+        (!self.stopped).then(|| self.at + self.delay())
+    }
+}
+
+/// Why a trigger has not started a review.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold {
+    /// Fewer tool calls than `min_tool_calls`, and no changed files.
+    Floor,
+    /// Less than `min_gap_seconds` since the last review.
+    Gap,
+    /// No review left under `reviews_per_hour`.
+    Budget,
+    /// The last reviews were rejected.
+    BackOff,
+    /// The last review failed.
+    Failures,
+    /// Written by another build.
+    #[serde(other)]
+    #[schemars(skip)]
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize)]
@@ -248,6 +278,14 @@ struct Condition {
 }
 
 impl Condition {
+    fn set(&mut self, active: bool, now: u64) {
+        if active {
+            self.active = true;
+        } else {
+            self.clear(now);
+        }
+    }
+
     fn clear(&mut self, now: u64) {
         if self.told {
             self.cleared_at = Some(now);
@@ -268,8 +306,22 @@ impl Condition {
     }
 }
 
-fn within_hour(at: u64, now: u64) -> bool {
+pub fn within_hour(at: u64, now: u64) -> bool {
     now.checked_sub(at).is_some_and(|elapsed| elapsed < HOUR)
+}
+
+/// When the next of at most `limit` events in an hour is possible, if none is
+/// possible now.
+pub fn frees_at(times: &VecDeque<u64>, limit: usize, now: u64) -> Option<u64> {
+    let recent = || times.iter().filter(|at| within_hour(**at, now));
+    let first = recent().count().checked_sub(limit)?;
+    recent().nth(first).map(|at| at + HOUR)
+}
+
+/// When limits that are spent return.
+pub struct Returns {
+    pub budget: Option<u64>,
+    pub lines: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -288,6 +340,20 @@ pub struct Health {
     unrestored: Condition,
     #[serde(default)]
     blind: Condition,
+    #[serde(default)]
+    backing_off: Condition,
+    #[serde(default)]
+    budget: Condition,
+    #[serde(default)]
+    lines: Condition,
+    #[serde(default)]
+    first: Condition,
+    /// Whether no review of a new follower has worked yet.
+    #[serde(default)]
+    unproven: bool,
+    /// Whether that review had items.
+    #[serde(default)]
+    first_items: bool,
     /// Reviews in a row that did not see everything.
     #[serde(default)]
     partial: u32,
@@ -296,8 +362,21 @@ pub struct Health {
 }
 
 impl Health {
+    /// For a new follower, which reports its first review.
+    pub fn new() -> Self {
+        Self {
+            unproven: true,
+            ..Self::default()
+        }
+    }
+
     pub fn record(&mut self, outcome: Outcome, at: u64) {
         self.last_outcome = Some(LastOutcome { outcome, at });
+        if matches!(outcome, Outcome::Items | Outcome::Nothing) && self.unproven {
+            self.unproven = false;
+            self.first.active = true;
+            self.first_items = matches!(outcome, Outcome::Items);
+        }
     }
 
     pub fn failed(&mut self, class: ErrorClass, at: u64) {
@@ -342,10 +421,25 @@ impl Health {
         }
     }
 
-    /// For another session, what earlier reviews saw does not matter.
-    pub fn forget_coverage(&mut self) {
+    /// For another session, the earlier reviews do not matter.
+    pub fn forget_reviews(&mut self) {
+        self.first = Condition::default();
+        self.backing_off = Condition::default();
+        self.lines = Condition::default();
         self.partial = 0;
         self.blind = Condition::default();
+    }
+
+    pub fn backed_off(&mut self, active: bool, now: u64) {
+        self.backing_off.set(active, now);
+    }
+
+    pub fn budget_spent(&mut self, active: bool, now: u64) {
+        self.budget.set(active, now);
+    }
+
+    pub fn lines_spent(&mut self, active: bool, now: u64) {
+        self.lines.set(active, now);
     }
 
     pub fn task_ended(&mut self) {
@@ -373,6 +467,10 @@ impl Health {
             &self.ended,
             &self.unrestored,
             &self.blind,
+            &self.backing_off,
+            &self.budget,
+            &self.lines,
+            &self.first,
         ]
         .into_iter()
         .filter(|condition| condition.told_at.is_some_and(|at| within_hour(at, now)))
@@ -417,17 +515,45 @@ impl Health {
         allowed(&line).then(|| condition.tell(line, now))
     }
 
-    /// The same for what the reviews of a working follower did not see.
-    pub fn tell_coverage(
+    /// The same for a follower that works.
+    pub fn notify(
         &mut self,
         id: Uuid,
         now: u64,
+        returns: &Returns,
         allowed: impl FnOnce(&str) -> bool,
     ) -> Option<String> {
-        let line = format!(
-            "[seguimi] status, not a review item. Follower {id} did not see all of what it reviews. Check `followers`."
-        );
-        (self.blind.due(now) && allowed(&line)).then(|| self.blind.tell(line, now))
+        const TUNE: &str = "See the tuning table in seguimi://skills/patterns.";
+        let minutes = |at: u64| at.saturating_sub(now).div_ceil(MINUTE);
+        let (text, condition) = if self.blind.due(now) {
+            (
+                "did not see all of what it reviews. Check `followers`.".to_owned(),
+                &mut self.blind,
+            )
+        } else if self.backing_off.due(now) {
+            (
+                format!("reviews less often, because its items were not used. {TUNE}"),
+                &mut self.backing_off,
+            )
+        } else if let Some(at) = returns.budget.filter(|_| self.budget.due(now)) {
+            let text = format!("has no review left for {} min. {TUNE}", minutes(at));
+            (text, &mut self.budget)
+        } else if let Some(at) = returns.lines.filter(|_| self.lines.due(now)) {
+            let text = format!("sends no more items for {} min. {TUNE}", minutes(at));
+            (text, &mut self.lines)
+        } else if self.first.due(now) {
+            let items = if self.first_items {
+                "items"
+            } else {
+                "no items"
+            };
+            let text = format!("works. Its first review had {items}.");
+            (text, &mut self.first)
+        } else {
+            return None;
+        };
+        let line = format!("[seguimi] status, not a review item. Follower {id} {text}");
+        allowed(&line).then(|| condition.tell(line, now))
     }
 }
 
@@ -537,7 +663,13 @@ mod tests {
         let mut health = Health::default();
         let mut tell = |level, now| {
             health.covered(level, now);
-            health.tell_coverage(Uuid::nil(), now, |_| true).is_some()
+            let returns = Returns {
+                budget: None,
+                lines: None,
+            };
+            health
+                .notify(Uuid::nil(), now, &returns, |_| true)
+                .is_some()
         };
         assert!(!tell(Level::Partial, 1));
         assert!(!tell(Level::Unknown, 2));

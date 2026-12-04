@@ -180,14 +180,17 @@ Under `[defaults]`:
 | `model`, `effort` | provider's default | Model name, and `low`, `medium` or `high` effort. To set them per provider, use `[reviewers.claude]` and `[reviewers.codex]`. |
 | `delivery` | `"push"` | `push` sends items to the agent, `offer` announces them, `quiet` waits for `updates`. |
 | `tell_user` | `"mention"` | What the agent tells you about items: `never`, `mention`, `detailed` or `verbose`. With `verbose`, seguimi also shows you every item and review. |
-| `min_severity` | `"low"` | Lowest severity sent with prompts and tool calls. |
+| `min_severity` | `"medium"` | Lowest severity sent with prompts and tool calls. |
 | `max_items` | `3` | Most items kept from one review. |
 | `stop_block` | `false` | Let an open item stop a turn from ending, once, with `push` delivery. |
 | `block_severity` | `"high"` | Lowest severity that `stop_block` applies to. |
 | `turn_end` | `true` | Review when a turn ends. |
 | `tool_calls` | `15` | Review after this many tool calls. `0` turns it off. |
 | `interval_seconds` | `300` | Review at this interval during activity. `0` turns it off. |
-| `reviews_per_hour` | `6` | Limit for each reviewer. `0` turns off reviews. |
+| `min_tool_calls` | `3` | No automatic review before this many tool calls, unless files changed. |
+| `min_gap_seconds` | `300` | No automatic review this soon after the last one. |
+| `reviews_per_hour` | `12` | Limit for each reviewer. `0` turns off reviews. |
+| `lines_per_hour` | `12` | Most items sent to the agent in an hour, for each reviewer. |
 | `timeout_seconds` | `120` | Time limit for one review. |
 
 At the top level of the file:
@@ -259,8 +262,6 @@ None of these are built. Details are in the [specification](SPEC.md#12-plans).
 
 Planned:
 
-- Review pacing with a minimum gap, and back-off when items are rejected.
-- Hourly limits on the lines added to a session.
 - A SQLite store for items and review history.
 
 Possible:
