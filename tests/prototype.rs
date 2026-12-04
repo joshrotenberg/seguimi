@@ -2732,7 +2732,7 @@ fn claude_warns_about_invalid_and_oversized_deny_files_and_accepts_array_results
 }
 
 #[test]
-fn reviewer_input_usage_rotates_above_threshold_and_zero_disables_it() {
+fn reviewer_input_usage_rotates_above_the_threshold() {
     for (provider, threshold) in ["codex", "claude"]
         .into_iter()
         .flat_map(|provider| [5, 10].map(|threshold| (provider, threshold)))
@@ -9694,6 +9694,59 @@ fn a_manual_review_that_waits_is_shown_and_recorded() {
         |review: &&Value| review["trigger"] == "manual" && review["outcome"] == "cancelled";
     // The one that ran, and the one that waited for it.
     assert_eq!(reviews.iter().filter(dropped).count(), 2, "{reviews:?}");
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn configure_says_whether_a_manual_review_runs_again() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript("claude");
+    fs::write(fixture.root().join("codex/hold-turn"), "").unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let id = peer.follow(json!({"session":ID,"capture_diff":false,"automatic":false}));
+    append_claude_turn(&fixture, &path, "Review this", "Done");
+    let idle = peer.tool("configure", json!({"id":id,"focus":"errors"}));
+    assert_eq!(idle["state"], "idle");
+    peer.tool("review_now", json!({"id":id}));
+    wait_until(|| fixture.launches("codex").len() == 1);
+    // The only review of the hour is the one that runs.
+    let configured = peer.tool("configure", json!({"id":id,"reviews_per_hour":1}));
+    assert_eq!(configured["state"], "queued");
+    wait_until(|| fixture.launches("codex").len() == 2);
+    let configured = peer.tool("configure", json!({"id":id,"reviews_per_hour":0}));
+    assert_eq!(configured["state"], "idle");
+    wait_until(|| peer.follower(&id)["state"] == "idle");
+    assert_eq!(fixture.launches("codex").len(), 2);
+    assert!(peer.close().unwrap().success());
+    fixture.assert_stopped("codex");
+}
+
+#[test]
+fn a_manual_review_without_budget_is_recorded() {
+    let fixture = Fixture::new();
+    fixture.limit(json!({"concurrent_reviews":1}));
+    let path = fixture.transcript("claude");
+    fs::write(fixture.root().join("codex/hold-turn"), "").unwrap();
+    let mut peer = Peer::start(&fixture, |_| {});
+    let running = peer.follow(json!({"session":ID,"capture_diff":false}));
+    let waiting = peer.follow(json!({"session":ID,"capture_diff":false,"automatic":false}));
+    append_claude_turn(&fixture, &path, "Hold this review", "Done");
+    wait_until(|| fixture.launches("codex").len() == 1);
+    // It waits for the review of the other follower.
+    let queued = peer.tool("review_now", json!({"id":waiting}));
+    assert_eq!(queued["state"], "queued");
+    let configured = peer.tool("configure", json!({"id":waiting,"reviews_per_hour":0}));
+    assert_eq!(configured["state"], "idle");
+    wait_until(|| {
+        let reviews = log_events(&fixture, "review");
+        reviews.iter().any(|review| {
+            review["follower"] == waiting
+                && review["trigger"] == "manual"
+                && review["outcome"] == "cancelled"
+        })
+    });
+    peer.tool("unfollow", json!({"id":running}));
     assert!(peer.close().unwrap().success());
     fixture.assert_stopped("codex");
 }

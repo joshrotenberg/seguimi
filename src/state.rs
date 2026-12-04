@@ -1285,8 +1285,8 @@ impl Store {
 
     /// A file that is still there is newer than the journal.
     pub fn get(&self, id: Uuid) -> Result<Option<Definition>> {
-        if let Some(definition) = read(&self.path(id))? {
-            return Ok(Some(definition));
+        if let Some(doc) = read(&self.path(id))? {
+            return Definition::from_doc(doc).map(Some);
         }
         let follower = self.journal()?.get(id)?;
         follower.map(Definition::from_rows).transpose()

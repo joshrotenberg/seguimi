@@ -611,6 +611,12 @@ fn older_builds_and_this_one_agree_on_automatic_reviews() {
             .execute("UPDATE followers SET doc = ?1", [old.to_string()])
             .unwrap();
         assert_eq!(automatic(&store, id), expected, "{paused} {settings}");
+        // The same while it is still a file.
+        fs::create_dir_all(store.path(id).parent().unwrap()).unwrap();
+        old["findings"] = json!([]);
+        fs::write(store.path(id), old.to_string()).unwrap();
+        assert_eq!(automatic(&store, id), expected, "{paused} {settings}");
+        fs::remove_file(store.path(id)).unwrap();
 
         store.update(id, true, |_| Ok(Some(()))).unwrap();
         let kept = saved();
