@@ -18,12 +18,11 @@ use crate::{
     Result,
     config::{ReviewerPlan, ReviewerSelection, Settings, TellUser},
     coverage::{Coverage, Level},
-    findings::{
-        Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict, bounded_redaction,
-    },
+    findings::{Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict},
     health::{Health, Outcome},
     log::{self, Log},
     process::{self, Identity},
+    text::bounded_redaction,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize, schemars::JsonSchema)]

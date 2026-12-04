@@ -5,8 +5,9 @@ use serde_json::json;
 
 use crate::{
     Result,
-    findings::{Record, Status, bounded_redaction, head},
+    findings::{Record, Status},
     state::{Definition, PendingRecheck},
+    text::{bounded_redaction, head},
 };
 
 /// Every reviewer prompt starts with it, so a session is recognized as a

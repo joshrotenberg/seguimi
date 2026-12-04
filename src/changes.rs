@@ -13,9 +13,9 @@ use tokio::{io::AsyncReadExt, process::Command, time::Instant};
 
 use crate::{
     deny::DeniedFiles,
-    findings::{self, bounded_redaction},
     session::redact,
     state::{self, CommitMark},
+    text::{self, bounded_redaction},
 };
 
 pub const DIFF_LIMIT: usize = 32 * 1024;
@@ -491,7 +491,7 @@ fn cut_to_size(diff: &str, limit: usize) -> Captured {
         return (redacted.into_owned(), false);
     }
     let marker = "\n[tracked diff truncated]";
-    let kept = findings::head(&redacted, limit - marker.len());
+    let kept = text::head(&redacted, limit - marker.len());
     (format!("{kept}{marker}"), true)
 }
 
@@ -557,13 +557,13 @@ fn describe_untracked(
         }
     }
     if truncated {
-        output.truncate(findings::head(&output, paths_limit - PATHS_CUT.len()).len());
+        output.truncate(text::head(&output, paths_limit - PATHS_CUT.len()).len());
         output.push_str(PATHS_CUT);
     }
     let room = limit - output.len();
     let contents_cut = contents.len() > room;
     if contents_cut {
-        output.push_str(findings::head(&contents, room - CONTENTS_CUT.len()));
+        output.push_str(text::head(&contents, room - CONTENTS_CUT.len()));
         output.push_str(CONTENTS_CUT);
     } else {
         output.push_str(&contents);

@@ -67,7 +67,7 @@ pub fn run(provider: Option<HostProvider>) {
         }
         Err(error) => eprintln!(
             "seguimi hook: {}",
-            crate::findings::bounded_redaction(&error.to_string(), 256)
+            crate::text::bounded_redaction(&error.to_string(), 256)
         ),
         Ok(None) => {}
     }
@@ -126,7 +126,7 @@ fn handle(input: impl Read, provider: Option<HostProvider>) -> Result<Option<Val
     {
         eprintln!(
             "seguimi hook: {}",
-            crate::findings::bounded_redaction(&error.to_string(), 256)
+            crate::text::bounded_redaction(&error.to_string(), 256)
         );
     }
     match payload.hook_event_name {

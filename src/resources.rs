@@ -427,7 +427,7 @@ fn resource(uri: Uri, name: String) -> ResourceDefinition {
 }
 
 fn internal(error: &crate::Error) -> JsonRpcError {
-    JsonRpcError::internal_error(crate::findings::bounded_redaction(&error.to_string(), 1024))
+    JsonRpcError::internal_error(crate::text::bounded_redaction(&error.to_string(), 1024))
 }
 
 #[derive(Clone)]

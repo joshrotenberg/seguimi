@@ -1,4 +1,3 @@
-use crate::session::redact;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -6,6 +5,7 @@ use uuid::Uuid;
 use crate::{
     coverage::Coverage,
     state::{ReviewerStart, SessionKey, Unknown},
+    text::{CUT, bounded_redaction, head, shortened},
 };
 
 #[derive(
@@ -1363,22 +1363,6 @@ impl Finding {
     }
 }
 
-pub fn bounded_redaction(text: &str, limit: usize) -> String {
-    head(&redact::redact_str(text), limit).replace('\u{2014}', "-")
-}
-
-const CUT: &str = " (cut)";
-
-/// Redacted text in at most `limit` bytes, with a mark when some is missing.
-pub fn shortened(text: &str, limit: usize) -> String {
-    let mut text = bounded_redaction(text, usize::MAX);
-    if text.len() > limit {
-        text.truncate(head(&text, limit.saturating_sub(CUT.len())).len());
-        text.push_str(CUT);
-    }
-    text
-}
-
 fn shortened_title(title: &str) -> String {
     const LIMIT: usize = 200;
     let title = bounded_redaction(title, usize::MAX);
@@ -1388,14 +1372,6 @@ fn shortened_title(title: &str) -> String {
     let mut kept: String = title.chars().take(LIMIT - CUT.len()).collect();
     kept.push_str(CUT);
     kept
-}
-
-pub fn head(text: &str, limit: usize) -> &str {
-    let mut end = limit.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use crate::{
     changes::{Captured, DIFF_LIMIT, capture_commits, capture_diff, review_directory},
     config::{ReviewerPlan, Settings, TellUser},
     coverage::{self, Coverage},
-    findings::{self, Attribution, Range, ReviewReply, bounded_redaction},
+    findings::{self, Attribution, Range, ReviewReply},
     health::{ErrorClass, Failures, Outcome},
     log,
     prompt::{self, Context, Known},
@@ -31,6 +31,7 @@ use crate::{
         self, Checkpoint, Definition, FileIdentity, Lease, PendingRecheck, Raised, Review,
         ReviewerStart, RotationReason, SavedReviewer, SessionKey, Store,
     },
+    text::{self, bounded_redaction},
 };
 
 const POLL: Duration = Duration::from_millis(200);
@@ -748,7 +749,7 @@ fn strip_tool_context(value: &mut serde_json::Value) {
 /// Redact text for the prompt, and mark what did not fit in `limit` bytes.
 fn shorten(text: &str, limit: usize) -> (String, bool) {
     let redacted = redact::redact_str(text);
-    let head = findings::head(&redacted, limit);
+    let head = text::head(&redacted, limit);
     let cut = redacted.len() - head.len();
     let mut kept = head.replace('\u{2014}', "-");
     if cut > 0 {

@@ -28,12 +28,13 @@ use crate::{
         FollowerTarget, FollowersPage, LastReview, PublicReview, ReviewNowConfirmation,
         ReviewSummary, Summary, Update, UpdatesPage, View,
     },
-    findings::{Id, Status, bounded_redaction},
+    findings::{Id, Status},
     follower::{Control, HISTORY_LIMIT, History, Live, ReviewNow},
     log::{self, Size},
     process,
     reviewer::Launcher,
     state::{Definition, Lease, Owner, Registration, SessionKey, Store, Target},
+    text::bounded_redaction,
 };
 
 const STARTUP_WAIT: Duration = Duration::from_secs(30);

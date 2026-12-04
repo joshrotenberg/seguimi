@@ -22,9 +22,9 @@ use crate::{
     Result,
     config::{self, Effort, ReviewerPlan, validate_model},
     deny::{DeniedFiles, ImportedRules},
-    findings,
     session::{self, Provider},
     state::{SessionKey, Store},
+    text,
 };
 
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -177,7 +177,7 @@ impl Launcher {
             eprintln!(
                 "seguimi: could not clear reviewer process record for {}: {}",
                 turn.follower,
-                findings::bounded_redaction(&error.to_string(), 256),
+                text::bounded_redaction(&error.to_string(), 256),
             );
         }
         let mut result = result?;
@@ -694,7 +694,7 @@ fn denied_calls(calls: &[String]) -> Option<String> {
     let mut shown: Vec<_> = calls
         .iter()
         .take(SHOWN)
-        .map(|call| findings::bounded_redaction(call, 200))
+        .map(|call| text::bounded_redaction(call, 200))
         .collect();
     if calls.len() > SHOWN {
         shown.push(format!("{} more", calls.len() - SHOWN));
@@ -1004,7 +1004,7 @@ pub fn literal_and_canonical(path: &Path) -> impl Iterator<Item = PathBuf> + use
 }
 
 fn path_error(reviewer: &str, path: &Path, reason: &str) -> String {
-    let path = findings::bounded_redaction(&path.to_string_lossy(), 512);
+    let path = text::bounded_redaction(&path.to_string_lossy(), 512);
     format!("{reviewer} reviewer cannot run here. {reason} ({path:?}).")
 }
 
