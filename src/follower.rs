@@ -806,17 +806,15 @@ impl Task {
             return Ok(());
         };
         let error = bounded_redaction(&error, 1024);
-        let recorded = store
+        eprintln!("seguimi: follower {id} ended: {error}");
+        store
             .update_when_free(id, stopped, |definition| {
-                definition.error = Some(error.clone());
+                definition.error = Some(error);
                 definition.health.task_ended();
                 Ok(Some(()))
             })
-            .await;
-        if recorded.is_err() {
-            eprintln!("seguimi: follower {id} ended: {error}");
-        }
-        recorded.map(drop)
+            .await
+            .map(drop)
     }
 
     async fn poll(&mut self) -> Result<()> {
@@ -1021,7 +1019,7 @@ impl Task {
         {
             eprintln!("seguimi test: waiting for a review slot: {}", self.id);
         }
-        let _slot = tokio::select! {
+        let slot = tokio::select! {
             biased;
             _ = self.stopped.wait_for(|stopped| *stopped) => return Ok(()),
             () = admission => return Ok(()),
@@ -1046,6 +1044,8 @@ impl Task {
             )
             .await;
         self.reviewing.store(false, Ordering::Relaxed);
+        // Saving can wait for the store, which must not hold up other reviews.
+        drop(slot);
         let completed = result?;
         entry.duration_ms = state::now_ms().saturating_sub(entry.started_at);
         let Some(completed) = completed else {
@@ -1444,7 +1444,6 @@ impl Task {
         mut prompt: String,
         definition: &Definition,
     ) -> Result<Option<(ReviewReply, Option<SavedReviewer>)>> {
-        let mut deadline = Instant::now() + control.timeout;
         let rotated = review.rotation_reason.is_some();
         if rotated {
             // Discard the old conversation even if this launch fails.
@@ -1458,10 +1457,11 @@ impl Task {
                     Ok(Some(()))
                 })
                 .await?;
-            if cleared.is_none() {
+            if cleared.is_none() || self.settings.borrow().pause_epoch != control.pause_epoch {
                 return Ok(None);
             }
         }
+        let mut deadline = Instant::now() + control.timeout;
         let saved = definition.saved_session.as_ref().filter(|saved| {
             !rotated && saved.provider == control.reviewer.provider && saved.cwd == control.cwd
         });
