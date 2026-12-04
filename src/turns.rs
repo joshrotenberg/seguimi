@@ -63,6 +63,7 @@ struct Schedule {
     /// Set while a review runs, to whether it was requested.
     running: Option<bool>,
     last_review_skip_at: Option<u64>,
+    last_request_drop_at: Option<u64>,
     past: Past,
     held: Option<Held>,
     /// The hold that `new_hold` returned last, and since when.
@@ -104,6 +105,8 @@ pub enum ReviewNow {
     Queued,
     NothingNew,
     Completed,
+    /// The follower stopped, or its hourly budget no longer allows the review.
+    Cancelled,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -250,6 +253,11 @@ impl Live {
 
     pub fn last_review_skip_at(&self) -> Option<u64> {
         self.schedule.lock().unwrap().last_review_skip_at
+    }
+
+    /// When a `review_now` request last ended without a review.
+    pub fn last_request_drop_at(&self) -> Option<u64> {
+        self.schedule.lock().unwrap().last_request_drop_at
     }
 
     pub fn budget(&self) -> Budget {
@@ -626,6 +634,7 @@ impl Turns {
             return None;
         }
         schedule.manual.take()?;
+        schedule.last_request_drop_at = Some(storage::now_ms());
         let trigger = ConsumedTrigger {
             manual: true,
             held: None,
@@ -820,10 +829,14 @@ impl Turns {
         schedule.past.started.pop_back();
         schedule.running = None;
         schedule.held = trigger.held;
-        if trigger.manual && schedule.available(latest.settings.reviews_per_hour) {
-            schedule
-                .manual
-                .get_or_insert_with(|| watch::Sender::new(false));
+        if trigger.manual {
+            if schedule.available(latest.settings.reviews_per_hour) {
+                schedule
+                    .manual
+                    .get_or_insert_with(|| watch::Sender::new(false));
+            } else {
+                schedule.last_request_drop_at = Some(storage::now_ms());
+            }
         }
         progress.ended = trigger.ended;
         progress.tools = trigger.tools;

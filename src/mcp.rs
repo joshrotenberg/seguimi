@@ -181,12 +181,6 @@ const INACTIVE_FOLLOWERS: usize = 10;
 /// Items that one `item` call can change.
 const MAX_CHANGED_ITEMS: usize = 50;
 
-#[derive(Clone, Copy)]
-enum AccessFollower {
-    LiveOnly,
-    Restore,
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct FollowInput {
@@ -227,6 +221,8 @@ struct FollowersInput {
     all: bool,
     /// Include configuration, provenance and the full review record.
     detail: bool,
+    /// Continue after this inactive follower, the last one of the previous result.
+    after: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -713,10 +709,9 @@ impl App {
     }
 
     fn followers(&self, input: FollowersInput) -> Result<Value> {
-        let only = match input.id.as_deref() {
-            Some(id) => Some(Uuid::parse_str(id).map_err(|_| "invalid follower ID")?),
-            None => None,
-        };
+        let parse = |id: Option<String>| id.map(|id| Uuid::parse_str(&id)).transpose();
+        let only = parse(input.id).map_err(|_| "invalid follower ID")?;
+        let after = parse(input.after).map_err(|_| "invalid follower ID")?;
         let registrations = self.registrations()?;
         let current = Self::current(&registrations).ok().flatten();
         let live = self.live.lock().unwrap();
@@ -724,7 +719,11 @@ impl App {
         let mut inactive = Vec::new();
         let ids = self.store.ids()?.into_iter();
         for id in ids.filter(|id| only.is_none_or(|only| only == *id)) {
-            let Some(definition) = self.store.get_readable(id) else {
+            let definition = match only {
+                Some(_) => self.store.get(id)?,
+                None => self.store.get_readable(id),
+            };
+            let Some(definition) = definition else {
                 continue;
             };
             let worker = live.followers.get(&id);
@@ -733,7 +732,9 @@ impl App {
                 continue;
             }
             if worker.is_some() || self.store.is_leased(id)? {
-                followers.push(self.describe_follower(&definition, worker, input.detail)?);
+                if after.is_none() {
+                    followers.push(self.describe_follower(&definition, worker, input.detail)?);
+                }
             } else {
                 // The session's own followers come first, then the latest ones.
                 let owned = self.owns(current.map(|target| &target.key), &definition);
@@ -742,6 +743,13 @@ impl App {
             }
         }
         inactive.sort_unstable_by_key(|(rank, _)| *rank);
+        if let Some(after) = after {
+            let position = inactive.iter().position(|(_, it)| it.id == after);
+            let position = position.ok_or(
+                "No inactive follower in this list has the ID in after. Omit it to start again.",
+            )?;
+            inactive.drain(..=position);
+        }
         for (_, definition) in inactive.iter().take(INACTIVE_FOLLOWERS) {
             followers.push(self.describe_follower(definition, None, input.detail)?);
         }
@@ -794,15 +802,15 @@ impl App {
         }
     }
 
-    async fn active_id(&self, id: Uuid, access: AccessFollower) -> Result<Uuid> {
-        if self
-            .live
-            .lock()
-            .unwrap()
-            .followers
-            .get(&id)
-            .is_some_and(Live::active)
-        {
+    fn is_active(&self, id: Uuid) -> bool {
+        let live = self.live.lock().unwrap();
+        live.followers.get(&id).is_some_and(Live::active)
+    }
+
+    /// Starts a follower of this session again when it is inactive.
+    async fn active_id(&self, id: &str) -> Result<Uuid> {
+        let id = id.parse().map_err(|_| "invalid follower ID")?;
+        if self.is_active(id) {
             return Ok(id);
         }
         let definition = self.store.get(id)?.ok_or("unknown follower ID")?;
@@ -811,12 +819,7 @@ impl App {
         let session_owner = definition.owner.as_ref().filter(|owner| {
             matches!((owner, current), (Owner::Session(key), Some(target)) if *key == target.key)
         });
-        let restore = match access {
-            AccessFollower::LiveOnly => false,
-            AccessFollower::Restore => true,
-        };
-        if restore
-            && let (Some(owner), Some(current)) = (session_owner, current)
+        if let (Some(owner), Some(current)) = (session_owner, current)
             && self
                 .restore_one(id, owner, current, &definition.target.key)
                 .await?
@@ -824,31 +827,18 @@ impl App {
         {
             return Ok(id);
         }
-        if self
-            .live
-            .lock()
-            .unwrap()
-            .followers
-            .get(&id)
-            .is_some_and(Live::active)
-        {
+        if self.is_active(id) {
             return Ok(id);
         }
         if self.store.is_leased(id)? {
             return Err(leased_elsewhere(id));
         }
-        // Another call can start it again.
         if session_owner.is_some() {
-            return Err(format!("Follower {id} is inactive. Use configure to start it.").into());
+            return Err(format!("Follower {id} is inactive and did not start. Try again.").into());
         }
         let owner = definition.owner.as_ref();
         let foreign = owner.filter(|_| !self.owns(current.map(|target| &target.key), &definition));
         Err(not_ours(id, foreign))
-    }
-
-    async fn mutation_id(&self, id: &str, access: AccessFollower) -> Result<Uuid> {
-        self.active_id(id.parse().map_err(|_| "invalid follower ID")?, access)
-            .await
     }
 
     fn update(
@@ -861,15 +851,19 @@ impl App {
             .ok_or_else(|| "unknown follower ID".into())
     }
 
-    async fn updates(&self, input: Updates) -> Result<Value> {
-        let id = self
-            .mutation_id(&input.id, AccessFollower::LiveOnly)
-            .await?;
+    fn updates(&self, input: Updates) -> Result<Value> {
+        let id = input.id.parse().map_err(|_| "invalid follower ID")?;
+        let active = self.is_active(id);
+        if !active && self.store.is_leased(id)? {
+            return Err(leased_elsewhere(id));
+        }
         let limit = page_limit(input.limit)?;
         let registrations = self.registrations().unwrap_or_default();
         let caller = Self::current(&registrations).ok().flatten();
+        // What an inactive follower has is only read.
+        let caller = caller.filter(|_| active);
         let mut response = None;
-        self.store.update(id, true, |definition| {
+        let mut read = |definition: &mut Definition| {
             let previous = definition.cursor;
             let after = input.after.unwrap_or(previous);
             if after > definition.update_count() {
@@ -928,12 +922,18 @@ impl App {
             response = Some(serde_json::to_value(UpdatesPage {
                 id,
                 label: definition.settings.shown_label(),
+                inactive: !active,
                 cursor,
                 more,
                 updates,
             })?);
             Ok(changed.then_some(()))
-        })?;
+        };
+        if active {
+            self.store.update(id, true, read)?;
+        } else if let Some(mut definition) = self.store.get(id)? {
+            read(&mut definition)?;
+        }
         response.ok_or_else(|| "unknown follower ID".into())
     }
 
@@ -984,14 +984,17 @@ impl App {
             )
             .into());
         }
-        let mut items: Vec<ChangedItem> = Vec::new();
+        let mut items = Vec::new();
+        let mut seen = Vec::new();
         for reference in ids {
             let parsed = Id::from_reference(&reference);
-            let name =
-                parsed.map_or_else(|_| crate::text::line(&reference, 200), |id| id.to_string());
-            if items.iter().any(|item| item.id == name) {
+            let key = parsed.map_err(|_| reference.clone());
+            if seen.contains(&key) {
                 continue;
             }
+            seen.push(key);
+            let name =
+                parsed.map_or_else(|_| crate::text::line(&reference, 200), |id| id.to_string());
             let changed = parsed
                 .map_err(crate::Error::from)
                 .and_then(|id| self.change_item(id, action, text));
@@ -1096,7 +1099,7 @@ impl App {
         let deadline = input
             .wait_seconds
             .map(|seconds| Instant::now() + Duration::from_secs(seconds));
-        let id = self.mutation_id(&input.id, AccessFollower::Restore).await?;
+        let id = self.active_id(&input.id).await?;
         let outcome = {
             let live = self.live.lock().unwrap();
             let follower = live
@@ -1131,12 +1134,19 @@ impl App {
     ) -> (ReviewNow, Option<documents::ReviewOutcome>) {
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            let Some(definition) = self.store.get_readable(id) else {
-                break;
+            // Read before the record, because a review can end in between.
+            let dropped = {
+                let live = self.live.lock().unwrap();
+                let follower = live.followers.get(&id).filter(|worker| worker.active());
+                follower.is_none_or(|follower| {
+                    let at = follower.last_request_drop_at();
+                    at.is_some_and(|at| at >= requested_at)
+                })
             };
-            let failures = definition.health.failures;
+            let definition = self.store.get_readable(id);
+            let failures = definition.as_ref().and_then(|it| it.health.failures);
             if let Some(review) = definition
-                .last_review
+                .and_then(|definition| definition.last_review)
                 .filter(|review| review.read_at >= Some(requested_at))
             {
                 let input_shortened = review
@@ -1159,14 +1169,12 @@ impl App {
                     }),
                 );
             }
+            if dropped {
+                return (ReviewNow::Cancelled, None);
+            }
             let live = self.live.lock().unwrap();
-            let Some(follower) = live.followers.get(&id).filter(|worker| worker.active()) else {
-                break;
-            };
-            if follower
-                .last_review_skip_at()
-                .is_some_and(|at| at >= requested_at)
-            {
+            let skipped = live.followers.get(&id).and_then(Live::last_review_skip_at);
+            if skipped.is_some_and(|at| at >= requested_at) {
                 return (ReviewNow::NothingNew, None);
             }
         }
@@ -1174,7 +1182,7 @@ impl App {
     }
 
     async fn configure(&self, input: Configure) -> Result<Value> {
-        let id = self.mutation_id(&input.id, AccessFollower::Restore).await?;
+        let id = self.active_id(&input.id).await?;
         // `automatic` asks for reviews at the normal pace, also without a change.
         let automatic = input.patch.automatic.is_some();
         let (response, stopped) = {
@@ -1918,7 +1926,7 @@ fn router(app: Arc<App>) -> McpRouter {
             .output_schema(documents::schema::<UpdatesPage>())
             .extractor_handler(app.clone(), |State(app): State<Arc<App>>, Json(input): Json<Updates>| async move {
                 let follower = input.id.parse().ok();
-                let result = app.updates(input).await;
+                let result = app.updates(input);
                 app.respond("updates", follower, result)
             }).build())
         .tool(ToolBuilder::new("item").description("Read, comment on or close review items. Read seguimi://schemas/item for the names accepted by fields.")

@@ -37,10 +37,10 @@ stay in force.
 | Tool | Arguments and behavior |
 | --- | --- |
 | `follow` | `{}` adds a reviewer to the current session. Pass `session` and optionally `provider` for another session, and any [setting](#configuration). |
-| `followers` | Lists the active followers, and the inactive ones of this session and working directory. `all:true` includes other directories, and `id` selects one follower from any of them. At most ten inactive ones are listed, and `more_inactive` counts the rest. `detail:true` adds settings, the owner, and the full last review with its warnings. |
-| `updates` | For active followers. Pass `id` to read the pending changes, up to `limit` (default 10), and move the shared cursor. With `after`, the reply has the changes after that position, without the one at it. A position ahead of the shared cursor leaves the cursor where it is, so the changes in between stay pending and can still be pushed. Events are `new`, `reopened` and `raised_again`. `more` counts what is left, and `detail:true` adds detail and evidence. |
+| `followers` | Lists the active followers, and the inactive ones of this session and working directory. `all:true` includes other directories, and `id` selects one follower from any of them. At most ten inactive ones are listed, and `more_inactive` counts the rest. To list the next ones, pass the ID of the last one as `after`, with the same `all`. `detail:true` adds settings, the owner, and the full last review with its warnings. |
+| `updates` | Pass `id` to read the pending changes, up to `limit` (default 10), and move the shared cursor. With `after`, the reply has the changes after that position, without the one at it. A position ahead of the shared cursor leaves the cursor where it is, so the changes in between stay pending and can still be pushed. Events are `new`, `reopened` and `raised_again`. `more` counts what is left, and `detail:true` adds detail and evidence. For an inactive follower the reply has `inactive`, and nothing changes: pass `after:0` for all its changes, and then the `cursor` of each reply. |
 | `item` | Pass `id` (an ID or an item URI) and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `comment`. `text` is the comment, or the reason for `ack`, `dismiss` or `resolve`. For those three, `ids` takes up to 50 items in place of `id`, and the result has an entry with the `status` or an `error` for each. `unchanged` means that the item already had that status. For `get`, `fields` selects fields, `max_chars` caps long text, and `comments_limit` sets how many comments are included (default 5). |
-| `review_now` | Pass `id` to request a review, also when `automatic` is off. An exhausted hourly budget rejects it. `wait_seconds` (1 to 300, below the host's limit for a tool call) waits for a review that includes the work up to the request. The state is `completed` with the `review`, `nothing_new`, or `queued` if a review may still run. |
+| `review_now` | Pass `id` to request a review, also when `automatic` is off. An exhausted hourly budget rejects it. `wait_seconds` (1 to 300, below the host's limit for a tool call) waits for a review that includes the work up to the request. The state is `completed` with the `review`, `nothing_new`, `queued` if a review may still run, or `cancelled` if the follower stopped or its budget no longer allows the review. |
 | `configure` | Pass `id` and settings, for example `{"id":"FOLLOWER_ID","min_severity":"high"}`. A running review is cancelled and starts again under the new settings. The state is `queued` when a review from `review_now` waits or starts again. Changing the provider, model or effort starts a fresh reviewer conversation. |
 | `unfollow` | Pass `id` to stop the follower, cancel its review and hide it with its items, which are deleted after `retention_days`. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
 
@@ -309,6 +309,6 @@ another reason, `restore_error` says why, and the session gets one line. `config
 and `review_now` try again.
 
 A follower stays with its session. The one of an ended session is inactive:
-`followers` with `all:true` lists it, `item` reads its items, and `unfollow` removes
-it. A follower that an older build moved to another session keeps its earlier items,
+`followers` with `all:true` lists it, `updates` and `item` read its items, and
+`unfollow` removes it. A follower that an older build moved to another session keeps its earlier items,
 and they are not sent to the later session until a review there reports one again.

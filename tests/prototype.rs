@@ -1,7 +1,7 @@
 #![cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
@@ -1859,7 +1859,6 @@ fn a_follower_of_another_session_is_readable_but_cannot_be_changed() {
     let before = fixture.state(ID);
     for (tool, args) in [
         ("item", json!({"id":finding_id,"action":"ack"})),
-        ("updates", json!({"id":ID})),
         ("configure", json!({"id":ID,"focus":"change"})),
         ("review_now", json!({"id":ID})),
     ] {
@@ -3871,6 +3870,12 @@ fn old_followers_are_bounded_in_results_and_can_be_removed() {
     }
 
     let followed = peer.tool("follow", json!({}));
+    let rest = peer.tool("followers", json!({"all":true,"after":uuid(3)}));
+    assert_eq!(rest["followers"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["followers"][0]["id"], uuid(2));
+    assert!(rest.get("more_inactive").is_none());
+    let wrong = peer.tool_reply("followers", json!({"after":followed["id"]}));
+    assert!(wrong.to_string().contains("Omit it to start again"));
     // Another server can hold the lease. Without one, any of them can go.
     let lease = fixture.hold_lease(&uuid(12));
     let held = peer.tool_reply("unfollow", json!({"id":uuid(12)}));
@@ -8798,6 +8803,15 @@ fn several_items_close_in_one_call_with_a_reason() {
     let comments = comments(&mut peer, 3);
     assert!(comments[0].get("repeated").is_none());
     assert_eq!(comments[1]["repeated"], true);
+    let padded = format!(" {}", id(4));
+    let closed = peer.tool("item", json!({"ids":[padded, id(4)],"action":"resolve"}));
+    assert_eq!(
+        closed,
+        json!({"items":[
+            {"id":id(4),"error":"invalid item ID"},
+            {"id":id(4),"status":"resolved"}
+        ]})
+    );
     let comment = json!({"id":id(3),"action":"comment","text":"Done"});
     assert!(peer.tool("item", comment).get("unchanged").is_none());
     assert!(peer.close().unwrap().success());
@@ -9736,8 +9750,22 @@ fn a_manual_review_without_budget_is_recorded() {
     // It waits for the review of the other follower.
     let queued = peer.tool("review_now", json!({"id":waiting}));
     assert_eq!(queued["state"], "queued");
-    let configured = peer.tool("configure", json!({"id":waiting,"reviews_per_hour":0}));
-    assert_eq!(configured["state"], "idle");
+    let mut call =
+        |name, arguments| peer.request("tools/call", json!({"name":name,"arguments":arguments}));
+    let review = call("review_now", json!({"id":waiting,"wait_seconds":20}));
+    thread::sleep(Duration::from_secs(1));
+    let configure = call("configure", json!({"id":waiting,"reviews_per_hour":0}));
+    // Either of them can answer first.
+    let mut states = BTreeMap::new();
+    while states.len() < 2 {
+        let reply = peer.output.recv_timeout(WAIT).unwrap();
+        if let Some(id) = reply["id"].as_u64() {
+            let state = reply["result"]["structuredContent"]["state"].clone();
+            states.insert(id, state);
+        }
+    }
+    assert_eq!(states[&configure], "idle");
+    assert_eq!(states[&review], "cancelled");
     wait_until(|| {
         let reviews = log_events(&fixture, "review");
         reviews.iter().any(|review| {
@@ -9982,6 +10010,36 @@ fn one_variable_still_keeps_diffs_from_the_reviewer() {
         peer.tool("unfollow", json!({"id":id}));
         assert!(peer.close().unwrap().success());
     }
+    fixture.assert_no_provider();
+}
+
+#[test]
+fn items_of_an_inactive_follower_can_be_read_without_a_change() {
+    let fixture = Fixture::new();
+    fixture.seed(3);
+    fixture.set_owner(ID, OTHER);
+    fixture.hook("claude", "SessionStart");
+    let before = fixture.state(ID);
+    let mut peer = Peer::start(&fixture, |_| {});
+    for _ in 0..2 {
+        let page = peer.tool("updates", json!({"id":ID,"limit":2}));
+        assert_eq!(page["inactive"], true);
+        assert_eq!(page["updates"][0]["id"], format!("{ID}-1"));
+        assert_eq!(page["updates"][0]["status"], "new");
+        assert_eq!((&page["cursor"], &page["more"]), (&json!(2), &json!(1)));
+    }
+    let page = peer.tool("updates", json!({"id":ID,"after":2,"detail":true}));
+    assert_eq!(page["updates"][0]["id"], format!("{ID}-3"));
+    assert_eq!(page["updates"][0]["detail"], "detail");
+    assert_eq!(page["more"], 0);
+    assert_eq!(fixture.state(ID), before);
+    let unknown = peer.tool_reply("updates", json!({"id":OTHER}));
+    assert!(unknown.to_string().contains("unknown follower ID"));
+    let lease = fixture.hold_lease(ID);
+    let held = peer.tool_reply("updates", json!({"id":ID}));
+    assert!(held.to_string().contains("leased elsewhere"));
+    lease.unlock().unwrap();
+    assert!(peer.close().unwrap().success());
     fixture.assert_no_provider();
 }
 

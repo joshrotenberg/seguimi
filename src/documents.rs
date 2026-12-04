@@ -225,6 +225,10 @@ pub struct UpdatesPage<'a> {
     /// Name of the follower, if it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The follower is not running. Nothing is marked as read, so pass the cursor
+    /// as `after` to continue.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
     /// Pass this cursor to continue reading.
     pub cursor: usize,
     /// Number of updates after this page.
