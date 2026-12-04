@@ -199,10 +199,10 @@ impl Outgoing {
 
     /// Adds a status line. They come with a prompt, one at a time. `told` is how many
     /// the session got in the last hour.
-    pub fn status(&mut self, follower: Uuid, line: &str, told: impl FnOnce() -> usize) -> bool {
+    pub fn status(&mut self, follower: Uuid, line: &str, told: usize) -> bool {
         let added = self.hook == Hook::Prompt
             && !self.has_status
-            && told() < STATUS_LINES_PER_HOUR
+            && told < STATUS_LINES_PER_HOUR
             && self.add(Some(follower), 0, line, MAX_CONTEXT_BYTES - RESERVED_BYTES);
         self.has_status |= added;
         added

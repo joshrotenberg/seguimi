@@ -86,6 +86,21 @@ pub enum Status {
     Expired,
 }
 
+impl Status {
+    /// The status as it is saved.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Delivered => "delivered",
+            Self::Acked => "acked",
+            Self::Dismissed => "dismissed",
+            Self::Resolved => "resolved",
+            Self::Disputed => "disputed",
+            Self::Expired => "expired",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Disposition {

@@ -26,6 +26,8 @@ CREATE TABLE items (
     updated_at INTEGER GENERATED ALWAYS AS (json_extract(doc, '$.updated_at')) VIRTUAL,
     PRIMARY KEY (follower, idx)
 ) STRICT;
+-- A hook reads only the items that it can print.
+CREATE INDEX items_open ON items (follower, status, severity);
 
 -- With a delivery or a Stop block, text is the hook event.
 CREATE TABLE item_events (

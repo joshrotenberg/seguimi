@@ -35,6 +35,8 @@ pub enum Severity {
 }
 
 impl Severity {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Critical];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Low => "low",

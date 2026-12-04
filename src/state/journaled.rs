@@ -1,7 +1,7 @@
 //! The follower operations of a store that keeps followers in the journal.
 
 use super::*;
-use crate::journal::{Event, Follower, Rows};
+use crate::journal::{Event, Follower, Rows, Wanted};
 
 /// A fresh reviewer conversation is told about these reviews.
 pub(super) const KEPT_REVIEWS: u32 = 10;
@@ -81,40 +81,31 @@ impl Store {
         checked.err().map(|error| error.to_string())
     }
 
-    /// Runs a hook's changes. With the journal, `work` first runs on what is
-    /// saved, so that a hook with nothing to say does not write. It runs again
-    /// inside the transaction that saves its changes. `None` means that the
-    /// store was busy.
+    /// Runs a hook's changes. With the journal, followers have only the items that
+    /// `needs` names, because they can have thousands, and `work` first runs on
+    /// what is saved, so that a hook with nothing to say does not write. It runs
+    /// again inside the transaction that saves its changes. `None` means that
+    /// the store was busy.
     pub fn batch<T>(
         &self,
         event: &str,
+        needs: impl Fn(&Definition) -> Wanted,
         work: impl Fn(&mut Batch) -> Result<T>,
     ) -> Result<Option<T>> {
         let Some(journal) = self.journal()? else {
-            let mut batch = Batch {
-                store: self,
-                event,
-                read: None,
-                changed: BTreeMap::new(),
-            };
-            return work(&mut batch).map(Some);
+            return work(&mut Batch::new(self, event, &needs, None)).map(Some);
         };
-        let run = |read: &Read| {
-            let mut batch = Batch {
-                store: self,
-                event,
-                read: Some(read),
-                changed: BTreeMap::new(),
-            };
+        let run = |rows: &Rows| {
+            let mut batch = Batch::new(self, event, &needs, Some(rows));
             let result = work(&mut batch)?;
-            Ok::<_, crate::Error>((result, batch.changed))
+            Ok((result, batch.changed))
         };
-        let (result, changed) = run(&|id| journal.get(id))?;
+        let (result, changed) = journal.view(run)?;
         if changed.is_empty() {
             return Ok(Some(result));
         }
-        journal.batch(|rows: &Rows| {
-            let (result, changed) = run(&|id| rows.get(id))?;
+        journal.batch(|rows| {
+            let (result, changed) = run(rows)?;
             for (id, follower) in &changed {
                 rows.put(*id, follower)?;
             }
@@ -229,44 +220,86 @@ impl Store {
     }
 }
 
-type Read<'a> = dyn Fn(Uuid) -> Result<Option<Follower>> + 'a;
-
-/// The changes of one hook.
+/// The followers of one hook, and its changes to them.
 pub struct Batch<'a> {
     store: &'a Store,
     /// The hook event.
     event: &'a str,
+    needs: &'a dyn Fn(&Definition) -> Wanted,
     /// Set with the journal. The file store saves each change at once.
-    read: Option<&'a Read<'a>>,
+    rows: Option<&'a Rows<'a>>,
+    read: BTreeMap<Uuid, Definition>,
     changed: BTreeMap<Uuid, Follower>,
 }
 
-impl Batch<'_> {
+impl<'a> Batch<'a> {
+    fn new(
+        store: &'a Store,
+        event: &'a str,
+        needs: &'a dyn Fn(&Definition) -> Wanted,
+        rows: Option<&'a Rows<'a>>,
+    ) -> Self {
+        Self {
+            store,
+            event,
+            needs,
+            rows,
+            read: BTreeMap::new(),
+            changed: BTreeMap::new(),
+        }
+    }
+
+    /// Leaves out followers that are missing or unreadable.
+    pub fn read(&mut self, ids: &[Uuid]) -> &BTreeMap<Uuid, Definition> {
+        for id in ids {
+            if !self.read.contains_key(id)
+                && let Some(definition) = self.take(*id)
+            {
+                self.read.insert(*id, definition);
+            }
+        }
+        &self.read
+    }
+
+    fn take(&mut self, id: Uuid) -> Option<Definition> {
+        let Some(rows) = self.rows else {
+            return self.store.get_readable(id);
+        };
+        let read = self.read.remove(&id);
+        read.or_else(|| {
+            self.load(rows, id).unwrap_or_else(|error| {
+                log_unreadable(&self.store.saved_at(id), &error);
+                None
+            })
+        })
+    }
+
+    fn load(&self, rows: &Rows, id: Uuid) -> Result<Option<Definition>> {
+        if let Some(follower) = self.changed.get(&id) {
+            return Definition::from_rows(follower.clone()).map(Some);
+        }
+        let Some(follower) = rows.get(id)? else {
+            return Ok(None);
+        };
+        let mut definition = Definition::from_rows(follower)?;
+        for (index, item) in rows.items(id, &(self.needs)(&definition))? {
+            let record = serde_json::from_str(&item)?;
+            definition.findings.insert(index, record);
+        }
+        Ok(Some(definition))
+    }
+
     /// Skips a follower that is missing, unreadable or busy.
     pub fn update<T>(
         &mut self,
         id: Uuid,
         change: impl FnOnce(&mut Definition) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        let Some(read) = self.read else {
+        if self.rows.is_none() {
             return self.store.update(id, false, change);
-        };
-        let saved = match self.changed.get(&id) {
-            Some(follower) => Ok(Some(follower.clone())),
-            None => read(id),
-        };
-        let mut definition = match saved.and_then(|saved| {
-            let Some(follower) = saved else {
-                return Ok(None);
-            };
-            Definition::from_rows(follower).map(Some)
-        }) {
-            Ok(Some(definition)) => definition,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                log_unreadable(&self.store.saved_at(id), &error);
-                return Ok(None);
-            }
+        }
+        let Some(mut definition) = self.take(id) else {
+            return Ok(None);
         };
         let result = change(&mut definition)?;
         if result.is_some() {

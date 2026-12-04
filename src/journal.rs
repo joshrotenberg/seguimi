@@ -4,7 +4,7 @@
 //! is queried. The journal does not interpret the documents any further.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -80,6 +80,15 @@ pub struct Event {
     pub at: u64,
     pub name: &'static str,
     pub text: Option<String>,
+}
+
+/// The items to read of a follower.
+#[derive(Default)]
+pub struct Wanted {
+    /// With this status and severity.
+    pub kinds: Vec<(&'static str, &'static str)>,
+    /// With these numbers.
+    pub numbers: BTreeSet<usize>,
 }
 
 /// The rows a follower was read from, to write back only what changed.
@@ -289,6 +298,11 @@ impl Journal {
         self.write(false, |transaction| work(&Rows(transaction)).map(Some))
     }
 
+    /// Reads followers as they are now.
+    pub fn view<T>(&self, work: impl FnOnce(&Rows) -> Result<T>) -> Result<T> {
+        self.read(|transaction| work(&Rows(transaction)))
+    }
+
     /// Hides a follower from every read. Its history stays for the report.
     pub fn remove(&self, id: Uuid) -> Result<()> {
         self.write(true, |transaction| {
@@ -421,16 +435,50 @@ impl Journal {
     }
 }
 
-/// The followers inside a write transaction.
+/// Followers that are read in part, inside one transaction.
 pub struct Rows<'a>(&'a Transaction<'a>);
 
 impl Rows<'_> {
+    /// A follower without its items and its last review.
     pub fn get(&self, id: Uuid) -> Result<Option<Follower>> {
-        Ok(load(self.0, id)?.map(|(follower, _)| follower))
+        let doc = document(self.0, &id.to_string())?;
+        Ok(doc.map(|doc| Follower {
+            doc,
+            ..Follower::default()
+        }))
     }
 
+    pub fn items(&self, id: Uuid, wanted: &Wanted) -> Result<BTreeMap<usize, String>> {
+        let id = id.to_string();
+        let mut items = BTreeMap::new();
+        let mut query = self.0.prepare(
+            "SELECT idx, doc FROM items WHERE follower = ?1 AND status = ?2 AND severity = ?3",
+        )?;
+        for (status, severity) in &wanted.kinds {
+            texts(query.query([&id, *status, *severity])?, &mut items)?;
+        }
+        let mut query = self
+            .0
+            .prepare("SELECT idx, doc FROM items WHERE follower = ?1 AND idx = ?2")?;
+        for number in &wanted.numbers {
+            texts(
+                query.query(params![id, i64::try_from(*number)?])?,
+                &mut items,
+            )?;
+        }
+        Ok(items)
+    }
+
+    /// Saves a follower. Its items that were not read stay as they are.
     pub fn put(&self, id: Uuid, follower: &Follower) -> Result<()> {
-        let (_, stored) = load(self.0, id)?.ok_or("unknown follower ID")?;
+        let wanted = Wanted {
+            numbers: follower.items.keys().copied().collect(),
+            ..Wanted::default()
+        };
+        let stored = Stored {
+            items: self.items(id, &wanted)?,
+            review: None,
+        };
         save(self.0, id, follower, &stored)
     }
 }
@@ -544,30 +592,35 @@ fn uuids(mut rows: rusqlite::Rows) -> Result<Vec<Uuid>> {
     Ok(ids)
 }
 
+fn document(transaction: &Transaction, id: &str) -> Result<Option<Map<String, Value>>> {
+    let query = "SELECT doc FROM followers WHERE id = ?1 AND removed_at IS NULL";
+    let doc = transaction
+        .query_row(query, [id], |row| row.get::<_, String>(0))
+        .optional()?;
+    Ok(doc.map(|doc| serde_json::from_str(&doc)).transpose()?)
+}
+
+fn texts(mut rows: rusqlite::Rows, items: &mut BTreeMap<usize, String>) -> Result<()> {
+    while let Some(row) = rows.next()? {
+        items.insert(usize::try_from(row.get::<_, i64>(0)?)?, row.get(1)?);
+    }
+    Ok(())
+}
+
 fn load(transaction: &Transaction, id: Uuid) -> Result<Option<(Follower, Stored)>> {
     let id = id.to_string();
-    let Some(doc) = transaction
-        .query_row(
-            "SELECT doc FROM followers WHERE id = ?1 AND removed_at IS NULL",
-            [&id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-    else {
+    let Some(doc) = document(transaction, &id)? else {
         return Ok(None);
     };
     let mut stored = Stored::default();
     let mut follower = Follower {
-        doc: serde_json::from_str(&doc)?,
+        doc,
         ..Follower::default()
     };
     let mut query = transaction.prepare("SELECT idx, doc FROM items WHERE follower = ?1")?;
-    let mut rows = query.query([&id])?;
-    while let Some(row) = rows.next()? {
-        let (index, item): (i64, String) = (row.get(0)?, row.get(1)?);
-        let index = usize::try_from(index)?;
-        follower.items.insert(index, serde_json::from_str(&item)?);
-        stored.items.insert(index, item);
+    texts(query.query([&id])?, &mut stored.items)?;
+    for (index, item) in &stored.items {
+        follower.items.insert(*index, serde_json::from_str(item)?);
     }
     stored.review = transaction
         .query_row(

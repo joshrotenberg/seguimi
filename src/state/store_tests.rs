@@ -340,29 +340,35 @@ fn a_batch_keeps_the_changes_that_return_a_value(journal: bool) {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path(), journal);
     let ids = ["a", "b"].map(|session| {
-        let definition = definition(session, &[]);
+        let definition = definition(session, &["one", "two"]);
         store.create(&definition).unwrap();
         definition.id
     });
-    let seen = store.batch("Stop", |batch| {
-        for id in ids {
-            batch.update(id, |definition| {
-                definition.cursor = 5;
-                Ok(Some(()))
+    let seen = store.batch(
+        "Stop",
+        |_| Default::default(),
+        |batch| {
+            for id in ids {
+                batch.update(id, |definition| {
+                    definition.cursor = 5;
+                    Ok(Some(()))
+                })?;
+            }
+            batch.update(ids[0], |definition| {
+                definition.cursor += 1;
+                Ok(None::<()>)
             })?;
-        }
-        batch.update(ids[0], |definition| {
-            definition.cursor += 1;
-            Ok(None::<()>)
-        })?;
-        batch.update(ids[0], |definition| {
-            definition.paused = true;
-            Ok(Some(definition.cursor))
-        })
-    });
+            batch.update(ids[0], |definition| {
+                definition.paused = true;
+                Ok(Some(definition.cursor))
+            })
+        },
+    );
     assert_eq!(seen.unwrap(), Some(Some(5)));
     for id in ids {
-        assert_eq!(store.get(id).unwrap().unwrap().cursor, 5);
+        let saved = store.get(id).unwrap().unwrap();
+        // A hook does not need to read the items it keeps.
+        assert_eq!((saved.cursor, saved.findings.len()), (5, 2));
     }
     assert!(store.get(ids[0]).unwrap().unwrap().paused);
 }
@@ -376,9 +382,11 @@ fn a_hook_waits_for_the_journal_only_to_save_a_change() {
     let other = rusqlite::Connection::open(root.path().join("journal.db")).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     for changes in [false, true] {
-        let saved = store.batch("Stop", |batch| {
-            batch.update(definition.id, |_| Ok(changes.then_some(())))
-        });
+        let saved = store.batch(
+            "Stop",
+            |_| Default::default(),
+            |batch| batch.update(definition.id, |_| Ok(changes.then_some(()))),
+        );
         assert_eq!(saved.unwrap().is_none(), changes);
     }
 }

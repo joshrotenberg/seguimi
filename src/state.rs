@@ -566,9 +566,12 @@ impl Definition {
     }
 
     pub fn update_count(&self) -> usize {
+        // Without a log, no item was removed. A hook has read only some of them.
+        let last = self.findings.last_key_value();
+        let next = || last.map_or(0, |(last, _)| last + 1);
         self.update_log
             .as_ref()
-            .map_or(self.findings.len(), |log| self.update_base + log.len())
+            .map_or_else(next, |log| self.update_base + log.len())
     }
 
     pub fn updates_after(&self, after: usize) -> impl Iterator<Item = (usize, usize)> {

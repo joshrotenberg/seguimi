@@ -283,6 +283,16 @@ esac
                 .unwrap();
         }
         for (index, item) in items(&mut findings) {
+            if item["status"].is_null() {
+                // As an import does.
+                let status = match item["disposition"].as_str() {
+                    Some("acknowledged") => "acked",
+                    Some("dismissed") => "dismissed",
+                    _ if item["delivered"] == true => "delivered",
+                    _ => "new",
+                };
+                item["status"] = status.into();
+            }
             journal
                 .execute(
                     "INSERT INTO items (follower, idx, doc) VALUES (?1, ?2, ?3)",

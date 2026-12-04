@@ -378,16 +378,21 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs.
 ### Hook times with the journal
 
 Measured on 2026-12-03 on macOS with an optimized build of the `feat/journal`
-branch, 3 followers with 500 items of 1,500 bytes each, and 60 runs of
-`seguimi hook` per case. Times are in milliseconds and include starting the
-process.
+branch, one follower with items of 1,500 bytes, and 40 runs of `seguimi hook` per
+case. Times are medians in milliseconds and include starting the process. The
+worst run of a case without a lock was 7.7 ms slower than its median at most.
 
-| Case | Files, median | Journal, median | Journal, worst |
+| Case | Files, 500 items | Journal, 500 items | Journal, 3,000 items |
 | --- | --- | --- | --- |
-| Nothing to print | 12 | 14 | 62 |
-| Prints 3 lines | 35 | 33 | 42 |
-| Nothing to print, write lock held | | 10 | 11 |
-| Lines refused, write lock held | | 77 | 83 |
+| Nothing to print, closed or delivered items | 9 | 4 | 4 |
+| Nothing to print, items below `min_severity` | 9 | 4 | 4 |
+| Prints 1 line, the other items still wait | 18 | 11 | 38 |
+| Stop with `stop_block`, delivered items | 7 | 5 | 10 |
+
+A hook reads only the items that it can print, so its time grows with those and
+not with the history. With 3 followers of 500 items and the write lock held by
+another process, a hook with nothing to print took 3 ms and one whose lines were
+refused 88 ms.
 
 ### Closed findings
 
@@ -1796,6 +1801,8 @@ JSON documents. Followers and items have generated columns for what is queried.
   today. Session identity is the class of defect that has returned most
   often, so registrations do not move in the same change.
 - **Hooks.** A hook opens the journal without creating or migrating it. It
+  reads only the items that it can print, through an index, because a follower
+  can have thousands. It
   writes only when it prints something, or drops reviews that the user no
   longer wants to see, in one `BEGIN IMMEDIATE` transaction with a 50 ms busy
   timeout. If the journal is absent, older, newer or busy, the hook prints no
