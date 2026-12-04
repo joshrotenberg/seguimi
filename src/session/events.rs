@@ -479,12 +479,19 @@ impl Steps {
                         .text()
                         .is_none_or(|text| claude_prompt_source(&text).0.is_none())
             }
+            // The output of some commands is a system record.
+            HistoryEntry::Other { raw, .. }
+                if raw.get("subtype").and_then(Value::as_str) == Some("local_command") =>
+            {
+                false
+            }
             _ if entry.queued_mode().is_some() => false,
             _ => return,
         };
         if let Some(mut command) = self.command.take() {
-            if let Event::Prompt { tag, .. } = &mut command
+            if let Event::Prompt { tag, text, .. } = &mut command
                 && !asked
+                && !CLAUDE_ASKS.iter().any(|ask| text.starts_with(ask))
             {
                 *tag = Some("session-command".to_owned());
             }
@@ -824,6 +831,9 @@ fn tool_value(value: &Value) -> Option<String> {
     }
 }
 
+/// Commands that print something and then start work on their arguments.
+const CLAUDE_ASKS: [&str; 2] = ["/goal ", "/plan "];
+
 const CLAUDE_HARNESS: &[&str] = &[
     "task-notification",
     "bash-input",
@@ -1143,11 +1153,13 @@ mod tests {
         const EXPANDED: &str =
             r#"{"type":"user","isMeta":true,"message":{"content":"Do the work."}}"#;
         const SYSTEM: &str = r#"{"type":"system","subtype":"x"}"#;
+        const PRINTED: &str = r#"{"type":"system","subtype":"local_command","content":"<local-command-stdout>Done.</local-command-stdout>"}"#;
         for (before, after, asked) in [
             (None, vec![EXPANDED], Some(true)),
             (None, vec![SYSTEM, EXPANDED], Some(true)),
             (None, vec![END_A], Some(true)),
             (None, vec![OUTPUT], Some(false)),
+            (None, vec![PRINTED, EXPANDED], Some(false)),
             // Without output, the next command or prompt follows.
             (None, vec![CAVEAT, COMMAND], Some(false)),
             (None, vec![P1], Some(false)),
@@ -1167,6 +1179,14 @@ mod tests {
                 });
             assert_eq!(found, asked, "{lines:?}");
         }
+
+        let goal = COMMAND.replace(
+            "/any</command-name>",
+            "/goal</command-name><command-args>Fix it.</command-args>",
+        );
+        let (events, _) = run(Provider::Claude, &[&goal, OUTPUT]);
+        assert_eq!(names(&events)[0], "prompt: /goal Fix it.");
+        assert!(matches!(&events[0], Event::Prompt { tag: None, .. }));
     }
 
     const STARTED: &str = r#"{"type":"event_msg","timestamp":"2026-11-28T10:00:00.000Z","payload":{"type":"task_started"}}"#;
