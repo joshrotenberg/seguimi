@@ -107,67 +107,73 @@ def items(old, new):
             return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out.strip() else ""
 
         def stored():
-            """Status, title and comments of every item in the file."""
+            """Status, title, kind and comments of every item in the file."""
             records = json.loads(file.read_text())["findings"]
-            return [(r.get("status", "new"), r["title"], [n["text"] for n in r.get("notes", [])]) for _, r in sorted(records.items(), key=lambda entry: int(entry[0]))]
+            return [(r.get("status", "new"), r["title"], r.get("kind"), [n["text"] for n in r.get("notes", [])]) for _, r in sorted(records.items(), key=lambda entry: int(entry[0]))]
+
+        def edit(change):
+            state = json.loads(file.read_text())
+            change(state)
+            file.write_text(json.dumps(state))
 
         server = start(old)
         print("old build", server.version, flush=True)
-        reply = server.tool("follow", {"turn_end": False, "interval_seconds": 0, "tool_calls": 0, "notes_per_delivery": 1})
+        reply = server.tool("follow", {"turn_end": False, "interval_seconds": 0, "tool_calls": 0, "lines_per_delivery": 1})
         fid = reply.get("id") or sys.exit(f"follow: {reply}")
         server.close()
         file = next((root / "state").rglob(f"{fid}.json"))
-        state = json.loads(file.read_text())
-        state["findings"] = [{"severity": "high", "title": f"Item {n}", "detail": "d", "evidence": "e", "fingerprint": str(n), "disposition": "open", "delivered": False, "offered": False, "blocked": False} for n in range(1, 8)]
-        file.write_text(json.dumps(state))
+        item = lambda n: {"severity": "high", "title": f"Item {n}", "detail": "d", "evidence": "e", "fingerprint": str(n), "disposition": "open", "delivered": False, "offered": False, "blocked": False}
+        edit(lambda state: state.update(findings=[item(n) for n in range(1, 7)]))
 
         server = start(old, fid)
-        change = lambda name, number, action, **more: server.tool(name, {"id": f"{fid}-{number}", "action": action, **more})
-        change("finding", 1, "ack")
-        change("finding", 2, "dismiss")
-        change("finding", 3, "resolve")
-        change("finding", 3, "note", text="from the old build")
+        change = lambda number, action, **more: server.tool("item", {"id": f"{fid}-{number}", "action": action, **more})
+        change(1, "ack")
+        change(2, "dismiss", text="from the old build")
+        change(3, "resolve")
         # The state after an install: a new hook next to an old server.
         line = pushed(new)
         uri = line[line.index("seguimi://"):].split(")")[0]
         check("a line of the new hook can be read by the old server", "Item 4" in json.dumps(server.rpc("resources/read", {"uri": uri}).get("result")), True)
         server.close()
-        state = json.loads(file.read_text())
-        state["findings"]["4"]["status"] = "disputed"
-        file.write_text(json.dumps(state))
-        expected = [("acked", "Item 1", []), ("dismissed", "Item 2", []), ("resolved", "Item 3", ["from the old build"]), ("delivered", "Item 4", []), ("disputed", "Item 5", []), ("new", "Item 6", []), ("new", "Item 7", [])]
+        expected = [("acked", "Item 1", None, []), ("dismissed", "Item 2", None, ["from the old build"]), ("resolved", "Item 3", None, []), ("delivered", "Item 4", None, []), ("new", "Item 5", None, []), ("new", "Item 6", None, [])]
         check("the old build wrote every item", stored(), expected)
 
         server = start(new, fid)
         print("new build", server.version, flush=True)
         check("the new build keeps every item", stored(), expected)
-        check("a setting keeps its value under the new name", server.follower(fid)["settings"]["lines_per_delivery"], 1)
-        check("the new build pushes", "Item 6" in pushed(new), True)
-        server.tool("item", {"ids": [f"{fid}-4", f"{fid}-6"], "action": "dismiss", "text": "from the new build"})
-        server.tool("configure", {"id": fid, "stop_block": True})
+        check("the new build pushes", "Item 5" in pushed(new), True)
+        server.tool("configure", {"id": fid, "max_items": 2})
         server.close()
-        expected[3] = ("dismissed", "Item 4", ["from the new build"])
-        expected[5] = ("dismissed", "Item 6", ["from the new build"])
+        # What a review by the new build adds. No reviewer runs here.
+        coverage = {"level": "partial", "reason": "r"}
+        def reviewed(state):
+            state["findings"]["5"].update(kind="note", unrated=True, severity="medium")
+            state["last_review"] = {"started_at": 1, "completed_at": 2, "reason": "manual", "coverage": coverage, "dropped": 1, "findings": {"note": 1}}
+            state["raised"] = {"conversation": "c", "at": 1}
+        edit(reviewed)
+        expected[4] = ("delivered", *expected[4][1:])
+        expected[5] = ("new", "Item 6", "note", [])
         check("the new build wrote every item", stored(), expected)
+        server = start(new, fid)
+        follower = server.follower(fid)
+        check("the new build shows the coverage", follower["last_review"].get("coverage"), coverage)
+        check("a note without a severity has none", change(6, "get").get("severity"), None)
+        server.close()
 
         server = start(old, fid)
         check("a rollback keeps every item", stored(), expected)
-        # The old build also pushes the disputed item, one line for each hook.
-        check("the old build pushes", "Item 7" in pushed(old) + pushed(old), True)
-        check("the old build reads a comment of the new one", change("finding", 4, "get")["notes"][0]["text"], "from the new build")
-        # Another install while a session still runs the old server.
-        state = json.loads(file.read_text())
-        state["findings"]["6"]["status"] = "new"
-        file.write_text(json.dumps(state))
-        check("a new hook knows that the old server is back", f"seguimi://findings/{fid}-7" in pushed(new), True)
-        change("finding", 7, "note", text="after the rollback")
+        check("the old build reads a note", change(6, "get")["severity"], "medium")
+        check("the old build pushes it", "Item 6" in pushed(old), True)
+        change(6, "comment", text="after the rollback")
         server.close()
-        expected[6] = ("delivered", "Item 7", ["after the rollback"])
+        expected[5] = ("delivered", "Item 6", "note", ["after the rollback"])
 
         server = start(new, fid)
         check("the next upgrade keeps every item", stored(), expected)
-        check("a new setting survived the rollback", server.follower(fid)["settings"]["stop_block"], True)
-        check("the pending recheck is still in the file", bool(json.loads(file.read_text())["findings"]["2"].get("pending_recheck")), True)
+        follower = server.follower(fid)
+        check("a new setting survived the rollback", follower["settings"]["max_items"], 2)
+        check("the coverage survived the rollback", follower["last_review"].get("coverage"), coverage)
+        check("an item without a severity still has none", change(6, "get").get("severity"), None)
         server.close()
         check("no reviewer was started", (root / "started").exists(), False)
         print("all checks passed", flush=True)

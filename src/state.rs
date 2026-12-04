@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::{
     Result,
     config::{ReviewerPlan, ReviewerSelection, Settings, TellUser},
+    coverage::{Coverage, Level},
     findings::{
         Attribution, Finding, Id, Range, Record, ReviewReply, Status, Verdict, bounded_redaction,
     },
@@ -58,11 +59,7 @@ impl Target {
         crate::session::first_prompt(&self.file())
             .ok()
             .flatten()
-            .is_some_and(|prompt| {
-                prompt
-                    .trim_start()
-                    .starts_with(crate::follower::REVIEWER_PROMPT_PREFIX)
-            })
+            .is_some_and(|prompt| crate::prompt::is_reviewer(&prompt))
     }
 
     pub fn file(&self) -> crate::session::SessionFile {
@@ -81,8 +78,8 @@ pub enum Owner {
     Process(Identity),
 }
 
-fn is_zero(value: &u64) -> bool {
-    *value == 0
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// Fields another build wrote. They stay in the file when this one rewrites it.
@@ -120,6 +117,9 @@ pub struct Definition {
     pub reviewer_indexed: bool,
     #[serde(default)]
     pub reviewer_reviews: u64,
+    /// When the saved conversation last got the "Already raised" block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raised: Option<Raised>,
     pub activated_at: Option<u64>,
     pub transcript: Option<Checkpoint>,
     /// Where the next review starts looking for commits.
@@ -203,10 +203,16 @@ pub struct Review {
     /// Size of the prompt in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_bytes: Option<usize>,
+    /// Whether the reviewer saw what the review is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
     /// Closed points that it raised again and that were dropped.
     #[serde(default)]
     pub repeats: usize,
-    /// Items the review added or changed, by severity.
+    /// Items beyond `max_items` that were dropped.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: usize,
+    /// Items the review added or changed, by severity, or by kind without one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(rename = "items")]
     pub findings: BTreeMap<String, usize>,
@@ -274,6 +280,14 @@ pub enum ReviewerStart {
 pub enum RotationReason {
     InputTokens,
     Timeout,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Raised {
+    /// The reviewer's native conversation.
+    pub conversation: String,
+    /// Unix milliseconds.
+    pub at: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -603,6 +617,9 @@ impl Definition {
             }
             _ if review.findings.is_empty() => note.push_str("no items"),
             _ => note.push_str("items"),
+        }
+        if let Some(level @ (Level::Partial | Level::None)) = review.coverage {
+            note.push_str(&format!(", coverage {}", level.label()));
         }
         let findings: BTreeSet<_> = review.findings.iter().collect();
         let each = limit.saturating_sub(note.len()) / findings.len().max(1);
@@ -1675,6 +1692,7 @@ mod tests {
             review_generation: 0,
             reviewer_indexed: true,
             reviewer_reviews: 0,
+            raised: None,
             activated_at: None,
             transcript: None,
             commit_mark: None,
@@ -1721,6 +1739,8 @@ mod tests {
 
     fn finding(title: &str) -> Finding {
         Finding {
+            kind: "finding".into(),
+            unrated: false,
             severity: crate::findings::Severity::High,
             title: title.into(),
             detail: String::new(),
@@ -1768,6 +1788,33 @@ mod tests {
         assert_eq!(record.reopens, 0);
         record.set_status(Status::Resolved, 9);
         assert!(record.pending_recheck.is_some());
+    }
+
+    #[test]
+    fn a_reviewer_can_repeat_the_fingerprint_it_was_shown() {
+        let mut definition = definition();
+        let review = attribution();
+        for (number, original) in ["a \u{2014} b", &"long ".repeat(50)].iter().enumerate() {
+            let mut first = finding("first");
+            first.original_fingerprint = Some((*original).to_owned());
+            first.fingerprint = format!("clean-{number}");
+            let mut again = finding("again");
+            again.original_fingerprint = Some(first.shown_fingerprint());
+            assert_ne!(again.original_fingerprint, first.original_fingerprint);
+            definition.add(vec![first, again], &review, RANGE, 1000);
+            assert_eq!(definition.findings.len(), number + 1);
+        }
+    }
+
+    #[test]
+    fn only_the_reason_of_a_dismissal_is_given() {
+        let mut definition = definition();
+        definition.add(vec![finding("original")], &attribution(), RANGE, 1000);
+        let record = definition.findings.get_mut(&0).unwrap();
+        record.add_note("It was wrong".into(), Some("dismiss"), 1);
+        assert_eq!(record.dismissal_reason(), Some("It was wrong"));
+        record.add_note("Added a lock".into(), Some("resolve"), 2);
+        assert_eq!(record.dismissal_reason(), None);
     }
 
     #[test]
@@ -1853,6 +1900,8 @@ mod tests {
         let id = definition.finding_id(0).to_string();
         let reply = |verdict| ReviewReply {
             findings: Vec::new(),
+            coverage: None,
+            dropped: 0,
             skipped: 0,
             warnings: Vec::new(),
             rechecks: vec![RecheckResult {

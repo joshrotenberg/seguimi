@@ -75,8 +75,9 @@ Claude Code or Codex.
 3. Continue working. New items reach the agent with your next prompt or after
    its next tool call.
 4. To see what happened, ask the session to call `followers`, and `updates` with
-   the follower ID. A review can finish with no items. If the last outcome is
-   `failed`, `followers` with `detail:true` gives the reason.
+   the follower ID. A review can finish with no items. Its `coverage` says
+   whether the reviewer saw what it needed. If the last outcome is `failed`,
+   `followers` with `detail:true` gives the reason.
 
 The bundled guides cover choosing reviewers for a project, common settings and
 handling items. The agent can read them, and so can you:
@@ -122,7 +123,7 @@ Restart open sessions after editing the file. To change an existing reviewer, us
    request, the recent activity, and the uncommitted and newly committed
    changes. The next review resumes the same reviewer conversation.
 4. What a review reports becomes an item. Hooks give the agent one line for each
-   new item, with its severity, title and link. The agent reads the detail when it
+   new item, with its kind, severity, title and link. The agent reads the detail when it
    needs it.
 5. The agent closes an item with `resolve`, `dismiss` or `ack`, and can give a
    reason. If a later review reports a resolved item again, it reopens, at most
@@ -180,6 +181,7 @@ Under `[defaults]`:
 | `delivery` | `"push"` | `push` sends items to the agent, `offer` announces them, `quiet` waits for `updates`. |
 | `tell_user` | `"mention"` | What the agent tells you about items: `never`, `mention`, `detailed` or `verbose`. With `verbose`, seguimi also shows you every item and review. |
 | `min_severity` | `"low"` | Lowest severity sent with prompts and tool calls. |
+| `max_items` | `3` | Most items kept from one review. |
 | `stop_block` | `false` | Let an open item stop a turn from ending, once, with `push` delivery. |
 | `block_severity` | `"high"` | Lowest severity that `stop_block` applies to. |
 | `turn_end` | `true` | Review when a turn ends. |
@@ -257,11 +259,8 @@ None of these are built. Details are in the [specification](SPEC.md#12-plans).
 
 Planned:
 
-- Stricter default instructions, with at most three items per review.
 - Review pacing with a minimum gap, and back-off when items are rejected.
 - Hourly limits on the lines added to a session.
-- Recorded coverage for each review.
-- Every reviewer of a session returns after a reload.
 - A SQLite store for items and review history.
 
 Possible:
