@@ -10,13 +10,13 @@
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::ops::ControlFlow;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use claude_wrapper::history::HistoryEntry;
+use codex_wrapper::history::{SessionEntry, SessionRecord};
 
-use crate::session::Provider;
+use crate::session::{Provider, follow::Lines};
 
 /// The directories each CLI keeps its session files in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,67 +172,6 @@ impl SessionFile {
             (!file.archived, file.started(), !file.compressed)
         }
         rank(self) > rank(other)
-    }
-
-    /// Gives each line that starts at or after `start` bytes of records,
-    /// first to last and without its line end, until `each` breaks. `start`
-    /// counts bytes after decompressing the file. A line longer
-    /// than `max` bytes is given as its first `max` bytes with `complete`
-    /// false; the rest is read past, never held. One line is held at a time.
-    /// Returns an error if the file cannot be read.
-    pub fn lines_from(
-        &self,
-        start: u64,
-        max: usize,
-        mut each: impl FnMut(&[u8], bool) -> ControlFlow<()>,
-    ) -> io::Result<()> {
-        let source = fs::File::open(&self.path)?;
-        let mut reader: Box<dyn BufRead> = if self.compressed {
-            let mut decoder = BufReader::new(zstd::Decoder::new(source)?);
-            io::copy(&mut (&mut decoder).take(start), &mut io::sink())?;
-            Box::new(decoder)
-        } else {
-            let mut source = source;
-            source.seek(SeekFrom::Start(start))?;
-            Box::new(BufReader::new(source))
-        };
-        let mut give = |line: &[u8], complete: bool| {
-            let line = if complete {
-                line.strip_suffix(b"\r").unwrap_or(line)
-            } else {
-                line
-            };
-            each(line, complete)
-        };
-        let mut line = Vec::new();
-        let mut complete = true;
-        loop {
-            let buffer = reader.fill_buf()?;
-            if buffer.is_empty() {
-                if !line.is_empty() || !complete {
-                    let _ = give(&line, complete);
-                }
-                return Ok(());
-            }
-            let end = buffer.iter().position(|byte| *byte == b'\n');
-            let piece = &buffer[..end.unwrap_or(buffer.len())];
-            let room = max.saturating_sub(line.len());
-            if piece.len() > room {
-                line.extend_from_slice(&piece[..room]);
-                complete = false;
-            } else {
-                line.extend_from_slice(piece);
-            }
-            let used = end.map_or(buffer.len(), |end| end + 1);
-            reader.consume(used);
-            if end.is_some() {
-                if give(&line, complete).is_break() {
-                    return Ok(());
-                }
-                line.clear();
-                complete = true;
-            }
-        }
     }
 }
 
@@ -421,55 +360,32 @@ fn find_in(
 /// Read the original working directory, falling back to recent Claude records.
 pub fn session_cwd(file: &SessionFile, tail_limit: usize) -> io::Result<Option<PathBuf>> {
     const LIMIT: u64 = 4 * 1024 * 1024;
-    if !file.path.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular transcript",
-        ));
-    }
-    let absolute = |cwd: &Value| {
-        cwd.as_str()
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
+    let cwd = |line: &[u8]| {
+        let line = String::from_utf8_lossy(line);
+        let cwd = match file.provider {
+            Provider::Claude => HistoryEntry::from_line(&line).ok()?.cwd()?.into(),
+            Provider::Codex => match SessionEntry::from_line(&line).ok()?.record()? {
+                SessionRecord::Meta(meta) => meta.cwd?,
+                _ => return None,
+            },
+        };
+        Some(cwd).filter(|cwd: &PathBuf| cwd.is_absolute())
     };
-    let source = fs::File::open(&file.path)?;
-    let reader: Box<dyn Read> = if file.compressed {
-        Box::new(zstd::Decoder::new(source)?)
-    } else {
-        Box::new(source)
-    };
-    let mut reader = BufReader::new(reader.take(LIMIT + 1));
-    let mut consumed = 0;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let size = reader.read_until(b'\n', &mut line)?;
-        consumed += size as u64;
-        if size == 0 || consumed > LIMIT {
+    for line in Lines::at_offset(file, 0)? {
+        let (offset, line) = line?;
+        if offset + line.len() as u64 > LIMIT {
             break;
         }
-        let record = serde_json::from_slice::<Value>(&line).ok();
-        match file.provider {
-            Provider::Codex => {
-                return Ok(record
-                    .filter(|record| record["type"] == "session_meta")
-                    .and_then(|record| absolute(&record["payload"]["cwd"])));
-            }
-            Provider::Claude => {
-                if let Some(cwd) = record.and_then(|record| absolute(&record["cwd"])) {
-                    return Ok(Some(cwd));
-                }
-            }
+        let found = cwd(&line);
+        if found.is_some() || file.provider == Provider::Codex {
+            return Ok(found);
         }
     }
     if file.provider == Provider::Codex {
         return Ok(None);
     }
     let (tail, _) = super::transcript_tail(file, tail_limit)?;
-    Ok(tail.rsplit(|byte| *byte == b'\n').find_map(|line| {
-        let record: Value = serde_json::from_slice(line).ok()?;
-        absolute(&record["cwd"])
-    }))
+    Ok(tail.rsplit(|byte| *byte == b'\n').find_map(cwd))
 }
 
 #[cfg(test)]
@@ -630,86 +546,6 @@ mod tests {
         let (_dir, roots) = machine();
         let ids: Vec<String> = codex(&roots).into_iter().map(|file| file.id).collect();
         assert_eq!(ids, [CODEX_ID_1, CODEX_ID_2, ARCHIVED_ID]);
-    }
-
-    #[test]
-    fn lines_from_an_offset_read_the_same_in_plain_and_compressed_files() {
-        let dir = TestDir::new();
-        let text = "{\"a\":1}\n{\"b\":2}\r\n{\"c\":3}";
-        let plain = SessionFile::from_path(dir.write(
-            &format!("rollout-2026-11-28T15-57-33-{CODEX_ID_1}.jsonl"),
-            text.as_bytes(),
-        ))
-        .expect("a session file");
-        let compressed = SessionFile::from_path(dir.write(
-            &format!("rollout-2026-11-28T15-57-33-{CODEX_ID_1}.jsonl.zst"),
-            &zstd::encode_all(text.as_bytes(), 3).expect("compressed"),
-        ))
-        .expect("a session file");
-        for file in [&plain, &compressed] {
-            let read = |start| {
-                let mut lines = Vec::new();
-                file.lines_from(start, 64, |line, complete| {
-                    assert!(complete);
-                    lines.push(String::from_utf8_lossy(line).into_owned());
-                    ControlFlow::Continue(())
-                })
-                .expect("read");
-                lines
-            };
-            assert_eq!(read(0), ["{\"a\":1}", "{\"b\":2}", "{\"c\":3}"]);
-            assert_eq!(read(8), ["{\"b\":2}", "{\"c\":3}"]);
-            assert_eq!(read(text.len() as u64), Vec::<String>::new());
-            assert_eq!(read(1000), Vec::<String>::new());
-        }
-        let missing = SessionFile::from_path(
-            dir.path()
-                .join(format!("rollout-2026-11-28T15-57-33-{CODEX_ID_2}.jsonl")),
-        )
-        .expect("a session file name");
-        assert!(
-            missing
-                .lines_from(0, 64, |_, _| ControlFlow::Continue(()))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn lines_over_the_cap_are_cut_and_reading_can_stop() {
-        let dir = TestDir::new();
-        let long = "x".repeat(100_000);
-        let text = format!("short\n{long}\nafter\r\nlast\nunread\n");
-        for (name, bytes) in [
-            (
-                "rollout-2026-11-28T15-57-33-id.jsonl",
-                text.clone().into_bytes(),
-            ),
-            (
-                "rollout-2026-11-28T15-57-33-id.jsonl.zst",
-                zstd::encode_all(text.as_bytes(), 3).expect("compressed"),
-            ),
-        ] {
-            let file = SessionFile::from_path(dir.write(name, &bytes)).expect("a session file");
-            let mut lines = Vec::new();
-            file.lines_from(0, 10, |line, complete| {
-                lines.push((String::from_utf8_lossy(line).into_owned(), complete));
-                if line == b"last" {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })
-            .expect("read");
-            assert_eq!(
-                lines,
-                [
-                    ("short".to_owned(), true),
-                    ("x".repeat(10), false),
-                    ("after".to_owned(), true),
-                    ("last".to_owned(), true),
-                ]
-            );
-        }
     }
 
     #[test]

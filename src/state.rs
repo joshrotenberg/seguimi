@@ -314,7 +314,7 @@ impl Checkpoint {
         let first_record_hash = if !sample_first_record || position == 0 {
             None
         } else if file.compressed {
-            Self::hash_first_record(zstd::Decoder::new(&mut source)?, position)?
+            Self::hash_first_record(&crate::session::first_record(file)?[..], position)?
         } else {
             Self::hash_first_record(&mut source, position)?
         };

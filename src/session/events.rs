@@ -21,6 +21,8 @@ use std::{
     time::SystemTime,
 };
 
+use claude_wrapper::history::{ContentBlock, HistoryEntry, PromptOrigin, TurnEnd};
+use codex_wrapper::history::{SessionEntry, SessionRecord};
 use serde_json::Value;
 
 use crate::session::Provider;
@@ -285,42 +287,6 @@ fn trim(text: &str) -> &str {
     })
 }
 
-/// A value is set unless it is missing, null or false.
-fn truthy(value: Option<&Value>) -> bool {
-    !matches!(value, None | Some(Value::Null | Value::Bool(false)))
-}
-
-fn text(value: Option<&Value>) -> Option<&str> {
-    value.and_then(Value::as_str)
-}
-
-/// The text of a string or of the text blocks in a list.
-fn said(content: Option<&Value>) -> Option<String> {
-    match content? {
-        Value::String(said) => Some(said.clone()),
-        Value::Array(blocks) => {
-            let texts: Vec<&str> = blocks
-                .iter()
-                .filter(|block| text(block.get("type")) == Some("text"))
-                .filter_map(|block| text(block.get("text")))
-                .collect();
-            (!texts.is_empty()).then(|| texts.join("\n"))
-        }
-        _ => None,
-    }
-}
-
-/// Whether Claude Code ends the turn at this tool result. It goes on after an
-/// error.
-fn tool_ends_turn(record: &Value, content: Option<&Value>) -> bool {
-    truthy(record.get("toolEndsTurn"))
-        && !content
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|block| truthy(block.get("is_error")))
-}
-
 struct Open {
     n: usize,
     started: Option<i64>,
@@ -329,7 +295,7 @@ struct Open {
 
 struct Pending {
     at: Option<i64>,
-    offset: Option<u64>,
+    offset: u64,
     /// An assistant record has come after it.
     followed: bool,
 }
@@ -346,7 +312,7 @@ struct Ending {
 /// The state between records.
 pub(crate) struct Steps {
     provider: Provider,
-    line_offset: Option<u64>,
+    line_offset: u64,
     started_offset: Option<u64>,
     turns: usize,
     ended: usize,
@@ -369,7 +335,7 @@ impl Steps {
     pub(crate) fn new(provider: Provider) -> Self {
         Steps {
             provider,
-            line_offset: None,
+            line_offset: 0,
             started_offset: None,
             turns: 0,
             ended: 0,
@@ -423,9 +389,7 @@ impl Steps {
         // A prompt that the turn before answered did not start this one.
         let pending = self.pending.take().filter(|pending| !pending.followed);
         let started = pending.as_ref().and_then(|pending| pending.at).or(at);
-        self.started_offset = pending
-            .and_then(|pending| pending.offset)
-            .or(self.line_offset);
+        self.started_offset = Some(pending.map_or(self.line_offset, |pending| pending.offset));
         self.turns = n;
         self.open = Some(Open {
             n,
@@ -492,33 +456,21 @@ impl Steps {
         }
     }
 
-    /// What one line of the file makes happen.
-    pub(crate) fn line(&mut self, line: &str, events: &mut Vec<Event>) {
-        // A cheap test before parsing. Both CLIs write compact JSON.
-        let relevant = match self.provider {
-            Provider::Claude => [
-                r#""type":"assistant""#,
-                r#""type":"user""#,
-                r#""type":"system""#,
-                r#""type":"queued_command""#,
-            ]
-            .iter()
-            .any(|kind| line.contains(kind)),
-            Provider::Codex => {
-                line.contains(r#""event_msg""#)
-                    || line.contains(r#""response_item""#)
-                    || line.contains(r#""turn_context""#)
-            }
-        };
-        if !relevant {
-            return;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            return;
-        };
+    /// What the line at `offset` makes happen.
+    pub(crate) fn line(&mut self, offset: u64, line: &[u8], events: &mut Vec<Event>) {
+        self.line_offset = offset;
+        let line = String::from_utf8_lossy(line);
         match self.provider {
-            Provider::Claude => self.claude(&record, events),
-            Provider::Codex => self.codex(&record, events),
+            Provider::Claude => {
+                if let Ok(entry) = HistoryEntry::from_line(&line) {
+                    self.claude(&entry, events);
+                }
+            }
+            Provider::Codex => {
+                if let Ok(entry) = SessionEntry::from_line(&line) {
+                    self.codex(&entry, events);
+                }
+            }
         }
     }
 
@@ -526,8 +478,8 @@ impl Steps {
         self.cwd.as_deref()
     }
 
-    fn note_cwd(&mut self, cwd: Option<&Value>) {
-        if let Some(cwd) = text(cwd).map(Path::new)
+    fn note_cwd(&mut self, cwd: Option<&Path>) {
+        if let Some(cwd) = cwd
             && cwd.is_absolute()
             && self.cwd.as_deref() != Some(cwd)
         {
@@ -535,50 +487,34 @@ impl Steps {
         }
     }
 
-    pub(crate) fn line_at(&mut self, line: &str, offset: u64, events: &mut Vec<Event>) {
-        self.line_offset = Some(offset);
-        self.line(line, events);
-    }
-
     pub(crate) fn context_offset(&self) -> Option<u64> {
         if self.open.is_none()
             && let Some(pending) = &self.pending
             && !pending.followed
         {
-            return pending.offset;
+            return Some(pending.offset);
         }
         self.started_offset
     }
 
-    fn claude(&mut self, record: &Value, events: &mut Vec<Event>) {
-        if truthy(record.get("isSidechain")) {
+    fn claude(&mut self, entry: &HistoryEntry, events: &mut Vec<Event>) {
+        if entry.is_sidechain() == Some(true) {
             return;
         }
-        self.note_cwd(record.get("cwd"));
-        let message = record.get("message");
-        let content = message.and_then(|message| message.get("content"));
-        let at = text(record.get("timestamp")).and_then(instant);
-        match text(record.get("type")) {
-            Some("assistant") => {
-                let id = message
-                    .and_then(|message| text(message.get("id")))
-                    .map(str::to_owned);
-                let stop = message.and_then(|message| message.get("stop_reason"));
-                let blocks = content
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let of = |kind: &str, key: &str| -> Vec<String> {
-                    blocks
-                        .iter()
-                        .filter(|block| text(block.get("type")) == Some(kind))
-                        .filter_map(|block| text(block.get(key)).map(str::to_owned))
-                        .collect()
-                };
-                if self
-                    .ending
-                    .as_ref()
-                    .is_some_and(|ending| ending.message != id)
+        let queued = entry.queued_mode();
+        if let HistoryEntry::Other { type_tag, .. } = entry
+            && type_tag != "system"
+            && queued.is_none()
+        {
+            return;
+        }
+        self.note_cwd(entry.cwd().map(Path::new));
+        let at = entry.timestamp().and_then(instant);
+        match entry {
+            HistoryEntry::Assistant { .. } => {
+                let id = entry.message_id();
+                if let Some(ending) = &self.ending
+                    && ending.message.as_deref() != id
                 {
                     self.flush(events);
                 }
@@ -590,69 +526,61 @@ impl Steps {
                 if let Some(pending) = &mut self.pending {
                     pending.followed = true;
                 }
-                let ends = match stop {
-                    None | Some(Value::Null | Value::Bool(false)) => None,
-                    Some(Value::String(reason))
-                        if matches!(reason.as_str(), "tool_use" | "pause_turn") =>
-                    {
-                        None
-                    }
-                    Some(Value::String(reason)) => Some(reason.clone()),
-                    Some(other) => Some(other.to_string()),
-                };
-                // Tools and notes, in the order of the blocks. Text in the
-                // ending message is the answer and not a note.
-                for block in blocks {
-                    match text(block.get("type")) {
-                        Some("tool_use") => events.push(Event::Tool {
-                            name: text(block.get("name")).unwrap_or_default().to_owned(),
-                            at,
-                            id: text(block.get("id")).map(str::to_owned),
-                            input: block
-                                .get("input")
-                                .filter(|input| !input.is_null())
-                                .map(Value::to_string),
-                        }),
-                        Some("text") if ends.is_none() => {
-                            if let Some(note) =
-                                text(block.get("text")).filter(|note| !trim(note).is_empty())
-                            {
-                                events.push(Event::Note {
-                                    at,
-                                    text: note.to_owned(),
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                let ends = entry.turn_end().and(entry.stop_reason());
                 if let Some(reason) = ends {
                     let ending = self.ending.get_or_insert_with(|| Ending {
-                        message: id,
+                        message: id.map(str::to_owned),
                         reason: String::new(),
                         texts: Vec::new(),
                         at: None,
                         seen: None,
                     });
-                    ending.reason = reason;
+                    ending.reason = reason.to_owned();
                     ending.at = at;
-                    ending.texts.extend(of("text", "text"));
+                }
+                for block in entry.content() {
+                    match block {
+                        ContentBlock::ToolCall {
+                            id, name, input, ..
+                        } => events.push(Event::Tool {
+                            name: name.unwrap_or_default().to_owned(),
+                            at,
+                            id: id.map(str::to_owned),
+                            input: input.filter(|input| !input.is_null()).map(Value::to_string),
+                        }),
+                        ContentBlock::Text(text) => match &mut self.ending {
+                            // Text in the ending message is the answer.
+                            Some(ending) if ends.is_some() => ending.texts.push(text.to_owned()),
+                            _ if trim(text).is_empty() => {}
+                            _ => events.push(Event::Note {
+                                at,
+                                text: text.to_owned(),
+                            }),
+                        },
+                        _ => {}
+                    }
                 }
             }
-            Some("user") => {
+            HistoryEntry::User { .. } => {
                 self.flush(events);
-                if let Some(Value::Array(blocks)) = content {
-                    events.extend(blocks.iter().filter_map(|block| {
-                        if text(block.get("type")) != Some("tool_result") {
-                            return None;
-                        }
-                        Some(Event::ToolResult {
-                            id: text(block.get("tool_use_id"))?.to_owned(),
-                            output: tool_value(block.get("content")),
-                        })
-                    }));
+                let mut failed = false;
+                for block in entry.content() {
+                    if let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        ..
+                    } = block
+                    {
+                        failed |= is_error;
+                        events.extend(tool_use_id.map(|id| Event::ToolResult {
+                            id: id.to_owned(),
+                            output: tool_value(content),
+                        }));
+                    }
                 }
-                if self.open.is_some() && tool_ends_turn(record, content) {
+                // Claude Code goes on after an error.
+                if self.open.is_some() && !failed && entry.turn_end() == Some(TurnEnd::ToolResult) {
                     self.ending = Some(Ending {
                         message: None,
                         reason: "tool".to_owned(),
@@ -662,63 +590,59 @@ impl Steps {
                     });
                     self.flush(events);
                 }
-                // Tool results, text the CLI wrote itself, compaction
-                // summaries.
-                let Some(said) = said(content) else { return };
-                if truthy(record.get("isMeta")) || truthy(record.get("isCompactSummary")) {
+                if entry.is_meta() == Some(true) || entry.is_compact_summary() {
                     return;
                 }
-                if said.starts_with("[Request interrupted") {
-                    // A prompt interrupted before any assistant record has
-                    // no turn yet. It gets one here, so the interruption is
-                    // reported.
-                    let unanswered = self
-                        .pending
-                        .as_ref()
-                        .is_some_and(|pending| !pending.followed);
-                    if self.open.is_none() && unanswered {
-                        self.start(at, None, events);
-                    }
-                    if self.open.is_some() {
-                        self.close(
-                            |n, took_s| Event::Interrupted {
-                                n,
-                                reason: "interrupted".to_owned(),
-                                at,
-                                took_s,
-                            },
+                let Some(said) = entry.text() else { return };
+                if !said.starts_with("[Request interrupted") {
+                    self.claude_prompt(entry, &said, false, events);
+                    return;
+                }
+                // A prompt interrupted before any assistant record has no turn
+                // yet. It gets one here, so the interruption is reported.
+                if self.open.is_none()
+                    && let Some(pending) = &self.pending
+                    && !pending.followed
+                {
+                    self.start(at, None, events);
+                }
+                if self.open.is_some() {
+                    self.close(
+                        |n, took_s| Event::Interrupted {
+                            n,
+                            reason: "interrupted".to_owned(),
                             at,
-                            events,
-                        );
-                        self.interrupted += 1;
-                    }
-                    self.pending = None;
-                    self.unanswered.clear();
-                    return;
+                            took_s,
+                        },
+                        at,
+                        events,
+                    );
+                    self.interrupted += 1;
                 }
-                self.claude_prompt(record, &said, false, events);
+                self.pending = None;
+                self.unanswered.clear();
             }
-            Some("attachment") => {
-                let Some(queued) = record.get("attachment") else {
-                    return;
-                };
-                let origin = queued.get("origin").and_then(|origin| origin.get("kind"));
-                // Task notifications and messages of other agents are queued too.
-                if text(queued.get("type")) == Some("queued_command")
-                    && text(queued.get("commandMode")) == Some("prompt")
-                    && text(origin) == Some("human")
-                    && let Some(said) = said(queued.get("prompt"))
+            // Task notifications and messages of other agents are queued too.
+            _ if queued.is_some() => {
+                if queued == Some("prompt")
+                    && entry.prompt_origin() == Some(PromptOrigin::Human)
+                    && let Some(said) = entry.text()
                 {
                     self.flush(events);
-                    self.claude_prompt(record, &said, true, events);
+                    self.claude_prompt(entry, &said, true, events);
                 }
             }
-            Some("system") => self.flush(events),
-            _ => {}
+            _ => self.flush(events),
         }
     }
 
-    fn claude_prompt(&mut self, record: &Value, said: &str, queued: bool, events: &mut Vec<Event>) {
+    fn claude_prompt(
+        &mut self,
+        entry: &HistoryEntry,
+        said: &str,
+        queued: bool,
+        events: &mut Vec<Event>,
+    ) {
         // The same prompt in both kinds of record counts once.
         let plain = without_reminders(said);
         if let Some(same) = self
@@ -730,7 +654,7 @@ impl Steps {
             return;
         }
         self.unanswered.push((queued, plain.to_owned()));
-        let at = text(record.get("timestamp")).and_then(instant);
+        let at = entry.timestamp().and_then(instant);
         self.pending = Some(Pending {
             at,
             offset: self.line_offset,
@@ -739,53 +663,44 @@ impl Steps {
         if self.open.is_some() {
             self.steers += 1;
         }
-        let (tag, plain) = claude_prompt_source(said);
+        let (tag, text) = claude_prompt_source(said);
         events.push(Event::Prompt {
             at,
             head: head(said),
             during: self.open_turn(),
-            text: plain,
+            text,
             tag,
-            entrypoint: text(record.get("entrypoint")).map(str::to_owned),
+            entrypoint: entry.entrypoint().map(str::to_owned),
         });
     }
 
-    fn codex(&mut self, record: &Value, events: &mut Vec<Event>) {
-        let payload = record.get("payload");
-        let field = |key: &str| payload.and_then(|payload| payload.get(key));
-        let kind = text(field("type"));
-        let at = text(record.get("timestamp")).and_then(instant);
-        let said = || -> String {
-            field("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|part| matches!(text(part.get("type")), Some("input_text" | "output_text")))
-                .filter_map(|part| text(part.get("text")))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        match (text(record.get("type")), kind) {
-            (Some("turn_context"), _) => self.note_cwd(field("cwd")),
-            (Some("event_msg"), Some("task_started")) => {
+    fn codex(&mut self, entry: &SessionEntry, events: &mut Vec<Event>) {
+        let kind = entry.payload_type();
+        if matches!(
+            kind,
+            Some("tool_search_call" | "tool_search_output" | "web_search_call")
+        ) {
+            return;
+        }
+        let at = entry.timestamp.as_deref().and_then(instant);
+        match entry.record() {
+            Some(SessionRecord::TurnContext { cwd, .. }) => self.note_cwd(cwd.as_deref()),
+            Some(SessionRecord::TurnStarted { trigger, .. }) => {
                 if self.open.take().is_some() {
                     self.stray += 1;
                 }
                 self.last = None;
-                let trigger = field("turn_attribution")
-                    .and_then(|attribution| text(attribution.get("turn_trigger")))
-                    .map(str::to_owned);
                 self.start(at, trigger, events);
             }
-            (Some("event_msg"), Some("task_complete")) => {
-                let answer = text(field("last_agent_message"))
-                    .map(str::to_owned)
-                    .or(self.last.clone());
+            Some(SessionRecord::TurnComplete {
+                last_agent_message, ..
+            }) => {
+                let text = last_agent_message.or(self.last.clone());
                 if self.close(
                     |n, took_s| Event::Ended {
                         n,
                         reason: "task_complete".to_owned(),
-                        text: answer,
+                        text,
                         at,
                         took_s,
                         seen: None,
@@ -796,8 +711,8 @@ impl Steps {
                     self.ended += 1;
                 }
             }
-            (Some("event_msg"), Some("turn_aborted")) => {
-                let reason = text(field("reason")).unwrap_or("aborted").to_owned();
+            Some(SessionRecord::TurnAborted { reason, .. }) => {
+                let reason = reason.unwrap_or_else(|| "aborted".to_owned());
                 if self.close(
                     |n, took_s| Event::Interrupted {
                         n,
@@ -811,13 +726,14 @@ impl Steps {
                     self.interrupted += 1;
                 }
             }
-            (Some("response_item"), Some("message")) => match text(field("role")) {
-                Some("user") => {
-                    let said = said();
-                    let start = trim(&said);
-                    if start.is_empty()
-                        || CODEX_OWN.iter().any(|own| start.starts_with(own))
-                        || (start.starts_with("<hook_prompt ") && start.ends_with("</hook_prompt>"))
+            Some(SessionRecord::Message {
+                role, text, phase, ..
+            }) => match role.as_str() {
+                "user" => {
+                    let plain = trim(&text);
+                    if plain.is_empty()
+                        || CODEX_OWN.iter().any(|own| plain.starts_with(own))
+                        || (plain.starts_with("<hook_prompt ") && plain.ends_with("</hook_prompt>"))
                     {
                         return;
                     }
@@ -829,52 +745,42 @@ impl Steps {
                     }
                     events.push(Event::Prompt {
                         at,
-                        head: head(&said),
+                        head: head(&text),
                         during,
-                        text: start.to_owned(),
+                        text: plain.to_owned(),
                         tag: None,
                         entrypoint: None,
                     });
                 }
-                Some("assistant") if text(field("phase")) == Some("final_answer") => {
-                    self.last = Some(said());
-                }
-                Some("assistant") => events.push(Event::Note { at, text: said() }),
+                "assistant" if phase.as_deref() == Some("final_answer") => self.last = Some(text),
+                "assistant" => events.push(Event::Note { at, text }),
                 _ => {}
             },
-            (
-                Some("response_item"),
-                Some(call @ ("custom_tool_call" | "function_call" | "local_shell_call")),
-            ) => {
-                let input = ["arguments", "input", "action"]
-                    .iter()
-                    .find_map(|key| field(key).filter(|value| truthy(Some(value))))
-                    .map(|value| match value {
-                        Value::String(said) => said.clone(),
-                        other => other.to_string(),
-                    });
-                let name = text(field("name")).unwrap_or(call);
-                events.push(Event::Tool {
-                    // An MCP tool's server is in the namespace.
-                    name: text(field("namespace")).map_or_else(
-                        || name.to_owned(),
-                        |space| format!("{}__{name}", space.trim_end_matches('_')),
-                    ),
-                    at,
-                    id: text(field("call_id"))
-                        .or_else(|| text(field("id")))
-                        .map(str::to_owned),
-                    input,
-                });
-            }
-            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
-                if let Some(id) = text(field("call_id")) {
-                    events.push(Event::ToolResult {
-                        id: id.to_owned(),
-                        output: tool_value(field("output")),
-                    });
-                }
-            }
+            Some(SessionRecord::ToolCall {
+                call_id,
+                name,
+                namespace,
+                input,
+                ..
+            }) => events.push(Event::Tool {
+                // An MCP tool's server is in the namespace.
+                name: match namespace {
+                    Some(space) => format!("{}__{name}", space.trim_end_matches('_')),
+                    None if kind == Some("local_shell_call") => "local_shell_call".to_owned(),
+                    None => name,
+                },
+                at,
+                id: call_id,
+                input: tool_value(&input),
+            }),
+            Some(SessionRecord::ToolResult {
+                call_id: Some(id),
+                output,
+                ..
+            }) => events.push(Event::ToolResult {
+                id,
+                output: tool_value(&output),
+            }),
             _ => {}
         }
     }
@@ -911,8 +817,8 @@ fn claude_command(plain: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn tool_value(value: Option<&Value>) -> Option<String> {
-    match value? {
+fn tool_value(value: &Value) -> Option<String> {
+    match value {
         Value::Null => None,
         Value::String(text) => Some(text.clone()),
         other => Some(other.to_string()),
@@ -1075,7 +981,7 @@ mod tests {
         let mut steps = Steps::new(provider);
         let mut events = Vec::new();
         for line in lines {
-            steps.line(line, &mut events);
+            steps.line(0, line.as_bytes(), &mut events);
         }
         steps.flush(&mut events);
         (events, steps.counts())
@@ -1171,12 +1077,12 @@ mod tests {
         let mut steps = Steps::new(Provider::Claude);
         let mut events = Vec::new();
         for line in [P1, END_A] {
-            steps.line(line, &mut events);
+            steps.line(0, line.as_bytes(), &mut events);
         }
         assert_eq!(names(&events), ["prompt: Fix the test.", "start 1"]);
         assert!(steps.has_ending());
         assert!(steps.counts().open);
-        steps.line(P1, &mut events);
+        steps.line(0, P1.as_bytes(), &mut events);
         assert_eq!(names(&events)[2], "ended 1 end_turn: Done.");
     }
 
@@ -1291,14 +1197,18 @@ mod tests {
         let mut steps = Steps::new(Provider::Claude);
         let mut events = Vec::new();
         for line in [P1, END_A] {
-            steps.line(line, &mut events);
+            steps.line(0, line.as_bytes(), &mut events);
         }
         for (mode, origin) in [
             ("task-notification", "task-notification"),
             ("prompt", "peer"),
             ("bash", "human"),
         ] {
-            steps.line(&queued(mode, origin, "Not an ask.".into()), &mut events);
+            steps.line(
+                0,
+                queued(mode, origin, "Not an ask.".into()).as_bytes(),
+                &mut events,
+            );
         }
         assert_eq!(events.len(), 2);
         assert!(steps.has_ending());

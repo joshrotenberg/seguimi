@@ -352,6 +352,19 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs. The live runs used
 - The Codex runs had hooks switched off, so pushed lines in Codex are still not
   covered.
 
+### Live results for transcript reading through the wrappers
+
+On 2026-12-03 on macOS, with scratch state and the real CLIs. The live runs used the
+wrapper sources that were then released.
+
+- `dev/host-smoke.py` passed in all four host and reviewer pairs, with followers
+  restored after a reload.
+- An upgrade from `b3b1330` passed for both CLIs: the reviewers were restored and
+  continued their conversations.
+- `dev/migrate.py items` passed.
+- Not covered: the item flow in live sessions, and pushed lines in Codex, because its
+  runs had hooks switched off.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -422,7 +435,8 @@ On 2026-12-03 on macOS, with scratch state and the real CLIs. The live runs used
   in the middle of a turn, and a tool result that ends a turn.
 - One test compares the events, counts, offsets and working directory that the
   session reader gives with recorded results. It covers transcripts of both CLIs,
-  and partial, long, invalid, truncated, replaced and compressed files.
+  and partial, long, invalid, truncated, replaced and compressed files. The results
+  did not change when the reader moved to the wrappers.
 - A test with a real repository moves a session into another worktree,
   reloads it there and moves it back. Reviews follow each time.
 - Commit snapshot tests cover reflog dates, squash merges, stash and rebase,
@@ -982,6 +996,10 @@ untracked files have marks of their own. A prompt with a cut tells the
 reviewer not to report something as missing where text was shortened, and
 the review records the cuts in one warning.
 
+The wrappers read transcripts one line at a time and parse the records.
+`session/events.rs` decides what they mean: turns, prompts, steers and answers.
+Positions are byte offsets of lines, counted without compression.
+
 A new follower reads up to `initial_context_bytes` of the transcript tail
 on a blocking task. It starts at the most recent turn boundary available
 inside that window. The default is 65,536 bytes. Restore continues from the
@@ -1446,8 +1464,8 @@ and `configure` arguments win over both.
 ## 11. Origins
 
 seguimi began as a prototype in the Due repository. The standalone binary
-owns its transcript reader, reviewer launcher and tests. It uses
-`claude-wrapper` and `codex-wrapper` to manage native processes.
+owns its reviewer launcher and tests. It uses `claude-wrapper` and
+`codex-wrapper` to manage native processes and to read transcripts.
 
 ## 12. Plans
 
