@@ -61,7 +61,7 @@ Each feature is removed from the code, not hidden behind a setting. It can retur
 | `auto_follow` | Reviews cost money, so a person decides where they run. |
 | `tell_user = "verbose"` | `detailed` is enough. |
 | Resource subscriptions and the follower and item lists as resources | Tools do the same. Guides, schemas and single items stay as resources. |
-| An environment variable for each setting | The settings file is enough. `SEGUIMI_CONFIG`, `SEGUIMI_STATE_DIR` and `SEGUIMI_RUNTIME_DIR` stay. |
+| An environment variable for each setting | The settings file is enough. `SEGUIMI_CONFIG`, `SEGUIMI_STATE_DIR` and `SEGUIMI_RUNTIME_DIR` stay. So does `SEGUIMI_CAPTURE_DIFF`, because a machine that turned diffs off with it would start to send them. |
 
 These become fixed values: `min_tool_calls`, `min_gap_seconds`, `idle_seconds`, `lines_per_delivery`, `lines_per_hook`, `lines_per_hour`, `max_items`, `max_reopens`, `initial_context_bytes`, `rotate_after_input_tokens`, `timeout_seconds`, `restore`, `max_depth` and `max_concurrent_reviews`.
 

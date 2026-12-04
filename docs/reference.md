@@ -1,138 +1,115 @@
 # seguimi reference
 
-This is the detailed reference for seguimi's tools, resources, settings and
-behavior. Start with the [README](../README.md) for installation and a first
-use. The [specification](../SPEC.md) has the design and its current status.
+This is the detailed reference for seguimi's tools, settings and behavior. Start
+with the [README](../README.md) for installation and a first use. The
+[specification](../SPEC.md) has the design and its current status.
 
 - [Sessions](#sessions)
 - [MCP tools](#mcp-tools)
 - [MCP resources](#mcp-resources)
+- [Items](#items)
 - [Configuration](#configuration)
+- [Pace](#pace)
 - [Reviewer policy](#reviewer-policy)
 - [Reviews of reviewers](#reviews-of-reviewers)
-- [Review input and local state](#review-input-and-local-state)
-- [Restart and adoption](#restart-and-adoption)
+- [Review input](#review-input)
+- [Saved state](#saved-state)
+- [Restart](#restart)
 
 ## Sessions
 
-On macOS and Linux, SessionStart registers each session under the nearest
-non-shell host's PID and process start time. If that hook was missed, the next
-one registers the session. SessionEnd removes the ending session's
-registration. Registering also prunes registrations for hosts that are gone.
+A hook registers each session under its host process when it starts. If that hook
+was missed, the next one registers the session. `follow {}` uses the registration
+of the nearest host. When several sessions share a Codex process, it uses the
+session that Codex names in the tool call, or lists the candidates.
 
-Codex 0.173 can run several TUI sessions through one app-server daemon.
-ChatGPT desktop can also start the MCP server from the Codex configuration.
-Seguimi checks the nearest host only. When Codex names a session in a tool
-call, `follow {}` uses its matching registration. Without a named session,
-`follow {}` uses the sole registration or lists the candidate session IDs,
-providers, working directories and registration start times. With no matching
-registration, pass `{"session":"SESSION_ID","provider":"codex"}` using the
-session ID from the provider or its transcript filename.
-Explicit follows prefer the absolute working directory from a matching
-hook registration. Otherwise Codex reads its first transcript record up
-to 4 MiB. Claude looks for the first recorded directory within 4 MiB,
-then checks the transcript tail. The follow fails if it cannot resolve
-an absolute directory.
+Without a registration, for example because Codex's hooks are not trusted, pass the
+session: `follow {"session":"SESSION_ID","provider":"codex"}`. The ID is also in
+the name of the transcript file. A unique prefix works too.
 
-When the session moves to another directory or worktree, its next review uses
-that one, and a fresh reviewer conversation starts. Moving into a subdirectory
-of the same working tree changes nothing. Claude deny rules of the directory where
-reviews began stay in force.
+When the session moves to another directory or worktree, its next review uses that
+one, in a fresh reviewer conversation. Moving into a subdirectory of the same
+working tree changes nothing. Claude deny rules of the directory where reviews began
+stay in force.
 
 ## MCP tools
 
 | Tool | Arguments and behavior |
 | --- | --- |
-| `follow` | `{}` selects the current session. The result can suggest up to three inactive followers in the same working directory. Pass `{"session":"SESSION_ID","provider":"codex"}` to select a session explicitly. A unique ID prefix also works. Pass `{"adopt":"FOLLOWER_ID"}` to reactivate an inactive follower under your registered session. Add `session` and optionally `provider` to retarget it. Pass per-follower settings as additional fields. |
-| `followers` | Lists local live followers, the session's own inactive ones, and inactive followers in its working directory. Pass `all:true` to include other directories. At most ten inactive followers are listed, and `more_inactive` counts the rest. Default rows include id, label, state, reviewer provider, target, focus (120 characters), item counts, budget, last review summary with its `coverage`, and how the last review ended (`last_outcome`). After a failed review, `failures` shows how many failed in a row and why. `held` shows a trigger that has not started a review yet (see [Pace](#pace)). `last_review_skip_at` shows when a manual check last found no changes during this activation. Pass `detail:true` for settings, reviewer provenance, review warnings, ownership, restore and lease information, and build identity. Ignored configuration keys appear in top-level `warnings`. |
-| `updates` | For active followers. Pass `id` and optionally `after` and `limit` (default 10). Each summary has id, event, kind, severity, status, title and URI. Events include `new`, `reopened` and `raised_again`, and an item with several events has several rows. The status is the one after this call, which can mark an item `delivered` (see [Status](#status)). The result includes the follower's label, the next cursor and a `more` count. Pass `detail:true` for detail and evidence. |
-| `item` | Pass `id` (an ID or an item URI) and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `comment`. Pass `text` for a comment, or as the reason for `ack`, `dismiss` or `resolve`. The reason is kept as a comment. For those three, `ids` takes up to 50 items in place of `id`. The result then has one entry for each item, with its new `status` or an `error`. Nothing changes if one of them is not an ID. For `get`, use `fields` to select fields and `max_chars` to cap long strings. Use `comments_limit` to include more comments, or zero for none. Id and status are always included. An unknown name in `fields` is rejected with the accepted ones. |
-| `review_now` | Pass `id` to request a review outside the automatic schedule. Add `wait_seconds` (1 to 300, below the host's limit for a tool call) to wait for a review that includes the work up to the request. If it ends in time, the state is `completed` and `review` has its `reason`, `completed_at`, `failed`, `coverage` and item counts by severity, or by kind for items without one. When they apply, it also has `failure` (the error class), `stopped` (automatic reviews wait for a change), `repeats` and `dropped`. If seguimi shortened the reviewer's input, `input_shortened` says where to read what was cut. `coverage` is still the reviewer's own judgment. Returns `nothing_new` if the worker quickly finds nothing to review, or `queued` if a review may still run. It also works when `automatic` is off. An exhausted hourly budget rejects the request. A first manual review can use the latest existing turn. |
-| `configure` | Pass `id` and settings fields, for example `{"id":"FOLLOWER_ID","min_severity":"high"}`. Reconfiguration cancels an active review and restores its trigger under the new settings. With `automatic` off, that trigger waits until it is on again. The state is `queued` when a review from `review_now` is waiting. Changing the reviewer provider, model or effort starts a fresh conversation on the next review. A reply from an earlier configuration cannot save its reviewer ID. |
-| `unfollow` | Pass `id` to stop the follower, cancel any running review and hide it with its items. They stay in `journal.db` until a server start deletes them after `retention_days`. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
+| `follow` | `{}` adds a reviewer to the current session. Pass `session` and optionally `provider` for another session, and any [setting](#configuration). |
+| `followers` | Lists the active followers, and the inactive ones of this session and working directory. `all:true` includes other directories, and `id` selects one follower from any of them. At most ten inactive ones are listed, and `more_inactive` counts the rest. To list the next ones, pass the ID of the last one as `after`, with the same `all`. `detail:true` adds settings, the owner, and the full last review with its warnings. |
+| `updates` | Pass `id` to read the pending changes, up to `limit` (default 10), and move the shared cursor. With `after`, the reply has the changes after that position, without the one at it. A position ahead of the shared cursor leaves the cursor where it is, so the changes in between stay pending and can still be pushed. Events are `new`, `reopened` and `raised_again`. `more` counts what is left, and `detail:true` adds detail and evidence. For an inactive follower the reply has `inactive`, and nothing changes: pass `after:0` for all its changes, and then the `cursor` of each reply. |
+| `item` | Pass `id` (an ID or an item URI) and `action`: `get`, `ack`, `dismiss`, `resolve`, `reopen` or `comment`. `text` is the comment, or the reason for `ack`, `dismiss` or `resolve`. For those three, `ids` takes up to 50 items in place of `id`, and the result has an entry with the `status` or an `error` for each. `unchanged` means that the item already had that status. For `get`, `fields` selects fields, `max_chars` caps long text, and `comments_limit` sets how many comments are included (default 5). |
+| `review_now` | Pass `id` to request a review, also when `automatic` is off. An exhausted hourly budget rejects it. `wait_seconds` (1 to 300, below the host's limit for a tool call) waits for a review that includes the work up to the request. The state is `completed` with the `review`, `nothing_new`, `queued` if a review may still run, or `cancelled` if the follower stopped or its budget no longer allows the review. |
+| `configure` | Pass `id` and settings, for example `{"id":"FOLLOWER_ID","min_severity":"high"}`. A running review is cancelled and starts again under the new settings. The state is `queued` when a review from `review_now` waits or starts again. Changing the provider, model or effort starts a fresh reviewer conversation. |
+| `unfollow` | Pass `id` to stop the follower, cancel its review and hide it with its items, which are deleted after `retention_days`. Also removes an inactive follower, including one of an earlier session, if no server is using it. |
 
-A session that was resumed can still list `pause` and `resume`, which older builds
-had. They do nothing, and the error names `configure` with `automatic`.
+In `followers`, `state` is `idle`, `reviewing`, `waiting_for_store`, `error` or
+`inactive`. `items` counts by status, `open` counts new items and delivered findings,
+and `unread` counts the changes that `updates` has not read. `budget` shows the
+hourly limit and when the next review is possible. `last_outcome` and `failures` say
+how reviews ended, and `held` shows a trigger that waits (see [Pace](#pace)).
+`version` has the version and commit of the server.
 
-Errors are JSON with an `error` text, except for arguments that do not fit a tool's
-schema. Those are rejected in plain text, starting with `Invalid input`.
+Times are Unix milliseconds. Errors are JSON with an `error` text, except for
+arguments that do not fit a tool's schema. Those are rejected in plain text, starting
+with `Invalid input`.
 
-State-changing calls return the id, resulting status or state, and
-`updated_at`. `follow` and `configure` also return the `reviewer` with its
-provider and why it was selected. An implicit `follow` can also suggest adoption candidates.
-Item actions can edit an owned inactive follower's stored items
-without starting it, provided no other server holds its lease.
+A session that was resumed can still have the tool definitions of an older build.
+`pause`, `resume` and `follow` with `adopt` do nothing there, and the error says what
+to use.
 
 ## MCP resources
 
-`resources/list` uses the same project scope as `followers`. It lists
-follower documents, their item indexes, up to 50 of the newest live
-items, the guides, and the five schema resources. A raw MCP client can pass
-`{"cursor":"all"}` to list follower documents and indexes across projects.
-Specific URIs and `item get` can read any stored item or follower.
-Tool and resource timestamps use Unix milliseconds. The store also writes
-the legacy review start time in seconds for older readers.
-
-Both `followers` and the follower resource show counts by status. `open`
-counts new items and delivered findings. `unread` counts items after the
-read cursor. The `budget` object shows the hourly `limit`, reviews `used` and
-`next_available_at` in Unix milliseconds. A refused review reports when one
-becomes available.
-
-`seguimi --version` prints the version, the commit and whether the tree was
-clean, for example `seguimi 0.1.0 (81243eda3c9b, clean)`. Every `followers`
-result carries the same text in `version`. The detailed follower view and its
-resource also report `build.version`, `build.commit` and `build.tree`, and MCP
-initialization includes the commit in the server version and description.
-The build script reads the revision from Git. For a build without Git
-metadata, supply `SEGUIMI_BUILD_COMMIT` or `GITHUB_SHA`; otherwise it reports
-`unknown`.
-
-| Resource URI | JSON document |
+| Resource URI | Document |
 | --- | --- |
-| `seguimi://items/{id}` | The item ID, follower, target session, kind, severity (null when the reviewer gave none), title, detail, evidence, fingerprint, status, timestamps, originating review, transcript range and comments. Evidence is free text or a list of paths with optional line numbers. |
-| `seguimi://followers/{follower_id}` | Follower settings and target, reviewer and last review, state, item counts, owner and restore information. |
-| `seguimi://followers/{follower_id}/items` | Summary index with id, kind, severity, status, title and URI. Use `?limit=10&after=ITEM_ID` to page. |
+| `seguimi://items/{id}` | One item, as `item` with `get` returns it. `?fields=title,detail&max_chars=400` and `comments_limit` work as in the tool. |
 | `seguimi://skills/{name}` | The `setup`, `patterns` and `items` guides, as Markdown. |
-| `seguimi://schemas/{name}` | Static schemas for `item`, `follower`, `items-index`, `update` and `review`. |
+| `seguimi://schemas/{name}` | Schemas for `item`, `follower`, `update` and `review`. |
 
-Read any of these with `resources/read`. Use the schema resources to
-check field names before requesting detail. An item view keeps full detail
-and evidence, and the five latest comments, with a count of earlier
-ones. Use `comments_limit` in the tool or URI to change
-this limit. Both the tool and a URI such as
-`seguimi://items/{id}?fields=title,detail&max_chars=400` support
-projection and character limits. Follower projections always include
-`id` and `state`. An empty query (`?` or `?fields=`) uses the default
-view. Truncated text includes its original
-character count. An item's ID stays the same when it
-is updated or reopened. The originating review includes reviewer provenance
-and the CLI version when the launcher observed one. Item timestamps and the review's
-completion time are Unix milliseconds.
-The transcript range uses byte offsets with an inclusive start and exclusive
-end. Items created before this format have null creation times, ranges
-and review attribution when that information is unavailable.
-
-Clients can subscribe to a URI with `resources/subscribe` and unsubscribe
-with `resources/unsubscribe`, including a query string when used.
-A `notifications/resources/updated` frame identifies the URI whose
-requested view changed. Review completions and item
-actions update subscribers, and the server also observes delivery changes
-made by hooks. When a follower is added, restored, adopted or removed, or
-a review adds items, `notifications/resources/list_changed` tells
-the client to refresh discovery.
+`resources/list` has the guides and schemas. Items are read by their URI.
 
 Items were called findings before. The old names are not listed and still work
-until the first release: the `finding` tool, its `note` action and
-`notes_limit`, `seguimi://findings/` and `/findings` URIs, and the `findings`
-guide and schemas.
+until the first release: the `finding` tool, its `note` action and `notes_limit`,
+`seguimi://findings/` URIs, and the `findings` guide and schema.
 
-### Kind and severity
+## Items
 
 A `finding` expects a fix or a decision. A `note` is something the agent should
 know, and is closed once it is delivered. Other kinds are stored and shown as
 given. Reviewers are asked for `medium`, `high` or `critical`. An item without a
 severity counts as `medium` for `min_severity`.
+
+### Status
+
+| Status | Meaning |
+| --- | --- |
+| `new` | The agent has not seen it. |
+| `delivered` | A hook sent it, or `updates` listed it in the followed session. |
+| `acked`, `dismissed`, `resolved` | Closed with that action. |
+| `expired` | Nobody dealt with it for `retention_days`. |
+
+`reopen` returns an item to `new`. If a later review reports a resolved or expired
+point again, its item reopens with the new detail as a comment. A resolved item does
+so at most twice. After that it stays `resolved`, and one line asks the agent to ask
+the user before another fix. Later repeats are dropped, and so are those of a
+dismissed or acked item. The review counts them in `repeats`.
+
+Each review tells the reviewer what was already raised, the reasons for dismissals,
+and the titles of open items from the session's other followers. This is at most
+8 KiB. A resumed conversation gets only what changed.
+
+### Delivery
+
+Hooks add one `[seguimi]` line for each new item at or above `min_severity`, with its
+kind, severity, title and URI, and the follower's label if it has one. The most severe
+items come first. A prompt or a tool call brings at most three of these lines from one
+follower and five in total, and a follower sends at most 12 in an hour. One line then
+says how many items are waiting.
+
+A prompt or a tool call can also bring a status line, at most four in an hour. It is
+about a follower that keeps failing, has ended or was not restored, the first review
+of a new follower, reviews without coverage, back-off, or a used-up hourly limit.
 
 ### Coverage
 
@@ -146,40 +123,16 @@ changed files and what the focus names.
 | `none` | It could not see what the review is about. seguimi also records this when a review had no activity and no diff. |
 | `unknown` | The reply did not say. |
 
-`reason` says what was missing. A private file, such as `.env`, counts only
-when the focus names it. The session gets one status line after a review
-with `none` or two in a row with `partial`.
-
-### Status
-
-New items start as `new`. A hook that sends an item to the agent moves it to
-`delivered`, and so does reading it with `updates` in the followed session. The `ack` and `dismiss`
-actions set `acked` and `dismissed` and suppress hook delivery. `comment`
-appends timestamped text without changing the status. `reopen` returns an
-item to `new` and makes it eligible for delivery again. An item that nobody
-dealt with for `retention_days` becomes `expired`. If a later review reports the
-same point again, the item reopens.
-
-`resolve` sets `resolved`. If a later review reports the same point again, the
-item returns to `new` with the new detail as a comment, and emits `reopened`.
-This happens at most twice since the last manual reopen. At the limit the item stays `resolved` and emits
-`raised_again` once, with a comment. The session gets one line that says how often it
-reopened and asks the agent to ask the user before another fix. The same text
-is the `hint` in `updates`. Later repeats are dropped, and so
-are those that match a dismissed or acked item. The review counts them in `repeats`.
-
-Each review tells the reviewer what was already raised: its open, dismissed,
-acked and resolved items, the reasons for dismissals, and the titles of open
-items from the session's other followers. This is at most 8 KiB. A resumed
-conversation gets only what changed.
+`reason` says what was missing. A private file, such as `.env`, counts only when the
+focus names it.
 
 ## Configuration
 
 Put TOML in `$XDG_CONFIG_HOME/seguimi/config.toml` (defaulting to
-`$HOME/.config/seguimi/config.toml`) or set `SEGUIMI_CONFIG` to a file.
+`$HOME/.config/seguimi/config.toml`) or set `SEGUIMI_CONFIG` to a file. These are the
+defaults:
 
 ```toml
-auto_follow = false
 retention_days = 30
 
 [hooks]
@@ -193,114 +146,56 @@ reviews_per_hour = 12
 min_severity = "medium"
 capture_diff = true
 
-# Optional reviewer settings
-# effort = "medium"
+# Optional
 # focus = "Error handling and regressions"
+# model = "model-name"
+# effort = "medium"
 
 # [reviewers.claude]
 # model = "claude-model-name"
 # effort = "low"
-
-# [reviewers.codex]
-# model = "codex-model-name"
-# effort = "medium"
-
 ```
 
-- A starting server restores the session's followers. Restore and `auto_follow`
-  check for missing nearest-host registrations during startup and on the late timer. A held follower lease is retried
-  with backoff for 60 seconds, then every 30 seconds while the server
-  lives. Startup logs each skip and its outcome. When the host has several
-  active registrations, startup logs the candidates and waits for a tool
-  call from the session, which Codex names in the call.
-- `reviewer` accepts `auto`, `other`, `claude` or `codex`. `auto` is the
-  session's own provider and `other` the one it does not use. `follow` fails
-  if that provider's CLI is not on PATH. An existing follower keeps its
-  provider until you set `reviewer`, or adopt it for a session on the other
-  provider while `reviewer` is `auto` or `other`. The follower
-  and review record show the selection and its reason.
-- Model and effort use tool arguments first, then the resolved
-  provider's table, then `[defaults]`. A model in `[defaults]` applies to
-  both providers as a fallback. Effort accepts `low`, `medium` or `high`.
-  `settings` in `followers` with `detail:true` shows the values in force. The follower reports the resolved
-  model and effort with `model_source` and `effort_source`. Unknown keys in the file are errors, except
-  [retired ones](#retired-settings).
-  `follow` and `configure` reject unknown arguments and name them.
-- With `automatic` off, only `review_now` starts a review. Items of earlier
-  reviews still reach the session. With `automatic` on, reviews start as
-  described under [Pace](#pace). Passing `automatic` to `configure` also ends
-  back-off.
-- A server runs at most two reviews at the same time, and each follower one. A
-  review that waits starts its timeout and spends a budget slot when it starts.
-- `retention_days` takes effect when a server starts. Items that were closed
-  for that long are removed. Items that were open for that long become
-  `expired`, which closes them. A follower that was not used for that long is
-  removed, unless a server runs it.
-- A review can take 120 seconds.
-- When the last model call has more than 200,000 input tokens or a review times
-  out, the next review starts a fresh conversation, which gets the
-  whole list of what was already raised. Detailed
-  `followers` results show `reviewer_reviews` for the current conversation,
-  `input_tokens` for the last call's context including cached tokens, and
-  `output_tokens` for the review. Token counts appear when available.
-- A zero `reviews_per_hour` budget disables all reviews, also from `review_now`.
-- A review keeps at most three items. The reviewer is told the limit and to put
-  the most important first. The review counts the rest in `dropped`.
-- Hooks add one `[seguimi]` line per undelivered item at or above
-  `min_severity`. Each line tells the host to verify before acting and includes
-  the kind, the follower's label and the severity if there are any, a title of up to 200 characters, and the item URI.
-  The most severe items of all followers are chosen first. A prompt or a tool call
-  brings at most three of these lines from one follower and five in total. A
-  follower sends at most 12 in an hour. One line then
-  says how many items are waiting and how severe they are. Items that the session
-  read with `updates` are not pushed. Inactive and foreign-owned followers can still push items.
-- `label` is a short name for one follower, on one line of up to 40 characters,
-  without double quotes or square brackets. Set it with `follow` or `configure`. An empty one removes
-  it. It is not a setting for the configuration file.
-- A user prompt or a tool call can bring one
-  status line about a follower that keeps failing, has ended or was not
-  restored. A user prompt can also bring one after the first review of a
-  new follower, when back-off starts, and when the reviews or lines of the hour
-  are used up. A session gets at most four status lines an hour. Severities are
-  `low`, `medium`, `high`, and `critical`.
-- `tell_user` sets how much the agent tells the user. Items come with one
-  line about it: `never` (only when the user must decide), `mention` (in
-  passing) or `detailed` (a short list now and then).
-- Environment overrides use `SEGUIMI_AUTO_FOLLOW`, `SEGUIMI_HOOKS_ENABLED`,
-  `SEGUIMI_REVIEWER_PROVIDER` for `reviewer`, or the other uppercase settings
-  names with `SEGUIMI_` prepended. Use raw strings
-  for string settings and JSON for booleans and numbers. Settings
-  passed to `follow` or `configure` take precedence.
+`follow` and `configure` accept the settings under `[defaults]`, which then apply to
+that follower. They also accept `label`, a name of up to 40 characters without double
+quotes or square brackets. An empty one removes it.
+
+| Setting | Meaning |
+| --- | --- |
+| `reviewer` | `auto` is the session's own provider, `other` the one it does not use, and `claude` or `codex` the one named. `follow` fails if that provider's CLI is not on `PATH`. An existing follower keeps its provider until you set `reviewer`. |
+| `model`, `effort` | The tool's arguments come first, then the provider's table under `[reviewers]`, then `[defaults]`. Effort is `low`, `medium` or `high`. |
+| `focus` | What the reviewer should look for. |
+| `tell_user` | `never` (only when the user must decide), `mention` (in passing) or `detailed` (a short list now and then). |
+| `automatic` | With it off, only `review_now` starts a review. Items of earlier reviews still reach the session. Passing it to `configure` also ends back-off. |
+| `reviews_per_hour` | Limit for each follower. Zero turns off all reviews, also from `review_now`. |
+| `min_severity` | `low`, `medium`, `high` or `critical`. Items below it are only in `updates`. |
+| `capture_diff` | Whether the reviewer gets diffs of the code changes. `SEGUIMI_CAPTURE_DIFF`, set to `true` or `false`, replaces the value in the settings file for new followers. |
+| `hooks.enabled` | With it off, sessions are not registered and no items are sent. |
+| `retention_days` | When a server starts, it removes items that were closed for that long and followers that were not used for that long. Items that were open for that long become `expired`. |
+
+An unknown name is an error. An older build does not know `automatic`, so it does not
+start with a settings file that has it.
 
 ### Retired settings
 
-These settings have no effect:
+These settings have no effect. `followers` names the ones that it found in the
+settings file, the environment or a saved follower. `follow` and `configure` ignore the
+ones for a reviewer with a warning, except `profile` and `native_args`.
 
 | Settings | Now |
 | --- | --- |
-| `turn_end`, `tool_calls`, `interval_seconds` | `automatic` turns all automatic reviews on or off. |
-| `min_tool_calls`, `min_gap_seconds`, `idle_seconds`, `timeout_seconds`, `initial_context_bytes`, `rotate_after_input_tokens`, `max_items`, `max_reopens`, `lines_per_delivery`, `lines_per_hook`, `lines_per_hour`, `max_concurrent_reviews` | The earlier default always applies. |
-| `restore` | Followers are always restored. |
-| `max_depth` | seguimi never follows a reviewer. |
-| `delivery`, `stop_block`, `block_severity`, `rechecks`, `profile`, `profiles`, `native_args` | Removed. |
-
-`tell_user = "verbose"` now means `detailed`. In the configuration file or as an
-environment variable, a retired setting gives a warning in `followers`. In a call
-to `follow` or `configure`, it gives one in the reply, except that `profile` and
-`native_args` are rejected there. Any other unknown name is an error.
-
-A saved follower that has one of them still loads, and `followers` names the ones
-that it no longer uses. If it was paused, or had all three triggers off, its
-`automatic` is off. Otherwise it is on. If it had `quiet` or `offer`
-delivery, the items that were waiting are not sent to the agent. `updates` and
-`item` still read them. Items that later reviews report are sent.
+| `turn_end`, `tool_calls`, `interval_seconds` | `automatic` turns all automatic reviews on or off. A saved follower that was paused, or had all three off, has it off. |
+| `min_tool_calls`, `min_gap_seconds`, `idle_seconds`, `timeout_seconds`, `initial_context_bytes`, `rotate_after_input_tokens`, `max_items`, `max_reopens`, `lines_per_delivery`, `lines_per_hook`, `lines_per_hour`, `max_concurrent_reviews`, `restore`, `max_depth` | The earlier default always applies. |
+| `auto_follow`, `delivery`, `stop_block`, `block_severity`, `rechecks`, `profile`, `profiles`, `native_args` | Removed. Items that waited with `quiet` or `offer` delivery are not sent. `updates` and `item` still read them. |
+| `tell_user = "verbose"` | Means `detailed`. |
+| An environment variable for a setting, such as `SEGUIMI_MODEL` | Settings come from the settings file, `follow` and `configure`. The exception is `SEGUIMI_CAPTURE_DIFF`, which still works. |
 
 ## Pace
 
 With `automatic` on, three things trigger a review: the end of a turn, also an
 interrupted one, 15 tool calls, and five minutes within five minutes of activity.
-A trigger does not always start a review. `held` in `followers` then has the trigger, the
-reason, when it happened (`since`) and, if it is known, when the wait ends
+A trigger does not always start a review. `held` in `followers` then has the trigger,
+the reason, when it happened (`since`) and, if it is known, when the wait ends
 (`until`).
 
 | `reason` | Meaning | What happens next |
@@ -312,15 +207,22 @@ reason, when it happened (`since`) and, if it is known, when the wait ends
 | `back_off` | Earlier reviews were rejected. | A later trigger reviews the work too. |
 
 seguimi's own tool calls do not count, and a turn with no other calls does not
-start a review. `review_now` waits only for the budget.
-A restart does not reset the gap or the budget.
+start a review. `review_now` waits only for the budget. A restart does not reset the
+gap or the budget. A server runs at most two reviews at the same time, and each
+follower one. A review can take 120 seconds and keeps at most three items.
 
 A review is rejected when all its items were dismissed, were repeats of closed
 items, or were findings that nobody touched through two later user prompts. After
 three rejected reviews in a row, the follower skips one trigger before each
 review, then 2, 4, 8 and 16. An item that is acknowledged or resolved, a new
-focus and `configure` with `automatic` end this. A review without items takes one step back. It
-applies only to a follower of its own session.
+focus and `configure` with `automatic` end this. A review without items takes one
+step back.
+
+After a failed review, the next one covers the same work, and the failed one uses no
+budget. Timeouts, rate limits, network errors and unknown errors delay automatic
+reviews by 5, 15 and then 60 minutes. After two errors in a row caused by sign-in, the
+reviewer CLI, a missing sandbox or an unsafe path, the follower stops until
+`configure` or a successful `review_now`.
 
 ## Reviewer policy
 
@@ -337,192 +239,76 @@ hooks.
   private paths and `.env` patterns as Claude Code.
 - Claude Code uses print mode with an empty strict MCP configuration, empty
   setting sources and `dontAsk` permissions. It requires the sandbox and
-  exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The
-  launcher imports up to 500 valid deny rules from user and project
-  settings, and up to 500 more from a directory the session moved to. Single-slash file patterns keep their source directory. The
-  launcher drops path negations and appends the fixed rules after imports.
-  A file with skipped rules, invalid JSON, or more than 1 MiB produces a
-  review warning. Fixed Read and sandbox rules
-  deny access to credential and history files, `.env`, `.env.*`,
-  `.envrc`, native transcript directories, and seguimi state and
-  configuration. The launcher denies both literal and canonical forms of
-  protected paths and covers both forms of the working directory in its
-  write rules. Balanced parentheses work in these paths. If a path cannot
-  be quoted, the follower reports the path and why the review cannot run.
-  Bash permissions also deny commands starting with
-  `security`, `gh auth`, and `git credential` (a prefix match, so not a
-  complete barrier).
-  Claude returns compact JSON and reports the model when `modelUsage` has
-  one entry. The launcher caches the CLI version probe for each provider.
+  exposes Read, Glob, Grep, sandboxed Bash and StructuredOutput. The launcher
+  imports up to 500 valid deny rules from user and project settings, and up to 500
+  more from a directory the session moved to. Skipped rules and unreadable files
+  produce a review warning. Fixed rules deny access to credential and history files,
+  `.env`, `.env.*`, `.envrc`, native transcript directories, and seguimi state and
+  configuration. Commands starting with `security`, `gh auth` and `git credential`
+  are denied too. This is a prefix match, so not a complete barrier.
 - The child environment uses an allowlist for operating system settings and
   certificates, plus the selected provider's sign-in and endpoint variables.
   For Claude, enabled Bedrock and Vertex routing switches admit the
-  corresponding cloud credentials. The launcher supplies its own depth
-  marker.
+  corresponding cloud credentials.
 
 ## Reviews of reviewers
 
-seguimi never follows a reviewer, because that would not end. A nested MCP server
-finds the server that launched its reviewer via an owner-checked breadcrumb in
-`<password-home>/.local/state/seguimi-runtime/` (directory 0700, files
-0600). If validation fails, seguimi logs the reason and still checks the
-legacy default state registry. The home comes from the password database. A provider running with the user's
-home as its writable working directory can still write these files.
+seguimi never follows a reviewer, because that would not end. A server inside a
+reviewer has no tools and no resources, and hooks do nothing there. seguimi recognizes
+a reviewer by the server that started it, by `SEGUIMI_REVIEWER_DEPTH` or
+`DUE_WORKER_DEPTH` above zero, by its saved records, and by the fixed start of a
+reviewer prompt. `follow` refuses such a session.
 
-Under such a server, or with `SEGUIMI_REVIEWER_DEPTH` or the legacy
-`DUE_WORKER_DEPTH` above zero, a server initializes with empty tools and
-resources and writes no registration or breadcrumb. Hooks do nothing there.
+## Review input
 
-Recorded reviewer sessions skip hook delivery, automatic selection, restore and
-adoption hints. A first user message that starts with the fixed head of a
-reviewer prompt, or with the prompt prefix of build 0.1.0, also marks a reviewer, and `follow` refuses it. Hooks
-continue to run when only the prompt matches. With both a matching prompt and a
-reviewer record, `SessionStart` skips registration. If the prompt does not match, an
-interactive `SessionStart` registers the session and clears any reviewer record.
-A live host registration prevents writing a reviewer record unless its
-transcript starts with a reviewer prompt.
+Each review sends the latest user request, bounded assistant text, tool calls and
+available results, the focus, and the uncommitted and newly committed changes.
+`[seguimi]` lines are left out. A new follower starts at the latest turn boundary in
+the last 65,536 bytes of the transcript. The changes share a 32 KiB budget. Shortened
+text is marked in the prompt and noted in the review's `warnings`.
 
-## Review input and local state
+The contents of small untracked text files are included. Files with credential names,
+such as `.env`, private keys and password databases, are listed by path only. For a
+Claude reviewer, so are files that its imported deny rules block. The
+[specification](../SPEC.md#prompt) lists every pattern. seguimi redacts common secret
+shapes before sending anything, but a prompt can still contain private project
+content.
 
-Each review sends the latest user ask, bounded assistant text, tool calls
-and available results, the focus, and a bounded working-tree snapshot
-when it changes. Known harness records and Claude Code's built-in session
-commands (such as `/compact` and `/model`) leave the user ask intact.
-Other slash commands count as the ask with their arguments, and pasted
-HTML and XML remain user text. Calls without a result in the activity are marked still
-running. A new follower starts at the latest turn boundary available in
-the last 65,536 bytes. Restart
-catch-up uses a separate 512 KiB limit.
-Seguimi strips `[seguimi]` hook lines and the reasons of Stop hooks from the activity and
-redacts common secret patterns before sending it. Shortened text is marked in
-the prompt and noted in the review's `warnings`. The snapshot includes
-the tracked diff against HEAD, untracked paths, and the contents of small
-untracked UTF-8 text files. Files with credential names, including `.env`,
-`.envrc`, private key extensions and password databases, are listed by path
-only, whether they are tracked, staged or untracked. For a Claude reviewer, so are
-files that its imported deny rules block. The [specification](../SPEC.md#prompt) lists every
-pattern. Changes
-since the last successful review that were committed in the session's worktree
-are included from the HEAD reflog. Committed changes to these files are
-listed the same way, and commits that touch only those files are left out. If HEAD exists without a
-reflog, the review notes that committed changes are unavailable.
-An unavailable diff leaves transcript review
-available. Seguimi redacts the tracked diff before clipping it to the
-prompt budget and omits tracked diffs that exceed the 4 MiB capture limit.
+The next review resumes the same reviewer conversation. After a review that timed out,
+or whose last model call had more than 200,000 input tokens, it starts a fresh one.
 
-Structured replies have an `items` array and the `coverage`. If the provider
-returns plain text, seguimi reads bare JSON and fenced
-blocks with an empty info string or `json` as its first word. The last
-fenced answer with a readable item wins. The last bare answer is the fallback. An explicit
-fenced empty answer takes precedence over arrays of findings supported
-only by descriptions. The `description` and `details` fields can supply
-missing or null `detail`. A missing severity defaults to low, irregular
-evidence is retained, and missing fingerprints come from titles.
+If a reply is not valid JSON, seguimi reads what it can, and otherwise asks the
+reviewer once more within the same budget slot. `warnings` names what was lost.
 
-The strict scan looks first for complete JSON and limits failures per line
-and text section. It can scan past malformed fragments in prose. If there
-is no strict candidate, repair tries the last JSON fence or the earliest
-unclosed top-level opener of the bare answer. It can close the outer
-delimiters, but drops the last array item if it would have to close a
-delimiter or string inside it. The warning identifies the dropped item.
-A repair must retain a readable item.
-
-If the reply is still unreadable, seguimi can resume the reviewer once
-to request valid JSON in the same budget slot. The retry uses the time remaining
-in the review timeout, with a 20-second minimum, and records `retried: true`.
-A second failure reports whether the reply lacked JSON or had a syntax
-or content error.
+## Saved state
 
 Host registrations and follower state live under `SEGUIMI_STATE_DIR` or
 `$XDG_STATE_HOME/seguimi` (default `$HOME/.local/state/seguimi`). Followers,
 items and reviews are in `journal.db`, a SQLite database that needs a local disk.
-Hooks skip a busy database and unreadable followers. A server start removes
-closed items and unused followers after `retention_days` (default 30). Open
-items then become `expired`, and are removed after the same time again. The working-tree and committed
-diffs share a 32 KiB snapshot budget. Redaction covers common
-secret shapes, including URL passwords, Basic authentication, password and
-token command flags, and PGP private key blocks. Review prompts can still contain private project content.
+Hooks skip a busy database.
 
-### Report
+The journal also records the times, counts, sizes, IDs and directories of reviews,
+hook output and tool results. `seguimi report [--days N] [--json]` counts them, for 7
+days by default. When the journal is busy, they go to `review-log.jsonl`. `unfollow`
+leaves the follower's items out of the report.
 
-The journal records each review, hook output and tool result for the report. It
-holds their times, counts, sizes, IDs and the reviewed directory. When the
-journal is busy, they go to `review-log.jsonl` in the state directory. When that
-file is over 8 MiB, the next server that starts renames it to
-`review-log.old.jsonl` and replaces the previous one.
+`seguimi --version` prints the version, the commit and whether the tree was clean. A
+build without Git metadata takes the commit from `SEGUIMI_BUILD_COMMIT` or
+`GITHUB_SHA`.
 
-`seguimi report [--days N] [--json]` counts all of them, for 7 days by default.
-It lists the ten busiest followers and sessions, with totals for the rest.
-Averages are per successful review. Tool calls before a failed one are included. An hour counts when the session has an entry
-in it. Items come from the followers that still exist, so `unfollow` leaves
-out theirs.
+## Restart
 
-## Restart and adoption
+A new server restores every follower of its session with its ID, settings, items,
+read position and reviewer conversation. It catches up on at most 512 KiB of the
+transcript, and the next review's `transcript_note` says when that skipped something
+or when the transcript was replaced.
 
-A new server restores every follower owned by the same registered session.
-The original follower id, settings, items and read cursor carry over. Tool and resource requests attempt the startup pass while it
-is pending, and a timer continues after the first 30 seconds. A missing
-registration or busy lease consumes no restore attempts. `followers`
-shows `leased_elsewhere` during the lease wait, including the slower
-30-second polls after the first minute. After detecting a hard failure,
-seguimi schedules three attempts at 1, 5 and 15 seconds. It writes a new
-`restore_error` after those attempts fail. An error saved by an earlier
-server can appear immediately.
-An explicit `configure` or `adopt` tries again. A follower created before
-SessionStart becomes session-owned when the server learns that its
-target registered, provided no caller had been identified or the caller was
-the target session.
+Each active follower holds a lease. While another server has it, `followers` shows
+`leased_elsewhere`, and the new server keeps trying. After three failed attempts for
+another reason, `restore_error` says why, and the session gets one line. `configure`
+and `review_now` try again.
 
-`review_now` and `configure` can reactivate an owned inactive follower. Each live follower holds an exclusive lease.
-If another server holds it, `adopt` fails immediately and reports that the
-lease is held. The server releases the lease after any running review
-process has stopped. On macOS and Linux, if the old server is killed during
-a review, the next lease holder checks the recorded process group and
-stops it if the leader still matches its recorded start time. Activation
-waits up to one second for that leader to stop.
-
-Followers owned by another session remain inactive in this server. If the
-lease is free, use `followers` with `detail:true` to find the owner and `follow` with `adopt` to
-take over a follower. Pass the new `session` when continuing in another
-transcript. The `auto` reviewer is resolved against the new target provider.
-A change of reviewer provider or working directory starts a fresh reviewer.
-Earlier items retain their original session and stay out of the new
-session's hook notifications and Stop decisions, until a later review reports
-one again.
-
-With `auto_follow = true`, seguimi can still create a follower when no
-matching definition exists.
-
-Seguimi saves the transcript byte position after a successful review. If the
-first review fails, it saves the position where that review started. The checkpoint
-records the transcript identity, a hash of up to 4 KiB before the position,
-and a hash of up to 64 KiB of the first record.
-It catches up within the 512 KiB tail limit. When that skips activity, each
-review's prompt and `transcript_note` until one succeeds include the skipped byte range
-and count, with the saved transcript modification time when available.
-Restore starts from the bounded tail after replacement, a detected rewrite,
-truncation, rotation, or retargeting. An older definition without a checkpoint
-starts at the current end. The next review records transcript recovery in
-`transcript_note`. If the transcript disappears before checkpointing, the
-review uses activity already in memory.
-After a failure, the next review covers the same activity and working-tree
-diff, and the failed one uses no budget slot. Timeouts, rate limits, network
-errors and errors seguimi does not recognize delay automatic reviews by 5, 15
-and then 60 minutes. After two errors in a row caused by sign-in, the reviewer
-CLI, a missing sandbox or an unsafe path, the follower stops until `configure`
-or a successful `review_now`.
-Compressed archives must be streamed to find their tail.
-
-The next review resumes the saved native conversation when available. A
-fresh reviewer after restart receives up to 50 of the newest open items
-within 16 KiB, including acknowledged items, and the number omitted.
-Older saved reviewer records supply the native ID, provider and working
-directory. A stored native ID must be a hyphenated UUID. An invalid ID or
-a provider refusal records `resume_error` and starts a fresh seeded
-conversation with the rest of the review timeout, or half of it if less is left. A failed review preserves
-a saved ID for the next attempt unless the conversation was rotated.
-Look in `last_review` for `reviewer_start` (`resumed`, `fresh_after_restart`,
-`fresh` when first opened, or `rotated`). It is null when a review timed out before
-the CLI confirmed the conversation it was asked to resume. A failed native resume records
-`resume_error`. Rotation records `rotation_reason` (`input_tokens` or
-`timeout`).
+A follower stays with its session. The one of an ended session is inactive:
+`followers` with `all:true` lists it, `updates` and `item` read its items, and
+`unfollow` removes it. A follower that an older build moved to another session keeps its earlier items,
+and they are not sent to the later session until a review there reports one again.

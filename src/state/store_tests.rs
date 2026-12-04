@@ -420,39 +420,6 @@ fn a_lease_needs_a_saved_follower_and_excludes_others() {
 }
 
 #[test]
-fn a_changed_finding_list_is_announced() {
-    let root = tempfile::tempdir().unwrap();
-    let store = open(root.path());
-    let definition = definition("a", &[]);
-    store.create(&definition).unwrap();
-    let announced = |notify: &Notify| {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_millis(10), notify.notified())
-                .await
-                .is_ok()
-        })
-    };
-    store
-        .update(definition.id, true, |_| Ok(None::<()>))
-        .unwrap();
-    assert!(!announced(&store.changed));
-    for grown in [false, true] {
-        store
-            .update(definition.id, true, |definition| {
-                definition.next_finding += usize::from(grown);
-                Ok(Some(()))
-            })
-            .unwrap();
-        assert!(announced(&store.changed));
-        assert_eq!(announced(&store.list_changed), grown);
-    }
-}
-
-#[test]
 fn follower_files_move_into_the_journal() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path());
@@ -644,6 +611,12 @@ fn older_builds_and_this_one_agree_on_automatic_reviews() {
             .execute("UPDATE followers SET doc = ?1", [old.to_string()])
             .unwrap();
         assert_eq!(automatic(&store, id), expected, "{paused} {settings}");
+        // The same while it is still a file.
+        fs::create_dir_all(store.path(id).parent().unwrap()).unwrap();
+        old["findings"] = json!([]);
+        fs::write(store.path(id), old.to_string()).unwrap();
+        assert_eq!(automatic(&store, id), expected, "{paused} {settings}");
+        fs::remove_file(store.path(id)).unwrap();
 
         store.update(id, true, |_| Ok(Some(()))).unwrap();
         let kept = saved();

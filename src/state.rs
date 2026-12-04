@@ -13,7 +13,7 @@ use std::{
 use crate::session::Provider;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::{
@@ -814,8 +814,6 @@ impl Definition {
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
-    changed: Arc<Notify>,
-    list_changed: Arc<Notify>,
     journal: Arc<OnceLock<Journal>>,
     /// A hook does not create or migrate the journal.
     hook: bool,
@@ -854,8 +852,6 @@ impl Store {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            changed: Arc::new(Notify::new()),
-            list_changed: Arc::new(Notify::new()),
             journal: Default::default(),
             hook: false,
         }
@@ -895,14 +891,6 @@ impl Store {
         if let Err(error) = rotated {
             eprintln!("seguimi: could not start a new review log: {error}");
         }
-    }
-
-    pub async fn changed(&self) {
-        self.changed.notified().await;
-    }
-
-    pub async fn list_changed(&self) {
-        self.list_changed.notified().await;
     }
 
     pub fn enter_server(&self) -> Result<Option<ServerRegistration>> {
@@ -1273,11 +1261,6 @@ impl Store {
         Ok(lock(&path, false)?)
     }
 
-    pub fn lock_auto_follow(&self) -> Result<File> {
-        fs::create_dir_all(self.followers())?;
-        lock_briefly(&self.followers().join("auto-follow.lock"))
-    }
-
     /// Records the saved reviewer of a follower from before reviewer records.
     fn index_reviewer(&self, definition: &Definition) -> bool {
         !definition.reviewer_indexed
@@ -1302,8 +1285,8 @@ impl Store {
 
     /// A file that is still there is newer than the journal.
     pub fn get(&self, id: Uuid) -> Result<Option<Definition>> {
-        if let Some(definition) = read(&self.path(id))? {
-            return Ok(Some(definition));
+        if let Some(doc) = read(&self.path(id))? {
+            return Definition::from_doc(doc).map(Some);
         }
         let follower = self.journal()?.get(id)?;
         follower.map(Definition::from_rows).transpose()
@@ -1653,7 +1636,7 @@ mod tests {
         // Resolved in another session before the follower moved to this one. A
         // later comment does not count as a fix.
         let record = definition.findings.get_mut(&0).unwrap();
-        record.preserve_origin(&SessionKey {
+        record.origin_session = Some(SessionKey {
             provider: Provider::Claude,
             id: "earlier".into(),
         });

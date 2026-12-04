@@ -5,7 +5,7 @@ description: Follower settings for common needs.
 
 # Reviewer patterns
 
-Each example is the arguments of a `follow` call. Settings combine. `configure` accepts the same settings for an existing follower, with its `id`. If the user asks for a setting that your tool definition does not list, pass it anyway, because the definition can be from an older build. seguimi rejects a name it does not know. The reply says when a setting no longer has an effect.
+Each example is the arguments of a `follow` call. Settings combine. `configure` accepts the same settings for an existing follower, with its `id`. If the user asks for a setting that your tool definition does not list, pass it anyway, because the definition can be from an older build.
 
 | Need | Arguments |
 | --- | --- |
@@ -23,14 +23,7 @@ Each example is the arguments of a `follow` call. Settings combine. `configure` 
 
 Name what to check and what to leave out. "Report only problems in the code under `src/`" keeps a reviewer from commenting on notes and reports.
 
-A focus can only use files the reviewer can read. What works outside the session's working directory depends on the reviewer:
-
-| Reviewer | Outside the working directory |
-| --- | --- |
-| Claude | Searches can be refused. Opening a file by its path is not tested. |
-| Codex | Files can be read. |
-
-Neither can read common credential files, `.env` files, `~/.zsh_history`, `~/.bash_history`, or saved Claude Code and Codex sessions. Excerpts of this session's recent activity are part of each review's prompt. Refused calls appear under `warnings` in `followers` with `detail:true`.
+A focus can only use files the reviewer can read. A Claude reviewer can be refused when it searches outside the session's working directory. Opening a file there by its path is not tested. Neither provider's reviewer can read common credential files, `.env` files or saved sessions.
 
 A review without items is only good news if the reviewer saw the work. `followers` shows its `coverage` under `last_review`: `full`, `partial`, `none`, or `unknown` when the reviewer did not say.
 
@@ -60,6 +53,6 @@ Give each one a `label` to tell them apart:
 - `follow {"label":"Tests","focus":"Missing cases and tests that cannot fail"}`
 - `follow {"label":"Docs","focus":"Claims in the docs that the code contradicts"}`
 
-An item from the first one arrives as `[seguimi] reviewer finding from "Tests", ...`. The result of `updates` has the label too. `followers` lists each label with its follower ID, and `item` with `get` names the follower of an item.
+An item from the first one arrives as `[seguimi] reviewer finding from "Tests", ...`. `followers` lists each label with its follower ID.
 
-After a reload, all reviewers of a session come back on their own. A new session can take over a reviewer of an earlier one with `follow {"adopt":"FOLLOWER_ID","session":"SESSION_ID"}`, where the session is the new one.
+After a reload, all reviewers of a session come back on their own. A new session starts without one.

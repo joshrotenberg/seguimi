@@ -502,6 +502,51 @@ On 2026-12-04 on macOS, with scratch state and the real CLIs, from `99c595c` to
 - With a Claude Code host and a reviewer of each provider, a reviewer that was not
   paused resumed its conversation after the upgrade and reviewed as before.
 
+### Results for the last removals
+
+The third round of `docs/release-scope.md` removed `adopt`, `auto_follow`, resource
+subscriptions, the lists of followers and items as resources, and the environment
+variable of each setting. Results above for them are from earlier builds.
+
+Checked on 2026-12-04 on macOS with fake providers and builds with debug assertions:
+
+- `dev/migrate.py items` between this build and each of `full-scope` and `73348a8`, in
+  both directions and with rollbacks. A follower that the old build had moved to another
+  session came back there with its items, in both builds.
+- `dev/migrate.py journal` from the last build before the journal to this one.
+- `dev/host-smoke.py` with a stand-in for the Claude Code host, and `dev/live-smoke.py`,
+  on this build and on `73348a8`.
+- Detailed `followers` for 16 followers with a focus of 4,000 bytes take 82 KB, and 5 KB
+  for one of them.
+
+Not covered: the real CLIs, and the Codex host in `dev/host-smoke.py`.
+
+### Live results for build `73348a8` and round 3 of the release cut
+
+On 2026-12-04 on macOS, with scratch state, Claude Code 2.1.336 and codex-cli
+0.173.0.
+
+- **Upgrade and rollback:** from `73348a8` to `f63cfa1`, every host and reviewer
+  pair resumed its conversation and kept its items. From `f63cfa1` to `73348a8`,
+  the same held for Claude with Claude and for Codex with Codex.
+- **Rotation:** a reviewer above the input limit continued in a new conversation.
+- **Lost conversation:** a resume with an unknown session ID failed, and the review
+  ran in a fresh conversation.
+- **Cancellation:** `configure` and `unfollow` during a review ended the process of
+  the reviewer.
+- **Errors:** a signed-out CLI, a missing CLI and an unknown model gave errors that
+  say so. `73348a8` took an unknown Codex model for a temporary failure.
+- **Access of a Claude reviewer:** `Read` rules with a bare name denied the shell the
+  directory, also in subdirectories (issue 101). A denied `Read` call was recorded as
+  a warning. Files outside the working directory could be read, apart from the fixed
+  private paths. Writes failed.
+- **Codex hooks:** with two labelled reviewers on a real Codex session, `seguimi hook`
+  returned the items of both with their labels. The hook was run by hand, not by
+  Codex.
+- **Schemas:** real replies of all seven tools match their output schemas.
+- **Linux:** the code and tests compile and pass clippy for
+  `x86_64-unknown-linux-gnu`. They did not run there.
+
 ### Verified with fake providers
 
 - All four reviewer and target pairs run turn-end reviews in separate
@@ -510,7 +555,7 @@ On 2026-12-04 on macOS, with scratch state and the real CLIs, from `99c595c` to
   structured and plain-text replies, review metadata, the concurrency limit,
   and process-group cancellation on unfollow, reconfigure and shutdown.
 - Tests cover local session replay, hooks and delivery,
-  item actions and reopened items, resources and schemas, restore and adoption,
+  item actions and reopened items, resources and schemas, restore,
   legacy state, depth guards, retry, and token- and timeout-based rotation.
 - `dev/migrate.py items` changes the items of one follower with two builds in
   turn. No item, status or comment was lost between `f96a420` and the build of
@@ -638,7 +683,7 @@ refused 88 ms.
 | --- | --- |
 | A sandboxed Claude reviewer can reach the macOS keychain service. `security find-generic-password` without `-w` printed item metadata; a `gh auth status` could not read its token. The `Bash(security:*)` style deny rules are prefix matches and can be bypassed. | Probe whether a secret can be read without a keychain prompt; consider a sandbox rule that blocks the security service. |
 | Claude reviews fail if a protected path or working directory has unbalanced parentheses or contains `[ ] { } * ?` or `\` in its literal or canonical form. | The follower reports the character and redacted path. |
-| Before a tool call identifies its session on a shared Codex daemon, a server can restore or auto-follow for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
+| Before a tool call identifies its session on a shared Codex daemon, a server can restore followers for the daemon's sole registered session. Its tools can then change that session's followers. With several registrations, startup waits for a caller. | Make a seguimi call in the session after a reload. Startup then uses the named session once it is registered. |
 | A Claude reviewer's successful commands can report exit 1 on macOS. After each command that succeeds, Claude Code writes the working directory to a file under `/tmp/claude-UID`, and the reviewer's sandbox denies the write. | The prompt tells the reviewer to ignore the error. The sandbox stays as it is, because allowing the write would weaken the reviewer policy. |
 | When a session moves to another directory, changes it left in the earlier one are no longer shown, including commits made there since the last review. | Known limit |
 | Commits made by another session in the same worktree can appear in a review. | The worktree's HEAD reflog is shared by those sessions. |
@@ -655,12 +700,10 @@ refused 88 ms.
 
 | Area | Coverage pending |
 | --- | --- |
-| Native launcher | Seeded fallback for a failed resume, and cancellation with real providers. |
-| Review failures | The error text of each CLI for a missing sign-in, a rejected option, a missing sandbox and a usage limit. Text seguimi does not recognize is treated as transient. The fields that report denied calls, and what Claude's `Read` and sandboxed commands can read outside the working directory. |
-| Deny rules | Whether the shell of a reviewer in an unmoved session is denied a directory named by a bare name, in subdirectories (issue 101). Files are confirmed. |
-| Review behavior | Rotation and the single retry with the standalone launcher. |
-| Follower labels | A labeled line in Codex, and a rollback to `5debe7c` after a label was set. |
-| Host behavior | Resource list changes right after `follow`, resource subscriptions, and ChatGPT desktop behavior. |
+| Review failures | The error text of each CLI for a rejected option, a missing sandbox and a usage limit. Text seguimi does not recognize is treated as transient. |
+| Review behavior | The single retry with the standalone launcher. |
+| Follower labels | A labeled line that Codex itself asked the hook for, and a rollback to `5debe7c` after a label was set. |
+| Host behavior | ChatGPT desktop behavior. |
 | Session turns | A tool result with `toolEndsTurn`: no local transcript has one, so the fixture follows the code of CLI 2.1.336. |
 | Platforms and scale | Live Linux, long-session state growth and routine review spend. The `**/.env` denies of both providers and the Codex permissions profile are verified only on macOS. |
 
@@ -726,20 +769,20 @@ One binary, `seguimi`, with two entry points that share a state directory.
 
 | Component | Responsibility |
 | --- | --- |
-| `seguimi mcp` | Stdio MCP server started by the host for the life of a session. Owns live followers, review process admission, tools, resources and subscriptions. |
+| `seguimi mcp` | Stdio MCP server started by the host for the life of a session. Owns live followers, review process admission, tools and resources. |
 | `seguimi hook` | Handles one host hook payload per invocation. Registers sessions and delivers findings. Reads and writes state only; it never starts a process. |
 | State directory | Registrations, follower definitions, findings, cursors, delivery flags, transcript checkpoints and saved reviewer sessions, shared by the server and hooks. |
 | Configuration | Defaults for new followers and global switches. |
 
 Source layout (`src`): `main.rs` (CLI), `mcp.rs` (server, current-session
-resolution, restore, auto-follow), `follower.rs` (what a follower's reviews
+resolution, restore), `follower.rs` (what a follower's reviews
 look at and what their replies change), `turns.rs` (triggers, budget, and
 taking a turn), `delivery.rs` (what hooks send, and its limits),
 `backoff.rs` (rejected reviews), `changes.rs` (diffs), `health.rs` (failures
 and status lines), `prompt.rs` (what a reviewer is told), `coverage.rs` (what it saw), `reviewer.rs` (one-shot launcher),
 `deny.rs` (what it may not read), `session/` (transcript reading),
-`findings.rs` (model and reply parsing), `resources.rs` (resources and
-subscriptions), `hook.rs` (hook adapter), `plugin.rs` (installation),
+`findings.rs` (model and reply parsing), `resources.rs` (resources),
+`hook.rs` (hook adapter), `plugin.rs` (installation),
 `skills.rs` (guides), `log.rs` (review log), `report.rs` (`seguimi report`),
 `state.rs` (followers and their store), `journal.rs` (SQLite database),
 `storage.rs` (file primitives and
@@ -825,14 +868,13 @@ and its sibling `.limit` file hold a zero, because older builds read a depth and
 depth limit there. A busy local registry is retried for up to three seconds. If it
 remains unavailable, the server logs that and continues without the record.
 A server that belongs to a reviewer initializes normally with empty tools and resources,
-and performs no registry writes, lock waits, auto-follow or restore.
+and performs no registry writes, lock waits or restore.
 
 Seguimi records reviewer sessions by provider and native ID. It prunes records after 30 days and when their
 followers are removed. Failures to record a reviewer are logged and retried
 on a later review. A first review that times out, or whose server is
 killed, returns no session ID, so its session gets no record and only its first prompt marks it. A live reviewer record excludes the session from hook
-finding delivery, current-session resolution, auto-follow, restore and adoption
-hints. SessionEnd can remove an older host registration. Every review prompt
+finding delivery, current-session resolution and restore. SessionEnd can remove an older host registration. Every review prompt
 starts with a fixed head: the line `[seguimi reviewer session]` and the sentence
 after it. A first user message that starts with that head, or with the whole
 prompt prefix of build 0.1.0, marks the session as a reviewer.
@@ -843,10 +885,9 @@ writing a reviewer record unless the registered transcript has the message.
 
 A worker that another tool starts with `codex exec` registers as an ordinary
 session, because Codex does not pass the tool's depth marker to hooks or MCP
-servers. This is intended: reviewers can follow such workers, and `auto_follow`
-applies to them.
+servers. This is intended: reviewers can follow such workers.
 
-An explicit `follow` or `adopt` refuses a session that is a reviewer. Seguimi gives the
+An explicit `follow` refuses a session that is a reviewer. Seguimi gives the
 provider `SEGUIMI_REVIEWER_DEPTH`, and hooks do nothing in a process that belongs to a
 reviewer. Codex does not pass `SEGUIMI_*` variables to nested servers. The launcher attempts to publish both ancestry records before
 any review starts. A readable ancestry record guards descendants before the
@@ -862,16 +903,17 @@ until the record or the reviewer prompt in the first user message is readable.
 
 | Tool | Input | Result |
 | --- | --- | --- |
-| `follow` | Optional `session`, `provider`, `adopt` follower id and settings (section 10). | Short confirmation. Implicit follow can include a `hint` with inactive followers in the same working directory: the latest three, and how many `more` there are. |
-| `followers` | Optional `all` and `detail`, both false by default. | Live followers, the session's own inactive ones, and inactive followers in its working directory. `all` includes other directories. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest. |
-| `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | The follower's `label` and a page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `status` is the one after the read, which can mark a new item `delivered` (section 8). `detail` includes evidence and explanation. |
-| `item` | `id` (an ID or URI), or `ids` with up to 50 of them for `ack`, `dismiss` and `resolve`; `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `comment`); `text` for `comment`, and optionally as the reason for `ack`, `dismiss` and `resolve`; optional `fields`, `max_chars` and `comments_limit` for `get`. An unknown name in `fields` is an error that lists the accepted ones. | A document for `get`, a short confirmation for changes. With `ids`, the `status` or `error` of each item. Each item changes on its own. |
-| `review_now` | `id`; optional `wait_seconds`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. With `wait_seconds`, `completed` and the review's reason, time, failure flag, coverage and item counts if it ends in time. When they apply, it also has the error class in `failure`, `stopped`, `repeats` and `dropped`. `input_shortened` is present if seguimi shortened the prompt, and points to the review's warnings. An exhausted budget reports the next available time, or says the budget is disabled. |
-| `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. The state is `queued` when a manual review waits. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
-| `unfollow` | `id`. | Stops the follower, cancels its active review and hides it and its items from every read. They stay in `journal.db` until a server start deletes them after `retention_days`. A manual review that was waiting is recorded as cancelled. An inactive follower is removed if its lease is free, whichever session owns it. |
+| `follow` | Optional `session`, `provider` and settings (section 10). | Short confirmation. |
+| `followers` | Optional `id` and `after`, and `all` and `detail`, both false by default. | Live followers, the session's own inactive ones, and inactive followers in its working directory. `all` includes other directories, and `id` selects one follower from any of them. At most ten inactive ones are listed, the session's own first and then the latest. `more_inactive` counts the rest, and `after` with the ID of the last one lists the next inactive ones. |
+| `updates` | `id`; optional `after`, `limit` (default 10) and `detail`. | The follower's `label` and a page of `id`, `event`, `severity`, `status`, `title` and `uri`, with a cursor and `more` count. `status` is the one after the read, which can mark a new item `delivered` (section 8). `detail` includes evidence and explanation. An inactive follower is only read, and the reply has `inactive`. |
+| `item` | `id` (an ID or URI), or `ids` with up to 50 of them for `ack`, `dismiss` and `resolve`; `action` (`get`, `ack`, `dismiss`, `resolve`, `reopen`, `comment`); `text` for `comment`, and optionally as the reason for `ack`, `dismiss` and `resolve`; optional `fields`, `max_chars` and `comments_limit` for `get`. An unknown name in `fields` is an error that lists the accepted ones. | A document for `get`, a short confirmation for changes. With `ids`, the `status` or `error` of each item, also for a malformed ID. Each item changes on its own. `unchanged` means that the item already had that status, and a comment given with such an action has `repeated`. |
+| `review_now` | `id`; optional `wait_seconds`. | Returns `nothing_new` when the change check quickly finds no work, or `queued` when a review may still run. With `wait_seconds`, `completed` and the review's reason, time, failure flag, coverage and item counts if it ends in time. When they apply, it also has the error class in `failure`, `stopped`, `repeats` and `dropped`. `input_shortened` is present if seguimi shortened the prompt, and points to the review's warnings. It returns `cancelled` if the follower stops or its budget no longer allows the review. An exhausted budget reports the next available time, or says the budget is disabled. |
+| `configure` | `id` and settings fields. | Applies settings, cancels an active review and restores its trigger under the new settings. The state is `queued` when a manual review waits, or was running and starts again. A change of provider, model or effort starts a fresh conversation next time. Only a reply from the current configuration generation can update the saved review. |
+| `unfollow` | `id`. | Stops the follower, cancels its active review and hides it and its items from every read. They stay in `journal.db` until a server start deletes them after `retention_days`. A manual review that was waiting is recorded as cancelled, as it is when the hourly budget no longer allows it. An inactive follower is removed if its lease is free, whichever session owns it. |
 
 Calls to `pause` and `resume`, which older builds had, return an error that names
-`configure` with `automatic`. A resumed session can keep the old tool definitions.
+`configure` with `automatic`. `follow` with `adopt` also returns an error and starts
+nothing. A resumed session can keep the old tool definitions.
 
 Compact follower rows include id, label, state (`idle`, `reviewing`,
 `error`, `inactive`, `waiting_for_store`), reviewer provider, target provider, id and working directory, focus
@@ -886,8 +928,9 @@ changes during this activation. A busy lease shows `leased_elsewhere`.
 The top-level `warnings` lists ignored retired configuration keys.
 A hard restoration failure leaves the follower `inactive` with
 `restore_error` after its scheduled attempts are exhausted. A saved error
-from an earlier server can appear before those attempts. `detail:true` adds
-reviewer selection and provenance, settings, warnings, build identity,
+from an earlier server can appear before those attempts. `detail:true` replaces the
+focus with the settings, and adds
+reviewer selection and provenance, warnings, build identity,
 `owner`, `depth`, `restored`, `restored_at`, and `reviewer_reviews`, the
 number of reviews handled by the current reviewer conversation. The detailed
 last review includes the largest reported input and output token counts for its turns.
@@ -905,66 +948,43 @@ Changes return `id`, `state` or `status`, and `updated_at` in Unix
 milliseconds. Updates report `new`, `reopened` or
 `raised_again`. Each event has its own row, so a page can name an item more than
 once. A page starting at or before the shared read cursor advances it when there is progress.
+`after` is exclusive. A page that starts ahead of the shared cursor leaves it where it
+is, so the events in between stay unread.
 
 At most 16 live followers per server. `review_now` and `configure` can activate an owned inactive follower
 if its lease is free, also next to a live one of the same session.
-They and `follow` with `adopt` try the restore again after an automatic failure and return
-the current reason if it still fails. `adopt` immediately reports a held
-lease.
+They try the restore again after an automatic failure and return the current reason if
+it still fails.
 
 After the startup pass, `item get` can read any stored item. The
 `ack`, `dismiss`, `resolve`, `reopen` and `comment` actions edit an owned
 inactive follower's stored item without activating it, provided no
 other server holds its lease.
 
-Pass `{"adopt":"FOLLOWER_ID"}` to take over an inactive follower as the
-registered calling session. Its id, settings, items, cursor
-and compatible reviewer history carry over. Add `session` and optionally `provider` to
-retarget it. For a retarget, the transcript starts from the new target's
-bounded tail. Existing items keep their original session until a
-later review reports one again.
-The `auto` reviewer choice is resolved against the new target provider.
-A change of reviewer provider or working directory starts a fresh reviewer
-seeded with items. Retargeting to the saved reviewer's own native
-session also starts a fresh reviewer.
-An active lease prevents adoption or a review in another server.
-The `follow` hint includes each candidate's id, owner and item counts,
-and points to `adopt`. It says that an adopted follower keeps its earlier
-target unless `session` is also passed, and to unfollow the new follower if
-both end up on the same session.
+A follower stays with its session. Builds before the third round of
+`docs/release-scope.md` could move one with `adopt`. Such a follower loads, and an item
+from its earlier session keeps that session until a later review reports it again.
+Until then hooks do not send it.
 
 ## 6. MCP resources
 
 | URI | Document |
 | --- | --- |
 | `seguimi://items/{id}` | One item (section 8). Accepts the same view options as the tool, for example `?fields=title,detail&max_chars=400`. |
-| `seguimi://followers/{follower_id}` | Detailed follower document. A `fields` projection always includes `id` and `state`. `settings` has the effective model and effort. |
-| `seguimi://followers/{follower_id}/items` | Paged summary index, with `limit` (default 10) and `after` (an item id). `next_after` is null on the final page. |
 | `seguimi://skills/{name}` | The bundled guides as Markdown: `setup`, `patterns` and `items`. `seguimi skills` prints the same text. |
-| `seguimi://schemas/{name}` | Static JSON Schema resources: `item`, `follower`, `items-index`, `update` and `review`. |
+| `seguimi://schemas/{name}` | Static JSON Schema resources: `item`, `follower`, `update` and `review`. |
 
 The names from before round A4 are accepted and not listed: the tool
 `finding` with the action `note` and `notes_limit`, URIs and guides with
 `finding` in place of `item`. A reply keeps
 the URI that was asked for. They are removed before the first release.
 
-All three data templates accept explicit IDs for live and inactive
-followers, regardless of owner. `resources/list` accepts a request without
-params. It uses the same default visibility as `followers` without the limit
-on inactive ones, and lists follower documents, their indexes and up to 50
-of the newest live items. Clients using raw MCP can pass `{"cursor":"all"}` to include
-follower documents and indexes across projects. Schemas are always
-listed on enabled servers. Tools advertise output schemas.
+An item can be read by its URI whichever session owns its follower.
+`resources/list` has the schemas and guides. The server sends no update or list-change
+notifications. Tools advertise output schemas. An empty query (`?` or `?fields=`)
+reads the default view.
 
-An empty query (`?` or `?fields=`) reads the default view. Clients can
-subscribe to a URI with its query intact. The server sends
-`notifications/resources/updated` for that URI when the requested view
-changes. The
-resources capability declares `listChanged`. Adding, restoring, adopting
-or removing a follower, or adding items, emits
-`notifications/resources/list_changed` so clients can refresh discovery.
-
-The follower document and `followers` report the same per-status counts.
+`followers` reports item counts by status.
 `open` includes every item except closed ones (section 8).
 `unread` counts items after the shared read cursor. `budget` reports
 `limit`, `used` and `next_available_at` in Unix milliseconds when a review
@@ -975,8 +995,8 @@ Every build records its source revision. `seguimi --version` prints the
 version, the first 12 characters of the commit and whether the working tree
 was `clean` or `dirty`, for example `seguimi 0.1.0 (81243eda3c9b, clean)`.
 Every `followers` result carries the same text in `version`, so a session can
-tell which build answered. The follower resource and detailed `followers`
-also expose `build.version`, `build.commit` and `build.tree`, and initialize
+tell which build answered. Detailed `followers`
+results also have `build.version`, `build.commit` and `build.tree`, and initialize
 reports the commit in `serverInfo.version` and in the description. The build
 script reads the revision from Git. `SEGUIMI_BUILD_COMMIT` or `GITHUB_SHA`
 supplies it for a build without Git metadata; with neither, the build reports
@@ -1049,7 +1069,7 @@ know the model, it names the `model` setting. The error has a class:
 
 | Kind | Classes | What happens |
 | --- | --- | --- |
-| Permanent | `sign_in`, `cli` (missing, or it rejected an option), `sandbox`, `path` | The next trigger tries again. After two permanent errors in a row the follower is in `error` until `configure` or `adopt`, or a `review_now` that works. |
+| Permanent | `sign_in`, `cli` (missing, or it rejected an option), `sandbox`, `path` | The next trigger tries again. After two permanent errors in a row the follower is in `error` until `configure`, or a `review_now` that works. |
 | Transient | `timeout`, `limit` (rate or usage), `network`, `other` | Triggers wait 5 minutes after the first failure, 15 after the second and 60 after each later one. |
 
 `review_now` runs at once in both cases. A successful review clears the
@@ -1175,8 +1195,7 @@ reviewer uses activity already in memory and the review records a note.
 - `reviewer = auto` selects the target's own provider and `other` the one the
   target does not use. If that provider's CLI is not on PATH, `follow` fails
   and names the setting. There is no fallback. A follower keeps its provider
-  until `configure` or `adopt` sets `reviewer`, or until a follower with `auto`
-  or `other` is adopted for a session on the other provider. A resolved provider uses tool arguments first for model,
+  until `configure` sets `reviewer`. A resolved provider uses tool arguments first for model,
   effort and timeout, then its `[reviewers.claude]` or `[reviewers.codex]`
   table, then `[defaults]`. Follower details include the selection and the
   sources of the resolved model and effort. The selection for `auto` keeps its
@@ -1478,7 +1497,7 @@ Hook rules:
   measured times under Status).
 - Hooks read only the per-session index for their payload's session. They
   deliver only items that originated in that session,
-  including when a follower has been retargeted. Foreign-owned followers
+  also for a follower that an older build moved. Foreign-owned followers
   and inactive followers can still deliver push lines.
 
 ## 10. State and configuration
@@ -1546,10 +1565,7 @@ seguimi schedules three attempts at 1, 5 and 15 seconds from detection.
 If the last one fails, the follower remains inactive with `restore_error`.
 Errors saved by an earlier server can appear as soon as the definition is
 loaded. Startup completes when eligible followers are restored or skipped. Followers
-owned by other sessions remain inactive and may be adopted when their leases
-are free.
-Auto-follow creates a follower when there is no matching live or saved
-definition.
+owned by other sessions remain inactive.
 
 Configuration is TOML at `SEGUIMI_CONFIG`, else
 `$XDG_CONFIG_HOME/seguimi/config.toml`, else
@@ -1557,7 +1573,6 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `auto_follow` | `false` | Create a follower for the current session when no matching definition exists. |
 | `retention_days` | `30` | Age at which a server start removes closed items, unused followers and their history, and closes open items as `expired`. |
 | `hooks.enabled` | `true` | Hook delivery on or off. |
 | `defaults.reviewer` | `auto` | `auto`, `other`, `claude` or `codex`. |
@@ -1565,7 +1580,7 @@ Configuration is TOML at `SEGUIMI_CONFIG`, else
 | `defaults.automatic` | `true` | Automatic reviews. When off, only `review_now` starts one. |
 | `defaults.reviews_per_hour` | `12` | Budget per follower; 0 disables reviews. |
 | `defaults.min_severity` | `medium` | Minimum severity pushed. |
-| `defaults.capture_diff` | `true` | Include the working-tree snapshot. |
+| `defaults.capture_diff` | `true` | Include the working-tree snapshot. `SEGUIMI_CAPTURE_DIFF` replaces it. |
 | `reviewers.claude`, `reviewers.codex` | unset | Provider tables for `model` and `effort`. |
 | `defaults.model`, `effort`, `focus` | unset | Reviewer settings. |
 
@@ -1577,8 +1592,7 @@ when there is one.
 
 Retired settings are ignored, and `RETIRED` in `config.rs` lists them, with the value
 that each one now always has. `docs/reference.md` has the list for users. `tell_user = "verbose"` is read as
-`detailed`. `followers` shows one warning for each one in the file or the
-environment, and one for each follower that was saved with other values than the fixed
+`detailed`. `followers` shows one warning for each one in the file, and one for each follower that was saved with other values than the fixed
 ones. `follow` and `configure` also ignore retired settings of a follower, with
 `warnings` in the reply, because an agent can have the tool definitions of an
 older build. Where a trigger setting was used, the warning names `automatic`. Other unknown keys remain errors, so a setting that an older build does not know must be
@@ -1602,9 +1616,8 @@ notices and status lines are dropped too, except those that say that the followe
 stopped working. The next review can raise them again. The status `disputed` of older builds is read as `delivered`, and
 their event `recheck_confirmed` is not listed.
 
-Environment overrides: `SEGUIMI_AUTO_FOLLOW`, `SEGUIMI_HOOKS_ENABLED`,
-`SEGUIMI_REVIEWER_PROVIDER`, and `SEGUIMI_` plus other setting names. `follow`
-and `configure` arguments win over both.
+No setting comes from the environment. One warning in `followers` names the variables
+of older builds that are set. `follow` and `configure` arguments win over the file.
 
 ## 11. Origins
 
@@ -1726,12 +1739,8 @@ left out of the guides, as its row says. Each returns by its own decision.
 | Parked | State | Reason |
 | --- | --- | --- |
 | Following a session other than the caller's | Still works. Not in the guides. Status lines and back-off apply only to a follower owned by the session it follows. | Not what the baseline is tested for. |
-| Resources | They answer reads, and the URI in a line is the id that `item` accepts. List-change and update notifications are still sent. Not in the guides. | Listing and reads are verified in both hosts. Subscriptions and list changes are not (issue 7). Tools and hook lines are the interface. |
+| Resources | Single items, guides and schemas answer reads. The URI in a line is the id that `item` accepts. | Tools and hook lines are the interface. |
 | A follower that moves on `/clear`, and a status line about it | Not built. | Both need a live probe of what the host sends. |
-
-`adopt` is not parked. It stays in the `patterns` guide as the way to take
-over an inactive follower. The hint in a `follow` result names at most three
-inactive followers and gives a count of the rest.
 
 #### The default follower
 
@@ -1903,7 +1912,7 @@ the first release and removed before it.
 | Before round A4 | Name |
 | --- | --- |
 | Tool `finding` | `item`. It accepts an id or a URI. |
-| `seguimi://findings/{id}` and `seguimi://followers/{id}/findings` | `seguimi://items/{id}` and `seguimi://followers/{id}/items`. Resumed sessions hold the old URIs, so they stay readable until the first release. |
+| `seguimi://findings/{id}` | `seguimi://items/{id}`. Resumed sessions hold the old URIs, so they stay readable until the first release. |
 | Action `note`; fields `notes`, `notes_limit`, `notes_remaining` | `comment`; `comments`, `comments_limit`, `comments_remaining` |
 | Setting `notes_per_delivery` | `lines_per_delivery` |
 | The finding schemas and the `findings` guide | `item` schemas and the `items` guide |
@@ -1966,7 +1975,7 @@ documents. Followers and items have generated columns for what is queried.
 | `items` | The envelope, status, originating review and transcript range. |
 | `item_events` | One row per change to an item: created, delivered (with the hook event), read with `updates`, acked, dismissed, resolved, reopened, expired, comment. Older builds also wrote rows for Stop blocks, rechecks and disputes. Each has a time, an actor (follower, session, hook or server) and optional text: the reason, the comment or the hook event. |
 | `reviews` | One row per attempt. `entry` is what `seguimi report` reads: a line like those of the review log, with the transcript range. `doc` is the review as `followers` shows it, with the coverage reason, error text, warnings and provenance. A `skipped` or `cancelled` attempt has no `doc`. An imported review has no `entry`, because the review log has it. |
-| `follower_events` | Created, restored, not restored (with the reason), adopted, configured (with the changed settings), error, budget spent, back-off started or ended, and a trigger that has to wait, with its reason. A trigger that back-off skips has a row in `reviews` instead. `followers` has the time of an `unfollow`. |
+| `follower_events` | Created, restored, not restored (with the reason), configured (with the changed settings), error, budget spent, back-off started or ended, and a trigger that has to wait, with its reason. A trigger that back-off skips has a row in `reviews` instead. `followers` has the time of an `unfollow`. |
 | `session_io` | One row per hook output and follower, and per seguimi tool result: time, session, follower, hook event or tool, number of items, lines and bytes, as a line like those of the review log. A hook saves it with the items it prints. A row that finds the journal busy goes to the review log. It is the measure for the first principle. |
 
 - **Pointers, not copies.** An item and a review store the transcript range
@@ -1996,8 +2005,7 @@ documents. Followers and items have generated columns for what is queried.
   `entry`, so each review counts once. The figures from the journal go back no
   further than `retention_days`.
 - **What stays in files.** Registrations, breadcrumbs, `servers/`,
-  `reviewer-sessions/`, review-process records, the auto-follow lock and
-  leases. `followers/leases/` and its lock files
+  `reviewer-sessions/`, review-process records and leases. `followers/leases/` and its lock files
   keep their paths, so a lease held by an older server still excludes a new
   one. The import takes the old stripe lock of each follower, because an older
   server edits an inactive follower under that lock alone. Session identity is
@@ -2039,8 +2047,8 @@ documents. Followers and items have generated columns for what is queried.
   interrupted, or an older build continued with the file. A file whose lease
   is held stays. Whichever server next takes the lease imports it first, so
   the owning session's startup pass does so when it restores the follower.
-  Until then the follower is read from its file: it counts as a saved
-  follower for auto-follow, `followers` shows it as `leased_elsewhere`, and a
+  Until then the follower is read from its file, `followers` shows it as
+  `leased_elsewhere`, and a
   change to it is refused with a request to reload its session. Without a
   lease on the file, a change imports it first. An imported
   follower is marked until a server with the journal takes it, or until the
@@ -2322,8 +2330,7 @@ Decided by the owner on 2026-12-03:
 - A follower does not move on `/clear`. Moving it needs a live probe and its
   own decision.
 - A list of supported CLI versions is release work.
-- `adopt` stays, because it is the only way to take over an inactive
-  follower.
+- `adopt` was removed later. A new session starts a new reviewer.
 - A reviewer uses the session's own provider by default. Reviewing with the
   other provider is a setting (issue 89).
 - The code is organised in layers (Layers), with an engine that seguimi uses as

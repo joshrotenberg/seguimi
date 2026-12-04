@@ -135,13 +135,8 @@ impl History {
         Self::open_initial(file, None, None, true, Some(limit))
     }
 
-    pub fn restore(
-        file: SessionFile,
-        saved: Option<Checkpoint>,
-        retargeted: bool,
-        rotated: bool,
-    ) -> Result<Self> {
-        let baseline = saved.is_none() && !retargeted;
+    pub fn restore(file: SessionFile, saved: Option<Checkpoint>, rotated: bool) -> Result<Self> {
+        let baseline = saved.is_none();
         let (checkpoint, note) = match saved {
             Some(saved) => match FileIdentity::read(&file.path) {
                 Ok(identity) if identity.continues(&saved, file.compressed) => {
@@ -180,10 +175,6 @@ impl History {
                     ),
                 ),
             },
-            None if retargeted => (
-                None,
-                Some("Follower was retargeted. Started from the new transcript tail."),
-            ),
             None => (
                 None,
                 Some("No saved transcript position. Started at the current end."),
@@ -513,6 +504,7 @@ impl Task {
 
     async fn poll(&mut self) -> Result<()> {
         while let Some(mut control) = self.turns.next().await {
+            self.record_dropped();
             let now = (Instant::now(), state::now_ms());
             match self.history.poll() {
                 Ok(true) => self.turns.read_at = now,
@@ -535,15 +527,14 @@ impl Task {
                 self.check(&control, reason, position).await?;
             }
         }
-        // The caller of `review_now` was told that it is queued.
-        if let Some(control) = self.turns.dropped_request() {
-            let progress = &mut self.history.progress;
-            let trigger = self.turns.consume_trigger("manual", false, progress);
-            let mut entry = log_entry(&control, "manual", &trigger);
-            entry.outcome = Outcome::Cancelled;
+        self.record_dropped();
+        Ok(())
+    }
+
+    fn record_dropped(&self) {
+        if let Some(entry) = self.turns.dropped_request() {
             self.record(entry);
         }
-        Ok(())
     }
 
     /// Adds a trigger that has to wait to the history. One that back-off skipped has
@@ -696,7 +687,7 @@ impl Task {
         }
         self.record_unsaved(&committed, entry);
         committed?;
-        self.turns.finish(control, failures, succeeded);
+        self.turns.finish(failures, succeeded);
         if !succeeded {
             return Ok(());
         }

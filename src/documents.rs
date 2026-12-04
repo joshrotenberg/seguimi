@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -77,9 +77,8 @@ fn field_name(field: &str) -> &str {
 }
 
 impl View {
-    /// Selects fields of the document that has this schema.
-    pub fn select(&mut self, schema: &str, fields: Vec<String>) -> crate::Result<()> {
-        let schema = named_schema(schema);
+    pub fn select(&mut self, fields: Vec<String>) -> crate::Result<()> {
+        let schema = named_schema("item");
         let known = schema["properties"].as_object().expect("schema has fields");
         if let Some(field) = fields
             .iter()
@@ -202,19 +201,6 @@ impl<'a> Summary<'a> {
 }
 
 #[derive(Serialize, JsonSchema)]
-pub struct ItemsIndex<'a> {
-    /// Owner of these items.
-    #[schemars(with = "String")]
-    pub follower: Uuid,
-    /// Page of items ordered by identifier.
-    pub items: Vec<Summary<'a>>,
-    /// Item identifier to pass as after for the next page, if available.
-    pub next_after: Option<String>,
-    /// Latest update cursor.
-    pub update_cursor: usize,
-}
-
-#[derive(Serialize, JsonSchema)]
 pub struct Update<'a> {
     #[serde(flatten)]
     pub summary: Summary<'a>,
@@ -239,6 +225,10 @@ pub struct UpdatesPage<'a> {
     /// Name of the follower, if it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The follower is not running. Nothing is marked as read, so pass the cursor
+    /// as `after` to continue.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
     /// Pass this cursor to continue reading.
     pub cursor: usize,
     /// Number of updates after this page.
@@ -318,8 +308,10 @@ pub struct FollowerDocument<'a> {
     pub reviewer_provider: Provider,
     /// Target provider, session ID and working directory.
     pub target: FollowerTarget<'a>,
-    /// Review focus limited to 120 characters in compact output.
-    pub focus: String,
+    /// The first 120 characters of the review focus. A detailed view has all of it
+    /// in settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
     /// Counts grouped by status and cursor.
     pub items: Counts,
     /// Review limit, usage and next available time.
@@ -392,8 +384,6 @@ pub struct FollowerDetail {
     /// The settings in force, with the effective model and effort. A null
     /// model or effort is left to the reviewer CLI.
     pub settings: Value,
-    /// Server version and build commit.
-    pub build: Value,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -423,14 +413,14 @@ pub struct Confirmation {
     /// New item status, when an item changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    /// The item already had this status.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
     /// Change time in Unix milliseconds.
     pub updated_at: u64,
     /// Reviewer chosen by follow or configure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<ResolvedReviewer>,
-    /// Candidates to adopt, when explicitly applicable to a new follow.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<Value>,
     /// Retired settings that were ignored, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
@@ -448,9 +438,12 @@ pub struct ResolvedReviewer {
 #[derive(Serialize, JsonSchema)]
 pub struct ChangedItem {
     pub id: String,
-    /// New status, when the item changed.
+    /// Its status after the action.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    /// The item already had this status.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
     /// Why the item did not change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -503,17 +496,19 @@ pub struct ReviewNowConfirmation {
     pub updated_at: u64,
 }
 
-pub const SCHEMAS: [&str; 5] = ["item", "follower", "items-index", "update", "review"];
+pub const SCHEMAS: [&str; 4] = ["item", "follower", "update", "review"];
 
+/// The schema of what seguimi writes. A field that it can leave out is optional.
 pub fn schema<T: JsonSchema>() -> Value {
-    serde_json::to_value(schemars::schema_for!(T)).expect("schema is JSON")
+    let settings = SchemaSettings::default().for_serialize();
+    let schema = settings.into_generator().into_root_schema_for::<T>();
+    schema.into()
 }
 
 pub fn named_schema(name: &str) -> Value {
     match name {
         "item" => schema::<ItemDocument<'static>>(),
         "follower" => schema::<FollowerDocument<'static>>(),
-        "items-index" => schema::<ItemsIndex<'static>>(),
         "update" => schema::<Update<'static>>(),
         "review" => schema::<Review>(),
         _ => unreachable!("unknown schema resource"),
@@ -528,4 +523,22 @@ pub fn item_tool_schema() -> Value {
     schema["properties"]["items"] = items["properties"]["items"].take();
     schema["$defs"]["ChangedItem"] = items["$defs"]["ChangedItem"].take();
     schema
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_field_that_can_be_left_out_is_optional() {
+        for (schema, required) in [
+            (
+                schema::<UpdatesPage>(),
+                json!(["id", "cursor", "more", "updates"]),
+            ),
+            (schema::<Confirmation>(), json!(["id", "updated_at"])),
+        ] {
+            assert_eq!(schema["required"], required);
+        }
+    }
 }

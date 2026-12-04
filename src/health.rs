@@ -42,6 +42,7 @@ impl ErrorClass {
                     "unexpected argument",
                     "codex rejected the configuration",
                     "issue with the selected model",
+                    "model is not supported when using",
                 ],
             ),
             (
@@ -128,7 +129,11 @@ impl ErrorClass {
 
 /// What to keep of a reviewer's error text.
 pub fn summary(error: &str) -> String {
-    const UNKNOWN_MODEL: &[&str] = &["unrecognized_model", "issue with the selected model"];
+    const UNKNOWN_MODEL: &[&str] = &[
+        "unrecognized_model",
+        "issue with the selected model",
+        "model is not supported when using",
+    ];
     let mut text = diagnostics(error);
     if text.lines().count() < 2 {
         // A result without an error text can still say why it ended.
@@ -143,11 +148,7 @@ pub fn summary(error: &str) -> String {
             .for_each(|reason| push_line(&reason, &mut text));
     }
     if text.trim().is_empty() {
-        text = if is_error_body(error) {
-            error.to_owned()
-        } else {
-            "The reviewer failed without an error message.".to_owned()
-        };
+        text = "The reviewer failed without an error message.".to_owned();
     }
     if UNKNOWN_MODEL.iter().any(|sign| text.contains(sign)) {
         text.insert_str(
@@ -181,6 +182,10 @@ fn diagnostics(error: &str) -> String {
             Ok(event @ Value::Object(_)) => event_error(&event, &mut text),
             _ => push_line(line, &mut text),
         }
+    }
+    // The body of a response can have its message in another field.
+    if text.trim().is_empty() && is_error_body(error) {
+        error.clone_into(&mut text);
     }
     text
 }
@@ -466,15 +471,6 @@ impl Health {
         }
     }
 
-    /// For another session, the earlier reviews do not matter.
-    pub fn forget_reviews(&mut self) {
-        self.first = Condition::default();
-        self.backing_off = Condition::default();
-        self.lines = Condition::default();
-        self.partial = 0;
-        self.blind = Condition::default();
-    }
-
     /// Drops what `notify` has not told the session yet.
     pub fn drop_notices(&mut self) {
         for condition in [
@@ -621,6 +617,9 @@ impl Health {
 mod tests {
     use super::*;
 
+    const UNSUPPORTED_MODEL: &str =
+        "The 'no-such-model' model is not supported when using Codex with a ChatGPT account.";
+
     #[test]
     fn error_text_has_a_class() {
         for (error, class) in [
@@ -650,6 +649,11 @@ mod tests {
                 "codex exited with code 1\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"stream disconnected before completion\"}}",
                 ErrorClass::Network,
             ),
+            (UNSUPPORTED_MODEL, ErrorClass::Cli),
+            (
+                r#"{"detail":"The 'x' model is not supported when using Codex with a ChatGPT account."}"#,
+                ErrorClass::Cli,
+            ),
             ("Codex review failed.", ErrorClass::Other),
         ] {
             assert_eq!(ErrorClass::of(error), class, "{error}");
@@ -665,6 +669,9 @@ mod tests {
         }
         let nested = r#"{"type":"error","error":{"type":"x","message":"Bad request"}}"#;
         assert_eq!(summary(nested), "Bad request");
+        let model = summary(UNSUPPORTED_MODEL);
+        assert!(model.contains("`model` setting"), "{model}");
+        assert!(model.ends_with(UNSUPPORTED_MODEL), "{model}");
 
         let read = r#"{"type":"item.completed","item":{"aggregated_output":"SECRET"}}"#;
         let result = r#"{"type":"result","is_error":false,"result":"SECRET"}"#;

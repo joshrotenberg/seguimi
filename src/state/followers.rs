@@ -225,7 +225,6 @@ impl Store {
             let mut definition = Definition::from_rows(follower)?;
             readable = true;
             let target = definition.target.key.clone();
-            let next_finding = definition.next_finding;
             let Some(result) = change(&mut definition)? else {
                 return Ok(None);
             };
@@ -233,23 +232,15 @@ impl Store {
                 check_target(&definition)?;
             }
             definition.cap_updates();
-            let added = definition.next_finding > next_finding;
-            Ok(Some((definition.to_rows()?, (result, added))))
+            Ok(Some((definition.to_rows()?, result)))
         });
-        let updated = match updated {
+        match updated {
             Err(error) if !blocking && !readable => {
                 log_unreadable(&self.saved_at(id), &error);
-                None
+                Ok(None)
             }
-            updated => updated?,
-        };
-        Ok(updated.map(|(result, added)| {
-            self.changed.notify_one();
-            if added {
-                self.list_changed.notify_one();
-            }
-            result
-        }))
+            updated => updated,
+        }
     }
 
     pub fn remove(&self, id: Uuid) -> Result<()> {

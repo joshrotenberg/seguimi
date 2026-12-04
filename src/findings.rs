@@ -201,6 +201,9 @@ pub struct Note {
     /// The action that the text explains, when it came with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     action: Option<String>,
+    /// The item already had the status that the action gives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repeated: bool,
     /// Creation time in Unix milliseconds.
     created_at: u64,
 }
@@ -389,9 +392,17 @@ impl Record {
         self.notes.push(Note {
             text,
             action: action.map(str::to_owned),
+            repeated: false,
             created_at: at,
         });
         self.updated_at = Some(at);
+    }
+
+    /// Marks the last note as one of an action that changed nothing.
+    pub fn mark_repeated(&mut self) {
+        if let Some(note) = self.notes.last_mut() {
+            note.repeated = true;
+        }
     }
 
     pub fn updated_at(&self) -> u64 {
@@ -415,10 +426,6 @@ impl Record {
             self.review = Some(review.clone());
             self.range = Some(range);
         }
-    }
-
-    pub fn preserve_origin(&mut self, session: &SessionKey) {
-        self.origin_session.get_or_insert_with(|| session.clone());
     }
 
     pub fn is_from_current_target(&self, target: &SessionKey) -> bool {

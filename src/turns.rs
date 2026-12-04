@@ -60,7 +60,10 @@ pub struct Live {
 struct Schedule {
     manual: Option<watch::Sender<bool>>,
     manual_at: Option<Instant>,
+    /// Set while a review runs, to whether it was requested.
+    running: Option<bool>,
     last_review_skip_at: Option<u64>,
+    last_request_drop_at: Option<u64>,
     past: Past,
     held: Option<Held>,
     /// The hold that `new_hold` returned last, and since when.
@@ -102,6 +105,8 @@ pub enum ReviewNow {
     Queued,
     NothingNew,
     Completed,
+    /// The follower stopped, or its hourly budget no longer allows the review.
+    Cancelled,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -223,7 +228,6 @@ impl Live {
         let mut schedule = self.schedule.lock().unwrap();
         let budget = schedule.budget(limit);
         if budget.used >= budget.limit as usize {
-            schedule.manual = None;
             return Err(match budget.next_available_at {
                 Some(at) => format!("Follower review budget is exhausted. The next review becomes available at {at} (Unix milliseconds)."),
                 None => "Follower review budget is disabled. Configure reviews_per_hour above zero to make a review available.".into(),
@@ -251,6 +255,11 @@ impl Live {
         self.schedule.lock().unwrap().last_review_skip_at
     }
 
+    /// When a `review_now` request last ended without a review.
+    pub fn last_request_drop_at(&self) -> Option<u64> {
+        self.schedule.lock().unwrap().last_request_drop_at
+    }
+
     pub fn budget(&self) -> Budget {
         let limit = self.control.borrow().settings.reviews_per_hour;
         self.schedule.lock().unwrap().budget(limit)
@@ -261,9 +270,15 @@ impl Live {
         self.schedule.lock().unwrap().held
     }
 
-    /// Whether a `review_now` request waits for its review.
+    /// Whether a review that `review_now` asked for will still start after
+    /// `configure`, which cancels the one that runs.
     pub fn requested(&self) -> bool {
-        self.schedule.lock().unwrap().manual.is_some()
+        let limit = self.control.borrow().settings.reviews_per_hour as usize;
+        let mut schedule = self.schedule.lock().unwrap();
+        // The cancelled one does not count.
+        let cancelled = usize::from(schedule.running.is_some());
+        (schedule.manual.is_some() || schedule.running == Some(true))
+            && schedule.budget(0).used.saturating_sub(cancelled) < limit
     }
 
     /// `backs_off` keeps what rejected reviews made it skip.
@@ -273,9 +288,6 @@ impl Live {
         backs_off: bool,
     ) -> impl std::future::Future<Output = ()> + use<> {
         let mut schedule = self.schedule.lock().unwrap();
-        if !schedule.available(control.settings.reviews_per_hour) {
-            schedule.manual = None;
-        }
         schedule.past.failures = None;
         schedule.reconsider(backs_off);
         drop(schedule);
@@ -613,9 +625,25 @@ impl Turns {
         self.schedule.lock().unwrap().manual.is_some()
     }
 
-    /// The settings for a `review_now` request that the stop of the follower drops.
-    pub fn dropped_request(&self) -> Option<Control> {
-        self.requested().then(|| self.settings.borrow().clone())
+    /// Takes a `review_now` request that cannot start, because the follower stops or
+    /// the hourly budget no longer allows it. Its caller was told that it is queued.
+    pub fn dropped_request(&self) -> Option<log::Review> {
+        let control = self.settings.borrow();
+        let mut schedule = self.schedule.lock().unwrap();
+        if !*self.stopped.borrow() && schedule.available(control.settings.reviews_per_hour) {
+            return None;
+        }
+        schedule.manual.take()?;
+        schedule.last_request_drop_at = Some(storage::now_ms());
+        let trigger = ConsumedTrigger {
+            manual: true,
+            held: None,
+            ended: false,
+            tools: 0,
+        };
+        let mut entry = log_entry(&control, "manual", &trigger);
+        entry.outcome = Outcome::Cancelled;
+        Some(entry)
     }
 
     /// Whether `Control` changed since the last `next`.
@@ -741,23 +769,22 @@ impl Turns {
         let trigger = self.consume_trigger(reason, false, progress);
         let mut schedule = self.schedule.lock().unwrap();
         schedule.past.started.push_back(storage::now_ms());
+        schedule.running = Some(trigger.manual);
         drop(schedule);
         self.reviewing.store(true, Ordering::Relaxed);
         (trigger, Reviewing(self.reviewing.clone()))
     }
 
     /// Settles the budget and the schedule after a recorded turn.
-    pub fn finish(&mut self, control: &Control, failures: Option<Failures>, succeeded: bool) {
+    pub fn finish(&mut self, failures: Option<Failures>, succeeded: bool) {
         let mut schedule = self.schedule.lock().unwrap();
         schedule.past.failures = failures;
         schedule.past.ended = Some(storage::now_ms());
+        schedule.running = None;
         if !succeeded {
             // The next review covers the same activity, so this one is free.
             schedule.past.started.pop_back();
             return;
-        }
-        if !schedule.available(control.settings.reviews_per_hour) {
-            schedule.manual = None;
         }
         self.restarting = false;
     }
@@ -800,11 +827,16 @@ impl Turns {
         let mut schedule = self.schedule.lock().unwrap();
         // The review runs again, so the cancelled launch does not count.
         schedule.past.started.pop_back();
+        schedule.running = None;
         schedule.held = trigger.held;
-        if trigger.manual && schedule.available(latest.settings.reviews_per_hour) {
-            schedule
-                .manual
-                .get_or_insert_with(|| watch::Sender::new(false));
+        if trigger.manual {
+            if schedule.available(latest.settings.reviews_per_hour) {
+                schedule
+                    .manual
+                    .get_or_insert_with(|| watch::Sender::new(false));
+            } else {
+                schedule.last_request_drop_at = Some(storage::now_ms());
+            }
         }
         progress.ended = trigger.ended;
         progress.tools = trigger.tools;
