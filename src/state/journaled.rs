@@ -117,38 +117,23 @@ impl Store {
         })
     }
 
-    /// Records what came into a session, or a change of settings. It is for the
-    /// report only, so a failure is printed and ignored.
+    /// Records what came into a session, or a change of settings, for the report.
+    /// The review log takes what the journal does not.
     pub fn record(&self, entry: Entry) {
-        let saved = self.journal().and_then(|journal| match journal {
-            None => {
-                self.log().write(&entry);
-                Ok(())
-            }
+        let saved = match self.journal() {
             // The history of the follower has it.
-            Some(_) if matches!(entry.event, log::Event::Configure { .. }) => Ok(()),
-            Some(journal) => journal.add_io(entry.at, &serde_json::to_string(&entry)?),
-        });
-        if let Err(error) = saved {
-            eprintln!(
-                "seguimi: could not record session input: {}",
-                bounded_redaction(&error.to_string(), 256)
-            );
+            Ok(Some(_)) if matches!(entry.event, log::Event::Configure { .. }) => true,
+            Ok(Some(journal)) => serde_json::to_string(&entry)
+                .is_ok_and(|text| matches!(journal.add_io(entry.at, &text), Ok(Some(())))),
+            _ => false,
+        };
+        if !saved {
+            self.log().write(&entry);
         }
-    }
-
-    /// Records a review that ended after its follower was removed.
-    pub fn record_removed(&self, entry: &Entry) -> Result<()> {
-        if let Some(journal) = self.journal()?
-            && let Some(id) = entry.follower
-        {
-            journal.add_review(id, entry.at, &serde_json::to_string(entry)?)?;
-        }
-        Ok(())
     }
 
     /// Reviews and session input since `after`, oldest first. The review log has
-    /// those of servers without the journal.
+    /// those that the journal could not take.
     pub fn entries(&self, after: u64) -> Result<Vec<Entry>> {
         let mut entries = self.log().read(after)?;
         if let Some(journal) = self.journal()? {

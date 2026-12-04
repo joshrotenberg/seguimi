@@ -8903,15 +8903,15 @@ fn plugin_install_refuses_a_setup_made_by_hand() {
 }
 
 fn log_events(fixture: &Fixture, event: &str) -> Vec<Value> {
-    let lines = if JOURNAL {
-        assert!(!fixture.root().join("state/review-log.jsonl").exists());
-        fixture.rows(
+    let log = fs::read_to_string(fixture.root().join("state/review-log.jsonl"));
+    // With the journal it has only what found the journal busy.
+    let log = log.unwrap_or_default();
+    let mut lines: Vec<_> = log.lines().map(str::to_owned).collect();
+    if JOURNAL {
+        lines.extend(fixture.rows(
             "SELECT entry FROM reviews WHERE entry IS NOT NULL UNION ALL SELECT entry FROM session_io",
-        )
-    } else {
-        let log = fs::read_to_string(fixture.root().join("state/review-log.jsonl"));
-        log.unwrap().lines().map(str::to_owned).collect()
-    };
+        ));
+    }
     lines
         .iter()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())

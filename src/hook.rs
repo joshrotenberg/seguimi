@@ -244,9 +244,20 @@ fn send(
     });
     let (out, result) = match saved {
         Ok(Some(lines)) => lines,
-        Err(error) if !error.is::<Unavailable>() && !is_busy(&error) => (start, Err(error)),
-        // Without a journal that it can read, no follower has anything to say.
-        _ => (start, Ok(())),
+        saved => {
+            let mut out = start;
+            for entry in out.finish(session) {
+                store.log().write(&entry);
+            }
+            // Without a journal that it can read, no follower has anything to say.
+            let quiet = |error: &crate::Error| error.is::<Unavailable>() || is_busy(error);
+            (
+                out,
+                saved
+                    .map(drop)
+                    .or_else(|error| if quiet(&error) { Ok(()) } else { Err(error) }),
+            )
+        }
     };
     out.send()?;
     result

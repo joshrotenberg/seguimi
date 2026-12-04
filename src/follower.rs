@@ -685,7 +685,7 @@ impl Task {
             self.record_cancelled(entry).await;
             return Ok(());
         }
-        self.log(entry);
+        self.record_unsaved(&Ok(committed), entry);
         self.turns.finish(control, failures, succeeded);
         if !succeeded {
             return Ok(());
@@ -857,13 +857,6 @@ impl Task {
         log::Entry::new(Some(&session), Some(self.id), log::Event::Review(review))
     }
 
-    /// The history of the follower has the review already.
-    fn log(&self, review: log::Review) {
-        if !self.store.has_history() {
-            self.store.record(self.entry(review));
-        }
-    }
-
     fn record_skipped(
         &self,
         control: &Control,
@@ -874,21 +867,29 @@ impl Task {
         let mut entry = log_entry(control, reason, trigger);
         entry.held = held.or(entry.held);
         entry.outcome = Outcome::Skipped;
+        let mut recorded = Ok(None);
         if self.store.has_history() || control.settings.tell_user == TellUser::Verbose {
-            // The record is optional, so it does not wait for the store.
-            let _ = self.store.update(self.id, false, |definition| {
+            // It does not wait for the store, because the review log can take it.
+            recorded = self.store.update(self.id, false, |definition| {
                 definition.record_review(entry.clone());
                 Ok(Some(()))
             });
         }
-        self.log(entry);
+        self.record_unsaved(&recorded, entry);
+    }
+
+    /// The review log takes a review that the history of the follower does not
+    /// have, because the store was busy or the follower was removed.
+    fn record_unsaved(&self, recorded: &Result<Option<()>>, review: log::Review) {
+        if !self.store.has_history() || !matches!(recorded, Ok(Some(()))) {
+            self.store.log().write(&self.entry(review));
+        }
     }
 
     async fn record_cancelled(&self, mut entry: log::Review) {
         entry.outcome = Outcome::Cancelled;
         entry.findings.clear();
-        self.log(entry.clone());
-        let removed = self.entry(entry.clone());
+        let review = entry.clone();
         let saving = self.save(|definition| {
             // The conversation can hold a reply that was not recorded.
             definition.raised = None;
@@ -898,10 +899,8 @@ impl Task {
             definition.record_review(entry);
             Ok(Some(()))
         });
-        let recorded = saving.await.and_then(|saved| match saved {
-            Some(()) => Ok(()),
-            None => self.store.record_removed(&removed),
-        });
+        let recorded = saving.await;
+        self.record_unsaved(&recorded, review);
         if let Err(error) = recorded {
             eprintln!(
                 "seguimi: could not record a cancelled review of {}: {}",

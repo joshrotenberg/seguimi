@@ -303,20 +303,9 @@ impl Journal {
         self.read(|transaction| work(&Rows(transaction)))
     }
 
-    /// Adds what came into a session.
-    pub fn add_io(&self, at: u64, entry: &str) -> Result<()> {
-        self.batch(|rows| rows.add_io(at, entry)).map(drop)
-    }
-
-    /// Adds an attempted review of a follower that was removed meanwhile.
-    pub fn add_review(&self, id: Uuid, at: u64, entry: &str) -> Result<()> {
-        self.write(true, |transaction| {
-            let insert = "INSERT INTO reviews (follower, at, entry) \
-                SELECT id, ?2, ?3 FROM followers WHERE id = ?1";
-            let values = params![id.to_string(), i64::try_from(at)?, entry];
-            Ok(Some(transaction.execute(insert, values)?))
-        })
-        .map(drop)
+    /// Adds what came into a session. Returns `None` when the journal is busy.
+    pub fn add_io(&self, at: u64, entry: &str) -> Result<Option<()>> {
+        self.batch(|rows| rows.add_io(at, entry))
     }
 
     /// What was recorded of reviews and session input since `after`.

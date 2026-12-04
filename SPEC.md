@@ -1758,7 +1758,7 @@ JSON documents. Followers and items have generated columns for what is queried.
 | `item_events` | One row per change to an item: created, delivered (with the hook event), read with `updates`, blocked a Stop, acked, dismissed, resolved, reopened, recheck verdict, disputed, expired, comment. Each has a time, an actor (follower, session, hook or server) and optional text: the reason, the comment or the hook event. |
 | `reviews` | One row per attempt. `entry` is what `seguimi report` reads: a line like those of the review log, with the transcript range. `doc` is the review as `followers` shows it, with the coverage reason, error text, warnings and provenance. A `skipped` or `cancelled` attempt has no `doc`. An imported review has no `entry`, because the review log has it. |
 | `follower_events` | Created, restored, not restored (with the reason), adopted, paused, resumed, configured (with the changed settings), error, budget spent, back-off started or ended, and a trigger that has to wait, with its reason. A trigger that back-off skips has a row in `reviews` instead. `followers` has the time of an `unfollow`. |
-| `session_io` | One row per hook output and follower, and per seguimi tool result: time, session, follower, hook event or tool, number of items, lines and bytes, as a line like those of the review log. A hook saves it with the items it prints. A row that finds the store busy is left out. It is the measure for the first principle. |
+| `session_io` | One row per hook output and follower, and per seguimi tool result: time, session, follower, hook event or tool, number of items, lines and bytes, as a line like those of the review log. A hook saves it with the items it prints. A row that finds the journal busy goes to the review log. It is the measure for the first principle. |
 
 - **Pointers, not copies.** An item and a review store the transcript range
   they came from. The journal does not copy the ask or any transcript text.
@@ -1784,11 +1784,12 @@ JSON documents. Followers and items have generated columns for what is queried.
   replace the cap of 500 findings. `unfollow` hides the follower from every
   read, and retention deletes its rows, so the report keeps its figures.
 - **Report.** `seguimi report` reads the journal instead of the follower
-  files, and does not create it. It also reads the review log, which only
-  servers without the journal still write. The log is not imported, and an
-  imported review has no `entry`, so each review counts once. A review that
-  ends after `unfollow` counts too. The figures do not change, but they go back
-  no further than `retention_days`.
+  files, and does not create it. It also reads the review log, which servers
+  without the journal still write. The log also takes what the journal does
+  not: a review or a row of session input that finds it busy, and a review that
+  ends after `unfollow`. The log is not imported, and an imported review has no
+  `entry`, so each review counts once. The figures do not change, but those
+  from the journal go back no further than `retention_days`.
 - **What stays in files.** Registrations, breadcrumbs, `servers/`,
   `reviewer-sessions/`, review-process records, the auto-follow lock and
   leases. `followers/leases/` and its lock files

@@ -391,6 +391,22 @@ fn a_hook_waits_for_the_journal_only_to_save_a_change() {
     }
 }
 
+#[test]
+fn the_review_log_takes_session_input_that_finds_the_journal_busy() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path(), true);
+    store.create(&definition("a", &[])).unwrap();
+    let other = rusqlite::Connection::open(root.path().join("journal.db")).unwrap();
+    for lock in ["BEGIN IMMEDIATE", "ROLLBACK"] {
+        other.execute_batch(lock).unwrap();
+        let size = log::Size::of(lock);
+        let tool = "updates".to_owned();
+        store.record(log::Entry::new(None, None, log::Event::Tool { tool, size }));
+    }
+    assert_eq!(store.log().read(0).unwrap().len(), 1);
+    assert_eq!(store.entries(0).unwrap().len(), 2);
+}
+
 fn a_lease_needs_a_saved_follower_and_excludes_others(journal: bool) {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path(), journal);

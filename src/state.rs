@@ -862,7 +862,13 @@ impl Store {
     /// It reads the journal if there is one, and does not create it.
     pub fn for_report(root: PathBuf) -> Self {
         let mut store = Self::for_hook(root);
-        if !store.journal_path().exists() {
+        let opened = store.journal().map(drop);
+        if opened.is_err_and(|error| error.is::<journal::Unavailable>()) {
+            if store.journal_path().exists() {
+                eprintln!(
+                    "seguimi: the journal is left out, because it is for another build. Start a session to update it."
+                );
+            }
             store.journal = None;
         }
         store
