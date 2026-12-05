@@ -8597,13 +8597,17 @@ fn a_hook_without_a_usable_journal_says_nothing_and_leaves_it_alone() {
 /// A host CLI that records its plugin commands and lists what they installed.
 const PLUGIN_HOST: &str = r#"#!/bin/sh
 name=${0##*/}
-state="$XDG_DATA_HOME/$name.installed"
+profile=$(printf %s "$CLAUDE_CONFIG_DIR$CODEX_HOME" | tr / _)
+state="$XDG_DATA_HOME/$name$profile.installed"
 echo "$*" >> "$XDG_DATA_HOME/$name.log"
 case "$*" in
     "plugin install "*|"plugin add "*)
         sed -n 's/.*"version": "\(.*\)".*/\1/p' "$XDG_DATA_HOME/seguimi/plugin/$name/seguimi/.$name-plugin/plugin.json" > "$state" ;;
     "plugin uninstall "*|"plugin remove "*) rm "$state" ;;
-    "plugin marketplace add "*) touch "$state.marketplace" ;;
+    "plugin marketplace add "*)
+        # Hosts create a profile's folder when they first write to it.
+        [ -z "$CODEX_HOME" ] || mkdir -p "$CODEX_HOME"
+        touch "$state.marketplace" ;;
     "plugin marketplace list") [ ! -f "$state.marketplace" ] || echo seguimi-local ;;
     "plugin marketplace remove "*)
         [ ! -f "$XDG_DATA_HOME/locked" ] || exit 1
@@ -8750,6 +8754,295 @@ fn plugin_install_status_and_uninstall_cover_both_hosts() {
     let (ok, removed) = plugin(&fixture, &["uninstall", "--host", "claude"]);
     assert!(ok && removed.contains("claude: removed"), "{removed}");
     assert!(!data.join("claude.installed").exists());
+}
+
+fn plugin_in(fixture: &Fixture, env: &[(&str, &Path)], args: &[&str]) -> (bool, String) {
+    let output = fixture
+        .command("plugin")
+        .args(args)
+        .envs(env.iter().copied())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    (output.status.success(), String::from_utf8(text).unwrap())
+}
+
+#[test]
+fn plugin_install_sees_setups_by_hand_in_projects() {
+    let fixture = plugin_fixture();
+    let root = fixture.root();
+    let home = root.join("home");
+    let project = root.join("project");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(project.join(".claude")).unwrap();
+    fs::create_dir_all(project.join(".codex")).unwrap();
+    let hooks = json!({"hooks": {"Stop": [{"hooks": [
+        {"type": "command", "command": "seguimi hook --provider claude"}
+    ]}]}});
+    let write = |path: &Path, value: &Value| fs::write(path, value.to_string()).unwrap();
+    let claude_state = home.join(".claude.json");
+
+    // An MCP entry for one project, from `claude mcp add --scope local`.
+    let server = json!({"type": "stdio", "command": "seguimi", "args": ["mcp"]});
+    write(
+        &claude_state,
+        &json!({"projects": {project.to_str().unwrap(): {"mcpServers": {"seguimi": server}}}}),
+    );
+    let (ok, refused) = plugin(&fixture, &["install", "--host", "claude"]);
+    assert!(!ok, "{refused}");
+    let named = format!(".claude.json (project {})", project.display());
+    assert!(refused.contains(&named), "{refused}");
+    let (_, status) = plugin(&fixture, &["status"]);
+    assert!(status.contains("claude: set up by hand in"), "{status}");
+    let (_, report) = plugin(&fixture, &["status", "--json"]);
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(
+        report["hosts"][0]["manual_setup"],
+        claude_state.to_str().unwrap()
+    );
+    assert_eq!(
+        report["hosts"][0]["manual_setup_project"],
+        project.to_str().unwrap()
+    );
+    assert!(report["hosts"][0].get("manual_setup_more").is_none());
+
+    // The entries of a deleted project stay in .claude.json and do not count.
+    let gone = root.join("gone");
+    write(
+        &claude_state,
+        &json!({"projects": {gone.to_str().unwrap(): {"mcpServers": {"seguimi": server}}}}),
+    );
+    let (ok, planned) = plugin(&fixture, &["install", "--host", "claude", "--dry-run"]);
+    assert!(ok, "{planned}");
+
+    // Hooks in the project's local settings belong to this user too.
+    write(
+        &claude_state,
+        &json!({"projects": {project.to_str().unwrap(): {}}}),
+    );
+    let local = project.join(".claude/settings.local.json");
+    write(&local, &hooks);
+    let (ok, refused) = plugin(&fixture, &["install", "--host", "claude", "--dry-run"]);
+    assert!(!ok && refused.contains("settings.local.json"), "{refused}");
+    fs::remove_file(&local).unwrap();
+
+    // Files in a repository warn, by the server's command or by hooks.
+    let renamed = json!({"command": "/opt/bin/seguimi", "args": ["mcp"]});
+    write(
+        &project.join(".mcp.json"),
+        &json!({"mcpServers": {"reviewer": renamed}}),
+    );
+    write(&project.join(".claude/settings.json"), &hooks);
+    let (ok, installed) = plugin(&fixture, &["install", "--host", "claude"]);
+    assert!(ok, "{installed}");
+    assert!(installed.contains("claude: also set up in"), "{installed}");
+    assert!(installed.contains(".mcp.json") && installed.contains("run seguimi twice"));
+    let (_, status) = plugin(&fixture, &["status"]);
+    assert!(status.contains("claude: installed "), "{status}");
+    assert!(status.contains("Also set up in"), "{status}");
+
+    // A FIFO in a cloned repository does not block.
+    let piped = root.join("piped");
+    fs::create_dir(&piped).unwrap();
+    let fifo = piped.join(".mcp.json");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    write(
+        &claude_state,
+        &json!({"projects": {project.to_str().unwrap(): {}, piped.to_str().unwrap(): {}}}),
+    );
+    let mut status = OwnedChild(
+        fixture
+            .command("plugin")
+            .args(["status", "--json"])
+            .spawn()
+            .unwrap(),
+    );
+    assert!(status.wait(WAIT).is_some(), "status waits on a FIFO");
+    let mut report = String::new();
+    let mut stdout = status.0.stdout.take().unwrap();
+    stdout.read_to_string(&mut report).unwrap();
+    let report: Value = serde_json::from_str(&report).unwrap();
+    let listed = report["hosts"][0]["project_setup"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let piped = piped.to_str().unwrap();
+    assert!(
+        !listed
+            .iter()
+            .any(|path| path.as_str().unwrap().starts_with(piped))
+    );
+    assert!(report["hosts"][0].get("manual_setup").is_none());
+
+    // The current directory counts without being recorded.
+    write(&claude_state, &json!({}));
+    let (_, status) = plugin(&fixture, &["status"]);
+    assert!(!status.contains("Also set up in"), "{status}");
+    write(
+        &root.join(".mcp.json"),
+        &json!({"mcpServers": {"seguimi": server}}),
+    );
+    let (_, status) = plugin(&fixture, &["status"]);
+    assert!(status.contains(&format!(
+        "Also set up in {}",
+        root.join(".mcp.json").display()
+    )));
+
+    // Codex: an untrusted project's hooks do not load.
+    let codex_config = home.join(".codex/config.toml");
+    let level = |level: &str| {
+        format!(
+            "[projects.\"{}\"]\ntrust_level = \"{level}\"\n",
+            project.display()
+        )
+    };
+    fs::write(&codex_config, level("untrusted")).unwrap();
+    write(&project.join(".codex/hooks.json"), &hooks);
+    let (_, status) = plugin(&fixture, &["status"]);
+    assert!(!status.contains(".codex/hooks.json"), "{status}");
+
+    // A trusted project's hooks warn, and the hooks table of the user config refuses.
+    let trusted = level("trusted");
+    fs::write(&codex_config, &trusted).unwrap();
+    let (ok, installed) = plugin(&fixture, &["install", "--host", "codex"]);
+    assert!(ok, "{installed}");
+    assert!(installed.contains("codex: also set up in"), "{installed}");
+    assert!(installed.contains(".codex/hooks.json"), "{installed}");
+    let table = "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"seguimi hook --provider codex\"\n";
+    fs::write(&codex_config, format!("{trusted}{table}")).unwrap();
+    let (ok, refused) = plugin(&fixture, &["install", "--host", "codex"]);
+    assert!(!ok && refused.contains("config.toml"), "{refused}");
+
+    // What Codex records after /hooks trust is not a hook, whatever its names say.
+    let state = "[hooks.state.\"seguimi@seguimi-local:hooks/hooks.json:session_start:0:0\"]\ntrusted_hash = \"seguimi hook 0123\"\n";
+    fs::write(&codex_config, format!("{trusted}{state}")).unwrap();
+    let (ok, installed) = plugin(&fixture, &["install", "--host", "codex"]);
+    assert!(ok, "{installed}");
+}
+
+#[test]
+fn plugin_status_points_to_hooks_trust_for_a_current_codex_package() {
+    let fixture = plugin_fixture();
+    assert!(plugin(&fixture, &["install"]).0);
+    let (_, status) = plugin(&fixture, &["status"]);
+    let line = |host| {
+        status
+            .lines()
+            .find(|line| line.starts_with(host))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(line("codex: ").contains(
+        "current. If sessions do not register, check that its hooks are trusted in /hooks."
+    ));
+    assert!(!line("claude: ").contains("/hooks"), "{status}");
+
+    // An outdated package needs an install first.
+    let state = fixture.root().join("data/codex.installed");
+    let version = fs::read_to_string(&state).unwrap();
+    let old = version.replace(concat!(env!("CARGO_PKG_VERSION"), "+"), "0.0.8+");
+    fs::write(&state, old).unwrap();
+    let (_, status) = plugin(&fixture, &["status"]);
+    assert!(status.contains("codex: installed 0.0.8+"), "{status}");
+    assert!(!status.contains("/hooks"), "{status}");
+}
+
+#[test]
+fn plugin_uninstall_keeps_a_package_that_another_profile_uses() {
+    let fixture = plugin_fixture();
+    let root = fixture.root();
+    let first = root.join("codex-first");
+    let second = root.join("codex-second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let package = root.join("data/seguimi/plugin/codex");
+    let codex = |home: &Path, args: &[&str]| {
+        let mut args = args.to_vec();
+        if args[0] != "status" {
+            args.extend(["--host", "codex"]);
+        }
+        plugin_in(&fixture, &[("CODEX_HOME", home)], &args)
+    };
+    // Nothing to remove leaves no lock file.
+    let lock = root.join("data/seguimi/plugin/codex.lock");
+    assert!(codex(&first, &["uninstall"]).0);
+    assert!(!lock.exists());
+
+    // A second install at the same time stops at once.
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+    let (ok, refused) = codex(&first, &["install"]);
+    assert!(!ok, "{refused}");
+    assert!(refused.contains("another install or uninstall of the codex plugin is running"));
+    drop(held);
+
+    assert!(codex(&first, &["install"]).0);
+    assert!(codex(&second, &["install"]).0);
+    // Installing again does not count a profile twice.
+    assert!(codex(&second, &["install"]).0);
+    let profiles = fs::read_to_string(package.join("profiles")).unwrap();
+    assert_eq!(profiles.lines().count(), 2, "{profiles}");
+
+    let (ok, planned) = codex(&first, &["uninstall", "--dry-run"]);
+    assert!(ok && planned.contains("keep "), "{planned}");
+    let (ok, removed) = codex(&first, &["uninstall"]);
+    assert!(ok, "{removed}");
+    assert!(
+        removed.contains("stays for 1 other profile(s) of codex"),
+        "{removed}"
+    );
+    assert!(package.join("seguimi/.codex-plugin/plugin.json").is_file());
+    let (_, status) = codex(&second, &["status"]);
+    assert!(status.contains("codex: installed "), "{status}");
+    let (_, status) = codex(&first, &["status"]);
+    assert!(status.contains("codex: not installed"), "{status}");
+
+    let (ok, removed) = codex(&second, &["uninstall"]);
+    assert!(ok && removed.contains("codex: removed"), "{removed}");
+    assert!(!package.exists());
+
+    // A profile deleted by hand no longer keeps the folder.
+    assert!(codex(&first, &["install"]).0);
+    assert!(codex(&second, &["install"]).0);
+    fs::remove_dir_all(&first).unwrap();
+    let (ok, removed) = codex(&second, &["uninstall"]);
+    assert!(ok && removed.contains("codex: removed"), "{removed}");
+    assert!(!package.exists());
+
+    // A linked profile folder is one profile, whichever path reaches it.
+    let dotfiles = root.join("dotfiles/codex");
+    fs::create_dir_all(&dotfiles).unwrap();
+    fs::create_dir_all(root.join("home")).unwrap();
+    std::os::unix::fs::symlink(&dotfiles, root.join("home/.codex")).unwrap();
+    assert!(plugin(&fixture, &["install", "--host", "codex"]).0);
+    assert!(codex(&dotfiles, &["install"]).0);
+    let profiles = fs::read_to_string(package.join("profiles")).unwrap();
+    assert_eq!(
+        profiles.lines().collect::<Vec<_>>(),
+        [dotfiles.to_str().unwrap()]
+    );
+    let (ok, removed) = plugin(&fixture, &["uninstall", "--host", "codex"]);
+    assert!(ok && removed.contains("codex: removed"), "{removed}");
+    assert!(!package.exists());
+    assert!(codex(&dotfiles, &["uninstall"]).0);
+    fs::remove_file(root.join("home/.codex")).unwrap();
+
+    // A profile whose folder the host creates, behind a symbolic link, is still itself.
+    let real = root.join("real");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+    let fresh = root.join("link/fresh");
+    assert!(codex(&fresh, &["install"]).0);
+    assert!(real.join("fresh").is_dir());
+    let (ok, removed) = codex(&fresh, &["uninstall"]);
+    assert!(ok && removed.contains("codex: removed"), "{removed}");
+    assert!(!package.exists());
 }
 
 #[test]
