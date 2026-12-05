@@ -406,7 +406,8 @@ Each reported item is compared with the follower's earlier ones by its fingerpri
 
 A report that reopens an item, or asks the agent to consult the user, replaces the item's text. The
 earlier text becomes a comment, so a build that does not know this still shows both. The fingerprint
-stays the first one.
+stays the first one. A finding stays a finding, and the higher severity is kept, so a new report cannot
+keep the item from the session.
 
 The limit on reopening stops a reviewer and an agent that disagree from going on for ever.
 
@@ -495,6 +496,8 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
   for Codex no project instructions or skills.
 - Normal reviews by both providers keep `full` coverage with the `commands` field (Claude Code
   2.1.337, codex-cli 0.173.0).
+- With both providers (Claude Code 2.1.337, codex-cli 0.173.0), a reviewer that finds six bugs reports
+  three and says that there is more, and a half-fixed item reopens with the new evidence.
 - Back-off with both reviewers.
 - An upgrade from the build before, and a rollback to it.
 - Item lines that reach the agent in Claude Code, and once in the Codex desktop app.

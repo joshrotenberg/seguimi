@@ -159,8 +159,8 @@ pub struct ItemDocument<'a> {
     pub review: Option<&'a Attribution>,
     /// Transcript byte range reviewed.
     pub range: Option<Range>,
-    /// Most recent comments, oldest first. Defaults to five. The earlier reports of an
-    /// item that was reported again are among them.
+    /// Most recent comments, oldest first. Defaults to five. A new report of the item
+    /// replaces its title, detail and evidence, and the earlier text becomes a comment.
     pub comments: &'a [Note],
     /// Number of earlier comments omitted.
     pub comments_remaining: usize,
@@ -256,7 +256,8 @@ pub struct Counts {
     pub expired: usize,
     /// New items, and delivered findings that the session has not closed.
     pub open: usize,
-    /// Items with events after the shared cursor, without those that the session closed.
+    /// Items with events after the shared cursor. Closed ones do not count, except a
+    /// resolved one that waits for the user's decision.
     pub unread: usize,
 }
 

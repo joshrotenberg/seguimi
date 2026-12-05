@@ -1637,6 +1637,35 @@ mod tests {
     }
 
     #[test]
+    fn a_new_report_never_lowers_an_item() {
+        use crate::config::Severity::{Critical, High, Medium};
+        let mut definition = definition();
+        let report = |kind: &str, severity, unrated| Item {
+            kind: kind.into(),
+            severity,
+            unrated,
+            ..item("point")
+        };
+        for (new, kind, rating) in [
+            (report("note", Medium, true), "note", None),
+            (report("finding", High, false), "finding", Some(High)),
+            (report("note", Medium, true), "finding", Some(High)),
+            (report("finding", Medium, false), "finding", Some(High)),
+            (
+                report("finding", Critical, false),
+                "finding",
+                Some(Critical),
+            ),
+        ] {
+            definition.add(vec![new], &attribution(), RANGE, 1000);
+            let record = definition.findings.get_mut(&0).unwrap();
+            assert_eq!((&*record.item.kind, record.item.rating()), (kind, rating));
+            record.set_status(Status::Expired, 1000);
+        }
+        assert_eq!(definition.findings.len(), 1);
+    }
+
+    #[test]
     fn an_expired_point_reopens_at_any_limit() {
         let mut definition = definition();
         let review = attribution();

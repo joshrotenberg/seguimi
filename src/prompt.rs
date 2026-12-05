@@ -166,7 +166,7 @@ impl Context<'_> {
             "Do not report the session for referring to one of them."
         ));
         body.push_str(self.shell);
-        body.push_str("\n\nReturn only a JSON object with items and coverage. Use an empty items array when there is nothing to report.");
+        body.push_str("\n\nReturn only a JSON object with items, more and coverage. Use an empty items array when there is nothing to report.");
         body
     }
 }

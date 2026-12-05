@@ -412,6 +412,14 @@ impl Record {
             self.notes
                 .insert(position.unwrap_or(self.notes.len()), note);
         }
+        // A new report never lowers the item, or the session could miss that it is open.
+        if is_finding(&earlier.kind) {
+            self.item.kind = earlier.kind;
+        }
+        if self.item.unrated || earlier.severity > self.item.severity {
+            self.item.severity = earlier.severity;
+            self.item.unrated = earlier.unrated;
+        }
         // Later reports are compared with the first name of the point.
         self.item.fingerprint = earlier.fingerprint;
         self.item.original_fingerprint = earlier.original_fingerprint;
