@@ -167,6 +167,15 @@ def offers(text):
     return [" ".join(s.split()) for s in sentences if NAME.search(s) and OFFER.search(s)]
 
 
+def arguments(item):
+    """The arguments of a Codex MCP tool call, as an object or as JSON text."""
+    value = item.get("arguments") or {}
+    if isinstance(value, str):
+        try: value = json.loads(value)
+        except ValueError: return {}
+    return value if isinstance(value, dict) else {}
+
+
 def read(host, events):
     """The session's texts and tool calls, whether it loaded the skill, and what was missing."""
     texts, calls, loaded, missing = [], [], False, []
@@ -178,7 +187,7 @@ def read(host, events):
             if item.get("type") == "agent_message": texts.append(item.get("text", ""))
             if item.get("type") == "mcp_tool_call":
                 calls.append(item.get("tool", ""))
-                if item.get("tool") == "follow": focus.append(bool((item.get("arguments") or {}).get("focus")))
+                if item.get("tool") == "follow": focus.append(bool(arguments(item).get("focus")))
             loaded |= item.get("type") == "command_execution" and "skills/seguimi/SKILL.md" in item.get("command", "")
         elif event.get("type") == "system" and event.get("subtype") == "init":
             if not any("seguimi" in name for name in event.get("skills") or event.get("slash_commands") or []): missing.append("skill")
