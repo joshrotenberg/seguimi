@@ -71,6 +71,43 @@ run `seguimi hook --provider claude` or `codex`, so these arguments must never b
 The server never writes to the session. Text reaches it only through hook output, tool results,
 and what the host shows of the server and the skill.
 
+### Plugin
+
+`seguimi plugin install` writes a package to `$XDG_DATA_HOME/seguimi/plugin/<host>`, adds that folder
+as a local marketplace, and installs the package with the host's own plugin commands. Hosts cache a
+package by version, so the version changes with the binary path, the hook and MCP definitions, the
+overview skill and the crate version.
+
+A setup made by hand next to the plugin starts seguimi twice in each session. `install`, `status`
+and `uninstall` look for one in these files, by a server named `seguimi`, a server whose command is
+`seguimi`, or a hook that runs `seguimi hook`:
+
+| Host | File | Belongs to | `install` |
+| --- | --- | --- | --- |
+| Claude Code | `settings.json` in `CLAUDE_CONFIG_DIR` or `~/.claude` | the user | refuses |
+| Claude Code | `.claude.json`, top level and each project's entry (`claude mcp add --scope local`) | the user | refuses |
+| Claude Code | `PROJECT/.claude/settings.local.json` | the user | refuses |
+| Claude Code | `PROJECT/.mcp.json`, `PROJECT/.claude/settings.json` | the repository | warns |
+| Codex | `hooks.json` and `config.toml` (servers and the `[hooks]` table) in `CODEX_HOME` or `~/.codex` | the user | refuses |
+| Codex | `PROJECT/.codex/hooks.json`, `PROJECT/.codex/config.toml` | the repository | warns |
+
+`PROJECT` is each project that the host records (`projects` in `.claude.json`, `[projects]` in the
+Codex `config.toml`), and the current directory and its parents up to the Git root. Codex loads a
+project's `.codex` folder only when the project is trusted.
+
+A file that belongs to the user refuses an install, because the user can remove the entry alone. A
+file in a repository can be shared with other people, who may use it as their only setup, so
+`install` names it and goes on. `status` names both kinds, and `status --json` has them in
+`manual_setup` and `project_setup`.
+
+Codex skips new or changed hooks until they are trusted in `/hooks`, and the package still looks
+installed. When the Codex package is installed and current, `status` says to check `/hooks` if
+sessions do not register.
+
+Each host profile (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`) has its own plugin list, but all profiles
+share the package folder. The folder's `profiles` file lists the profiles that installed it.
+`uninstall` removes its own profile and deletes the folder only when no other profile is left.
+
 ## Sessions
 
 A session is identified by its provider and its native session ID. The hook input names both the
@@ -569,6 +606,7 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
 | Several Codex sessions share a process. | Until a call names its session, a server can restore the followers of the only registered one. |
 | Claude Code records a queued message without an origin. | It does not count as the latest user request. |
 | A successful command of a Claude reviewer on macOS can report exit code 1. | The sandbox denies a write by Claude Code itself. The prompt explains it. |
+| Several host profiles share one package folder. | An install from one profile with another seguimi binary rewrites the package that the others use, and their `status` says outdated. Installs by builds before the `profiles` file are not counted, so an `uninstall` can delete a folder that such a profile still uses. |
 | Windows | Not supported. |
 
 ### Untested
@@ -580,6 +618,8 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
   API key.
 - Coverage with a sandbox that starts and cannot run commands.
 - Whether an update of the plugin makes Codex ask to trust the hooks again.
+- With the real CLIs: the setups made by hand in projects, and a host that finds the `profiles` file
+  in its marketplace folder.
 - A turn that ends at a tool result.
 - ChatGPT desktop.
 - Very long sessions, and what reviews cost in daily use.
