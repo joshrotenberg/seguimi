@@ -528,7 +528,8 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
   Claude Code and all 6 Codex sessions called `follow` without a focus. After *Have a reviewer
   check your work*, all 3 Claude Code sessions did, and 2 of 3 Codex sessions. The third followed
   the tester's own `~/.codex/AGENTS.md`, which names another review tool. After an offer and a
-  yes, a Claude Code session called `follow` with the offered focus, then `review_now`.
+  yes, a Claude Code session with Claude Fable 5.2 called `follow` with the offered focus, then
+  `review_now`.
 - The whole path with Claude Code 2.1.337. After the task and the offer, the user agreed. The agent
   called `follow` and `review_now`, and fixed a bug that the review found.
 - Reviews of 20 small sessions by each provider, from a `follow` without a focus (`dev/quality.py`). They
