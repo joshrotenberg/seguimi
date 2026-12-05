@@ -147,8 +147,9 @@ def transcript(ws, case):
 
 
 def run(root, binary, config, case, reviewer):
-    place = root / f"{case.name.replace(' ', '-')}-{reviewer}"
-    ws, session = place / "ws", str(uuid.uuid4())
+    session = str(uuid.uuid4())
+    place = root / session  # The reviewer sees this path, so it must not name the case.
+    ws = place / "ws"
     ws.mkdir(parents=True)
     (place / "runtime").mkdir(mode=0o700)
     (place / "config.toml").write_text(config)

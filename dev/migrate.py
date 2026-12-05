@@ -41,7 +41,8 @@ class Server:
         self.p = subprocess.Popen([binary, "mcp"], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(stderr, "w"), text=True, bufsize=1)
         self.lines, self.nid = queue.Queue(), 0
         threading.Thread(target=self.read, daemon=True).start()
-        init = self.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "migrate", "version": "0"}})
+        try: init = self.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "migrate", "version": "0"}})
+        except SystemExit: self.p.kill(); raise
         self.version = init["result"]["serverInfo"]["version"]
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
