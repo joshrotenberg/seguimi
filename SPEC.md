@@ -120,9 +120,9 @@ Before it reads anything, an agent knows seguimi only from two texts: the `descr
 `skills/seguimi.md` and the server instructions in `src/mcp.rs`. Both start with the work that calls
 for an offer, name a bug to find and fix as such work, and ask for the skill before the first edit.
 The server instructions also say that the user or their project added seguimi for this, and carry
-the offer itself, so an agent that skips the skill still makes it. In an earlier live test, an agent
-that had the whole rule in the `description` did not load the skill and made no offer. So the
-`description` has no steps.
+the offer itself, once in a session, so an agent that skips the skill still makes it. Live results
+are under [Verified](#verified). In an earlier live test, an agent that had the whole rule in the
+`description` did not load the skill and made no offer. So the `description` has no steps.
 
 How often an agent loads the skill depends on the host model, and with the same texts it changed
 between runs hours apart. So `dev/suggest.py` runs the builds it compares at the same time.
