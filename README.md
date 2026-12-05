@@ -126,7 +126,7 @@ No setting weakens this policy.
   reviews to OpenAI, unless [variables in the environment](docs/privacy.md#who-gets-it) say otherwise.
 - **Usage:** reviews use your own sign-in or API key and count toward its usage.
 - **Keychain:** on macOS, a reviewer's commands cannot read the keychain files in
-  `~/Library/Keychains`.
+  `~/Library/Keychains`. A Claude reviewer's commands can still reach the keychain service.
 
 [Privacy](docs/privacy.md) has the details.
 

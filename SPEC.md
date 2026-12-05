@@ -529,7 +529,7 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
 
 | Gap | Effect |
 | --- | --- |
-| A Claude reviewer's commands on macOS can reach the keychain service. | The keychain files are denied. Items in the data protection keychain are reached through the service, which does not give them to programs without Apple's entitlements. |
+| A Claude reviewer's commands on macOS can reach the keychain service. | The keychain files are denied. Items in the data protection keychain are reached through the service. Whether a command can read another app's items there is not tested. |
 | A directory whose path has special characters. | Reviews by Claude fail there, and name the character. |
 | The session edits a repository only by path, without entering it. | Its reviews get no diff. |
 | Work inside subagents is not in the activity. | Only their file changes are reviewed. |
