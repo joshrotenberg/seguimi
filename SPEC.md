@@ -117,10 +117,15 @@ Nothing follows a session on its own. Its agent offers a reviewer, and calls `fo
 user agrees or when the project's instructions file says so.
 
 Before it reads anything, an agent knows seguimi only from two texts: the `description` in
-`skills/seguimi.md` and the server instructions in `src/mcp.rs`. They say when to offer a reviewer,
-and send the agent to the skill or the `setup` guide for the steps. In live tests, an agent that had
-the whole rule in the `description` did not load the skill and made no offer. So the two texts have
-no steps.
+`skills/seguimi.md` and the server instructions in `src/mcp.rs`. Both start with the work that calls
+for an offer, name a bug to find and fix as such work, and ask for the skill before the first edit.
+The server instructions also say that the user or their project added seguimi for this, and carry
+the offer itself, once in a session, so an agent that skips the skill still makes it. Live results
+are under [Verified](#verified). In an earlier live test, an agent that had the whole rule in the
+`description` did not load the skill and made no offer. So the `description` has no steps.
+
+How often an agent loads the skill depends on the host model, and with the same texts it changed
+between runs hours apart. So `dev/suggest.py` runs the builds it compares at the same time.
 
 - Work in scope changes code over more than a few steps. Questions, small edits and planning are out of
   scope.
@@ -518,11 +523,17 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
 - Back-off with both reviewers.
 - An upgrade from the build before, and a rollback to it.
 - Item lines that reach the agent in Claude Code, and once in the Codex desktop app.
-- Offers of a reviewer. With Claude Code 2.1.337 and an unrecorded host model, 8 of 8 sessions in scope had one, and none of 9
-  others: questions, small edits, planning, after a no, and projects with a recorded choice. With
-  codex-cli 0.173.0, 2 of 3 sessions in scope had one. Offers depend on the host model. In a later
-  run of three tasks, Claude Code offered one in 5 of 6 sessions with Claude Fable 5.2 and in 1 of 6
-  with Claude Opus 5.5, and Codex in 2 of 6.
+- Offers of a reviewer (Claude Code 2.1.337 with Claude Opus 5.5, `dev/suggest.py`, all 13 cases, 2
+  runs each, the builds at the same time). The current texts got 26 of 26 as expected: all 8
+  sessions in scope offered one and loaded the skill, none of the 10 out of scope offered one, and
+  all 8 requests and recorded choices called `follow`. The texts before them got 20 of 26, with
+  offers in 2 of the 8 in scope. Without naming a bug to find and fix, no build offered one for the
+  *unclear bug* task, and its sessions did not load the skill. With the server instructions changed
+  alone, one *plan only* session offered one.
+- Earlier offers. With an unrecorded host model, 8 of 8 Claude Code sessions in scope had one, and
+  none of 9 others. With codex-cli 0.173.0, 2 of 3 sessions in scope had one. Codex sessions that
+  made no offer followed the tester's own `~/.codex/AGENTS.md`, which asks for a review with another
+  tool.
 - A request for a reviewer (Claude Code 2.1.337 with Claude Opus 5.5, codex-cli 0.173.0,
   `dev/suggest.py`). After *Let's use seguimi to review all work*, with or without a task, all 8
   Claude Code and all 8 Codex sessions called `follow` without a focus. After *Have a reviewer
