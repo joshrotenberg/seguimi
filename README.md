@@ -43,8 +43,9 @@ changes. Then:
 
 ## First use
 
-1. Open a session in a Git repository and ask it: *Call seguimi's follow tool with {}.*
-   This attaches one reviewer, called a follower, to the session.
+1. Open a session in a Git repository and tell it: *Let's use seguimi to review all work.*
+   The agent attaches one reviewer, called a follower, to the session. When you start a
+   larger task without one, the agent offers it.
 2. Give the session a task that edits a file. It is reviewed when the turn ends, or
    sooner after 15 tool calls. The next automatic review waits five minutes.
 3. Keep working. New items reach the agent with your next prompt or its next tool

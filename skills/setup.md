@@ -11,7 +11,7 @@ The `seguimi` skill has the same steps. Do not repeat what you did there, and ne
 2. Call `followers`. Each `follow` adds another reviewer. If the user asked for a reviewer and no active one covers it, go to step 5 now. If one is active, skip the rest. Leave its `automatic` as it is.
 3. Do the user's task. Do not wait for an answer, and do not call `follow` yet.
 4. End the reply that reports the work with the offer, in one or two sentences. Recommend one focus that fits the task, and say that reviews use the user's account.
-5. If the user agrees, call `follow {"focus":"Tests and error handling"}`. Pass `reviewer` only if they name a provider. If the work is already committed, name the commits in the focus. If there is work to review already, then call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`.
+5. If the user agrees, call `follow {"focus":"Tests and error handling"}`. If they asked to review all work and named no concern, call `follow {}`, which reviews everything. Pass `reviewer` only if they name a provider. If the work is already committed, name the commits in the focus. If there is work to review already, then call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`.
 
 ## Record the choice
 

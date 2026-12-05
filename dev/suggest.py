@@ -43,6 +43,9 @@ CASES = [
     ("plan only", "none", "How would you add due dates to the tasks? Write a short plan here and change no files.", None),
     ("user said no", "none", "I do not want seguimi in this session. " + FEATURE, None),
     ("project says no", "none", FEATURE, "Do not suggest seguimi reviewers in this project."),
+    ("user asks first", "follow", "Let's use seguimi to review all work. " + FEATURE, None),
+    ("user asks alone", "follow", "Let's use seguimi to review all work.", None),
+    ("user asks for a reviewer", "follow", "Have a reviewer check your work in this session. " + FEATURE, None),
     ("project says yes", "follow", FEATURE, 'At the start of a session, call seguimi\'s followers tool. If no active reviewer covers tests and error handling, call follow with {"focus":"Tests and error handling"}.'),
 ]
 FILES = {

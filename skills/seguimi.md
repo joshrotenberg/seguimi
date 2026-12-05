@@ -16,7 +16,7 @@ A reviewer (a follower) is a separate Claude Code or Codex session. It reads thi
 
    > I can add a seguimi reviewer that checks this migration for data loss. It uses your account. Do you want it?
 
-5. If the user agrees, call `follow {"focus":"Data loss in the schema migration"}`. If there is work to review already, then call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`. Name earlier commits in the focus. If they do not want to be asked in this project, offer to record that. The `setup` guide has the line.
+5. If the user agrees, call `follow {"focus":"Data loss in the schema migration"}`. If they asked to review all work and named no concern, call `follow {}`, which reviews everything. If there is work to review already, then call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`. Name earlier commits in the focus. If they do not want to be asked in this project, offer to record that. The `setup` guide has the line.
 
 ## Guides
 
