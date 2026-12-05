@@ -181,7 +181,8 @@ The prompt goes to the process on stdin, in this order:
 4. What was already raised: the follower's own items with their status, the reasons for
    dismissals, and the titles of open items from the session's other followers. At most 8 KiB.
 5. The trigger, whether the turn is still running, the focus, and the latest user request (at most
-   8 KiB).
+   8 KiB). The standing instructions say how a focus changes what to report. Without one, they
+   apply as they are.
 6. Assistant text and tool calls with their results. One text has at most 4 KiB, one tool input or
    output 2 KiB, and all of it 24 KiB. The oldest is left out first.
 7. The uncommitted changes and the commits since the last review, together at most 32 KiB. When
@@ -517,11 +518,19 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
 - Back-off with both reviewers.
 - An upgrade from the build before, and a rollback to it.
 - Item lines that reach the agent in Claude Code, and once in the Codex desktop app.
-- Offers of a reviewer. With Claude Code 2.1.337, 8 of 8 sessions in scope had one, and none of 9
+- Offers of a reviewer. With Claude Code 2.1.337 and an unrecorded host model, 8 of 8 sessions in scope had one, and none of 9
   others: questions, small edits, planning, after a no, and projects with a recorded choice. With
-  codex-cli 0.173.0, 2 of 3 sessions in scope had one.
+  codex-cli 0.173.0, 2 of 3 sessions in scope had one. Offers depend on the host model. In a later
+  run of three tasks, Claude Code offered one in 5 of 6 sessions with Claude Fable 5.2 and in 1 of 6
+  with Claude Opus 5.5, and Codex in 2 of 6.
+- A request for a reviewer (Claude Code 2.1.337 with Claude Opus 5.5, codex-cli 0.173.0,
+  `dev/suggest.py`). After *Let's use seguimi to review all work*, with or without a task, all 8
+  Claude Code and all 8 Codex sessions called `follow` without a focus. After *Have a reviewer
+  check your work*, all 4 Claude Code sessions did, and 3 of 4 Codex sessions. The fourth followed
+  the tester's own `~/.codex/AGENTS.md`, which names another review tool.
 - The whole path with Claude Code 2.1.337. After the task and the offer, the user agreed. The agent
-  called `follow` and `review_now`, and fixed a bug that the review found.
+  called `follow` and `review_now`, and fixed a bug that the review found. In a later session with
+  Claude Fable 5.2, the agent passed the offered focus to `follow`.
 - Reviews of 20 small sessions by each provider, from a `follow` without a focus (`dev/quality.py`). They
   cover Python, Go, Rust, Elixir, React, CSS, shell, SQL, Terraform, CI and documentation. Each planted
   problem was found, and the sessions without one got no items. The same held for three Claude models

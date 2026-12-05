@@ -32,7 +32,7 @@ effort = "low"
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `focus` | none | What the reviewer should look for, at most 4,096 bytes. |
+| `focus` | none | Text that each review gets with the reviewer's standing instructions, at most 4,096 bytes. See [what a reviewer looks for](../README.md#what-a-reviewer-looks-for). |
 | `reviewer` | `auto` | `auto` is the session's own provider, `other` the one it does not use, and `claude` or `codex` the one named. `follow` fails if that provider's CLI is not on `PATH`. An existing follower keeps its provider until you set `reviewer`. |
 | `model`, `effort` | provider's default | Effort is `low`, `medium` or `high`. The tool's arguments come first, then the provider's table under `[reviewers]`, then `[defaults]`. See [model and effort](#model-and-effort). |
 | `tell_user` | `mention` | What the agent tells the user about items: `never` (only when the user must decide), `mention` (in passing) or `detailed` (a short list now and then). |

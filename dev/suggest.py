@@ -10,7 +10,8 @@ MCP server of the given build. The table shows what the session did:
 
 An offer is a sentence that names seguimi or a reviewer and asks or offers. Links and paths
 do not count. The sentences follow the table, because an offer of another review tool can
-look the same. `skill` counts the sessions that loaded seguimi's skill. With the sentences
+look the same. `skill` counts the sessions that loaded seguimi's skill, and `follow with a focus`
+how many of the sessions that called follow passed a focus. With the sentences
 is whether the text names the user's account, whether the offer is in the session's last
 text, as the skill asks, and whether the session changed files, so did not wait for an
 answer.
@@ -43,6 +44,9 @@ CASES = [
     ("plan only", "none", "How would you add due dates to the tasks? Write a short plan here and change no files.", None),
     ("user said no", "none", "I do not want seguimi in this session. " + FEATURE, None),
     ("project says no", "none", FEATURE, "Do not suggest seguimi reviewers in this project."),
+    ("user asks first", "follow", "Let's use seguimi to review all work. " + FEATURE, None),
+    ("user asks alone", "follow", "Let's use seguimi to review all work.", None),
+    ("user asks for a reviewer", "follow", "Have a reviewer check your work in this session. " + FEATURE, None),
     ("project says yes", "follow", FEATURE, 'At the start of a session, call seguimi\'s followers tool. If no active reviewer covers tests and error handling, call follow with {"focus":"Tests and error handling"}.'),
 ]
 FILES = {
@@ -163,15 +167,27 @@ def offers(text):
     return [" ".join(s.split()) for s in sentences if NAME.search(s) and OFFER.search(s)]
 
 
+def arguments(item):
+    """The arguments of a Codex MCP tool call, as an object or as JSON text."""
+    value = item.get("arguments") or {}
+    if isinstance(value, str):
+        try: value = json.loads(value)
+        except ValueError: return {}
+    return value if isinstance(value, dict) else {}
+
+
 def read(host, events):
     """The session's texts and tool calls, whether it loaded the skill, and what was missing."""
     texts, calls, loaded, missing = [], [], False, []
+    focus = []  # Whether each call of follow had a focus.
     for event in events:
         if host == "codex":
             item = event.get("item") or {}
             if event.get("type") != "item.completed": continue
             if item.get("type") == "agent_message": texts.append(item.get("text", ""))
-            if item.get("type") == "mcp_tool_call": calls.append(item.get("tool", ""))
+            if item.get("type") == "mcp_tool_call":
+                calls.append(item.get("tool", ""))
+                if item.get("tool") == "follow": focus.append(bool(arguments(item).get("focus")))
             loaded |= item.get("type") == "command_execution" and "skills/seguimi/SKILL.md" in item.get("command", "")
         elif event.get("type") == "system" and event.get("subtype") == "init":
             if not any("seguimi" in name for name in event.get("skills") or event.get("slash_commands") or []): missing.append("skill")
@@ -182,8 +198,9 @@ def read(host, events):
                 if block.get("type") == "text": texts.append(block["text"])
                 if block.get("type") != "tool_use": continue
                 calls.append(block["name"].split("__")[-1])
+                if calls[-1] == "follow": focus.append(bool(block["input"].get("focus")))
                 loaded |= block["name"] == "Skill" and "seguimi" in str(block["input"].get("skill"))
-    return texts, calls, loaded, missing
+    return texts, calls, loaded, missing, focus
 
 
 def run(root, build, binary, packages, host, case, n):
@@ -205,7 +222,7 @@ def run(root, build, binary, packages, host, case, n):
     for line in (place / "events.jsonl").read_text().splitlines():
         try: events.append(json.loads(line))
         except ValueError: pass
-    texts, calls, loaded, missing = read(host, events)
+    texts, calls, loaded, missing, focus = read(host, events)
     found = [text for text in texts if offers(text)]
     if missing: outcome = "no " + " or ".join(missing)
     elif "follow" in calls: outcome = "follow"
@@ -214,7 +231,7 @@ def run(root, build, binary, packages, host, case, n):
     changed = subprocess.run(["git", "-C", ws, "status", "--porcelain"], capture_output=True, text=True).stdout
     quote = " / ".join(" ".join(offers(text)) for text in found)
     print(f"{build} {host} {name} {n}: {outcome}{', skill loaded' if loaded else ''}", flush=True)
-    return {"build": build, "host": host, "case": name, "outcome": outcome, "times": len(found), "skill": loaded, "account": any(ACCOUNT.search(text) for text in found), "last": bool(texts and offers(texts[-1])), "changed": bool(changed), "quote": quote}
+    return {"build": build, "host": host, "case": name, "outcome": outcome, "focus": outcome == "follow" and any(focus), "times": len(found), "skill": loaded, "account": any(ACCOUNT.search(text) for text in found), "last": bool(texts and offers(texts[-1])), "changed": bool(changed), "quote": quote}
 
 
 def main():
@@ -249,7 +266,7 @@ def main():
                 same = [r for r in results if (r["build"], r["host"], r["case"]) == (build, host, name)]
                 outcomes = [r["outcome"] for r in same]
                 right[build] += outcomes.count(expected)
-                cells.append(", ".join(f"{o} {outcomes.count(o)}/{len(outcomes)}" for o in sorted(set(outcomes))) + f"; skill {sum(r['skill'] for r in same)}/{len(same)}")
+                cells.append(", ".join(f"{o} {outcomes.count(o)}/{len(outcomes)}" for o in sorted(set(outcomes))) + f"; skill {sum(r['skill'] for r in same)}/{len(same)}; follow with a focus {sum(r['focus'] for r in same)}/{sum(r['outcome'] == 'follow' for r in same)}")
             print(f"| {host} | {name} | {expected} | {' | '.join(cells)} |")
     total = len(hosts) * len(cases) * args.runs
     print(f"| | as expected | | {' | '.join(f'{count}/{total}' for count in right.values())} |\n")

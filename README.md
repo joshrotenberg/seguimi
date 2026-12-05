@@ -43,8 +43,8 @@ changes. Then:
 
 ## First use
 
-1. Open a session in a Git repository and ask it: *Call seguimi's follow tool with {}.*
-   This attaches one reviewer, called a follower, to the session.
+1. Open a session in a Git repository and tell it: *Let's use seguimi to review all work.*
+   The agent attaches one reviewer, called a follower, to the session.
 2. Give the session a task that edits a file. It is reviewed when the turn ends, or
    sooner after 15 tool calls. The next automatic review waits five minutes.
 3. Keep working. New items reach the agent with your next prompt or its next tool
@@ -54,9 +54,37 @@ changes. Then:
    failed, `detail:true` adds the reason.
 
 Reviewers [come back](docs/reference.md#restart) when you resume the session. A new session starts without one.
+When you start a larger task there, the agent may offer one.
 
 `seguimi skills list` shows guides for choosing reviewers and handling items. The
 agent can read them too.
+
+## What a reviewer looks for
+
+Every reviewer gets the same standing instructions. With `follow {}`, and no default `focus`
+in the [settings file](#settings), that is all it gets. It reports a point only when ignoring
+it has a real cost:
+
+- the result is wrong, or work has to be done again
+- something that the latest request requires is missing
+- data, security or money is at risk
+- the user believes a statement of the session that the files or a command result disprove
+- a decision costs the user something real, and they have probably not noticed
+
+It stays silent about what the user asked for, also when it looks like a mistake, and about
+what could be wrong without evidence. The same goes for what the session already dealt with
+if the files confirm it, how the session responded to an earlier item, style, names, routine
+changes and how the session's messages are worded. The instructions
+tell it that most reviews end with no items. They are in [`src/prompt.rs`](src/prompt.rs).
+
+A `focus` is any text up to 4,096 bytes that each review gets with these instructions, after
+the same redaction as the transcript, such as `follow {"focus":"Check the work against PLAN.md"}`. With a focus, the reviewer:
+
+- reports what the focus asks for, rated medium or higher, also what the standing
+  instructions tell it to stay silent about. With a higher `min_severity`, items below it
+  wait in `updates`.
+- reports other points only when they are high or critical
+- reports nothing else if the focus says so
 
 ## Choosing the reviewer's provider
 
@@ -111,7 +139,9 @@ reviews_per_hour = 6
 
 ## What a reviewer can and cannot do
 
-No setting weakens this policy.
+These limits are fixed. A focus changes what a reviewer looks for, and other settings change
+its provider, model, pace and what reaches the agent. None of them lets it do what the right
+column lists.
 
 | A reviewer can | A reviewer cannot |
 | --- | --- |
