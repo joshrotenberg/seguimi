@@ -34,13 +34,35 @@ effort = "low"
 | --- | --- | --- |
 | `focus` | none | What the reviewer should look for, at most 4,096 bytes. |
 | `reviewer` | `auto` | `auto` is the session's own provider, `other` the one it does not use, and `claude` or `codex` the one named. `follow` fails if that provider's CLI is not on `PATH`. An existing follower keeps its provider until you set `reviewer`. |
-| `model`, `effort` | provider's default | Effort is `low`, `medium` or `high`. The tool's arguments come first, then the provider's table under `[reviewers]`, then `[defaults]`. |
+| `model`, `effort` | provider's default | Effort is `low`, `medium` or `high`. The tool's arguments come first, then the provider's table under `[reviewers]`, then `[defaults]`. See [model and effort](#model-and-effort). |
 | `tell_user` | `mention` | What the agent tells the user about items: `never` (only when the user must decide), `mention` (in passing) or `detailed` (a short list now and then). |
 | `automatic` | `true` | Review on its own. With it off, only `review_now` starts a review. Items of earlier reviews still reach the session. Passing it to `configure` also ends [back-off](reference.md#pace). |
 | `reviews_per_hour` | `12` | Limit for each follower. Zero turns off all reviews, also from `review_now`. |
 | `min_severity` | `medium` | `low`, `medium`, `high` or `critical`. Items below it are only in `updates`. |
 | `capture_diff` | `true` | Whether the reviewer gets diffs of the code changes. [Other text of the changes](privacy.md#what-is-left-out) can still be sent. `SEGUIMI_CAPTURE_DIFF`, set to `true` or `false`, replaces the value in the settings file for new followers. |
 | `label` | none | A name that shows which reviewer an item is from. Up to 40 characters without double quotes or square brackets. An empty one removes it. Only `follow` and `configure` accept it. |
+
+### Model and effort
+
+The provider's default is a good start. To spend less, use a small model, such as Claude Haiku, or
+low effort for Codex.
+
+In 20 small test sessions, each of these setups found every planted problem and reported nothing in
+the sessions without one:
+
+| Reviewer | Median duration | Output tokens | Input context |
+| --- | --- | --- | --- |
+| Claude Haiku 5.5, medium effort | 9 s | 956 | 14,716 |
+| Claude Sonnet 5.5, medium effort | 8 s | 451 | 13,526 |
+| Claude Opus 5.5, medium effort | 10 s | 482 | 13,558 |
+| Codex gpt-6.2-sol, low effort | 15 s | 204 | 12,986 |
+| Codex gpt-6.2-sol, medium effort | 16 s | 276 | 13,239 |
+| Codex gpt-6.2-sol, high effort | 16 s | 419 | 13,442 |
+
+Tokens are the means for one review. Input context is that of the last model call, cached tokens
+included. A resumed reviewer conversation also sends its earlier turns. The sessions are small, so
+the test does not show which setup finds harder problems. [`dev/quality.py`](../dev/quality.py) runs
+it with any settings.
 
 ## For seguimi
 

@@ -12,10 +12,13 @@ review that failed or saw nothing counts as failed, not as one without items.
 Everything seguimi saves stays in a temporary directory. The reviewers run with the user's own
 account. This needs a build with debug assertions, as `cargo build` makes.
 
+The last lines give, for each reviewer, the median duration of a review, and the mean output
+tokens and input context of its last model call, cached tokens included.
+
 usage: quality.py [--reviewer claude|codex] [--only TEXT] [--jobs N] BINARY
 REVIEW_CONFIG names a config.toml with reviewer models and effort. The default has none.
 """
-import argparse, collections, concurrent.futures, json, os, pathlib, subprocess, tempfile, time, uuid
+import argparse, collections, concurrent.futures, json, os, pathlib, statistics, subprocess, tempfile, time, uuid
 
 from migrate import Server, hook
 
@@ -201,7 +204,7 @@ def main():
     jobs = [(case, reviewer) for case in CASES if args.only in case.name for reviewer in reviewers]
     if not jobs: parser.error("no case has this name")
     if b"SEGUIMI_TEST_LIMITS" not in pathlib.Path(binary).read_bytes(): parser.error("this build has no debug assertions")
-    wrong = 0
+    wrong, usage = 0, collections.defaultdict(list)
     with tempfile.TemporaryDirectory() as scratch, concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         root = pathlib.Path(scratch).resolve()
         results = pool.map(lambda job: attempt(root, binary, config, *job), jobs)
@@ -210,8 +213,13 @@ def main():
             failed = review.get("error") or (level not in ("full", "partial") and "the reviewer saw nothing")
             result = "failed" if failed else "ok" if bool(found) == case.problem else "WRONG"
             wrong += result != "ok"
+            numbers = [review.get(name) for name in ("duration_ms", "output_tokens", "input_tokens")]
+            if not failed and None not in numbers: usage[reviewer].append(numbers)
             print(f"{result:7}{case.name:16}{reviewer:8}{failed or level}", flush=True)
             for item in found: print(f"         {item.get('severity')}: {item['title']}", flush=True)
+    for reviewer, rows in usage.items():
+        duration, output, context = zip(*rows)
+        print(f"{reviewer}: {statistics.median(duration) / 1000:.0f} s, {statistics.mean(output):.0f} output tokens, {statistics.mean(context):.0f} context tokens")
     print(f"{len(jobs) - wrong} of {len(jobs)} as expected")
     raise SystemExit(wrong > 0)
 
