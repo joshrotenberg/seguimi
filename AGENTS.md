@@ -28,7 +28,7 @@ Run all four before every push. CI runs them on macOS and Linux.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo +1.90 check --all-targets
+cargo +1.95 check --all-targets
 ```
 
 ## Rules
