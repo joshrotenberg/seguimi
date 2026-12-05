@@ -8797,6 +8797,9 @@ fn the_skill_and_the_server_say_when_to_offer_a_reviewer() {
             "{text}"
         );
     }
+    // An agent that skips the skill still asks first, and a project's line wins.
+    assert!(instructions.contains("Call follow only after they agree"));
+    assert!(instructions.contains("do what it says instead of offering"));
     for name in ["setup", "patterns", "items"] {
         assert!(instructions.contains(&format!("seguimi://skills/{name}")));
     }
