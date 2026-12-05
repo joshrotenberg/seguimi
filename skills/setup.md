@@ -11,8 +11,8 @@ The `seguimi` skill has the same steps. Do not repeat what you did there, and ne
 
 This comes before a line about seguimi in the project's instructions. A yes to your own offer follows step 5 of the offer instead. Do the rest of the user's message as usual.
 
-1. Call `followers`. If an active reviewer has no focus, or a focus that covers what the user asked for, and is of the provider they named, if they named one, tell them and add none.
-2. If only reviewers with another focus or provider are active, ask whether to add one or to change a focus with `configure`, and add none until they answer.
+1. Call `followers`. If an active reviewer is of the provider the user named, if they named one, and has no focus or a focus that covers what they asked for, tell them and add none.
+2. If the user named a provider that no active reviewer has, go to step 3. If only reviewers with another focus are active, ask whether to add one or to change a focus with `configure`, and add none until they answer.
 3. Call `follow {}`. Each call adds another reviewer. Pass a focus only for a concern the user named, and `reviewer` only if they named a provider. A focus about the current task would narrow the reviewer for the rest of the session. Without a focus, the reviewer uses its standing instructions, or the default focus if the settings file has one.
 4. It reviews the work from now on. If the user wants earlier work reviewed too, name the files or commits in a focus, and tell them that a focus also narrows what it reports.
 5. If there is work to review already, call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`.
@@ -23,7 +23,7 @@ This comes before a line about seguimi in the project's instructions. A yes to y
 2. Call `followers`. If one is active, leave it as it is and skip the rest.
 3. Do the user's task. Do not wait for an answer, and do not call `follow` yet.
 4. End the reply that reports the work with the offer, in one or two sentences. Recommend one focus that fits the task, and say that reviews use the user's account.
-5. If the user agrees, call `follow {"focus":"Tests and error handling"}`. If the work is already committed, name the commits in the focus. If there is work to review already, then call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`. If they do not want to be asked in this project, offer to record that (below).
+5. If the user agrees, call `follow` with the focus you offered, such as `{"focus":"Tests and error handling"}`. If the work is already committed, name the commits in the focus. If there is work to review already, then call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`. If they do not want to be asked in this project, offer to record that (below).
 
 ## Record the choice
 
