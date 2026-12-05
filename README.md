@@ -1,7 +1,7 @@
 # seguimi
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
-[![Rust 1.90+](https://img.shields.io/badge/rust-1.90%2B-orange)](Cargo.toml)
+[![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange)](Cargo.toml)
 
 seguimi attaches independent reviewers to a running Claude Code or Codex session.
 A reviewer is a separate Claude Code or Codex process. It reads the work as it
@@ -17,7 +17,7 @@ cannot change anything.
 You need:
 
 - macOS or Linux. Real sessions were tested on macOS only.
-- Rust 1.90 or newer.
+- Rust 1.95 or newer.
 - Claude Code or Codex, on `PATH` and signed in. One is enough.
 
 ```sh
