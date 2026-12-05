@@ -181,7 +181,8 @@ The prompt goes to the process on stdin, in this order:
 4. What was already raised: the follower's own items with their status, the reasons for
    dismissals, and the titles of open items from the session's other followers. At most 8 KiB.
 5. The trigger, whether the turn is still running, the focus, and the latest user request (at most
-   8 KiB).
+   8 KiB). The standing instructions say how a focus changes what to report. Without one, they
+   apply as they are.
 6. Assistant text and tool calls with their results. One text has at most 4 KiB, one tool input or
    output 2 KiB, and all of it 24 KiB. The oldest is left out first.
 7. The uncommitted changes and the commits since the last review, together at most 32 KiB. When

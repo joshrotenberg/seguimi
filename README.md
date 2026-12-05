@@ -59,6 +59,27 @@ Reviewers [come back](docs/reference.md#restart) when you resume the session. A 
 `seguimi skills list` shows guides for choosing reviewers and handling items. The
 agent can read them too.
 
+## What a reviewer looks for
+
+Every reviewer gets the same standing instructions, and with `follow {}` that is all it
+gets. It reports a point only when ignoring it has a real cost:
+
+- the result is wrong, or work has to be done again
+- something the user asked for is missing
+- data, security or money is at risk
+- the session claims something that the files or a command result disprove
+- a decision costs the user something, and they have probably not noticed
+
+It leaves out style, names, routine changes and what the user asked for on purpose. Most
+reviews have no items. The instructions are in [`src/prompt.rs`](src/prompt.rs).
+
+A `focus` is any text up to 4,096 bytes that is added to these instructions, such as
+`follow {"focus":"Check the work against PLAN.md"}`. With a focus, the reviewer:
+
+- reports what the focus asks for, also what the standing instructions leave out, such as style
+- reports other points only when they are high or critical
+- reports nothing else if the focus says so
+
 ## Choosing the reviewer's provider
 
 | `reviewer` | Provider |
@@ -112,7 +133,8 @@ reviews_per_hour = 6
 
 ## What a reviewer can and cannot do
 
-No setting weakens this policy.
+These limits are fixed. Settings and a focus change what a reviewer looks for, but none of
+them lets it do what the right column lists.
 
 | A reviewer can | A reviewer cannot |
 | --- | --- |
