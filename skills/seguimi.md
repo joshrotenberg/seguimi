@@ -9,10 +9,10 @@ A reviewer (a follower) is a separate Claude Code or Codex session. It reads thi
 
 ## When the user asks for a reviewer
 
-This comes before a line about seguimi in the project's instructions.
+This comes before a line about seguimi in the project's instructions. A yes to your own offer follows step 5 of the offer instead. Do the rest of the user's message as usual.
 
-1. Call `followers`. If an active reviewer has no focus, or a focus that covers what the user asked for, tell them and stop.
-2. If only reviewers with another focus are active, ask whether to add one or to change a focus with `configure`, and stop until they answer.
+1. Call `followers`. If an active reviewer has no focus, or a focus that covers what the user asked for, and is of the provider they named, if they named one, tell them and add none.
+2. If only reviewers with another focus or provider are active, ask whether to add one or to change a focus with `configure`, and add none until they answer.
 3. Call `follow {}`. Each call adds another reviewer. Pass a focus only for a concern the user named, and `reviewer` only if they named a provider. A focus about the current task would narrow the reviewer for the rest of the session. Without a focus, the reviewer uses its standing instructions, or the default focus if the settings file has one.
 4. It reviews the work from now on. If the user wants earlier work reviewed too, name the files or commits in a focus, and tell them that a focus also narrows what it reports.
 5. If there is work to review already, call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`.

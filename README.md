@@ -77,11 +77,12 @@ if the files confirm it, how the session responded to an earlier item, style, na
 changes and how the session's messages are worded. The instructions
 tell it that most reviews end with no items. They are in [`src/prompt.rs`](src/prompt.rs).
 
-A `focus` is any text up to 4,096 bytes that each review gets with these instructions, such
-as `follow {"focus":"Check the work against PLAN.md"}`. With a focus, the reviewer:
+A `focus` is any text up to 4,096 bytes that each review gets with these instructions, after
+the same redaction as the transcript, such as `follow {"focus":"Check the work against PLAN.md"}`. With a focus, the reviewer:
 
 - reports what the focus asks for, rated medium or higher, also what the standing
-  instructions tell it to stay silent about
+  instructions tell it to stay silent about. With a higher `min_severity`, items below it
+  wait in `updates`.
 - reports other points only when they are high or critical
 - reports nothing else if the focus says so
 
@@ -139,7 +140,8 @@ reviews_per_hour = 6
 ## What a reviewer can and cannot do
 
 These limits are fixed. A focus changes what a reviewer looks for, and other settings change
-its provider, model and pace. None of them lets it do what the right column lists.
+its provider, model, pace and what reaches the agent. None of them lets it do what the right
+column lists.
 
 | A reviewer can | A reviewer cannot |
 | --- | --- |
