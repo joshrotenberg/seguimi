@@ -374,8 +374,8 @@ reading the whole disk. Claude deny rules are not imported.
 
 ## Reply
 
-A reply is a JSON object with `items` and `coverage`. The schema requires every field, and the
-optional ones can be null.
+A reply is a JSON object with `items`, `more` and `coverage`. The schema requires every field, and
+the optional ones can be null.
 
 | Field | Values |
 | --- | --- |
@@ -384,12 +384,13 @@ optional ones can be null.
 | `title`, `detail` | one sentence, and Markdown |
 | `evidence` | text, a list of paths and lines, or null |
 | `fingerprint` | a short stable name for the point, or null |
+| `more` | whether the limit of three items made the reviewer leave something out |
 | `coverage` | `level` (`full`, `partial` or `none`), a `reason`, and in `commands` whether the reviewer's commands ran |
 
-The first three items are kept, and the rest are counted. seguimi changes the coverage only
-downwards, when it knows that the reviewer saw less than it said. If no command could run, `full`
-becomes `partial`. The reviewer reports that itself, because Claude Code's result does not have the
-results of commands.
+The first three items are kept, and the rest are counted. Extra items also set `more`. seguimi
+changes the coverage only downwards, when it knows that the reviewer saw less than it said. If no
+command could run, `full` becomes `partial`. The reviewer reports that itself, because Claude Code's
+result does not have the results of commands.
 
 A reply that does not follow the schema is read as far as possible. If nothing in it can be read,
 the reviewer is asked once more in the same conversation. `warnings` on the review says what was
@@ -410,6 +411,11 @@ Each reported item is compared with the follower's earlier ones by its fingerpri
 | Resolved later | Dropped. The review may not have seen the fix. |
 | Dismissed, acknowledged, or a delivered note | Dropped. |
 | Expired | It reopens. |
+
+A report that reopens an item, or asks the agent to consult the user, replaces the item's text. The
+earlier text becomes a comment, so a build that does not know this still shows both. The fingerprint
+stays the first one. A finding stays a finding, and the higher severity is kept, so a new report cannot
+keep the item from the session.
 
 The limit on reopening stops a reviewer and an agent that disagree from going on for ever.
 
@@ -452,7 +458,8 @@ condition is reported once until it clears.
 The [reference](docs/reference.md#saved-state) says where the state is.
 
 - **Journal.** `journal.db` uses SQLite in WAL mode and needs a local disk. Followers and items are
-  JSON documents. Fields that a build does not know survive when it saves a document.
+  JSON documents. Fields that a build does not know survive when it saves a document. Records of tool
+  results are saved without waiting for the disk, so a power failure can lose the last ones.
 - **Leases.** Each running follower holds an operating system lock. It ends with the process, so a
   crash leaves no stale lease. Two servers cannot run the same follower.
 - **Restore.** A new server looks for the followers of its session and starts them again. If
@@ -497,6 +504,8 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
   for Codex no project instructions or skills.
 - Normal reviews by both providers keep `full` coverage with the `commands` field (Claude Code
   2.1.337, codex-cli 0.173.0).
+- With both providers (Claude Code 2.1.337, codex-cli 0.173.0), a reviewer that finds six bugs reports
+  three and says that there is more, and a half-fixed item reopens with the new evidence.
 - The settings that keep the sign-in variables from the commands of a reviewer (Claude Code 2.1.337,
   codex-cli 0.173.0). Commands of both reviewers see none of them, and did before. Both still sign in.
   For Claude, writes, private files, the network and local sockets are still refused to commands. For

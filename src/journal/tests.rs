@@ -56,6 +56,23 @@ fn an_error_names_the_path_that_cannot_be_written() {
 }
 
 #[test]
+fn only_the_log_is_saved_without_waiting_for_the_disk() {
+    let (_root, _path, journal, id) = journal();
+    let synchronous = || {
+        let query = "PRAGMA synchronous";
+        let read =
+            |connection: &mut Connection| Ok(connection.query_row(query, [], |row| row.get(0))?);
+        journal.with::<i64>(WAIT, read).unwrap()
+    };
+    const NORMAL: i64 = 1;
+    const FULL: i64 = 2;
+    journal.add_io(1, "{}").unwrap().unwrap();
+    assert_eq!(synchronous(), NORMAL);
+    paused(&journal, id, true).unwrap().unwrap();
+    assert_eq!(synchronous(), FULL);
+}
+
+#[test]
 fn servers_starting_together_create_one_journal() {
     let root = tempfile::tempdir().unwrap();
     let open = || Journal::open(root.path().join("journal.db")).unwrap();

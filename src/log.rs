@@ -43,6 +43,9 @@ pub enum Event {
     /// The result of one of seguimi's tools.
     Tool {
         tool: String,
+        /// From the call to the result. It includes the wait for followers that start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
         #[serde(flatten)]
         size: Size,
     },
@@ -201,7 +204,15 @@ mod tests {
         let log = Log::new(dir.path());
         let write = || {
             let (tool, size) = ("updates".to_owned(), Size::default());
-            log.write(&Entry::new(None, None, Event::Tool { tool, size }));
+            log.write(&Entry::new(
+                None,
+                None,
+                Event::Tool {
+                    tool,
+                    duration_ms: None,
+                    size,
+                },
+            ));
         };
         assert!(log.read(0).unwrap().is_empty());
         log.rotate().unwrap();

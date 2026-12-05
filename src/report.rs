@@ -74,6 +74,9 @@ struct Counts {
     push_seconds_by_trigger: BTreeMap<String, Mean>,
     hooks: Added,
     tools: Added,
+    /// Tool calls that took long, by tool.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    slow_tools: BTreeMap<String, Slow>,
     /// Clock hours in which a session had an entry.
     #[serde(serialize_with = "length")]
     hours: BTreeSet<(String, u64)>,
@@ -117,6 +120,22 @@ struct Added {
     size: Size,
     lines_per_hour: usize,
     bytes_per_hour: usize,
+}
+
+/// A tool call that takes longer is slow. Most take a few milliseconds.
+const SLOW_MS: u64 = 2000;
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct Slow {
+    calls: usize,
+    longest_ms: u64,
+}
+
+impl Slow {
+    fn merge(&mut self, other: Self) {
+        self.calls += other.calls;
+        self.longest_ms = self.longest_ms.max(other.longest_ms);
+    }
 }
 
 fn length<S: Serializer>(
@@ -182,7 +201,21 @@ impl Counts {
                 }
                 self.hooks.size += *size;
             }
-            Event::Tool { size, .. } => self.tools.size += *size,
+            Event::Tool {
+                tool,
+                duration_ms,
+                size,
+            } => {
+                self.tools.size += *size;
+                // `review_now` can be asked to wait.
+                if let Some(longest_ms) = duration_ms.filter(|ms| *ms >= SLOW_MS)
+                    && tool != "review_now"
+                {
+                    let slow = self.slow_tools.entry(tool.clone()).or_default();
+                    let calls = 1;
+                    slow.merge(Slow { calls, longest_ms });
+                }
+            }
         }
     }
 
@@ -247,6 +280,17 @@ impl Counts {
                 number(self.output_tokens.value()),
                 number(self.prompt_bytes.value()),
             );
+        }
+        if !self.slow_tools.is_empty() {
+            let parts: Vec<_> = self
+                .slow_tools
+                .iter()
+                .map(|(tool, slow)| {
+                    let seconds = slow.longest_ms as f64 / 1000.0;
+                    format!("{tool} {} (longest {seconds:.1} s)", slow.calls)
+                })
+                .collect();
+            let _ = writeln!(out, "  slow tool calls: {}", parts.join(", "));
         }
         let _ = writeln!(
             out,
@@ -330,6 +374,9 @@ impl Counts {
             for (name, mean) in from {
                 into.entry(name).or_default().merge(mean);
             }
+        }
+        for (tool, slow) in other.slow_tools {
+            self.slow_tools.entry(tool).or_default().merge(slow);
         }
         self.rejected += other.rejected;
         self.hooks.size += other.hooks.size;

@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde_json::Value;
+use tokio::time::Instant;
 use tower::Service as TowerService;
 use tower_mcp::{
     JsonRpcError, McpRouter, ResourceBuilder, ResourceTemplateBuilder, RouterRequest,
@@ -13,7 +14,7 @@ use tower_mcp::{
     protocol::{McpRequest, McpResponse, ReadResourceResult},
 };
 
-use super::App;
+use super::{App, CALLED_AT};
 use crate::{
     Result,
     documents::{self, View},
@@ -194,7 +195,7 @@ impl TowerService<RouterRequest> for Service {
         };
         let mut router = self.router.clone();
         let app = self.app.clone();
-        Box::pin(async move {
+        let answer = async move {
             if matches!(request.inner, McpRequest::CallTool(_))
                 && let Some(meta) = request.request_meta()
             {
@@ -223,6 +224,7 @@ impl TowerService<RouterRequest> for Service {
                 }
             }
             Ok(response)
-        })
+        };
+        Box::pin(CALLED_AT.scope(Instant::now(), answer))
     }
 }
