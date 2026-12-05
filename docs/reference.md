@@ -219,9 +219,11 @@ Uninstalling keeps this state, the [settings file](settings.md), and the reviewe
 the history of Claude Code or Codex.
 
 The journal also records the times, counts, sizes, IDs and directories of reviews,
-hook output and tool results. `seguimi report [--days N] [--json]` counts them, for 7
-days by default. When the journal is busy, they go to `review-log.jsonl`. `unfollow`
-leaves the follower's items out of the report.
+hook output and tool results. When the journal is busy, they go to
+`review-log.jsonl`. `seguimi report [--days N] [--json]` counts them, for 7 days by
+default. `unfollow` leaves the follower's items out of the report. Tool calls that
+took two seconds or more are listed as slow, except `review_now`, which can be asked
+to wait.
 
 `seguimi --version` prints the version, the commit and whether the tree was clean. A
 build without Git metadata takes the commit from `SEGUIMI_BUILD_COMMIT` or

@@ -449,7 +449,8 @@ condition is reported once until it clears.
 The [reference](docs/reference.md#saved-state) says where the state is.
 
 - **Journal.** `journal.db` uses SQLite in WAL mode and needs a local disk. Followers and items are
-  JSON documents. Fields that a build does not know survive when it saves a document.
+  JSON documents. Fields that a build does not know survive when it saves a document. Records of tool
+  results are saved without waiting for the disk, so a power failure can lose the last ones.
 - **Leases.** Each running follower holds an operating system lock. It ends with the process, so a
   crash leaves no stale lease. Two servers cannot run the same follower.
 - **Restore.** A new server looks for the followers of its session and starts them again. If

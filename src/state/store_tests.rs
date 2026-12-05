@@ -391,7 +391,15 @@ fn the_review_log_takes_session_input_that_finds_the_journal_busy() {
         other.execute_batch(lock).unwrap();
         let size = log::Size::of(lock);
         let tool = "updates".to_owned();
-        store.record(log::Entry::new(None, None, log::Event::Tool { tool, size }));
+        store.record(log::Entry::new(
+            None,
+            None,
+            log::Event::Tool {
+                tool,
+                duration_ms: None,
+                size,
+            },
+        ));
     }
     assert_eq!(store.log().read(0).unwrap().len(), 1);
     assert_eq!(store.entries(0).unwrap().len(), 2);
@@ -523,6 +531,7 @@ fn old_history_is_removed_and_old_open_items_expire() {
         .unwrap();
     let tool = log::Event::Tool {
         tool: "updates".to_owned(),
+        duration_ms: None,
         size: log::Size::of("one line"),
     };
     store.record(log::Entry::new(None, None, tool));

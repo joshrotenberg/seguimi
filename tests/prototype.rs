@@ -8809,6 +8809,44 @@ fn report(fixture: &Fixture, args: &[&str]) -> String {
 }
 
 #[test]
+fn the_report_shows_slow_tool_calls() {
+    let fixture = Fixture::new();
+    let mut peer = Peer::start(&fixture, |_| {});
+    peer.tool("followers", json!({}));
+    assert!(log_events(&fixture, "tool")[0]["duration_ms"].is_u64());
+    assert!(!report(&fixture, &[]).contains("slow tool calls"));
+
+    let mut entry = log_events(&fixture, "tool")[0].clone();
+    let mut add = |tool: &str, duration: Option<u64>| {
+        entry["tool"] = json!(tool);
+        match duration {
+            Some(duration) => entry["duration_ms"] = json!(duration),
+            // Older builds did not record it.
+            None => drop(entry.as_object_mut().unwrap().remove("duration_ms")),
+        }
+        let insert = "INSERT INTO session_io (at, entry) VALUES (?1, ?2)";
+        let row = rusqlite::params![entry["at"].as_i64().unwrap(), entry.to_string()];
+        fixture.journal().execute(insert, row).unwrap();
+    };
+    add("item", Some(31_000));
+    add("item", Some(4_000));
+    // It can be asked to wait.
+    add("review_now", Some(60_000));
+    add("updates", None);
+    let text = report(&fixture, &[]);
+    assert!(
+        text.contains("slow tool calls: item 2 (longest 31.0 s)\n"),
+        "{text}"
+    );
+    let json: Value = serde_json::from_str(&report(&fixture, &["--json"])).unwrap();
+    assert_eq!(
+        json["total"]["slow_tools"],
+        json!({"item":{"calls":2, "longest_ms":31_000}})
+    );
+    assert!(peer.close().unwrap().success());
+}
+
+#[test]
 fn manual_reviews_say_how_they_ended_and_the_report_counts_them() {
     let fixture = Fixture::new();
     let path = fixture.transcript("claude");

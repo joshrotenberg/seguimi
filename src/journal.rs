@@ -317,9 +317,13 @@ impl Journal {
         self.read(|transaction| work(&Rows(transaction)))
     }
 
-    /// Adds what came into a session. Returns `None` when the journal is busy.
+    /// Adds what came into a session. Returns `None` when the journal is busy. It does
+    /// not wait for the disk, because every tool call does this before it answers. A
+    /// power failure can lose the entry.
     pub fn add_io(&self, at: u64, entry: &str) -> Result<Option<()>> {
-        self.batch(|rows| rows.add_io(at, entry))
+        self.commit(false, "NORMAL", |transaction| {
+            Rows(transaction).add_io(at, entry).map(Some)
+        })
     }
 
     /// What was recorded of reviews and session input since `after`.
@@ -459,8 +463,18 @@ impl Journal {
         blocking: bool,
         work: impl FnOnce(&Transaction) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        self.commit(blocking, "FULL", work)
+    }
+
+    fn commit<T>(
+        &self,
+        blocking: bool,
+        synchronous: &str,
+        work: impl FnOnce(&Transaction) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         let wait = if blocking { WAIT } else { HOOK_WAIT };
         let result = self.with(wait, |connection| {
+            connection.pragma_update(None, "synchronous", synchronous)?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // Another server can migrate the journal while this one runs.
