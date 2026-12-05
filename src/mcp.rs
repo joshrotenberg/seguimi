@@ -1941,8 +1941,9 @@ bug to find and fix, security-sensitive code or backlog) and this session has no
 load the seguimi skill, or read seguimi://skills/setup, before the first edit. That work then ends \
 with one step: the reply that reports it offers a reviewer once in the session, in one or two \
 sentences, with one focus that fits the task, and says that reviews use the user's account. Call \
-follow only after they agree or if the project's instructions file says so. A line about seguimi \
-in that file comes before your own offer. Do not offer one in a subagent or after the user said no.
+follow only after they agree or if the project's instructions file says so. If that file has a \
+line about seguimi, do what it says instead of offering. Not for questions, small edits or planning \
+only, in a subagent, or after the user said no.
 
 Read seguimi://skills/items when a line starts with [seguimi], and seguimi://skills/patterns \
 for settings.";
