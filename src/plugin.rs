@@ -148,16 +148,23 @@ fn read_settings(path: &Path, limit: u64) -> Option<Value> {
     }
 }
 
-/// Whether any command in a hooks setting runs `seguimi hook`.
+/// Whether any command in a host's hooks setting runs `seguimi hook`.
+fn has_hooks(hooks: &Value) -> bool {
+    match hooks {
+        // Codex records trusted hooks in `[hooks.state]`, keyed by names like
+        // `seguimi@seguimi-local:hooks/hooks.json:stop:0:0`. They are not hooks.
+        Value::Object(events) => events
+            .iter()
+            .any(|(event, groups)| event != "state" && has_hook(groups)),
+        _ => has_hook(hooks),
+    }
+}
+
 fn has_hook(value: &Value) -> bool {
     match value {
         Value::String(text) => text.contains("seguimi") && text.contains(" hook"),
         Value::Array(values) => values.iter().any(has_hook),
-        // Codex records trusted hooks in `[hooks.state]`, keyed by names like
-        // `seguimi@seguimi-local:hooks/hooks.json:stop:0:0`. They are not hooks.
-        Value::Object(values) => values
-            .iter()
-            .any(|(key, value)| key != "state" && has_hook(value)),
+        Value::Object(values) => values.values().any(has_hook),
         _ => false,
     }
 }
@@ -176,7 +183,7 @@ fn has_server(servers: &Value) -> bool {
 
 /// Whether a settings file has seguimi's hooks.
 fn hooks_in(path: &Path, limit: u64) -> bool {
-    read_settings(path, limit).is_some_and(|settings| has_hook(&settings["hooks"]))
+    read_settings(path, limit).is_some_and(|settings| has_hooks(&settings["hooks"]))
 }
 
 /// The current directory and its parents up to the Git root, starting with the current one.
@@ -380,7 +387,6 @@ impl Host {
     }
 
     fn uninstall(&self, dry_run: bool) -> Result<()> {
-        let _lock = if dry_run { None } else { Some(self.lock()?) };
         // Codex cannot list anything once a package folder is gone, but can still remove it.
         let installed = self.installed().map_or(true, |plugin| plugin.is_some());
         let registered = self.plugin(&["marketplace", "list"]).map_or(true, |list| {
@@ -390,6 +396,7 @@ impl Host {
             println!("{}: the plugin is not installed", self.name);
             return Ok(());
         }
+        let _lock = if dry_run { None } else { Some(self.lock()?) };
         if installed {
             let remove = match self.provider {
                 HostProvider::Claude => "uninstall",
@@ -440,13 +447,18 @@ impl Host {
             HostProvider::Codex => ("CODEX_HOME", ".codex"),
         };
         let path = config::home_dir(variable, fallback)?;
-        // The folder may not exist yet, so only its parent is resolved, as in /tmp on macOS.
-        let path = match (path.parent(), path.file_name()) {
-            (Some(parent), Some(name)) => fs::canonicalize(parent)
-                .map(|parent| parent.join(name))
-                .unwrap_or(path),
-            _ => path,
-        };
+        // The host may create the folder later, so a missing one has only its parent resolved,
+        // as /tmp on macOS.
+        let path = fs::canonicalize(&path)
+            .ok()
+            .or_else(|| {
+                Some(
+                    fs::canonicalize(path.parent()?)
+                        .ok()?
+                        .join(path.file_name()?),
+                )
+            })
+            .unwrap_or(path);
         path.to_str().map(str::to_owned)
     }
 
@@ -460,8 +472,15 @@ impl Host {
             .truncate(false)
             .write(true)
             .open(path)?;
-        file.lock()?;
-        Ok(file)
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) => Err(format!(
+                "another install or uninstall of the {} plugin is running. Try again when it ends.",
+                self.name
+            )
+            .into()),
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 
     /// The profiles that installed the package in this folder and still exist. Installs by
@@ -666,7 +685,7 @@ impl Host {
                 let home = config::home_dir("CODEX_HOME", ".codex");
                 // Codex reads hooks from hooks.json and from a [hooks] table in config.toml.
                 let has_setup = |settings: &Value| {
-                    has_server(&settings["mcp_servers"]) || has_hook(&settings["hooks"])
+                    has_server(&settings["mcp_servers"]) || has_hooks(&settings["hooks"])
                 };
                 if let Some(home) = &home {
                     let hooks = home.join("hooks.json");

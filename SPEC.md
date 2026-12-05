@@ -98,7 +98,7 @@ and `uninstall` look for one in these files, by a server named `seguimi`, a serv
   count.
 - Codex: each project with `trust_level = "trusted"` in `[projects]` of its `config.toml`, and the
   folders from such a project down to the current directory. Codex loads no `.codex` folder of an
-  untrusted project. The `[hooks.state]` table, where Codex records trusted hooks, is not a hook.
+  untrusted project. The `state` table at the top of `[hooks]`, where Codex records trusted hooks, is not a hook.
 
 Files in a repository are read only if they are regular files of at most 1 MiB, so a FIFO cannot
 block `status`. The user's files may have up to 64 MiB, because `.claude.json` keeps a history of
@@ -117,12 +117,13 @@ installed. When the Codex package is installed and current, `status` says to che
 sessions do not register.
 
 Each host profile (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`) has its own plugin list, but all profiles
-share the package folder. The folder's `profiles` file lists the profiles that installed it, as the
-path of the profile's folder with its parent resolved, because the host may create the folder
-itself. `install` records its profile after the host's commands. `uninstall` removes its own
-profile, drops profiles whose folder is gone, and deletes the package folder only when no other
-profile is left. Both hold `plugin/<host>.lock` next to the folder, and the list is replaced by a
-rename.
+share the package folder. The folder's `profiles` file lists the profiles that installed it, each
+as the resolved path of its folder. The host may create that folder itself, so a missing one has
+only its parent resolved, and `install` records its profile after the host's commands. `uninstall`
+removes its own profile, drops profiles whose folder is gone, and deletes the package folder only
+when no other profile is left. Both hold `plugin/<host>.lock` next to the folder, and a second
+install or uninstall of that host stops with a message. The lock file stays. The list is replaced
+by a rename.
 
 ## Sessions
 

@@ -8857,14 +8857,25 @@ fn plugin_install_sees_setups_by_hand_in_projects() {
         &claude_state,
         &json!({"projects": {project.to_str().unwrap(): {}, piped.to_str().unwrap(): {}}}),
     );
-    let (_, report) = plugin(&fixture, &["status", "--json"]);
+    let mut status = OwnedChild(
+        fixture
+            .command("plugin")
+            .args(["status", "--json"])
+            .spawn()
+            .unwrap(),
+    );
+    assert!(status.wait(WAIT).is_some(), "status waits on a FIFO");
+    let mut report = String::new();
+    let mut stdout = status.0.stdout.take().unwrap();
+    stdout.read_to_string(&mut report).unwrap();
     let report: Value = serde_json::from_str(&report).unwrap();
-    assert_eq!(
-        report["hosts"][0]["project_setup"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
+    let listed = report["hosts"][0]["project_setup"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let piped = piped.to_str().unwrap();
+    assert!(
+        !listed
+            .iter()
+            .any(|path| path.as_str().unwrap().starts_with(piped))
     );
     assert!(report["hosts"][0].get("manual_setup").is_none());
 
@@ -8957,6 +8968,20 @@ fn plugin_uninstall_keeps_a_package_that_another_profile_uses() {
         }
         plugin_in(&fixture, &[("CODEX_HOME", home)], &args)
     };
+    // Nothing to remove leaves no lock file.
+    let lock = root.join("data/seguimi/plugin/codex.lock");
+    assert!(codex(&first, &["uninstall"]).0);
+    assert!(!lock.exists());
+
+    // A second install at the same time stops at once.
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+    let (ok, refused) = codex(&first, &["install"]);
+    assert!(!ok, "{refused}");
+    assert!(refused.contains("another install or uninstall of the codex plugin is running"));
+    drop(held);
+
     assert!(codex(&first, &["install"]).0);
     assert!(codex(&second, &["install"]).0);
     // Installing again does not count a profile twice.
@@ -8989,6 +9014,24 @@ fn plugin_uninstall_keeps_a_package_that_another_profile_uses() {
     let (ok, removed) = codex(&second, &["uninstall"]);
     assert!(ok && removed.contains("codex: removed"), "{removed}");
     assert!(!package.exists());
+
+    // A linked profile folder is one profile, whichever path reaches it.
+    let dotfiles = root.join("dotfiles/codex");
+    fs::create_dir_all(&dotfiles).unwrap();
+    fs::create_dir_all(root.join("home")).unwrap();
+    std::os::unix::fs::symlink(&dotfiles, root.join("home/.codex")).unwrap();
+    assert!(plugin(&fixture, &["install", "--host", "codex"]).0);
+    assert!(codex(&dotfiles, &["install"]).0);
+    let profiles = fs::read_to_string(package.join("profiles")).unwrap();
+    assert_eq!(
+        profiles.lines().collect::<Vec<_>>(),
+        [dotfiles.to_str().unwrap()]
+    );
+    let (ok, removed) = plugin(&fixture, &["uninstall", "--host", "codex"]);
+    assert!(ok && removed.contains("codex: removed"), "{removed}");
+    assert!(!package.exists());
+    assert!(codex(&dotfiles, &["uninstall"]).0);
+    fs::remove_file(root.join("home/.codex")).unwrap();
 
     // A profile whose folder the host creates, behind a symbolic link, is still itself.
     let real = root.join("real");
