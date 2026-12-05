@@ -41,7 +41,8 @@ class Server:
         self.p = subprocess.Popen([binary, "mcp"], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(stderr, "w"), text=True, bufsize=1)
         self.lines, self.nid = queue.Queue(), 0
         threading.Thread(target=self.read, daemon=True).start()
-        init = self.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "migrate", "version": "0"}})
+        try: init = self.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "migrate", "version": "0"}})
+        except SystemExit: self.p.kill(); raise
         self.version = init["result"]["serverInfo"]["version"]
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
@@ -424,7 +425,8 @@ def phase(phase, binary, cwd, session, provider, reviewer, label, second=None):
     print(f"[{label} {phase}] server exit", server.close(), flush=True)
 
 
-if len(sys.argv) == 4 and sys.argv[1] == "items": items(*sys.argv[2:])
-elif len(sys.argv) == 4 and sys.argv[1] == "journal": journal(*sys.argv[2:])
-elif len(sys.argv) >= 8 and sys.argv[1] in ("phase1", "phase2"): phase(*sys.argv[1:9])
-else: sys.exit(__doc__)
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "items": items(*sys.argv[2:])
+    elif len(sys.argv) == 4 and sys.argv[1] == "journal": journal(*sys.argv[2:])
+    elif len(sys.argv) >= 8 and sys.argv[1] in ("phase1", "phase2"): phase(*sys.argv[1:9])
+    else: sys.exit(__doc__)
