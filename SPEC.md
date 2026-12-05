@@ -207,11 +207,14 @@ id_rsa*  id_ecdsa*  id_ed25519*
 .netrc  .pgpass  .npmrc  .pypirc  credentials  credentials.*
 ```
 
-Templates such as `.env.example` and source files such as `credentials.rs` are shown. For a
-Claude reviewer, files that its imported deny rules block are withheld too. All contents are
-withheld when importing the rules fails, or when Git does not name the working tree that they apply
-to. A settings file that cannot be read is not such a failure. Its rules are missing, and the files
-that they would block are shown.
+Templates such as `.env.example` and source files such as `credentials.rs` are shown. The
+[private paths](#both-providers) of the reviewer are withheld too, and for a Claude reviewer the
+files that its imported deny rules block. All contents are withheld when reading the rules fails, or
+when Git does not name the working tree that they apply to. A settings file that cannot be read is
+not such a failure. Its rules are missing, and the files that they would block are shown.
+
+A file whose name Git quotes, such as one with a backslash, is also withheld. Of commits that change
+only withheld files, the prompt says only that there were some.
 
 ## Reviewer policy
 
@@ -287,6 +290,9 @@ could match nothing.
   AWS or Google only when `CLAUDE_CODE_USE_BEDROCK` or `CLAUDE_CODE_USE_VERTEX` is on.
 - `SEGUIMI_REVIEWER_DEPTH`, which marks it as a reviewer.
 
+The settings below tell each CLI to keep the sign-in and endpoint variables from the commands that a
+reviewer runs.
+
 A variable with a password in a URL is always left out. One that is not for sign-in is also left
 out when its value looks like a secret. The exact names are in `src/reviewer.rs`.
 
@@ -311,6 +317,7 @@ Reviews use print mode with JSON output and a JSON Schema.
 | `sandbox.enabled`, `sandbox.failIfUnavailable` | `true` |
 | `sandbox.allowUnsandboxedCommands` | `false` |
 | `sandbox.autoAllowBashIfSandboxed` | `true` |
+| `sandbox.credentials.envVars` | `deny` for the sign-in and endpoint variables |
 | `sandbox.filesystem.denyRead` | the private paths and files |
 | `sandbox.filesystem.denyWrite` | `//**`, the working directory, and `/tmp/claude-UID/-*`, also under `/private/tmp` |
 | `sandbox.network` | no allowed domains, no Unix sockets, no local binding |
@@ -349,6 +356,7 @@ Reviews use `codex exec` and `codex exec resume` with `--ignore-user-config`, `-
 | `agents.enabled` | `false` |
 | `project_doc_max_bytes` | `0`, so that the project's `AGENTS.md` is not loaded |
 | `skills.include_instructions` | `false` |
+| `shell_environment_policy.exclude` | the sign-in and endpoint variables |
 | `approval_policy` | `never` |
 | `permissions.NAME.network` | `enabled` is `false` |
 | `permissions.NAME.filesystem` | `:root` is `read`, so nothing can be written. The private paths and files are `deny`. |
@@ -498,6 +506,10 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
   2.1.337, codex-cli 0.173.0).
 - With both providers (Claude Code 2.1.337, codex-cli 0.173.0), a reviewer that finds six bugs reports
   three and says that there is more, and a half-fixed item reopens with the new evidence.
+- The settings that keep the sign-in variables from the commands of a reviewer (Claude Code 2.1.337,
+  codex-cli 0.173.0). Commands of both reviewers see none of them, and did before. Both still sign in.
+  For Claude, writes, private files, the network and local sockets are still refused to commands. For
+  Codex, the network is. Its reviewer did not try a write or a private file in this run.
 - Back-off with both reviewers.
 - An upgrade from the build before, and a rollback to it.
 - Item lines that reach the agent in Claude Code, and once in the Codex desktop app.
@@ -514,7 +526,6 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
 | Gap | Effect |
 | --- | --- |
 | A Claude reviewer on macOS can reach the keychain service. | A test read an item's metadata. It is not known whether a secret can be read. |
-| The reviewer's environment has the sign-in variables of its own provider. | It is not known whether the commands that it runs can see them. They have no network. |
 | A directory whose path has special characters. | Reviews by Claude fail there, and name the character. |
 | The session edits a repository only by path, without entering it. | Its reviews get no diff. |
 | Work inside subagents is not in the activity. | Only their file changes are reviewed. |
@@ -537,6 +548,8 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
 - **Linux.** The automated tests pass there. No review has run with a real CLI. The rules for private
   files of both providers and the Codex permissions profile are unverified there.
 - The error text of each CLI for a rejected option, a missing sandbox and a usage limit.
+- The settings that keep the sign-in variables from a reviewer's commands, with Bedrock, Vertex or an
+  API key.
 - Coverage with a sandbox that starts and cannot run commands.
 - Whether an update of the plugin makes Codex ask to trust the hooks again.
 - A turn that ends at a tool result.

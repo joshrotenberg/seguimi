@@ -407,17 +407,20 @@ fn format_committed_diff(
             diff.push_str(&changes);
         }
     }
-    if ids.is_empty() {
-        return note
-            .filter(|_| commits.is_empty())
-            .map(|note| (note.to_owned(), true));
+    if commits.is_empty() {
+        return note.map(|note| (note.to_owned(), true));
     }
-    let mut heading = format!("{}\n", ids.join(" "));
+    let mut heading = String::new();
+    if !ids.is_empty() {
+        heading = format!("{}\n", ids.join(" "));
+    }
     if omitted > 0 {
         heading.push_str(&format!("[{omitted} earlier commits omitted]\n"));
     }
     let limit = limit.saturating_sub(heading.len());
-    let (text, cut) = if let Some(note) = note {
+    let (text, cut) = if ids.is_empty() {
+        (ONLY_PRIVATE.to_owned(), false)
+    } else if let Some(note) = note {
         (note.to_owned(), true)
     } else if limit < 256 {
         let omitted = "[committed diff omitted, snapshot limit reached]";
@@ -429,6 +432,7 @@ fn format_committed_diff(
     Some((heading, cut || omitted > 0))
 }
 
+const ONLY_PRIVATE: &str = "[commits withheld, because they change only private files]";
 /// Marks a file that reviewers do not get to see.
 const WITHHELD: &str = "[contents withheld]";
 
