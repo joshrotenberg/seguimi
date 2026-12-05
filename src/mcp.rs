@@ -51,6 +51,11 @@ const LEASE_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const STDIO_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 const MAX_FOLLOWERS: usize = 16;
 
+tokio::task_local! {
+    /// When the current tool call arrived.
+    static CALLED_AT: Instant;
+}
+
 struct App {
     launcher: Arc<Launcher>,
     config: Config,
@@ -1171,6 +1176,7 @@ impl App {
                         items: review.findings,
                         repeats: review.repeats,
                         dropped: review.dropped,
+                        more: review.more,
                     }),
                 );
             }
@@ -1244,7 +1250,7 @@ impl App {
         self.store.record(log::Entry::new(session, follower, event));
     }
 
-    /// Turns a result into a tool reply and records its size.
+    /// Turns a result into a tool reply and records its size and duration.
     fn respond<T: Serialize>(
         &self,
         tool: &str,
@@ -1254,6 +1260,9 @@ impl App {
         let (text, reply) = response(result)?;
         let event = log::Event::Tool {
             tool: tool.to_owned(),
+            duration_ms: CALLED_AT
+                .try_with(|at| at.elapsed().as_millis() as u64)
+                .ok(),
             size: Size::of(&text),
         };
         self.log(follower, event);
@@ -1623,6 +1632,7 @@ fn follower_document(
                 completed_at: review.completed_at,
                 failed: review.error.is_some(),
                 coverage: review.coverage.as_ref(),
+                more: review.more,
             }))
         },
         last_outcome: definition.health.last_outcome,

@@ -230,6 +230,9 @@ pub struct Record {
     /// When a hook last put it into the session, in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed_at: Option<u64>,
+    /// When the text of `item` was reported, if that was not the first report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_at: Option<u64>,
     /// Note creation time in Unix milliseconds.
     pub created_at: Option<u64>,
     pub updated_at: Option<u64>,
@@ -262,6 +265,7 @@ impl Record {
             reopens: 0,
             resolved_at: None,
             pushed_at: None,
+            reported_at: None,
             created_at: Some(review.completed_at),
             updated_at: Some(review.completed_at),
             range: Some(range),
@@ -355,6 +359,14 @@ impl Record {
         }
     }
 
+    /// Whether the session closed it.
+    pub fn is_closed(&self) -> bool {
+        matches!(
+            self.status(),
+            Status::Acked | Status::Dismissed | Status::Resolved
+        )
+    }
+
     /// Whether a new report of a resolved point means that it is not fixed. The
     /// review may not have seen a fix that came after it started.
     pub fn is_unfixed(&self, read_at: u64) -> bool {
@@ -373,6 +385,45 @@ impl Record {
     /// A resolved item that cannot reopen by itself any more stays resolved.
     pub fn raise_again(&mut self, at: u64) {
         self.log(FOLLOWER, "raised_again", at);
+    }
+
+    /// Makes a new report of the point the current one. The earlier one becomes a
+    /// comment at the time it was made, so older builds can show both.
+    pub fn report_again(&mut self, item: Item, review: Uuid, at: u64) {
+        if let Some((_, event)) = self.events.last_mut() {
+            event.text = Some(format!(
+                "Review {review} reported this again. {}",
+                item.detail
+            ));
+        }
+        let earlier = std::mem::replace(&mut self.item, item);
+        let text = earlier.text();
+        let reported_at = self.reported_at.replace(at).or(self.created_at);
+        if text != self.item.text() {
+            let created_at = reported_at.unwrap_or_default();
+            let later = |note: &Note| note.created_at > created_at;
+            let position = self.notes.iter().position(later);
+            let note = Note {
+                text: format!("Earlier report: {text}"),
+                action: None,
+                repeated: false,
+                created_at,
+            };
+            self.notes
+                .insert(position.unwrap_or(self.notes.len()), note);
+        }
+        // A new report never lowers the item, or the session could miss that it is open.
+        if is_finding(&earlier.kind) {
+            self.item.kind = earlier.kind;
+        }
+        if self.item.unrated || earlier.severity > self.item.severity {
+            self.item.severity = earlier.severity;
+            self.item.unrated = earlier.unrated;
+        }
+        // Later reports are compared with the first name of the point.
+        self.item.fingerprint = earlier.fingerprint;
+        self.item.original_fingerprint = earlier.original_fingerprint;
+        self.updated_at = Some(at);
     }
 
     /// Records that a hook sent it again, to ask for the user's decision.
@@ -478,6 +529,8 @@ pub struct ReviewReply {
     pub coverage: Option<Coverage>,
     /// Readable items that were not kept.
     pub dropped: usize,
+    /// The reviewer left out items because of the limit.
+    pub more: bool,
     pub skipped: usize,
     /// Diagnostics from parsing the reviewer output.
     pub warnings: Vec<String>,
@@ -500,7 +553,7 @@ pub fn reply_schema() -> serde_json::Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["items", "coverage"],
+        "required": ["items", "more", "coverage"],
         "properties": {
             "items": {
                 "type": "array",
@@ -533,6 +586,7 @@ pub fn reply_schema() -> serde_json::Value {
                     }
                 }
             },
+            "more": {"type": "boolean"},
             "coverage": {
                 "type": "object",
                 "additionalProperties": false,
@@ -987,6 +1041,7 @@ fn candidate(value: &serde_json::Value) -> Option<(ReviewReply, bool)> {
     let mut reply = ReviewReply::default();
     let coverage = value.get("coverage");
     let (items, coverage) = if let Some((items, container)) = wrapped(value) {
+        reply.more = container.get("more") == Some(&Value::Bool(true));
         (items, container.get("coverage").or(coverage))
     } else if let Some(items) = value.as_array() {
         (items.as_slice(), None)
@@ -1195,6 +1250,13 @@ impl Item {
     /// The severity, when the reviewer gave one.
     pub fn rating(&self) -> Option<Severity> {
         (!self.unrated).then_some(self.severity)
+    }
+
+    /// What was reported, as one text.
+    fn text(&self) -> String {
+        let parts = [&self.title, &self.detail, &self.evidence.to_string()];
+        let parts = parts.into_iter().filter(|part| !part.is_empty());
+        parts.map(String::as_str).collect::<Vec<_>>().join("\n\n")
     }
 
     /// The fingerprint as a reviewer sees it: its own spelling, where that is
