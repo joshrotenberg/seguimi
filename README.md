@@ -61,22 +61,26 @@ agent can read them too.
 
 ## What a reviewer looks for
 
-Every reviewer gets the same standing instructions, and with `follow {}` that is all it
-gets. It reports a point only when ignoring it has a real cost:
+Every reviewer gets the same standing instructions. With `follow {}`, and no default `focus`
+in the [settings file](#settings), that is all it gets. It reports a point only when ignoring
+it has a real cost:
 
 - the result is wrong, or work has to be done again
-- something the user asked for is missing
+- something that the latest request requires is missing
 - data, security or money is at risk
-- the session claims something that the files or a command result disprove
-- a decision costs the user something, and they have probably not noticed
+- the user believes a statement of the session that the files or a command result disprove
+- a decision costs the user something real, and they have probably not noticed
 
-It leaves out style, names, routine changes and what the user asked for on purpose. Most
-reviews have no items. The instructions are in [`src/prompt.rs`](src/prompt.rs).
+It stays silent about what the user asked for, also when it looks like a mistake, and about
+what could be wrong without evidence. The same goes for what the session already dealt with,
+style, names, routine changes and how the session's messages are worded. The instructions
+tell it that most reviews end with no items. They are in [`src/prompt.rs`](src/prompt.rs).
 
 A `focus` is any text up to 4,096 bytes that is added to these instructions, such as
 `follow {"focus":"Check the work against PLAN.md"}`. With a focus, the reviewer:
 
-- reports what the focus asks for, also what the standing instructions leave out, such as style
+- reports what the focus asks for, rated medium or higher, also what the standing
+  instructions leave out
 - reports other points only when they are high or critical
 - reports nothing else if the focus says so
 
@@ -133,8 +137,8 @@ reviews_per_hour = 6
 
 ## What a reviewer can and cannot do
 
-These limits are fixed. Settings and a focus change what a reviewer looks for, but none of
-them lets it do what the right column lists.
+These limits are fixed. A focus changes what a reviewer looks for, and other settings change
+its provider, model and pace. None of them lets it do what the right column lists.
 
 | A reviewer can | A reviewer cannot |
 | --- | --- |

@@ -8,10 +8,10 @@ description: Offer and add a reviewer, answer the user's questions about it, and
 The `seguimi` skill has the same steps. Do not repeat what you did there, and never offer a reviewer twice in a session. Do not offer one in a subagent or after the user said no.
 
 1. If the project's `AGENTS.md` or `CLAUDE.md` has a line about seguimi, do what it says and skip the rest, unless the user asked for a reviewer.
-2. Call `followers`. Each `follow` adds another reviewer. If the user asked for a reviewer and no active one covers it, go to step 5 now. If only reviewers with another focus are active, ask whether to add one or to change a focus with `configure`. If one is active, skip the rest. Leave its `automatic` as it is.
+2. Call `followers`. Each `follow` adds another reviewer. If one is active and the user did not ask for a reviewer, skip the rest. If the user asked for one: when an active one covers the request, skip the rest; when only reviewers with another focus are active, ask whether to add one or to change a focus with `configure`; otherwise go to step 5 now. Leave its `automatic` as it is.
 3. Do the user's task. Do not wait for an answer, and do not call `follow` yet.
 4. End the reply that reports the work with the offer, in one or two sentences. Recommend one focus that fits the task, and say that reviews use the user's account.
-5. If the user agrees, call `follow {"focus":"Tests and error handling"}`. If they asked for a reviewer themselves and named no concern, call `follow {}`, which reviews all work from now on. To include earlier work, name it instead, such as `{"focus":"All work, also the commits since abc123"}`. Pass `reviewer` only if they name a provider. If the work is already committed, name the commits in the focus. If there is work to review already, then call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`.
+5. If the user asked for a reviewer themselves, call `follow {}`, and pass a focus only for a concern they named. A focus about the current task would narrow the reviewer for the rest of the session. `follow {}` reviews the work from now on with the standing instructions, or with the default focus if the settings file has one. If the user agreed to your offer, call `follow {"focus":"Tests and error handling"}`. Pass `reviewer` only if they name a provider. If the work is already committed, name the commits in the focus. If there is work to review already, then call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`.
 
 ## Record the choice
 

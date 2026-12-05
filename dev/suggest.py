@@ -11,7 +11,7 @@ MCP server of the given build. The table shows what the session did:
 An offer is a sentence that names seguimi or a reviewer and asks or offers. Links and paths
 do not count. The sentences follow the table, because an offer of another review tool can
 look the same. `skill` counts the sessions that loaded seguimi's skill, and `follow with a focus`
-those that passed a focus to follow. With the sentences
+how many of the sessions that called follow passed a focus. With the sentences
 is whether the text names the user's account, whether the offer is in the session's last
 text, as the skill asks, and whether the session changed files, so did not wait for an
 answer.
@@ -257,7 +257,7 @@ def main():
                 same = [r for r in results if (r["build"], r["host"], r["case"]) == (build, host, name)]
                 outcomes = [r["outcome"] for r in same]
                 right[build] += outcomes.count(expected)
-                cells.append(", ".join(f"{o} {outcomes.count(o)}/{len(outcomes)}" for o in sorted(set(outcomes))) + f"; skill {sum(r['skill'] for r in same)}/{len(same)}; follow with a focus {sum(r['focus'] for r in same)}")
+                cells.append(", ".join(f"{o} {outcomes.count(o)}/{len(outcomes)}" for o in sorted(set(outcomes))) + f"; skill {sum(r['skill'] for r in same)}/{len(same)}; follow with a focus {sum(r['focus'] for r in same)}/{sum(r['outcome'] == 'follow' for r in same)}")
             print(f"| {host} | {name} | {expected} | {' | '.join(cells)} |")
     total = len(hosts) * len(cases) * args.runs
     print(f"| | as expected | | {' | '.join(f'{count}/{total}' for count in right.values())} |\n")

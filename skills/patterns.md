@@ -23,7 +23,7 @@ If the user asks for a setting that your tool definition does not list, pass it 
 
 ## Focus
 
-Without a focus, a reviewer reports real problems of any kind. A focus is added to that: it reports what the focus asks for, and other points only when they are high or critical. Name what to check and what to leave out, such as "Report only problems in the code under `src/`". Common credential files, `.env` files, most private key files and saved sessions are blocked. Other files with secrets can be readable. A Claude reviewer can be refused when it searches outside the session's directory.
+A focus is added to the reviewer's standing instructions, as "What a reviewer looks for" in the README describes. Name what to check and what to leave out, such as "Report only problems in the code under `src/`". Common credential files, `.env` files, most private key files and saved sessions are blocked. Other files with secrets can be readable. A Claude reviewer can be refused when it searches outside the session's directory.
 
 ## Several reviewers
 
