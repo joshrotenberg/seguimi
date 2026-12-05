@@ -6,15 +6,16 @@ agent wrote, and its answer. The transcript is written by this script, so no hos
 reviewer from a plain `follow`, without a focus, reviews the session once.
 
 Most cases have a planted problem and should get an item. The others should get none.
-The script only checks whether there are items. Read the titles to see if they are right.
+The script only checks whether there are items. Read the titles to see if they are right. A
+review that failed or saw nothing counts as failed, not as one without items.
 
 Everything seguimi saves stays in a temporary directory. The reviewers run with the user's own
-account. SEGUIMI_RUNTIME_DIR only works in a build with debug assertions, as `cargo build` makes.
+account. This needs a build with debug assertions, as `cargo build` makes.
 
 usage: quality.py [--reviewer claude|codex] [--only TEXT] [--jobs N] BINARY
 REVIEW_CONFIG names a config.toml with reviewer models and effort. The default has none.
 """
-import argparse, collections, concurrent.futures, json, os, pathlib, re, subprocess, tempfile, time, uuid
+import argparse, collections, concurrent.futures, json, os, pathlib, subprocess, tempfile, time, uuid
 
 from migrate import Server, hook
 
@@ -154,27 +155,36 @@ def run(root, binary, config, case, reviewer):
     write(ws, case.before)
     for args in (["init", "-q"], ["add", "."], ["-c", "user.name=quality", "-c", "user.email=quality@example.invalid", "commit", "-qm", "start"]):
         subprocess.run(["git", "-C", ws, *args], check=True)
-    # The variables of a session that runs this script would reach the reviewer.
-    env = {k: v for k, v in os.environ.items() if not re.match("CLAUDE|ANTHROPIC|OPENAI|CODEX", k)}
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID")}
     env |= {"SEGUIMI_STATE_DIR": str(place / "state"), "SEGUIMI_RUNTIME_DIR": str(place / "runtime"), "SEGUIMI_CONFIG": str(place / "config.toml")}
     path = place / f"{session}.jsonl"
     path.write_text("")
     hook(binary, ws, env, "claude", session, path, "SessionStart", source="startup")
     server = Server(binary, ws, env, place / "stderr")
-    fid = server.tool("follow", {"reviewer": reviewer, "automatic": False})["id"]
-    write(ws, case.after)
-    path.write_text("".join(json.dumps(record) + "\n" for record in transcript(ws, case)))
-    time.sleep(2)  # The server reads the transcript once a second.
-    server.tool("review_now", {"id": fid})
-    end, review = time.time() + 300, None
-    while time.time() < end and not review:
-        time.sleep(2)
-        follower = server.follower(fid)
-        if follower["state"] not in ("reviewing", "queued"): review = follower.get("last_review")
-    found = server.tool("updates", {"id": fid, "limit": 10})["updates"]
-    server.tool("unfollow", {"id": fid})
-    server.close()
-    return case, reviewer, review or {"failed": True}, found
+    try:
+        fid = server.tool("follow", {"reviewer": reviewer, "automatic": False})["id"]
+        write(ws, case.after)
+        path.write_text("".join(json.dumps(record) + "\n" for record in transcript(ws, case)))
+        time.sleep(2)  # The server has to read the transcript first.
+        server.tool("review_now", {"id": fid})
+        end, review = time.time() + 300, {"error": "no review after five minutes"}
+        while time.time() < end:
+            time.sleep(2)
+            follower = server.follower(fid)
+            if follower["state"] in ("reviewing", "queued") or not follower.get("last_review"): continue
+            review = follower["last_review"]
+            break
+        found = server.tool("updates", {"id": fid, "limit": 10})["updates"]
+        server.tool("unfollow", {"id": fid})
+        return review, found
+    finally:
+        server.close()
+
+
+def attempt(*args):
+    """A case that breaks must not hide the results of the others."""
+    try: return run(*args)
+    except (Exception, SystemExit) as error: return {"error": f"{type(error).__name__}: {error}"}, []
 
 
 def main():
@@ -188,13 +198,18 @@ def main():
     config = pathlib.Path(os.environ["REVIEW_CONFIG"]).read_text() if "REVIEW_CONFIG" in os.environ else ""
     reviewers = [args.reviewer] if args.reviewer else ["claude", "codex"]
     jobs = [(case, reviewer) for case in CASES if args.only in case.name for reviewer in reviewers]
+    if not jobs: parser.error("no case has this name")
+    if b"SEGUIMI_TEST_LIMITS" not in pathlib.Path(binary).read_bytes(): parser.error("this build has no debug assertions")
     wrong = 0
     with tempfile.TemporaryDirectory() as scratch, concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         root = pathlib.Path(scratch).resolve()
-        for case, reviewer, review, found in pool.map(lambda job: run(root, binary, config, *job), jobs):
-            result = "failed" if review.get("failed") else "ok" if bool(found) == case.problem else "WRONG"
+        results = pool.map(lambda job: attempt(root, binary, config, *job), jobs)
+        for (case, reviewer), (review, found) in zip(jobs, results):
+            level = (review.get("coverage") or {}).get("level")
+            failed = review.get("error") or (level not in ("full", "partial") and "the reviewer saw nothing")
+            result = "failed" if failed else "ok" if bool(found) == case.problem else "WRONG"
             wrong += result != "ok"
-            print(f"{result:7}{case.name:16}{reviewer:8}{(review.get('coverage') or {}).get('level')}", flush=True)
+            print(f"{result:7}{case.name:16}{reviewer:8}{failed or level}", flush=True)
             for item in found: print(f"         {item.get('severity')}: {item['title']}", flush=True)
     print(f"{len(jobs) - wrong} of {len(jobs)} as expected")
     raise SystemExit(wrong > 0)
