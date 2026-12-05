@@ -131,8 +131,16 @@ fn binary() -> Result<PathBuf> {
     Ok(std::path::absolute(env::current_exe()?)?)
 }
 
-fn read_settings(path: &Path) -> Option<Value> {
-    let text = fs::read_to_string(path).ok()?;
+/// The most that a settings file of the user may hold. `.claude.json` keeps a history of every
+/// project, so it can be large.
+const USER_FILE: u64 = 64 * 1024 * 1024;
+/// The most that a settings file in a repository may hold.
+const PROJECT_FILE: u64 = 1024 * 1024;
+
+/// Reads a settings file of at most `limit` bytes. A file in a cloned repository can be a FIFO,
+/// so it is read without blocking.
+fn read_settings(path: &Path, limit: u64) -> Option<Value> {
+    let text = config::read_bounded(path, limit).ok()?;
     if path.extension()? == "toml" {
         toml::from_str(&text).ok()
     } else {
@@ -145,7 +153,11 @@ fn has_hook(value: &Value) -> bool {
     match value {
         Value::String(text) => text.contains("seguimi") && text.contains(" hook"),
         Value::Array(values) => values.iter().any(has_hook),
-        Value::Object(values) => values.values().any(has_hook),
+        // Codex records trusted hooks in `[hooks.state]`, keyed by names like
+        // `seguimi@seguimi-local:hooks/hooks.json:stop:0:0`. They are not hooks.
+        Value::Object(values) => values
+            .iter()
+            .any(|(key, value)| key != "state" && has_hook(value)),
         _ => false,
     }
 }
@@ -163,32 +175,35 @@ fn has_server(servers: &Value) -> bool {
 }
 
 /// Whether a settings file has seguimi's hooks.
-fn hooks_in(path: &Path) -> bool {
-    read_settings(path).is_some_and(|settings| has_hook(&settings["hooks"]))
+fn hooks_in(path: &Path, limit: u64) -> bool {
+    read_settings(path, limit).is_some_and(|settings| has_hook(&settings["hooks"]))
 }
 
-/// The projects whose own settings a host can load: the ones it records, and the current
-/// directory and its parents up to the Git root.
-fn projects(known: &Value) -> Vec<PathBuf> {
-    let mut dirs: Vec<_> = known
+/// The current directory and its parents up to the Git root, starting with the current one.
+fn current_project() -> Vec<PathBuf> {
+    let Ok(cwd) = env::current_dir() else {
+        return Vec::new();
+    };
+    match cwd.ancestors().find(|dir| dir.join(".git").exists()) {
+        Some(root) => cwd
+            .ancestors()
+            .take_while(|dir| *dir != root)
+            .chain([root])
+            .map(Path::to_path_buf)
+            .collect(),
+        None => vec![cwd],
+    }
+}
+
+/// The folders in a host's record of projects, without the ones that are gone.
+fn recorded(projects: &Value, include: impl Fn(&Value) -> bool) -> Vec<PathBuf> {
+    projects
         .as_object()
         .into_iter()
-        .flat_map(|projects| projects.keys().map(PathBuf::from))
-        .collect();
-    if let Ok(cwd) = env::current_dir() {
-        match cwd.ancestors().find(|dir| dir.join(".git").exists()) {
-            Some(root) => dirs.extend(
-                cwd.ancestors()
-                    .take_while(|dir| *dir != root)
-                    .chain([root])
-                    .map(Path::to_path_buf),
-            ),
-            None => dirs.push(cwd),
-        }
-    }
-    dirs.sort();
-    dirs.dedup();
-    dirs
+        .flatten()
+        .filter(|(dir, project)| include(project) && Path::new(dir).is_dir())
+        .map(|(dir, _)| PathBuf::from(dir))
+        .collect()
 }
 
 /// A setup of seguimi made by hand, outside the plugin.
@@ -325,6 +340,7 @@ impl Host {
 
     fn install(&self, dry_run: bool) -> Result<()> {
         let (version, files) = self.package()?;
+        let _lock = if dry_run { None } else { Some(self.lock()?) };
         for (name, content) in files {
             let path = self.root.join(name);
             if dry_run {
@@ -333,13 +349,6 @@ impl Host {
             }
             fs::create_dir_all(path.parent().expect("package files are in a directory"))?;
             fs::write(path, content)?;
-        }
-        if !dry_run && let Some(profile) = self.profile() {
-            let mut profiles = self.profiles();
-            if !profiles.contains(&profile) {
-                profiles.push(profile);
-                self.save_profiles(&profiles)?;
-            }
         }
         let root = self.root.to_str().ok_or("the data path is not UTF-8")?;
         self.change(&["marketplace", "add", root], dry_run)?;
@@ -351,6 +360,14 @@ impl Host {
             HostProvider::Codex => self.change(&["add", PLUGIN], dry_run)?,
         }
         if !dry_run {
+            // After the host's commands, which can create the profile's folder.
+            let mut profiles = self.profiles();
+            if let Some(profile) = self.profile()
+                && !profiles.contains(&profile)
+            {
+                profiles.push(profile);
+            }
+            self.save_profiles(&profiles)?;
             let next = match self.provider {
                 HostProvider::Claude => "Restart open sessions to load it.",
                 HostProvider::Codex => {
@@ -363,6 +380,7 @@ impl Host {
     }
 
     fn uninstall(&self, dry_run: bool) -> Result<()> {
+        let _lock = if dry_run { None } else { Some(self.lock()?) };
         // Codex cannot list anything once a package folder is gone, but can still remove it.
         let installed = self.installed().map_or(true, |plugin| plugin.is_some());
         let registered = self.plugin(&["marketplace", "list"]).map_or(true, |list| {
@@ -422,17 +440,37 @@ impl Host {
             HostProvider::Codex => ("CODEX_HOME", ".codex"),
         };
         let path = config::home_dir(variable, fallback)?;
-        let path = fs::canonicalize(&path).unwrap_or(path);
+        // The folder may not exist yet, so only its parent is resolved, as in /tmp on macOS.
+        let path = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => fs::canonicalize(parent)
+                .map(|parent| parent.join(name))
+                .unwrap_or(path),
+            _ => path,
+        };
         path.to_str().map(str::to_owned)
     }
 
-    /// The profiles that installed the package in this folder. Installs by older builds are not
-    /// recorded.
+    /// Serializes installs and uninstalls of this host's package. The lock file sits next to
+    /// the package folder, so that removing the folder does not remove it.
+    fn lock(&self) -> Result<fs::File> {
+        let path = self.root.with_extension("lock");
+        fs::create_dir_all(path.parent().expect("the package folder has a parent"))?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// The profiles that installed the package in this folder and still exist. Installs by
+    /// older builds are not recorded.
     fn profiles(&self) -> Vec<String> {
-        fs::read_to_string(self.root.join(PROFILES))
+        config::read_bounded(&self.root.join(PROFILES), PROJECT_FILE)
             .unwrap_or_default()
             .lines()
-            .filter(|line| !line.is_empty())
+            .filter(|line| !line.is_empty() && Path::new(line).is_dir())
             .map(str::to_owned)
             .collect()
     }
@@ -440,7 +478,10 @@ impl Host {
     fn save_profiles(&self, profiles: &[String]) -> Result<()> {
         let mut text = profiles.join("\n");
         text.push('\n');
-        fs::write(self.root.join(PROFILES), text)?;
+        let path = self.root.join(PROFILES);
+        let new = path.with_extension("new");
+        fs::write(&new, text)?;
+        fs::rename(new, path)?;
         Ok(())
     }
 
@@ -497,7 +538,7 @@ impl Host {
     /// The version of the package that the last install wrote.
     fn version_on_disk(&self) -> Option<String> {
         let manifest = format!("seguimi/.{}-plugin/plugin.json", self.name);
-        let manifest = read_settings(&self.root.join(manifest))?;
+        let manifest = read_settings(&self.root.join(manifest), PROJECT_FILE)?;
         Some(manifest["version"].as_str()?.to_owned())
     }
 
@@ -524,7 +565,13 @@ impl Host {
         let found = self.manual_setup();
         let (shared, own): (Vec<_>, Vec<_>) = found.iter().partition(|manual| manual.shared);
         if let Some(manual) = own.first() {
-            report["manual_setup"] = json!(manual.to_string());
+            report["manual_setup"] = json!(manual.path.to_string_lossy());
+            if let Some(project) = &manual.project {
+                report["manual_setup_project"] = json!(project);
+            }
+            if own.len() > 1 {
+                report["manual_setup_more"] = json!(own.len() - 1);
+            }
         }
         if !shared.is_empty() {
             let names: Vec<_> = shared
@@ -561,7 +608,7 @@ impl Host {
     }
 
     /// The host's settings that have seguimi's hooks or MCP entry without the plugin: the user's
-    /// own files, and the project files of every project the host knows.
+    /// own files, and the project files of the projects that the host loads them from.
     fn manual_setup(&self) -> Vec<Manual> {
         let mut found = Vec::new();
         let mut add = |path: &Path, project: Option<&str>, shared| {
@@ -571,41 +618,44 @@ impl Host {
                 shared,
             });
         };
-        let mut known = Value::Null;
+        let mut projects = Vec::new();
         match self.provider {
             HostProvider::Claude => {
                 let settings = config::home_dir("CLAUDE_CONFIG_DIR", ".claude")
                     .map(|home| home.join("settings.json"));
-                if let Some(path) = settings.as_deref().filter(|path| hooks_in(path)) {
+                if let Some(path) = settings.as_deref().filter(|path| hooks_in(path, USER_FILE)) {
                     add(path, None, false);
                 }
                 let state =
                     config::home_dir("CLAUDE_CONFIG_DIR", "").map(|home| home.join(".claude.json"));
                 if let Some(path) = &state
-                    && let Some(mut state) = read_settings(path)
+                    && let Some(state) = read_settings(path, USER_FILE)
                 {
                     if has_server(&state["mcpServers"]) {
                         add(path, None, false);
                     }
-                    // Entries added with `claude mcp add --scope local`.
-                    for (dir, project) in state["projects"].as_object().into_iter().flatten() {
-                        if has_server(&project["mcpServers"]) {
-                            add(path, Some(dir), false);
-                        }
+                    // Entries added with `claude mcp add --scope local`. Claude Code keeps the
+                    // entries of projects that were deleted.
+                    let local = |project: &Value| has_server(&project["mcpServers"]);
+                    for dir in recorded(&state["projects"], local) {
+                        add(path, dir.to_str(), false);
                     }
-                    known = state["projects"].take();
+                    projects = recorded(&state["projects"], |_| true);
                 }
-                for dir in projects(&known) {
+                projects.extend(current_project());
+                projects.sort();
+                projects.dedup();
+                for dir in projects {
                     let local = dir.join(".claude/settings.local.json");
-                    if hooks_in(&local) {
+                    if hooks_in(&local, PROJECT_FILE) {
                         add(&local, None, false);
                     }
                     let shared = dir.join(".claude/settings.json");
-                    if Some(&shared) != settings.as_ref() && hooks_in(&shared) {
+                    if Some(&shared) != settings.as_ref() && hooks_in(&shared, PROJECT_FILE) {
                         add(&shared, None, true);
                     }
                     let servers = dir.join(".mcp.json");
-                    if read_settings(&servers)
+                    if read_settings(&servers, PROJECT_FILE)
                         .is_some_and(|servers| has_server(&servers["mcpServers"]))
                     {
                         add(&servers, None, true);
@@ -620,29 +670,39 @@ impl Host {
                 };
                 if let Some(home) = &home {
                     let hooks = home.join("hooks.json");
-                    if hooks_in(&hooks) {
+                    if hooks_in(&hooks, USER_FILE) {
                         add(&hooks, None, false);
                     }
                     let config = home.join("config.toml");
-                    if let Some(mut settings) = read_settings(&config) {
+                    if let Some(settings) = read_settings(&config, USER_FILE) {
                         if has_setup(&settings) {
                             add(&config, None, false);
                         }
-                        known = settings["projects"].take();
+                        let trusted = |project: &Value| project["trust_level"] == "trusted";
+                        projects = recorded(&settings["projects"], trusted);
                     }
                 }
-                // Codex loads a project's .codex folder once the project is trusted.
-                for dir in projects(&known) {
+                // Codex loads the .codex folders from a trusted project's root down to the
+                // current directory, and none from an untrusted project.
+                let current = current_project();
+                if let Some(top) = current.iter().rposition(|dir| projects.contains(dir)) {
+                    projects.extend_from_slice(&current[..top]);
+                }
+                projects.sort();
+                projects.dedup();
+                for dir in projects {
                     let dir = dir.join(".codex");
                     if Some(&dir) == home.as_ref() {
                         continue;
                     }
                     let hooks = dir.join("hooks.json");
-                    if hooks_in(&hooks) {
+                    if hooks_in(&hooks, PROJECT_FILE) {
                         add(&hooks, None, true);
                     }
                     let config = dir.join("config.toml");
-                    if read_settings(&config).is_some_and(|settings| has_setup(&settings)) {
+                    if read_settings(&config, PROJECT_FILE)
+                        .is_some_and(|settings| has_setup(&settings))
+                    {
                         add(&config, None, true);
                     }
                 }

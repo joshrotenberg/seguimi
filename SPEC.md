@@ -91,22 +91,38 @@ and `uninstall` look for one in these files, by a server named `seguimi`, a serv
 | Codex | `hooks.json` and `config.toml` (servers and the `[hooks]` table) in `CODEX_HOME` or `~/.codex` | the user | refuses |
 | Codex | `PROJECT/.codex/hooks.json`, `PROJECT/.codex/config.toml` | the repository | warns |
 
-`PROJECT` is each project that the host records (`projects` in `.claude.json`, `[projects]` in the
-Codex `config.toml`), and the current directory and its parents up to the Git root. Codex loads a
-project's `.codex` folder only when the project is trusted.
+`PROJECT` is a folder that still exists and that the host loads project settings from:
+
+- Claude Code: each project in `projects` of `.claude.json`, and the current directory and its
+  parents up to the Git root. Claude Code keeps the entries of deleted projects, and those do not
+  count.
+- Codex: each project with `trust_level = "trusted"` in `[projects]` of its `config.toml`, and the
+  folders from such a project down to the current directory. Codex loads no `.codex` folder of an
+  untrusted project. The `[hooks.state]` table, where Codex records trusted hooks, is not a hook.
+
+Files in a repository are read only if they are regular files of at most 1 MiB, so a FIFO cannot
+block `status`. The user's files may have up to 64 MiB, because `.claude.json` keeps a history of
+every project.
 
 A file that belongs to the user refuses an install, because the user can remove the entry alone. A
 file in a repository can be shared with other people, who may use it as their only setup, so
-`install` names it and goes on. `status` names both kinds, and `status --json` has them in
-`manual_setup` and `project_setup`.
+`install` names it and goes on. `status` names both kinds. In `status --json`, `manual_setup` is
+the path of the first file of the user, `manual_setup_project` the project of its entry if it has
+one, and `manual_setup_more` the number of further files of the user. `project_setup` lists up to 5
+files in repositories, and `project_setup_more` counts the rest. Each field is left out when it is
+empty.
 
 Codex skips new or changed hooks until they are trusted in `/hooks`, and the package still looks
 installed. When the Codex package is installed and current, `status` says to check `/hooks` if
 sessions do not register.
 
 Each host profile (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`) has its own plugin list, but all profiles
-share the package folder. The folder's `profiles` file lists the profiles that installed it.
-`uninstall` removes its own profile and deletes the folder only when no other profile is left.
+share the package folder. The folder's `profiles` file lists the profiles that installed it, as the
+path of the profile's folder with its parent resolved, because the host may create the folder
+itself. `install` records its profile after the host's commands. `uninstall` removes its own
+profile, drops profiles whose folder is gone, and deletes the package folder only when no other
+profile is left. Both hold `plugin/<host>.lock` next to the folder, and the list is replaced by a
+rename.
 
 ## Sessions
 
