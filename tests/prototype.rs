@@ -9085,7 +9085,14 @@ fn the_skill_and_the_server_say_when_to_offer_a_reviewer() {
     for text in [description, instructions] {
         assert!(text.to_lowercase().contains(trigger), "{text}");
         assert!(text.contains("subagent") && text.contains("after the user said no"));
+        assert!(
+            text.contains("Not for questions, small edits or planning only"),
+            "{text}"
+        );
     }
+    // An agent that skips the skill still asks first, and a project's line wins.
+    assert!(instructions.contains("Call follow only after they agree"));
+    assert!(instructions.contains("do what it says instead of offering"));
     for name in ["setup", "patterns", "items"] {
         assert!(instructions.contains(&format!("seguimi://skills/{name}")));
     }

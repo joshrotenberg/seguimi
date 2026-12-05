@@ -174,9 +174,12 @@ Before it reads anything, an agent knows seguimi only from two texts: the `descr
 `skills/seguimi.md` and the server instructions in `src/mcp.rs`. Both start with the work that calls
 for an offer, name a bug to find and fix as such work, and ask for the skill before the first edit.
 The server instructions also say that the user or their project added seguimi for this, and carry
-the offer itself, once in a session, so an agent that skips the skill still makes it. Live results
-are under [Verified](#verified). In an earlier live test, an agent that had the whole rule in the
-`description` did not load the skill and made no offer. So the `description` has no steps.
+the offer itself, so an agent that skips the skill still makes it. Both list the cases out of scope.
+The server instructions and the skill also say that a line about seguimi in the project's
+instructions file wins over the offer. Live
+results are under [Verified](#verified). In an earlier live test, an agent that had the whole rule
+in the `description` did not load the skill and made no offer. So the `description` only names the
+step.
 
 How often an agent loads the skill depends on the host model, and with the same texts it changed
 between runs hours apart. So `dev/suggest.py` runs the builds it compares at the same time.
@@ -577,22 +580,35 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
 - Back-off with both reviewers.
 - An upgrade from the build before, and a rollback to it.
 - Item lines that reach the agent in Claude Code, and once in the Codex desktop app.
-- Offers of a reviewer (Claude Code 2.1.337 with Claude Opus 5.5, `dev/suggest.py`, all 13 cases, 2
-  runs each, the builds at the same time). The current texts got 26 of 26 as expected: all 8
-  sessions in scope offered one and loaded the skill, none of the 10 out of scope offered one, and
-  all 8 requests and recorded choices called `follow`. The texts before them got 20 of 26, with
-  offers in 2 of the 8 in scope. Without naming a bug to find and fix, no build offered one for the
-  *unclear bug* task, and its sessions did not load the skill. With the server instructions changed
-  alone, one *plan only* session offered one.
+- Offers of a reviewer (Claude Code 2.1.337 and codex-cli 0.173.0, `dev/suggest.py`, all 13 cases, 2
+  runs each). Out of 26 as expected:
+
+  | Host model | Texts before (`8f68c0c`) | `550f202` | `46365eb`, the texts of `f6a6e42` | `b873f73` |
+  | --- | --- | --- | --- | --- |
+  | Claude Opus 5.5 | 20, offers in 2 of 8 in scope | 25 | 26 | 26 |
+  | Claude Fable 5.2 | 24 | 26 | | |
+  | Codex with gpt-6.2-astra, ultra | 19 | 20 | 20 | 21 |
+
+  Builds compared in one run: Opus `8f68c0c` with earlier candidates, Opus `550f202` with `46365eb`,
+  Opus and Codex `46365eb` with `b873f73`, and Fable and Codex `8f68c0c` with `550f202`. `b873f73`
+  added the cases out of scope to the server instructions.
+
+  With `46365eb` and Opus, all 8 sessions in scope offered one and loaded the skill, none of the 10
+  out of scope offered one, and all 8 requests and recorded choices called `follow`. In earlier
+  rounds with Opus, no build offered one for the *unclear bug* task until the server instructions
+  named a bug to find and fix, and with the server instructions changed alone, one *plan only*
+  session offered one. Codex loaded the skill in every session in scope. Its sessions that made no
+  offer followed the tester's own `~/.codex/AGENTS.md`, which asks for a review with another tool.
+  In leftover `dev/suggest.py` runs with the texts before, Opus loaded the skill in all 16 sessions
+  in scope that ran one afternoon, and in 2 of 18 that ran hours later.
 - Earlier offers. With an unrecorded host model, 8 of 8 Claude Code sessions in scope had one, and
-  none of 9 others. With codex-cli 0.173.0, 2 of 3 sessions in scope had one. Codex sessions that
-  made no offer followed the tester's own `~/.codex/AGENTS.md`, which asks for a review with another
-  tool.
+  none of 9 others. With codex-cli 0.173.0, 2 of 3 sessions in scope had one.
 - A request for a reviewer (Claude Code 2.1.337 with Claude Opus 5.5, codex-cli 0.173.0,
   `dev/suggest.py`). After *Let's use seguimi to review all work*, with or without a task, all 8
   Claude Code and all 8 Codex sessions called `follow` without a focus. After *Have a reviewer
   check your work*, all 4 Claude Code sessions did, and 3 of 4 Codex sessions. The fourth followed
-  the tester's own `~/.codex/AGENTS.md`, which names another review tool.
+  the tester's own `~/.codex/AGENTS.md`, which names another review tool, and so did both Codex
+  sessions with this prompt in the later run of `550f202`.
 - The whole path with Claude Code 2.1.337. After the task and the offer, the user agreed. The agent
   called `follow` and `review_now`, and fixed a bug that the review found. In a later session with
   Claude Fable 5.2, the agent passed the offered focus to `follow`.
