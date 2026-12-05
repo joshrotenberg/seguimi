@@ -2440,6 +2440,7 @@ fn claude_policy_pins_fresh_and_resumed_arguments_settings_and_environment() {
             (".codex/archived_sessions", true),
             (".pgpass", false),
             (".vault-token", false),
+            ("Library/Keychains", true),
         ];
         let mut paths: Vec<_> = private
             .into_iter()

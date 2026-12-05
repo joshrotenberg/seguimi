@@ -253,7 +253,7 @@ The table has the purpose of each part. The exact values follow.
 
 ```text
 ~/.ssh  ~/.aws  ~/.gnupg  ~/.azure  ~/.kube  ~/.config/gh  ~/.config/gcloud
-~/.netrc  ~/.git-credentials  ~/.pgpass  ~/.vault-token  ~/.npmrc  ~/.pypirc
+~/.netrc  ~/.git-credentials  ~/.pgpass  ~/.vault-token  ~/.npmrc  ~/.pypirc  ~/Library/Keychains
 ~/.docker/config.json  ~/.cargo/credentials  ~/.cargo/credentials.toml
 ~/.zsh_history  ~/.bash_history
 ~/.claude.json  ~/.claude/.credentials.json  ~/.claude/history.jsonl
@@ -510,6 +510,9 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
   codex-cli 0.173.0). Commands of both reviewers see none of them, and did before. Both still sign in.
   For Claude, writes, private files, the network and local sockets are still refused to commands. For
   Codex, the network is. Its reviewer did not try a write or a private file in this run.
+- Keychain secrets (Claude Code 2.1.337, codex-cli 0.173.0). With a test item that trusts the
+  `security` tool, a Claude reviewer's command read the secret through Python. With
+  `~/Library/Keychains` denied, the same command finds no item. Codex's sandbox already refused it.
 - Back-off with both reviewers.
 - An upgrade from the build before, and a rollback to it.
 - Item lines that reach the agent in Claude Code, and once in the Codex desktop app.
@@ -525,7 +528,6 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
 
 | Gap | Effect |
 | --- | --- |
-| A Claude reviewer on macOS can reach the keychain service. | A test read an item's metadata. It is not known whether a secret can be read. |
 | A directory whose path has special characters. | Reviews by Claude fail there, and name the character. |
 | The session edits a repository only by path, without entering it. | Its reviews get no diff. |
 | Work inside subagents is not in the activity. | Only their file changes are reviewed. |
