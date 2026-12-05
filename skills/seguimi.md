@@ -1,6 +1,6 @@
 ---
 name: seguimi
-description: Use when you start work that changes code over more than a few steps (a feature, refactor, migration, bug with an unclear cause, security-sensitive code or backlog) and this session has no reviewer yet. Load it before the first edit. It adds one step to that work, an offer of an independent reviewer when the work is reported, which is what the user installed seguimi for. Also use when the user asks for a reviewer, for lines that start with [seguimi], and for seguimi's settings. Not for questions, small edits or planning only, in a subagent, or after the user said no.
+description: Use when you start work that changes code over more than a few steps (a feature, refactor, migration, bug to find and fix, security-sensitive code or backlog) and this session has no reviewer yet. Load it before the first edit. It adds one step to that work, an offer of an independent reviewer when the work is reported, which is what the user installed seguimi for. Also use when the user asks for a reviewer, for lines that start with [seguimi], and for seguimi's settings. Not for questions, small edits or planning only, in a subagent, or after the user said no.
 ---
 
 # seguimi
