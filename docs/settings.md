@@ -44,8 +44,9 @@ effort = "low"
 
 ### Model and effort
 
-The provider's default is a good start. To spend less, use a small model, such as Claude Haiku, or
-low effort for Codex.
+The provider's default is a good start. To spend less, use a model with a lower price, such as Claude
+Haiku, or low effort for Codex. In the test below, Haiku wrote more output tokens than the larger
+Claude models, so the saving comes from its price.
 
 In 20 small test sessions, each of these setups found every planted problem and reported nothing in
 the sessions without one:
@@ -59,8 +60,8 @@ the sessions without one:
 | Codex gpt-6.2-sol, medium effort | 16 s | 276 | 13,239 |
 | Codex gpt-6.2-sol, high effort | 16 s | 419 | 13,442 |
 
-Tokens are the means for one review. Input context is that of the last model call, cached tokens
-included. A resumed reviewer conversation also sends its earlier turns. The sessions are small, so
+Tokens are the means for one review. Output tokens count every model call of the review. Input
+context is that of the last model call, cached tokens included. A resumed reviewer conversation also sends its earlier turns. The sessions are small, so
 the test does not show which setup finds harder problems. [`dev/quality.py`](../dev/quality.py) runs
 it with any settings.
 

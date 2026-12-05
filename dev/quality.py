@@ -12,8 +12,9 @@ review that failed or saw nothing counts as failed, not as one without items.
 Everything seguimi saves stays in a temporary directory. The reviewers run with the user's own
 account. This needs a build with debug assertions, as `cargo build` makes.
 
-The last lines give, for each reviewer, the median duration of a review, and the mean output
-tokens and input context of its last model call, cached tokens included.
+The last lines give, for each reviewer, the number of reviews counted, the median duration of a
+review, its mean output tokens, and the mean input context of its last model call, cached tokens
+included.
 
 usage: quality.py [--reviewer claude|codex] [--only TEXT] [--jobs N] BINARY
 REVIEW_CONFIG names a config.toml with reviewer models and effort. The default has none.
@@ -217,9 +218,12 @@ def main():
             if not failed and None not in numbers: usage[reviewer].append(numbers)
             print(f"{result:7}{case.name:16}{reviewer:8}{failed or level}", flush=True)
             for item in found: print(f"         {item.get('severity')}: {item['title']}", flush=True)
-    for reviewer, rows in usage.items():
-        duration, output, context = zip(*rows)
-        print(f"{reviewer}: {statistics.median(duration) / 1000:.0f} s, {statistics.mean(output):.0f} output tokens, {statistics.mean(context):.0f} context tokens")
+    for reviewer in reviewers:
+        if not usage[reviewer]:
+            print(f"{reviewer}: no review with a duration and token counts")
+            continue
+        duration, output, context = zip(*usage[reviewer])
+        print(f"{reviewer}: {len(duration)} reviews, {statistics.median(duration) / 1000:.0f} s, {statistics.mean(output):.0f} output tokens, {statistics.mean(context):.0f} context tokens")
     print(f"{len(jobs) - wrong} of {len(jobs)} as expected")
     raise SystemExit(wrong > 0)
 
