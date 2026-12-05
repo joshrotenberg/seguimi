@@ -424,7 +424,8 @@ def phase(phase, binary, cwd, session, provider, reviewer, label, second=None):
     print(f"[{label} {phase}] server exit", server.close(), flush=True)
 
 
-if len(sys.argv) == 4 and sys.argv[1] == "items": items(*sys.argv[2:])
-elif len(sys.argv) == 4 and sys.argv[1] == "journal": journal(*sys.argv[2:])
-elif len(sys.argv) >= 8 and sys.argv[1] in ("phase1", "phase2"): phase(*sys.argv[1:9])
-else: sys.exit(__doc__)
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "items": items(*sys.argv[2:])
+    elif len(sys.argv) == 4 and sys.argv[1] == "journal": journal(*sys.argv[2:])
+    elif len(sys.argv) >= 8 and sys.argv[1] in ("phase1", "phase2"): phase(*sys.argv[1:9])
+    else: sys.exit(__doc__)

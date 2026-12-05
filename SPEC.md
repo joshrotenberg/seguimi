@@ -509,6 +509,9 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
   codex-cli 0.173.0, 2 of 3 sessions in scope had one.
 - The whole path with Claude Code 2.1.337. After the task and the offer, the user agreed. The agent
   called `follow` and `review_now`, and fixed a bug that the review found.
+- Reviews of 20 small sessions by each provider, from a `follow` without a focus (`dev/quality.py`). They
+  cover Python, Go, Rust, Elixir, React, CSS, shell, SQL, Terraform, CI and documentation. Each planted
+  problem was found, and the sessions without one got no items.
 
 `dev/` has the scripts for live tests. The automated tests use fake CLIs and need no account.
 
