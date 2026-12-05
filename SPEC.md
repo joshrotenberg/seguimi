@@ -210,9 +210,11 @@ id_rsa*  id_ecdsa*  id_ed25519*
 Templates such as `.env.example` and source files such as `credentials.rs` are shown. The
 [private paths](#both-providers) of the reviewer are withheld too, and for a Claude reviewer the
 files that its imported deny rules block. All contents are withheld when reading the rules fails, or
-when Git does not name the working tree that they apply to. So are those of a file whose name Git
-quotes, such as one with a backslash. A settings file that cannot be read is not such a failure. Its
-rules are missing, and the files that they would block are shown.
+when Git does not name the working tree that they apply to. A settings file that cannot be read is
+not such a failure. Its rules are missing, and the files that they would block are shown.
+
+A file whose name Git quotes, such as one with a backslash, is also withheld. Of commits that change
+only withheld files, the prompt says only that there were some.
 
 ## Reviewer policy
 
@@ -495,6 +497,10 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
   for Codex no project instructions or skills.
 - Normal reviews by both providers keep `full` coverage with the `commands` field (Claude Code
   2.1.337, codex-cli 0.173.0).
+- The settings that keep the sign-in variables from the commands of a reviewer (Claude Code 2.1.337,
+  codex-cli 0.173.0). Commands of both reviewers see none of them, and did before. Both still sign in.
+  For Claude, writes, private files, the network and local sockets are still refused to commands. For
+  Codex, the network is. Its reviewer did not try a write or a private file in this run.
 - Back-off with both reviewers.
 - An upgrade from the build before, and a rollback to it.
 - Item lines that reach the agent in Claude Code, and once in the Codex desktop app.
@@ -533,7 +539,8 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
 - **Linux.** The automated tests pass there. No review has run with a real CLI. The rules for private
   files of both providers and the Codex permissions profile are unverified there.
 - The error text of each CLI for a rejected option, a missing sandbox and a usage limit.
-- The settings that keep the sign-in variables from a reviewer's commands.
+- The settings that keep the sign-in variables from a reviewer's commands, with Bedrock, Vertex or an
+  API key.
 - Coverage with a sandbox that starts and cannot run commands.
 - Whether an update of the plugin makes Codex ask to trust the hooks again.
 - A turn that ends at a tool result.

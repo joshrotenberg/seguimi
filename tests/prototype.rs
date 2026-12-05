@@ -6961,10 +6961,15 @@ fn changes_committed_between_reviews_are_reviewed_once() {
     assert!(prompt.contains(&oversized[..12]));
     assert!(!prompt.contains("+OVERSIZED DIFF"));
 
-    // A commit of withheld files alone is not mentioned.
+    // A commit of withheld files alone leaves only a note.
     fs::write(fixture.cwd.join(".pgpass"), "db:5432:app:admin:OTHERPW\n").unwrap();
     git(&["commit", "-q", "-am", "secret"]);
-    assert!(!review(&mut peer, &id).contains("Committed since the last review"));
+    let withheld = git(&["rev-parse", "HEAD"]);
+    let prompt = review(&mut peer, &id);
+    assert!(prompt.contains(
+        "Committed since the last review\n[commits withheld, because they change only private files]"
+    ));
+    assert!(!prompt.contains(&withheld[..7]));
 
     // Moving between branches brings in no work of this session.
     git(&["checkout", "-q", "older"]);
