@@ -24,7 +24,9 @@ The line above new items says how much to tell the user. It goes before the tabl
 
 Close several at once with `ids`: `item {"ids":["ITEM","ITEM"],"action":"dismiss","text":"..."}`.
 
-The reviewer sees the reason for a dismissed item and does not raise that point again. A resolved item reopens if a later review reports it again. After two reopens it stays resolved, and one line asks you to ask the user before another fix.
+A review reports at most three items. If the result of `review_now`, or `last_review` in `followers`, has `more`, the reviewer had more to say. Call `review_now` again after you have dealt with these.
+
+The reviewer sees the reason for a dismissed item and does not raise that point again. A resolved item reopens if a later review reports it again, with the new report as its text. The earlier one is in its comments. After two reopens it stays resolved, and one line asks you to ask the user before another fix.
 
 `updates {"id":"FOLLOWER_ID"}` lists all changes since its last call, ten at a time, also for items that were already sent or closed. `more` counts the rest. New items that it lists in the followed session count as delivered and are not sent again.
 

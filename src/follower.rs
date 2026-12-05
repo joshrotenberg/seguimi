@@ -1054,6 +1054,7 @@ impl Task {
             coverage: None,
             repeats: 0,
             dropped: 0,
+            more: false,
             findings: Default::default(),
             timed_out: record.timed_out,
             rotation_reason: rotate,
@@ -1065,6 +1066,7 @@ impl Task {
         let reply = match response.reply {
             Ok(mut reply) => {
                 review.dropped = reply.keep(limits().max_items);
+                review.more = reply.more || review.dropped > 0;
                 if reply.skipped > 0 {
                     review
                         .warnings

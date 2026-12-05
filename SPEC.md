@@ -366,8 +366,8 @@ reading the whole disk. Claude deny rules are not imported.
 
 ## Reply
 
-A reply is a JSON object with `items` and `coverage`. The schema requires every field, and the
-optional ones can be null.
+A reply is a JSON object with `items`, `more` and `coverage`. The schema requires every field, and
+the optional ones can be null.
 
 | Field | Values |
 | --- | --- |
@@ -376,12 +376,13 @@ optional ones can be null.
 | `title`, `detail` | one sentence, and Markdown |
 | `evidence` | text, a list of paths and lines, or null |
 | `fingerprint` | a short stable name for the point, or null |
+| `more` | whether the limit of three items made the reviewer leave something out |
 | `coverage` | `level` (`full`, `partial` or `none`), a `reason`, and in `commands` whether the reviewer's commands ran |
 
-The first three items are kept, and the rest are counted. seguimi changes the coverage only
-downwards, when it knows that the reviewer saw less than it said. If no command could run, `full`
-becomes `partial`. The reviewer reports that itself, because Claude Code's result does not have the
-results of commands.
+The first three items are kept, and the rest are counted. Extra items also set `more`. seguimi
+changes the coverage only downwards, when it knows that the reviewer saw less than it said. If no
+command could run, `full` becomes `partial`. The reviewer reports that itself, because Claude Code's
+result does not have the results of commands.
 
 A reply that does not follow the schema is read as far as possible. If nothing in it can be read,
 the reviewer is asked once more in the same conversation. `warnings` on the review says what was
@@ -402,6 +403,10 @@ Each reported item is compared with the follower's earlier ones by its fingerpri
 | Resolved later | Dropped. The review may not have seen the fix. |
 | Dismissed, acknowledged, or a delivered note | Dropped. |
 | Expired | It reopens. |
+
+A report that reopens an item, or asks the agent to consult the user, replaces the item's text. The
+earlier text becomes a comment, so a build that does not know this still shows both. The fingerprint
+stays the first one.
 
 The limit on reopening stops a reviewer and an agent that disagree from going on for ever.
 

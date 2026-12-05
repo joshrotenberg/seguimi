@@ -249,6 +249,9 @@ pub struct Review {
     /// Items beyond the limit of a review that were dropped.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: usize,
+    /// The reviewer had more to report than the limit of a review allows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
     /// Items the review added or changed, by severity, or by kind without one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(rename = "items")]
@@ -661,9 +664,11 @@ impl Definition {
         })
     }
 
+    /// Items with changes that `updates` has not read, without the closed ones.
     pub fn unread_count(&self) -> usize {
         self.updates_after(self.cursor)
-            .map(|(_, id)| id)
+            .map(|(_, index)| index)
+            .filter(|index| self.asks_user(*index) || !self.findings[index].is_closed())
             .collect::<std::collections::HashSet<_>>()
             .len()
     }
@@ -792,9 +797,7 @@ impl Definition {
                     record.raise_again(at);
                 }
                 record.take_over(review, range);
-                let detail = bounded_redaction(&item.detail, 1600);
-                let note = format!("Review {} reported this again. {detail}", review.id);
-                record.add_note(note, None, at);
+                record.report_again(item, review.id, at);
                 if reopens {
                     self.record_reopen(index);
                 } else {
@@ -1599,6 +1602,38 @@ mod tests {
         definition.add(vec![item("duplicate again")], &review, RANGE, 1000);
         assert_eq!(definition.findings.len(), 1);
         assert_eq!(definition.findings[&0].item.title, "original");
+    }
+
+    #[test]
+    fn earlier_reports_are_comments_in_the_order_they_were_made() {
+        let mut definition = definition();
+        let mut review = attribution();
+        for (at, title) in [(1000, "first"), (3000, "second"), (5000, "third")] {
+            review.completed_at = at;
+            definition.add(vec![item(title)], &review, RANGE, at);
+            let record = definition.findings.get_mut(&0).unwrap();
+            assert_eq!(record.item.title, title);
+            record.set_status(Status::Resolved, at + 1000);
+            record.add_note(format!("Fixed {title}"), Some("resolve"), at + 1000);
+            // It keeps them when it is saved.
+            let saved = serde_json::to_value(&*record).unwrap();
+            *record = serde_json::from_value(saved).unwrap();
+        }
+        let notes = json!(definition.findings[&0].notes);
+        let texts = notes.as_array().unwrap().iter().map(|note| {
+            let text = note["text"].as_str().unwrap();
+            text.lines().next().unwrap().to_owned()
+        });
+        assert_eq!(
+            texts.collect::<Vec<_>>(),
+            [
+                "Earlier report: first",
+                "Fixed first",
+                "Earlier report: second",
+                "Fixed second",
+                "Fixed third"
+            ]
+        );
     }
 
     #[test]

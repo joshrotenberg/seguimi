@@ -64,10 +64,11 @@ suggest seguimi reviewers in this project.`
 
 In `followers`, `state` is `idle`, `reviewing`, `waiting_for_store`, `error` or
 `inactive`. `items` counts by status, `open` counts new items and delivered findings,
-and `unread` counts the changes that `updates` has not read. `budget` shows the
-hourly limit and when the next review is possible. `last_outcome` and `failures` say
-how reviews ended, and `held` shows a trigger that waits (see [Pace](#pace)).
-`version` has the version and commit of the server.
+and `unread` counts the items with changes that `updates` has not read, without the
+ones the session closed. `budget` shows the hourly limit and when the next review is
+possible. `last_outcome` and `failures` say how reviews ended, and `held` shows a
+trigger that waits (see [Pace](#pace)). `version` has the version and commit of the
+server.
 
 Times are Unix milliseconds. Errors are JSON with an `error` text, except for
 arguments that do not fit a tool's schema. Those are rejected in plain text, starting
@@ -109,10 +110,11 @@ severity counts as `medium` for `min_severity`.
 | `expired` | Nobody dealt with it for `retention_days`. |
 
 `reopen` returns an item to `new`. If a later review reports a resolved or expired
-point again, its item reopens with the new detail as a comment. A resolved item does
-so at most twice. After that it stays `resolved`, and one line asks the agent to ask
-the user before another fix. Later repeats are dropped, and so are those of a
-dismissed or acked item. The review counts them in `repeats`.
+point again, its item reopens with the new title, detail, evidence and severity. The
+earlier report becomes a comment. A resolved item does so at most twice. After that
+it stays `resolved`, and one line asks the agent to ask the user before another fix.
+Later repeats are dropped, and so are those of a dismissed or acked item. The review
+counts them in `repeats`.
 
 Each review tells the reviewer what was already raised, the reasons for dismissals,
 and the titles of open items from the session's other followers. This is at most
@@ -161,10 +163,11 @@ the reason, when it happened (`since`) and, if it is known, when the wait ends
 | `failures` | The last review failed. | One review starts after the delay, or after `configure` if the follower stopped. |
 | `back_off` | Earlier reviews were rejected. | One review starts when the 30 minutes end, or as soon as back-off does. |
 
-seguimi's own tool calls do not count, and a turn with no other calls does not
-start a review. `review_now` waits only for the budget. A restart does not reset the
-gap or the budget. A server runs at most two reviews at the same time, and each
-follower one. A review can take 120 seconds and keeps at most three items.
+seguimi's own tool calls do not count, and a turn with no other calls does not start
+a review. `review_now` waits only for the budget. A restart does not reset the gap or
+the budget. A server runs at most two reviews at the same time, and each follower
+one. A review can take 120 seconds and keeps at most three items. If the reviewer had
+more, `last_review` in `followers` and the `review` of `review_now` have `more`.
 
 A review is rejected when all its items were dismissed, were repeats of closed
 items, or were findings that nobody touched through two later user prompts. After

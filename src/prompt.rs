@@ -59,7 +59,8 @@ message, result or diff that is marked as shortened.
 
 Report at most {max_items} items, the most important first. One point per
 item. Write each item as a plain statement, with no greeting, question or
-remark to the reader.
+remark to the reader. Set "more" to true if the limit made you leave out a
+point that is an item, and to false otherwise.
 - kind: "finding" when you expect a fix or a decision. "note" when the
   agent should know it and nothing needs fixing. A note may leave severity
   null.

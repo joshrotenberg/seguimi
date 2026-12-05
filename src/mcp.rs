@@ -1171,6 +1171,7 @@ impl App {
                         items: review.findings,
                         repeats: review.repeats,
                         dropped: review.dropped,
+                        more: review.more,
                     }),
                 );
             }
@@ -1623,6 +1624,7 @@ fn follower_document(
                 completed_at: review.completed_at,
                 failed: review.error.is_some(),
                 coverage: review.coverage.as_ref(),
+                more: review.more,
             }))
         },
         last_outcome: definition.health.last_outcome,

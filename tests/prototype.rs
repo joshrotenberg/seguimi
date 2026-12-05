@@ -2674,7 +2674,7 @@ fn assert_schema(launch: &Launch) {
     assert!(launch.prompt.starts_with(REVIEWER_PREFIX));
     let schema: Value = serde_json::from_str(&launch.read("schema")).unwrap();
     assert_eq!(schema["type"], "object");
-    assert_eq!(schema["required"], json!(["items", "coverage"]));
+    assert_eq!(schema["required"], json!(["items", "more", "coverage"]));
     assert_eq!(
         schema["properties"]["items"]["items"]["required"],
         json!([
@@ -4590,7 +4590,7 @@ fn followers_count_the_items_by_status_and_give_the_build() {
     assert!(fixture.hook("claude", "SessionStart").is_none());
     let mut peer = Peer::start(&fixture, |_| {});
     wait_until(|| peer.follower(ID)["active"] == true);
-    let expected = json!({"total":65,"new":0,"delivered":1,"acked":62,"dismissed":1,"resolved":1,"open":1,"unread":65});
+    let expected = json!({"total":65,"new":0,"delivered":1,"acked":62,"dismissed":1,"resolved":1,"open":1,"unread":1});
     let follower = peer.follower(ID);
     assert_eq!(follower["items"], expected);
     peer.tool("updates", json!({"id":ID,"limit":100}));
@@ -5585,12 +5585,12 @@ fn stdio_status_actions_and_a_reopened_item() {
     wait_until(|| peer.resource(&uri)["status"] == "new");
     let reopened = peer.resource(&uri);
     assert_eq!(reopened["status"], "new");
-    assert!(
-        reopened["comments"][1]["text"]
-            .as_str()
-            .unwrap()
-            .contains("The error is still ignored.")
-    );
+    assert_eq!(reopened["detail"], "The error is still ignored.");
+    assert_eq!(reopened["evidence"], "");
+    let first =
+        "Earlier report: Sample finding\n\nActionable explanation\n\nexample.rs:7, other.rs";
+    assert_eq!(reopened["comments"][0]["text"], first);
+    assert_eq!(reopened["comments"][1]["text"], "Fix is ready.");
     assert_eq!(reopened["review"], original["review"]);
     let updates = peer.tool("updates", json!({"id":follower}));
     assert_eq!(updates["cursor"], 3);
@@ -9163,7 +9163,7 @@ fn a_repeat_reopens_a_resolved_item() {
     peer.tool("item", json!({"id":item,"action":"resolve"}));
     let resolved = peer.tool("item", json!({"id":item,"action":"get"}));
     let reply = json!([{
-        "severity":resolved["severity"], "title":resolved["title"], "detail":"Still there",
+        "severity":resolved["severity"], "title":"The other case fails", "detail":"Still there",
         "evidence":"", "fingerprint":fixture.state(&id)["findings"]["0"]["fingerprint"],
     }]);
     fixture.fixture_reply(&reply.to_string());
@@ -9176,12 +9176,14 @@ fn a_repeat_reopens_a_resolved_item() {
     );
     let reopened = peer.tool("item", json!({"id":item,"action":"get"}));
     assert_eq!(reopened["reopens"], 1);
-    assert!(
-        reopened["comments"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Still there")
-    );
+    assert_eq!(reopened["title"], "The other case fails");
+    assert_eq!(reopened["detail"], "Still there");
+    let earlier = &reopened["comments"][0];
+    let title = resolved["title"].as_str().unwrap();
+    assert!(earlier["text"].as_str().unwrap().contains(title));
+    assert_eq!(earlier["created_at"], resolved["created_at"]);
+    let pushed = fixture.hook("claude", "PostToolUse").unwrap();
+    assert!(added_context(&pushed).contains("The other case fails"));
 
     peer.tool("item", json!({"id":item,"action":"dismiss"}));
     append_claude_turn(&fixture, &path, "Last ask", "Done.");
@@ -9231,8 +9233,9 @@ fn a_point_raised_again_at_the_reopen_limit_is_told_once() {
         let raised = peer.tool("item", get.clone());
         assert_eq!(raised["status"], "resolved");
         assert_eq!(raised["reopens"], 2);
-        let comment = raised["comments"].as_array().unwrap().last().unwrap();
-        assert!(comment["text"].as_str().unwrap().contains("Still there"));
+        assert_eq!(raised["detail"], "Still there");
+        let unread = peer.follower(&id)["items"]["unread"].clone();
+        assert_eq!(unread, 1, "it waits for the user's decision");
         assert_eq!(peer.follower(&id)["last_outcome"]["outcome"], "items");
 
         let ask = "reopened 2 times, ask the user before another fix";
@@ -9404,6 +9407,7 @@ fn review_now_says_why_a_review_failed_and_what_it_left_out() {
     let dropped = review(&mut peer);
     assert_eq!(dropped["items"], json!({"high":1}));
     assert_eq!(dropped["dropped"], 1);
+    assert_eq!(dropped["more"], true);
     for empty in ["failure", "stopped", "repeats"] {
         assert!(dropped.get(empty).is_none(), "{dropped}");
     }
@@ -9419,6 +9423,19 @@ fn review_now_says_why_a_review_failed_and_what_it_left_out() {
     let repeated = review(&mut peer);
     assert_eq!(repeated["items"], json!({}));
     assert_eq!(repeated["repeats"], 1);
+    assert!(repeated.get("more").is_none());
+
+    // The reviewer kept to the limit itself.
+    for more in [true, false] {
+        let name = format!("more {more}");
+        let reply = json!({"items":[finding(&name)], "more":more, "coverage":{"level":"full"}});
+        fixture.fixture_reply(&reply.to_string());
+        let expected = if more { json!(true) } else { Value::Null };
+        assert_eq!(review(&mut peer)["more"], expected);
+        assert_eq!(peer.follower(&id)["last_review"]["more"], expected);
+        let detail = peer.tool("followers", json!({"id":id,"detail":true}));
+        assert_eq!(detail["followers"][0]["last_review"]["more"], expected);
+    }
 
     executable(
         &fixture.root().join("bin/codex"),

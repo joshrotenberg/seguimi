@@ -141,7 +141,7 @@ pub struct ItemDocument<'a> {
     pub kind: &'a str,
     /// Reviewer-assigned severity, or null when it gave none.
     pub severity: Option<Severity>,
-    /// Short description of the problem.
+    /// Short description of the problem, as last reported.
     pub title: &'a str,
     /// Explanation supplied by the reviewer.
     pub detail: &'a str,
@@ -159,7 +159,8 @@ pub struct ItemDocument<'a> {
     pub review: Option<&'a Attribution>,
     /// Transcript byte range reviewed.
     pub range: Option<Range>,
-    /// Most recent comments, oldest first. Defaults to five.
+    /// Most recent comments, oldest first. Defaults to five. The earlier reports of an
+    /// item that was reported again are among them.
     pub comments: &'a [Note],
     /// Number of earlier comments omitted.
     pub comments_remaining: usize,
@@ -255,7 +256,7 @@ pub struct Counts {
     pub expired: usize,
     /// New items, and delivered findings that the session has not closed.
     pub open: usize,
-    /// Distinct items with events after the shared cursor.
+    /// Items with events after the shared cursor, without those that the session closed.
     pub unread: usize,
 }
 
@@ -270,6 +271,9 @@ pub struct ReviewSummary<'a> {
     /// Whether the reviewer saw what the review is about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<&'a Coverage>,
+    /// The reviewer had more to report than the limit of a review allows.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -487,6 +491,9 @@ pub struct ReviewOutcome {
     /// Items beyond the limit of a review that were dropped.
     #[serde(skip_serializing_if = "crate::state::is_zero")]
     pub dropped: usize,
+    /// The reviewer had more to report than the limit of a review allows.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
