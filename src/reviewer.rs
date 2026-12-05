@@ -1139,6 +1139,8 @@ const PRIVATE_PATHS: &[(&str, bool)] = &[
     (".codex/archived_sessions", true),
     (".pgpass", false),
     (".vault-token", false),
+    // Without it, a command can read a keychain secret through any program but `security`.
+    ("Library/Keychains", true),
 ];
 
 type Environment = BTreeMap<String, String>;

@@ -55,5 +55,7 @@ A reviewer can open files itself, and reads are not limited to the repository.
 Other files that hold secrets can be readable, such as certificates, a project's `.npmrc` or shell
 history in another file.
 
-On macOS, a Claude reviewer's sandbox can reach the keychain service. In a test it read an item's
-metadata. Whether it can read a secret is not known.
+On macOS, the commands of both reviewers cannot read the keychain files in `~/Library/Keychains`.
+In a test, a command could no longer read a secret from the login keychain. A Claude reviewer's
+commands can still reach the keychain service, which keeps the data protection keychain. Whether a
+command can read another app's items there is not tested.

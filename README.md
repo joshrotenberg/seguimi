@@ -125,8 +125,8 @@ No setting weakens this policy.
 - **Who gets it:** the reviewer's provider. Claude reviews go to Anthropic and Codex
   reviews to OpenAI, unless [variables in the environment](docs/privacy.md#who-gets-it) say otherwise.
 - **Usage:** reviews use your own sign-in or API key and count toward its usage.
-- **Keychain:** on macOS, a Claude reviewer can reach the keychain service. In a test it
-  read an item's metadata. Whether it can read a secret is not known.
+- **Keychain:** on macOS, a reviewer's commands cannot read the keychain files in
+  `~/Library/Keychains`. A Claude reviewer's commands can still reach the keychain service.
 
 [Privacy](docs/privacy.md) has the details.
 
