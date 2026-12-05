@@ -1,7 +1,7 @@
 //! Sets up the MCP server and hooks through each host's own plugin commands.
 
 use std::{
-    env, fs,
+    env, fmt, fs,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -14,6 +14,10 @@ use crate::{Result, config, hook::HostProvider, mcp::build_label, skills};
 
 const MARKETPLACE: &str = "seguimi-local";
 const PLUGIN: &str = "seguimi@seguimi-local";
+/// What `status` says about a package that this binary would install unchanged.
+const CURRENT: &str = "current";
+/// The file in a package folder that lists the host profiles that installed it.
+const PROFILES: &str = "profiles";
 const DESCRIPTION: &str = "Follow a coding session with an independent reviewer.";
 
 #[derive(Subcommand)]
@@ -46,28 +50,44 @@ pub enum PluginCommand {
 pub fn run(command: PluginCommand) -> Result<()> {
     match command {
         PluginCommand::Install { host, dry_run } => {
-            let hosts = Host::select(host)?;
-            for host in &hosts {
-                if let Some(path) = host.manual_setup().first() {
+            let hosts: Vec<_> = Host::select(host)?
+                .into_iter()
+                .map(|host| {
+                    let found = host.manual_setup();
+                    (host, found)
+                })
+                .collect();
+            for (_, found) in &hosts {
+                let own: Vec<_> = found.iter().filter(|manual| !manual.shared).collect();
+                if !own.is_empty() {
                     return Err(format!(
                         "seguimi is already set up by hand in {}. Remove its hooks and MCP entry first, or both run twice.",
-                        path.display()
+                        list(&own)
                     )
                     .into());
                 }
             }
-            for host in hosts {
+            for (host, found) in hosts {
                 host.install(dry_run)?;
+                let shared: Vec<_> = found.iter().filter(|manual| manual.shared).collect();
+                if !shared.is_empty() {
+                    println!(
+                        "{}: also set up in {}. Sessions in those projects run seguimi twice.",
+                        host.name,
+                        list(&shared)
+                    );
+                }
             }
         }
         PluginCommand::Uninstall { host, dry_run } => {
             for host in Host::select(host)? {
                 host.uninstall(dry_run)?;
-                for path in host.manual_setup() {
+                let found = host.manual_setup();
+                if !found.is_empty() {
                     println!(
                         "{}: still set up by hand in {}. Remove seguimi's entries there.",
                         host.name,
-                        path.display()
+                        list(&found.iter().collect::<Vec<_>>())
                     );
                 }
             }
@@ -90,6 +110,23 @@ pub fn run(command: PluginCommand) -> Result<()> {
     Ok(())
 }
 
+/// The most setups that a message or a report names.
+const LISTED: usize = 5;
+
+/// Names the first few setups, and how many more there are.
+fn list(found: &[&Manual]) -> String {
+    let mut text = found
+        .iter()
+        .take(LISTED)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if found.len() > LISTED {
+        text.push_str(&format!(" and {} more", found.len() - LISTED));
+    }
+    text
+}
+
 fn binary() -> Result<PathBuf> {
     Ok(std::path::absolute(env::current_exe()?)?)
 }
@@ -110,6 +147,66 @@ fn has_hook(value: &Value) -> bool {
         Value::Array(values) => values.iter().any(has_hook),
         Value::Object(values) => values.values().any(has_hook),
         _ => false,
+    }
+}
+
+/// Whether a table of MCP servers has one for seguimi, by its name or its command.
+fn has_server(servers: &Value) -> bool {
+    servers.as_object().is_some_and(|servers| {
+        servers.iter().any(|(name, server)| {
+            (name == "seguimi" && server.is_object())
+                || server["command"].as_str().is_some_and(|command| {
+                    Path::new(command).file_name() == Some("seguimi".as_ref())
+                })
+        })
+    })
+}
+
+/// Whether a settings file has seguimi's hooks.
+fn hooks_in(path: &Path) -> bool {
+    read_settings(path).is_some_and(|settings| has_hook(&settings["hooks"]))
+}
+
+/// The projects whose own settings a host can load: the ones it records, and the current
+/// directory and its parents up to the Git root.
+fn projects(known: &Value) -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = known
+        .as_object()
+        .into_iter()
+        .flat_map(|projects| projects.keys().map(PathBuf::from))
+        .collect();
+    if let Ok(cwd) = env::current_dir() {
+        match cwd.ancestors().find(|dir| dir.join(".git").exists()) {
+            Some(root) => dirs.extend(
+                cwd.ancestors()
+                    .take_while(|dir| *dir != root)
+                    .chain([root])
+                    .map(Path::to_path_buf),
+            ),
+            None => dirs.push(cwd),
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// A setup of seguimi made by hand, outside the plugin.
+struct Manual {
+    path: PathBuf,
+    /// The project that an entry in a user file applies to.
+    project: Option<String>,
+    /// Whether the file belongs to a repository, which others may share, rather than to this user.
+    shared: bool,
+}
+
+impl fmt::Display for Manual {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        write!(formatter, "{}", self.path.display())?;
+        if let Some(project) = &self.project {
+            write!(formatter, " (project {project})")?;
+        }
+        Ok(())
     }
 }
 
@@ -237,6 +334,13 @@ impl Host {
             fs::create_dir_all(path.parent().expect("package files are in a directory"))?;
             fs::write(path, content)?;
         }
+        if !dry_run && let Some(profile) = self.profile() {
+            let mut profiles = self.profiles();
+            if !profiles.contains(&profile) {
+                profiles.push(profile);
+                self.save_profiles(&profiles)?;
+            }
+        }
         let root = self.root.to_str().ok_or("the data path is not UTF-8")?;
         self.change(&["marketplace", "add", root], dry_run)?;
         match self.provider {
@@ -278,6 +382,28 @@ impl Host {
         if registered {
             self.change(&["marketplace", "remove", MARKETPLACE], dry_run)?;
         }
+        // Other profiles of the host can use the same package folder.
+        let profile = self.profile();
+        let others: Vec<_> = self
+            .profiles()
+            .into_iter()
+            .filter(|other| Some(other) != profile.as_ref())
+            .collect();
+        if !others.is_empty() {
+            let kept = format!(
+                "{} stays for {} other profile(s) of {}",
+                self.root.display(),
+                others.len(),
+                self.name
+            );
+            if dry_run {
+                println!("keep {kept}");
+            } else {
+                self.save_profiles(&others)?;
+                println!("{}: removed. {kept}.", self.name);
+            }
+            return Ok(());
+        }
         if dry_run {
             println!("remove {}", self.root.display());
             return Ok(());
@@ -289,10 +415,52 @@ impl Host {
         Ok(())
     }
 
+    /// The host profile that its commands act on: the config folder they read.
+    fn profile(&self) -> Option<String> {
+        let (variable, fallback) = match self.provider {
+            HostProvider::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+            HostProvider::Codex => ("CODEX_HOME", ".codex"),
+        };
+        let path = config::home_dir(variable, fallback)?;
+        let path = fs::canonicalize(&path).unwrap_or(path);
+        path.to_str().map(str::to_owned)
+    }
+
+    /// The profiles that installed the package in this folder. Installs by older builds are not
+    /// recorded.
+    fn profiles(&self) -> Vec<String> {
+        fs::read_to_string(self.root.join(PROFILES))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn save_profiles(&self, profiles: &[String]) -> Result<()> {
+        let mut text = profiles.join("\n");
+        text.push('\n');
+        fs::write(self.root.join(PROFILES), text)?;
+        Ok(())
+    }
+
     fn status(&self) -> Result<String> {
-        if let Some(path) = self.manual_setup().first() {
-            return Ok(format!("set up by hand in {}", path.display()));
+        let found = self.manual_setup();
+        let (shared, own): (Vec<_>, Vec<_>) = found.iter().partition(|manual| manual.shared);
+        if !own.is_empty() {
+            return Ok(format!("set up by hand in {}", list(&own)));
         }
+        let mut status = self.plugin_status()?;
+        if !shared.is_empty() {
+            status.push_str(&format!(
+                "\n  Also set up in {}. Sessions in those projects run seguimi twice.",
+                list(&shared)
+            ));
+        }
+        Ok(status)
+    }
+
+    fn plugin_status(&self) -> Result<String> {
         let plugin = match self.installed() {
             Ok(Some(plugin)) => plugin,
             Ok(None) => return Ok("not installed".into()),
@@ -305,19 +473,22 @@ impl Host {
             }
         };
         let version = plugin["version"].as_str().unwrap_or("unknown version");
-        let disabled = if plugin["enabled"] == false {
-            ", disabled"
+        let enabled = plugin["enabled"] != false;
+        let disabled = if enabled { "" } else { ", disabled" };
+        let state = self.freshness(version)?;
+        // Codex skips new or changed hooks until they are trusted, and the install looks fine.
+        let hint = if self.provider == HostProvider::Codex && enabled && state == CURRENT {
+            ". If sessions do not register, check that its hooks are trusted in /hooks."
         } else {
             ""
         };
-        let state = self.freshness(version)?;
-        Ok(format!("installed {version}{disabled}, {state}"))
+        Ok(format!("installed {version}{disabled}, {state}{hint}"))
     }
 
     /// Whether this binary would install the same package.
     fn freshness(&self, version: &str) -> Result<&'static str> {
         Ok(if version == self.package()?.0 {
-            "current"
+            CURRENT
         } else {
             "outdated. Run seguimi plugin install to update it."
         })
@@ -350,8 +521,21 @@ impl Host {
         if let (Some(version), Ok((current, _))) = (version, self.package()) {
             report["current"] = json!(version == current);
         }
-        if let Some(path) = self.manual_setup().first() {
-            report["manual_setup"] = json!(path.to_string_lossy());
+        let found = self.manual_setup();
+        let (shared, own): (Vec<_>, Vec<_>) = found.iter().partition(|manual| manual.shared);
+        if let Some(manual) = own.first() {
+            report["manual_setup"] = json!(manual.to_string());
+        }
+        if !shared.is_empty() {
+            let names: Vec<_> = shared
+                .iter()
+                .take(LISTED)
+                .map(ToString::to_string)
+                .collect();
+            report["project_setup"] = json!(names);
+            if shared.len() > LISTED {
+                report["project_setup_more"] = json!(shared.len() - LISTED);
+            }
         }
         report
     }
@@ -376,28 +560,95 @@ impl Host {
             .cloned())
     }
 
-    /// The host's settings files that have seguimi's hooks or MCP entry without the plugin.
-    fn manual_setup(&self) -> Vec<PathBuf> {
-        let file = |key, dir, name| config::home_dir(key, dir).map(|home| home.join(name));
-        let (hooks, mcp, servers) = match self.provider {
-            HostProvider::Claude => (
-                file("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
-                file("CLAUDE_CONFIG_DIR", "", ".claude.json"),
-                "mcpServers",
-            ),
-            HostProvider::Codex => (
-                file("CODEX_HOME", ".codex", "hooks.json"),
-                file("CODEX_HOME", ".codex", "config.toml"),
-                "mcp_servers",
-            ),
+    /// The host's settings that have seguimi's hooks or MCP entry without the plugin: the user's
+    /// own files, and the project files of every project the host knows.
+    fn manual_setup(&self) -> Vec<Manual> {
+        let mut found = Vec::new();
+        let mut add = |path: &Path, project: Option<&str>, shared| {
+            found.push(Manual {
+                path: path.to_owned(),
+                project: project.map(str::to_owned),
+                shared,
+            });
         };
-        let hooks = hooks.filter(|path| {
-            read_settings(path).is_some_and(|settings| has_hook(&settings["hooks"]))
-        });
-        let mcp = mcp.filter(|path| {
-            read_settings(path).is_some_and(|settings| settings[servers]["seguimi"].is_object())
-        });
-        hooks.into_iter().chain(mcp).collect()
+        let mut known = Value::Null;
+        match self.provider {
+            HostProvider::Claude => {
+                let settings = config::home_dir("CLAUDE_CONFIG_DIR", ".claude")
+                    .map(|home| home.join("settings.json"));
+                if let Some(path) = settings.as_deref().filter(|path| hooks_in(path)) {
+                    add(path, None, false);
+                }
+                let state =
+                    config::home_dir("CLAUDE_CONFIG_DIR", "").map(|home| home.join(".claude.json"));
+                if let Some(path) = &state
+                    && let Some(mut state) = read_settings(path)
+                {
+                    if has_server(&state["mcpServers"]) {
+                        add(path, None, false);
+                    }
+                    // Entries added with `claude mcp add --scope local`.
+                    for (dir, project) in state["projects"].as_object().into_iter().flatten() {
+                        if has_server(&project["mcpServers"]) {
+                            add(path, Some(dir), false);
+                        }
+                    }
+                    known = state["projects"].take();
+                }
+                for dir in projects(&known) {
+                    let local = dir.join(".claude/settings.local.json");
+                    if hooks_in(&local) {
+                        add(&local, None, false);
+                    }
+                    let shared = dir.join(".claude/settings.json");
+                    if Some(&shared) != settings.as_ref() && hooks_in(&shared) {
+                        add(&shared, None, true);
+                    }
+                    let servers = dir.join(".mcp.json");
+                    if read_settings(&servers)
+                        .is_some_and(|servers| has_server(&servers["mcpServers"]))
+                    {
+                        add(&servers, None, true);
+                    }
+                }
+            }
+            HostProvider::Codex => {
+                let home = config::home_dir("CODEX_HOME", ".codex");
+                // Codex reads hooks from hooks.json and from a [hooks] table in config.toml.
+                let has_setup = |settings: &Value| {
+                    has_server(&settings["mcp_servers"]) || has_hook(&settings["hooks"])
+                };
+                if let Some(home) = &home {
+                    let hooks = home.join("hooks.json");
+                    if hooks_in(&hooks) {
+                        add(&hooks, None, false);
+                    }
+                    let config = home.join("config.toml");
+                    if let Some(mut settings) = read_settings(&config) {
+                        if has_setup(&settings) {
+                            add(&config, None, false);
+                        }
+                        known = settings["projects"].take();
+                    }
+                }
+                // Codex loads a project's .codex folder once the project is trusted.
+                for dir in projects(&known) {
+                    let dir = dir.join(".codex");
+                    if Some(&dir) == home.as_ref() {
+                        continue;
+                    }
+                    let hooks = dir.join("hooks.json");
+                    if hooks_in(&hooks) {
+                        add(&hooks, None, true);
+                    }
+                    let config = dir.join("config.toml");
+                    if read_settings(&config).is_some_and(|settings| has_setup(&settings)) {
+                        add(&config, None, true);
+                    }
+                }
+            }
+        }
+        found
     }
 
     fn change(&self, args: &[&str], dry_run: bool) -> Result<()> {
