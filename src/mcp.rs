@@ -1937,7 +1937,7 @@ The user or their project added seguimi so that sessions can offer an independen
 larger code changes.
 
 When you start work that changes code over more than a few steps (a feature, refactor, migration, \
-bug with an unclear cause, security-sensitive code or backlog) and this session has no reviewer, \
+bug to find and fix, security-sensitive code or backlog) and this session has no reviewer, \
 load the seguimi skill, or read seguimi://skills/setup, before the first edit. That work then ends \
 with one step: the reply that reports it offers a reviewer in one or two sentences, with one focus \
 that fits the task, and says that reviews use the user's account. Call follow only after they \
