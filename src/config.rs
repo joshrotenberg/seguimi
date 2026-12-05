@@ -691,7 +691,11 @@ fn reviewer_value<T>(values: [Option<T>; 3]) -> (Option<T>, ReviewerSource) {
 }
 
 fn read_text(path: &Path) -> io::Result<String> {
-    const LIMIT: u64 = 1024 * 1024;
+    read_bounded(path, 1024 * 1024)
+}
+
+/// Reads a regular file of at most `limit` bytes, without blocking on a FIFO or a device.
+pub fn read_bounded(path: &Path, limit: u64) -> io::Result<String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -707,11 +711,11 @@ fn read_text(path: &Path) -> io::Result<String> {
         ));
     }
     let mut text = String::new();
-    file.take(LIMIT + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > LIMIT {
+    file.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "config file exceeds 1 MiB",
+            format!("config file exceeds {} MiB", limit / (1024 * 1024)),
         ));
     }
     Ok(text)

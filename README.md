@@ -35,6 +35,9 @@ changes. Then:
 - **Claude Code:** restart open sessions.
 - **Codex:** trust seguimi's hooks in `/hooks`, then restart open sessions.
 
+If seguimi was already set up by hand, `install` refuses, or warns for a file in a repository.
+The [design](SPEC.md#plugin) lists the files it checks and how host profiles share the package.
+
 | To | Do this |
 | --- | --- |
 | See what is installed | `seguimi plugin status` |
