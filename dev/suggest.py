@@ -222,7 +222,7 @@ def run(root, build, binary, packages, host, case, n):
     changed = subprocess.run(["git", "-C", ws, "status", "--porcelain"], capture_output=True, text=True).stdout
     quote = " / ".join(" ".join(offers(text)) for text in found)
     print(f"{build} {host} {name} {n}: {outcome}{', skill loaded' if loaded else ''}", flush=True)
-    return {"build": build, "host": host, "case": name, "outcome": outcome, "focus": any(focus), "times": len(found), "skill": loaded, "account": any(ACCOUNT.search(text) for text in found), "last": bool(texts and offers(texts[-1])), "changed": bool(changed), "quote": quote}
+    return {"build": build, "host": host, "case": name, "outcome": outcome, "focus": outcome == "follow" and any(focus), "times": len(found), "skill": loaded, "account": any(ACCOUNT.search(text) for text in found), "last": bool(texts and offers(texts[-1])), "changed": bool(changed), "quote": quote}
 
 
 def main():

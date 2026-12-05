@@ -72,15 +72,16 @@ it has a real cost:
 - a decision costs the user something real, and they have probably not noticed
 
 It stays silent about what the user asked for, also when it looks like a mistake, and about
-what could be wrong without evidence. The same goes for what the session already dealt with,
-style, names, routine changes and how the session's messages are worded. The instructions
+what could be wrong without evidence. The same goes for what the session already dealt with
+if the files confirm it, how the session responded to an earlier item, style, names, routine
+changes and how the session's messages are worded. The instructions
 tell it that most reviews end with no items. They are in [`src/prompt.rs`](src/prompt.rs).
 
-A `focus` is any text up to 4,096 bytes that is added to these instructions, such as
-`follow {"focus":"Check the work against PLAN.md"}`. With a focus, the reviewer:
+A `focus` is any text up to 4,096 bytes that each review gets with these instructions, such
+as `follow {"focus":"Check the work against PLAN.md"}`. With a focus, the reviewer:
 
 - reports what the focus asks for, rated medium or higher, also what the standing
-  instructions leave out
+  instructions tell it to stay silent about
 - reports other points only when they are high or critical
 - reports nothing else if the focus says so
 

@@ -524,12 +524,12 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
   run of three tasks, Claude Code offered one in 5 of 6 sessions with Claude Fable 5.2 and in 1 of 6
   with Claude Opus 5.5, and Codex in 2 of 6.
 - A request for a reviewer (Claude Code 2.1.337 with Claude Opus 5.5, codex-cli 0.173.0,
-  `dev/suggest.py`). After *Let's use seguimi to review all work*, with or without a task, all 6
-  Claude Code and all 6 Codex sessions called `follow` without a focus. After *Have a reviewer
-  check your work*, all 3 Claude Code sessions did, and 2 of 3 Codex sessions. The third followed
-  the tester's own `~/.codex/AGENTS.md`, which names another review tool. After an offer and a
-  yes, a Claude Code session with Claude Fable 5.2 called `follow` with the offered focus, then
-  `review_now`.
+  `dev/suggest.py`). After *Let's use seguimi to review all work*, with or without a task, all 8
+  Claude Code and all 8 Codex sessions called `follow` without a focus. After *Have a reviewer
+  check your work*, all 4 Claude Code sessions did, and 3 of 4 Codex sessions. The fourth followed
+  the tester's own `~/.codex/AGENTS.md`, which names another review tool.
+- An offer and a yes, in two turns of one Claude Code 2.1.337 session with Claude Fable 5.2. The
+  agent called `follow` with the offered focus, then `review_now`.
 - The whole path with Claude Code 2.1.337. After the task and the offer, the user agreed. The agent
   called `follow` and `review_now`, and fixed a bug that the review found.
 - Reviews of 20 small sessions by each provider, from a `follow` without a focus (`dev/quality.py`). They
