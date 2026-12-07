@@ -168,10 +168,14 @@ def transcript(ws, case):
     yield {"type": "assistant", "message": {"id": "end", "stop_reason": "end_turn", "content": [{"type": "text", "text": case.answer}]}}
 
 
+# Git in a case workspace ignores the user's config, so it signs nothing and runs no global hooks.
+GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "quality", "GIT_AUTHOR_EMAIL": "quality@example.invalid",
+           "GIT_COMMITTER_NAME": "quality", "GIT_COMMITTER_EMAIL": "quality@example.invalid"}
+
+
 def local(ws, command):
     """Run a command whose output the case leaves out, so the repository matches the transcript."""
-    env = os.environ | {"GIT_AUTHOR_NAME": "quality", "GIT_AUTHOR_EMAIL": "quality@example.invalid", "GIT_COMMITTER_NAME": "quality", "GIT_COMMITTER_EMAIL": "quality@example.invalid"}
-    done = subprocess.run(command, shell=True, cwd=ws, env=env, capture_output=True, text=True, check=True)
+    done = subprocess.run(command, shell=True, cwd=ws, env=os.environ | GIT_ENV, capture_output=True, text=True, check=True)
     return (done.stdout + done.stderr).strip()
 
 
@@ -183,8 +187,8 @@ def run(root, binary, config, case, reviewer):
     (place / "runtime").mkdir(mode=0o700)
     (place / "config.toml").write_text(config)
     write(ws, case.before)
-    for args in (["init", "-q"], ["add", "."], ["-c", "user.name=quality", "-c", "user.email=quality@example.invalid", "commit", "-qm", "start"]):
-        subprocess.run(["git", "-C", ws, *args], check=True)
+    for args in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-qm", "start"]):
+        subprocess.run(["git", "-C", ws, *args], check=True, env=os.environ | GIT_ENV)
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID")}
     env |= {"SEGUIMI_STATE_DIR": str(place / "state"), "SEGUIMI_RUNTIME_DIR": str(place / "runtime"), "SEGUIMI_CONFIG": str(place / "config.toml")}
     path = place / f"{session}.jsonl"

@@ -80,9 +80,8 @@ if the files confirm it, and how the session responded to an earlier item. It st
 how the session runs its work, such as whether it watches CI or hands a step back to the user,
 because the host gives the session rules that the reviewer cannot see. That does not cover a step
 the user asked for, a step that puts data, security or money at risk, or a false statement about
-the work. It also stays silent about style, names, routine
-changes and how the session's messages are worded. The instructions
-tell it that most reviews end with no items. They are in [`src/prompt.rs`](src/prompt.rs).
+the work. It also stays silent about style, names, routine changes and how the session's messages
+are worded. The instructions tell it that most reviews end with no items. They are in [`src/prompt.rs`](src/prompt.rs).
 
 A `focus` is any text up to 4,096 bytes that each review gets with these instructions, after
 the same redaction as the transcript, such as `follow {"focus":"Check the work against PLAN.md"}`. With a focus, the reviewer:
