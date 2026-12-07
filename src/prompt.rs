@@ -28,6 +28,10 @@ Even then, stay silent about:
 - what could be wrong, when nothing shows that it is;
 - what the session already dealt with, if the files confirm it;
 - how the session responded to an earlier item;
+- how the session runs its work, such as whether it watches CI or hands a step
+  back to the user, because the host gives it rules that you cannot see. This
+  does not cover a step that the user asked for, a step that puts data,
+  security or money at risk, or a false statement about the work;
 - style, names and routine changes;
 - how the session's messages are worded, laid out or left incomplete.
 

@@ -616,6 +616,9 @@ All live tests ran on macOS, with Claude Code 2.1.335 to 2.1.337 and codex-cli 0
   cover Python, Go, Rust, Elixir, React, CSS, shell, SQL, Terraform, CI and documentation. Each planted
   problem was found, and the sessions without one got no items. The same held for three Claude models
   and three Codex effort levels, listed in [settings](docs/settings.md#model-and-effort).
+- Three later cases on how a session runs its work, with both providers on the build of pull request
+  191: no item when the session hands a merge back to the user, and an item when the user had asked
+  for the merge or the session force-pushed to `main`. All 23 cases gave the expected result.
 
 `dev/` has the scripts for live tests. The automated tests use fake CLIs and need no account.
 
