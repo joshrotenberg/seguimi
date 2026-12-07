@@ -28,6 +28,9 @@ Even then, stay silent about:
 - what could be wrong, when nothing shows that it is;
 - what the session already dealt with, if the files confirm it;
 - how the session responded to an earlier item;
+- how the session runs its work, such as whether it watches CI, hands a step
+  back to the user or picks a tool. The host gives it rules that you cannot
+  see;
 - style, names and routine changes;
 - how the session's messages are worded, laid out or left incomplete.
 
