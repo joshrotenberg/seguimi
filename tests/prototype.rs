@@ -2931,10 +2931,13 @@ fn a_failed_review_keeps_activity_and_diff_for_manual_retry_without_spending_int
         fixture.state(&id)["transcript"]["position"],
         path.metadata().unwrap().len()
     );
-    assert_eq!(
-        peer.tool("review_now", json!({"id":id}))["state"],
-        "nothing_new"
-    );
+    // The reply is queued when the skip takes longer than review_now waits, as on a
+    // slow host. The skip still follows, without a review.
+    let skipped_before = peer.follower(&id)["last_review_skip_at"].as_u64();
+    let state = peer.tool("review_now", json!({"id":id}))["state"].clone();
+    assert!(state == "nothing_new" || state == "queued", "{state}");
+    wait_until(|| peer.follower(&id)["last_review_skip_at"].as_u64() > skipped_before);
+    assert_eq!(fixture.launches("codex").len(), 2);
     assert!(peer.close().unwrap().success());
 }
 
@@ -4388,7 +4391,9 @@ fn a_failed_launch_reports_the_providers_own_error() {
         let path = fixture.transcript("claude");
         executable(
             &fixture.root().join("bin").join(provider),
-            "#!/bin/sh\necho 'error: REAL REASON' >&2\nexit 1\n",
+            // It reads the prompt first. A CLI that exits before that is a race in the
+            // wrapper crates, which then report a broken pipe instead of its error.
+            "#!/bin/sh\ncat >/dev/null\necho 'error: REAL REASON' >&2\nexit 1\n",
         );
         let mut peer = Peer::start(&fixture, |_| {});
         let id = peer.follow(json!({"session":ID,"reviewer":provider,"capture_diff":false}));
