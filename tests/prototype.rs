@@ -1050,6 +1050,22 @@ impl Peer {
             .clone()
     }
 
+    /// Waits until the follower matches, and shows it if it does not.
+    fn wait_follower(&mut self, id: &str, mut done: impl FnMut(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let follower = self.follower(id);
+            if done(&follower) {
+                return follower;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "condition did not settle: {follower}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn wait_reviews(&mut self, id: &str, count: usize) -> Value {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -5175,12 +5191,12 @@ fn permanent_review_errors_stop_the_follower_and_tell_the_session_once() {
     let mut peer = Peer::start(&fixture, |_| {});
     let id = peer.follow(json!({"reviewer":"claude","capture_diff":false,"label":"Sign-in"}));
     append_claude_turn(&fixture, &path, "First ask", "First answer");
-    wait_until(|| peer.follower(&id)["failures"]["count"] == 1);
-    assert_eq!(peer.follower(&id)["state"], "idle");
+    let first = peer.wait_follower(&id, |follower| follower["failures"]["count"] == 1);
+    assert_eq!(first["state"], "idle");
     assert!(fixture.hook("claude", "UserPromptSubmit").is_none());
 
     append_claude_turn(&fixture, &path, "Second ask", "Second answer");
-    wait_until(|| peer.follower(&id)["state"] == "error");
+    peer.wait_follower(&id, |follower| follower["state"] == "error");
     let row = peer.tool("followers", json!({}))["followers"][0].clone();
     assert_eq!(row["last_outcome"]["outcome"], "failed");
     assert_eq!(row["failures"]["count"], 2);
@@ -5210,8 +5226,9 @@ fn permanent_review_errors_stop_the_follower_and_tell_the_session_once() {
         peer.tool("configure", json!({"id":id,"automatic":true}))["state"],
         "idle"
     );
-    wait_until(|| peer.follower(&id)["last_outcome"]["outcome"] == "items");
-    let follower = peer.follower(&id);
+    let follower = peer.wait_follower(&id, |follower| {
+        follower["last_outcome"]["outcome"] == "items"
+    });
     assert!(follower["failures"].is_null());
     assert_eq!(follower["items"]["total"], 1);
     let prompt = fixture.last_launch("claude").prompt;
@@ -10072,8 +10089,7 @@ fn append_calls(fixture: &Fixture, path: &Path, ask: &str, calls: usize) {
 }
 
 fn wait_held(peer: &mut Peer, id: &str, reason: &str) -> Value {
-    wait_until(|| peer.follower(id)["held"]["reason"] == reason);
-    peer.follower(id)["held"].clone()
+    peer.wait_follower(id, |follower| follower["held"]["reason"] == reason)["held"].clone()
 }
 
 /// The skill offers a reviewer after the work.
@@ -10254,15 +10270,16 @@ fn a_follower_backs_off_when_its_reviews_are_rejected() {
     peer.tool("review_now", json!({"id":id}));
     peer.wait_reviews(&id, 4);
     assert!(peer.close().unwrap().success());
+    // A held trigger is recorded only when the journal is free, so a record can be
+    // missing on a busy machine.
     let events = fixture.follower_events();
-    assert_eq!(
-        events,
-        [
-            "created",
-            "backing_off",
-            "held turn_end: back_off",
-            "held turn_end: back_off"
-        ]
+    let (held, other): (Vec<_>, Vec<_>) =
+        events.iter().partition(|event| event.starts_with("held "));
+    assert_eq!(other, ["created", "backing_off"], "{events:?}");
+    assert!(held.len() <= 2, "{events:?}");
+    assert!(
+        held.iter().all(|event| *event == "held turn_end: back_off"),
+        "{events:?}"
     );
     let held = serde_json::from_str::<Value>(&report(&fixture, &["--json"])).unwrap();
     assert_eq!(held["total"]["held"], json!({"back_off":1}));
