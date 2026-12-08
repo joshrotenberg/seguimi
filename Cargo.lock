@@ -165,9 +165,9 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "claude-wrapper"
-version = "0.14.17"
+version = "0.14.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7976e93d2dd119ab81c992f20d17c6167f8baa23f3016418bfb0fec79dc0a522"
+checksum = "f8e6cd02cbaad1718a943fbe9e8c76126315936bd3fc6e5316d63adb7ab3ab0a"
 dependencies = [
  "libc",
  "serde",
@@ -180,9 +180,9 @@ dependencies = [
 
 [[package]]
 name = "codex-wrapper"
-version = "0.5.4"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cda2ef4455cebad8f9f01bb62cd106a01d3d9c2dabfa49f02eaf97102ef45657"
+checksum = "6bc0843cd08edf040a6f30cce13af0e5bf040792473ca3d3be4175ce1d393a8c"
 dependencies = [
  "libc",
  "ruzstd",
@@ -281,6 +281,12 @@ name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+
+[[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "futures"
@@ -760,10 +766,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap",
  "itoa",
  "memchr",
