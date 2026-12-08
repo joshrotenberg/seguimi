@@ -4391,8 +4391,8 @@ fn a_failed_launch_reports_the_providers_own_error() {
         let path = fixture.transcript("claude");
         executable(
             &fixture.root().join("bin").join(provider),
-            // It reads the prompt first. A CLI that exits before that is a race in the
-            // wrapper crates, which then report a broken pipe instead of its error.
+            // It reads the prompt first, so the test does not depend on a race. A CLI that
+            // exits before reading is covered by the wrapper crates' own tests.
             "#!/bin/sh\ncat >/dev/null\necho 'error: REAL REASON' >&2\nexit 1\n",
         );
         let mut peer = Peer::start(&fixture, |_| {});
