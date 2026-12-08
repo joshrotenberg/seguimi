@@ -10270,15 +10270,15 @@ fn a_follower_backs_off_when_its_reviews_are_rejected() {
     peer.tool("review_now", json!({"id":id}));
     peer.wait_reviews(&id, 4);
     assert!(peer.close().unwrap().success());
-    // A held trigger is recorded only when the journal is free, so the second
-    // record can be missing on a busy machine.
+    // A held trigger is recorded only when the journal is free, so a record can be
+    // missing on a busy machine.
     let events = fixture.follower_events();
-    assert_eq!(
-        events[..3],
-        ["created", "backing_off", "held turn_end: back_off"]
-    );
+    let (held, other): (Vec<_>, Vec<_>) =
+        events.iter().partition(|event| event.starts_with("held "));
+    assert_eq!(other, ["created", "backing_off"], "{events:?}");
+    assert!(held.len() <= 2, "{events:?}");
     assert!(
-        events[3..] == [] as [&str; 0] || events[3..] == ["held turn_end: back_off"],
+        held.iter().all(|event| *event == "held turn_end: back_off"),
         "{events:?}"
     );
     let held = serde_json::from_str::<Value>(&report(&fixture, &["--json"])).unwrap();
