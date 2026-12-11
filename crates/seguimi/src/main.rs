@@ -1,5 +1,6 @@
 //! The seguimi binary: the host hook, the worker and the commands.
 
+mod controls;
 mod follow;
 mod hook;
 mod items;
@@ -51,6 +52,12 @@ enum Command {
     Worker(worker::Args),
     /// Add a reviewer to the session this command runs in.
     Follow(follow::Args),
+    /// Stop the reviewers of the session this command runs in.
+    Unfollow(controls::Target),
+    /// Pause the reviewers of the session this command runs in.
+    Pause(controls::PauseArgs),
+    /// Resume paused reviewers of the session this command runs in.
+    Resume(controls::Target),
     /// List review items of this repository.
     Items(items::ListArgs),
     /// Show one review item.
@@ -62,6 +69,12 @@ enum Command {
     /// Set seguimi up on this machine.
     #[command(subcommand)]
     Plugin(plugin::PluginCommand),
+}
+
+/// Whether this process runs inside a reviewer.
+fn in_reviewer() -> bool {
+    std::env::var("SEGUIMI_REVIEWER_DEPTH")
+        .is_ok_and(|depth| depth.parse::<u32>().is_ok_and(|depth| depth > 0))
 }
 
 fn state_dir() -> Result<std::path::PathBuf> {
@@ -98,6 +111,9 @@ fn main() -> ExitCode {
         }
         Command::Worker(args) => worker::run(&args),
         Command::Follow(args) => follow::run(&args),
+        Command::Unfollow(target) => controls::run_unfollow(&target),
+        Command::Pause(args) => controls::run_pause(&args),
+        Command::Resume(target) => controls::run_resume(&target),
         Command::Items(args) => items::run_list(&args),
         Command::Item(args) => items::run_item(&args),
         Command::Close(args) => items::run_close(&args),

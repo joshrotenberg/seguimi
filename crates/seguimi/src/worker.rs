@@ -12,6 +12,7 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, params};
 use seguimi_core::{
+    config,
     db::{self, Access, Db},
     failure, ids,
     input::{body, changes, transcript},
@@ -19,7 +20,7 @@ use seguimi_core::{
     queue::{self, Claimed},
     reviewer::{self, Launcher, Plan, Reply, Turn, registry},
     session::Provider,
-    text,
+    text, workspace,
 };
 use serde_json::json;
 use tokio::{
@@ -37,13 +38,15 @@ pub struct Args {
 }
 
 /// A duration in milliseconds from the environment. Tests shorten the waits.
-fn millis(name: &str, default: u64) -> Duration {
-    Duration::from_millis(
-        env::var(name)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(default),
-    )
+/// A time from the environment, which tests set, or else from config.
+fn millis(name: &str, seconds: i64) -> Duration {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map_or_else(
+            || Duration::from_secs(seconds.max(0) as u64),
+            Duration::from_millis,
+        )
 }
 
 pub fn run(args: &Args) -> Result<()> {
@@ -85,14 +88,22 @@ fn due_work(state_dir: &Path) -> bool {
 
 async fn work(db: &mut Db, state_dir: &Path, once: bool) -> Result<()> {
     let launcher = Launcher::new(state_dir.to_owned());
-    let idle_timeout = millis("SEGUIMI_WORKER_IDLE_MS", 120_000);
-    let review_timeout = millis("SEGUIMI_REVIEW_TIMEOUT_MS", 300_000);
+    let config_dir = config::dir();
+    let user = config::user(config_dir.as_deref());
+    let idle_timeout = millis("SEGUIMI_WORKER_IDLE_MS", user.worker_idle_timeout_s);
     let mut terminate = signal(SignalKind::terminate())?;
     let mut idle_since = Instant::now();
     loop {
         let claimed = {
             let tx = db.write()?;
-            let claimed = queue::claim(&tx, std::process::id(), ids::now_ms())?;
+            let caps = |workspace_id: &str| {
+                let settings = workspace::settings(&tx, config_dir.as_deref(), workspace_id);
+                queue::Caps {
+                    global: settings.global_reviews_per_hour,
+                    workspace: settings.workspace_reviews_per_hour,
+                }
+            };
+            let claimed = queue::claim_with(&tx, std::process::id(), ids::now_ms(), &caps)?;
             tx.commit()?;
             claimed
         };
@@ -102,7 +113,7 @@ async fn work(db: &mut Db, state_dir: &Path, once: bool) -> Result<()> {
                 terminate.recv().await;
                 stopped.store(true, Ordering::Relaxed);
             };
-            let outcome = review(db.conn(), &launcher, &request, review_timeout, stop).await;
+            let outcome = review(db.conn(), &launcher, &request, config_dir.as_deref(), stop).await;
             if stopped.load(Ordering::Relaxed) {
                 queue::release(db.conn(), &request.id)?;
                 return Ok(());
@@ -146,9 +157,6 @@ struct Subject {
     conversation: Option<String>,
 }
 
-/// A conversation is replaced after this many reviews.
-const FRESH_AFTER: i64 = 8;
-
 /// Only an ID in this form is passed to a provider's resume.
 fn hyphenated_uuid(id: &str) -> bool {
     id.len() == 36 && uuid::Uuid::try_parse(id).is_ok()
@@ -161,6 +169,7 @@ fn conversation(
     conn: &Connection,
     follower_id: &str,
     reviewer: Provider,
+    fresh_after: i64,
 ) -> rusqlite::Result<Option<String>> {
     let found: Option<String> = conn
         .query_row(
@@ -169,7 +178,7 @@ fn conversation(
              WHERE r.follower_id = ?1 AND r.provider = ?2 AND r.retired_at IS NULL
                AND r.reviews < ?3 AND f.failures_in_row = 0
              ORDER BY r.created_at DESC LIMIT 1",
-            params![follower_id, reviewer.as_str(), FRESH_AFTER],
+            params![follower_id, reviewer.as_str(), fresh_after],
             |row| row.get(0),
         )
         .optional()?;
@@ -250,7 +259,7 @@ async fn review(
     conn: &Connection,
     launcher: &Launcher,
     request: &Claimed,
-    timeout: Duration,
+    config_dir: Option<&Path>,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<Outcome> {
     let started_at = ids::now_ms();
@@ -260,7 +269,14 @@ async fn review(
             "The follower or its session is gone.",
         ));
     };
-    subject.conversation = conversation(conn, &subject.follower_id, subject.reviewer)?;
+    let settings = workspace::settings(conn, config_dir, &subject.workspace_id);
+    let timeout = millis("SEGUIMI_REVIEW_TIMEOUT_MS", settings.review_timeout_s);
+    subject.conversation = conversation(
+        conn,
+        &subject.follower_id,
+        subject.reviewer,
+        settings.fresh_after,
+    )?;
     let state = changes::state(&subject.root);
     let host = Provider::parse(&subject.provider).unwrap_or(Provider::Claude);
     let activity = transcript::read(
@@ -352,17 +368,27 @@ async fn review(
                 activity: &activity.lines,
                 changes: changed.as_ref(),
             },
-            &body::Limits::default(),
+            &body::Limits {
+                total: settings.max_input_kib as usize * 1024,
+                ..body::Limits::default()
+            },
         );
         (prompt::review(&built.text), built.trimmed_json())
     };
     let (mut prompt, trimmed) = build(subject.conversation.is_none());
     outcome.input_bytes = Some(prompt.len());
     outcome.trimmed_json = trimmed;
+    let (model, effort) = match subject.reviewer {
+        Provider::Claude => (settings.claude_model.clone(), None),
+        Provider::Codex => (
+            settings.codex_model.clone(),
+            settings.codex_effort.as_deref(),
+        ),
+    };
     let plan = Plan {
         provider: subject.reviewer,
-        model: None,
-        effort: None,
+        model,
+        effort: effort.and_then(reviewer::Effort::parse),
     };
     let schema = prompt::schema().to_string();
     let root = subject.root.clone();

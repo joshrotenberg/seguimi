@@ -196,6 +196,8 @@ impl Machine {
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("XDG_STATE_HOME")
             .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("SEGUIMI_CONFIG_DIR")
             .env_remove("SEGUIMI_REVIEWER_DEPTH")
             .env_remove("SEGUIMI_DISABLE");
         for (name, value) in &self.env {

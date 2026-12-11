@@ -20,8 +20,10 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/input/` | What a reviewer gets: the transcript filter (`transcript.rs`), Git changes (`changes.rs`), redaction (`redact.rs`), and the body with its budgets, cap and recorded cuts (`body.rs`) |
 | `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema; items from a reply (dedupe, regressions, not_now window), reviewer results and stale checks, and item list, detail and close |
 | `crates/seguimi-core/src/failure.rs` | Failure classes from reviewer error text, which ones pause a follower, and back-off times |
+| `crates/seguimi-core/src/config.rs` | The three config files, which keys each may set, precedence, warnings, `follow.auto` globs |
 | `crates/seguimi-core/src/delivery.rs` | The only writer of hook output: item lines and their delivery records |
 | `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a Codex or Claude reviewer under the fixed policy, and the import of Claude deny rules |
+| `crates/seguimi/src/controls.rs` | `unfollow`, `pause`, `resume` for CLI and MCP |
 | `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands |
 | `crates/seguimi/src/mcp.rs` | The stdio MCP server: `items`, `item`, `close`, `follow` |
 | `crates/seguimi/src/plugin.rs` | `plugin install`: the database, the Claude Code plugin package and its registration |
@@ -71,4 +73,4 @@ The first release is small on purpose. It is not a way to run agents, share find
 sessions or react to outside events. [docs/release-scope.md](docs/release-scope.md) lists what stays
 and what is parked. Open an issue before you add a feature or bring a parked one back.
 
-Tests move time with `SEGUIMI_CLOCK_OFFSET_MS` (milliseconds added to the clock of hooks, the worker and the CLI; reviewer processes ignore it).
+Tests set `HOME` to a temp dir and unset `XDG_CONFIG_HOME` and `SEGUIMI_CONFIG_DIR`, so config comes from `$HOME/.config/seguimi` of the test. Tests move time with `SEGUIMI_CLOCK_OFFSET_MS` (milliseconds added to the clock of hooks, the worker and the CLI; reviewer processes ignore it).

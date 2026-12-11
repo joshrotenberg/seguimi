@@ -85,6 +85,19 @@ pub fn upsert(conn: &Connection, seen: &Seen<'_>, now: i64) -> rusqlite::Result<
     Ok(())
 }
 
+/// Marks a session that runs without a person.
+pub fn mark_headless(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE sessions SET headless = 1 WHERE provider = ?1 AND session_id = ?2",
+        params![provider.as_str(), session_id],
+    )?;
+    Ok(())
+}
+
 /// Counts one tool call of the session since its last review.
 pub fn count_tool_call(
     conn: &Connection,

@@ -300,7 +300,12 @@ fn items_are_read_and_closed_over_mcp() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     names.sort_unstable();
-    assert_eq!(names, ["close", "follow", "item", "items"]);
+    assert_eq!(
+        names,
+        [
+            "close", "follow", "item", "items", "pause", "resume", "unfollow"
+        ]
+    );
 
     let (text, value, error) = server.call("items", json!({}));
     assert!(!error);
@@ -340,7 +345,7 @@ fn items_are_read_and_closed_over_mcp() {
     assert!(!error, "{text}");
     assert_eq!(
         text,
-        "[seguimi] following: codex reviewer, general focus.\nIt was already following."
+        "[seguimi] following: codex reviewer, general focus. seguimi unfollow to stop.\nIt was already following."
     );
     assert_eq!(value["already_following"], true);
     assert_eq!(machine.count("SELECT count(*) FROM followers"), 1);

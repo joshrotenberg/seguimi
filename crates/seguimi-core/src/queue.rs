@@ -98,11 +98,29 @@ pub fn enqueue_stop(
     Ok(followers.len())
 }
 
-/// The most reviews that start in any 60 minutes. Skipped ones do not count.
-/// Reviews that may start in any 60 minutes, over all workspaces.
+/// Reviews that may start in any 60 minutes, by default. Skipped ones do not
+/// count.
 pub const GLOBAL_REVIEWS_PER_HOUR: i64 = 30;
-/// Reviews that may start in any 60 minutes for followers of one workspace.
+/// Reviews that may start in any 60 minutes for followers of one workspace,
+/// by default.
 pub const WORKSPACE_REVIEWS_PER_HOUR: i64 = 12;
+
+/// The caps that apply to the followers of one workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// Over all workspaces.
+    pub global: i64,
+    pub workspace: i64,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            global: GLOBAL_REVIEWS_PER_HOUR,
+            workspace: WORKSPACE_REVIEWS_PER_HOUR,
+        }
+    }
+}
 const HOUR_MS: i64 = 60 * 60 * 1000;
 /// `not_before` of a request whose follower waits for someone to resume it.
 pub const UNTIL_RESUMED: i64 = i64::MAX;
@@ -141,7 +159,7 @@ fn room_at(
         .query_map(params![now - HOUR_MS, workspace], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     // The cap-th newest review is the one that has to leave first.
-    Ok(match started.get(cap as usize - 1) {
+    Ok(match started.get(cap.max(1) as usize - 1) {
         Some(at) => at + HOUR_MS,
         None => now,
     })
@@ -149,7 +167,13 @@ fn room_at(
 
 /// When the gates let this request run: now, or a later time. A follower
 /// that waits to be resumed never lets it.
-fn due_at(conn: &Connection, follower_id: &str, kind: Kind, now: i64) -> rusqlite::Result<i64> {
+fn due_at(
+    conn: &Connection,
+    follower_id: &str,
+    kind: Kind,
+    now: i64,
+    caps: &dyn Fn(&str) -> Caps,
+) -> rusqlite::Result<i64> {
     let (state, paused_until, backoff_until, workspace): (
         String,
         Option<i64>,
@@ -160,7 +184,8 @@ fn due_at(conn: &Connection, follower_id: &str, kind: Kind, now: i64) -> rusqlit
         [follower_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
-    let global = room_at(conn, None, GLOBAL_REVIEWS_PER_HOUR, now)?;
+    let caps = caps(&workspace);
+    let global = room_at(conn, None, caps.global, now)?;
     // A review that someone asked for waits only for the global cap.
     if kind == Kind::Now {
         return Ok(global);
@@ -168,7 +193,7 @@ fn due_at(conn: &Connection, follower_id: &str, kind: Kind, now: i64) -> rusqlit
     if state == "paused" && paused_until.is_none() {
         return Ok(UNTIL_RESUMED);
     }
-    let workspace = room_at(conn, Some(&workspace), WORKSPACE_REVIEWS_PER_HOUR, now)?;
+    let workspace = room_at(conn, Some(&workspace), caps.workspace, now)?;
     Ok([
         global,
         workspace,
@@ -184,6 +209,17 @@ fn due_at(conn: &Connection, follower_id: &str, kind: Kind, now: i64) -> rusqlit
 /// gate holds back waits in the queue until the gate opens: it is never
 /// dropped, and later triggers of its follower join it.
 pub fn claim(conn: &Connection, worker_pid: u32, now: i64) -> rusqlite::Result<Option<Claimed>> {
+    claim_with(conn, worker_pid, now, &|_| Caps::default())
+}
+
+/// [`claim`] with the caps of each workspace, by its ID.
+pub fn claim_with(
+    conn: &Connection,
+    worker_pid: u32,
+    now: i64,
+    caps: &dyn Fn(&str) -> Caps,
+) -> rusqlite::Result<Option<Claimed>> {
+    crate::follower::wake(conn, now)?;
     // A follower that was stopped or removed has nothing to review.
     conn.execute(
         "UPDATE requests SET state = 'skipped'
@@ -201,7 +237,7 @@ pub fn claim(conn: &Connection, worker_pid: u32, now: i64) -> rusqlite::Result<O
         .collect::<rusqlite::Result<_>>()?;
     for (id, follower_id, kind) in due {
         let kind = Kind::parse(&kind).unwrap_or(Kind::Stop);
-        let at = due_at(conn, &follower_id, kind, now)?;
+        let at = due_at(conn, &follower_id, kind, now, caps)?;
         if at > now {
             conn.execute(
                 "UPDATE requests SET not_before = ?2 WHERE id = ?1",
