@@ -35,7 +35,9 @@ fn main() {
     let (commit, tree) = match supplied {
         Some(commit) => (commit, "unknown"),
         None => {
-            let identity = git_identity::probe(&manifest_dir, OsStr::new("git"));
+            // The package is two levels below the root of the repository.
+            let root = manifest_dir.join("../..");
+            let identity = git_identity::probe(&root, OsStr::new("git"));
             match identity.revision.filter(|revision| hex(revision)) {
                 Some(revision) => (revision, identity.tree.as_str()),
                 None => (String::new(), "unknown"),

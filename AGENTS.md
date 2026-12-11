@@ -7,18 +7,17 @@ untested. Read it before you change behavior.
 
 ## Where things are
 
+This branch is the rewrite: hooks enqueue, one worker runs the reviewer, and all state is one
+SQLite file. It is built in epics, so most of the design in `SPEC.md`, the README, `docs/`, `skills/`
+and `dev/` still describes the previous build until the last epic replaces them.
+
 | Path | Content |
 | --- | --- |
-| `src/mcp.rs`, `src/documents.rs`, `src/resources.rs` | The MCP server: tools, the documents they return, and resources |
-| `src/follower.rs`, `src/turns.rs`, `src/limits.rs` | When reviews start, and the fixed limits |
-| `src/reviewer.rs`, `src/deny.rs` | Starting a reviewer under the fixed policy |
-| `src/prompt.rs`, `src/changes.rs`, `src/items.rs` | What a reviewer gets, and its reply |
-| `src/hook.rs`, `src/delivery.rs` | Host hooks, and what they add to a session |
-| `src/state.rs`, `src/journal.rs` | Saved state |
-| `src/session/` | Reading and redacting transcripts |
-| `src/plugin.rs`, `skills/` | The plugin for both hosts, and the bundled guides |
-| `tests/prototype.rs`, `tests/fixtures/` | Integration tests with fake reviewer CLIs |
-| `dev/` | Live tests with the real CLIs, run by hand |
+| `crates/seguimi-core/src/db.rs`, `db/` | The database: path, access by role, schema and migrations |
+| `crates/seguimi-core/src/reviewer.rs`, `reviewer/deny.rs`, `input/redact.rs` | Reviewer policy and redaction of the previous build, moved unchanged and not compiled yet |
+| `crates/seguimi/src/main.rs` | The binary |
+| `crates/seguimi/src/plugin.rs` | Plugin installer of the previous build, not compiled yet |
+| `crates/seguimi/tests/fixtures/` | Fake reviewer CLI and transcripts of the previous build |
 
 ## Checks
 
@@ -45,8 +44,8 @@ cargo +1.95 check --all-targets
 - **Tool outputs are compact.** IDs, statuses, titles and counts come first. Long text is cut and
   marked. Lists have small pages, and more detail is an option. Every document that a tool returns
   has a schema.
-- **Saved state outlives a build.** Followers of older builds must load, and going back to the
-  previous build must work. A released migration never changes.
+- **A released migration never changes.** The schema starts at version 1 for 0.1.0 and only moves
+  forward. State of builds before the rewrite is not read.
 - **Docs change with the code.** Update `SPEC.md`, the [README](README.md), [docs/](docs) and the
   guides in `skills/` in the same pull request. Each fact has one home, and other places link to it.
 

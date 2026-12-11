@@ -1,0 +1,15 @@
+[package]
+name = "seguimi"
+description = "Session reviewers for Claude Code and Codex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+readme = "../../README.md"
+keywords = ["claude-code", "codex", "code-review", "mcp", "agent"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+clap.workspace = true

@@ -1,47 +1,16 @@
-[package]
-name = "seguimi"
+[workspace]
+resolver = "3"
+members = ["crates/seguimi-core", "crates/seguimi"]
+
+[workspace.package]
 version = "0.1.0"
-description = "Session reviewers for Claude Code and Codex"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/joshrotenberg/seguimi"
-readme = "README.md"
-keywords = ["claude-code", "codex", "code-review", "mcp", "agent"]
-categories = ["command-line-utilities", "development-tools"]
-include = [
-    "/build",
-    "/build.rs",
-    "/docs/privacy.md",
-    "/docs/reference.md",
-    "/docs/settings.md",
-    "/skills",
-    "/src",
-    "/tests",
-    "/LICENSE-*",
-    "/README.md",
-]
 publish = false
 
-[dependencies]
+[workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
-claude-wrapper = { version = "=0.14.18", default-features = false, features = ["async", "json"] }
-codex-wrapper = "=0.5.5"
-regex = "1"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
-schemars = "1.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "signal", "sync", "time"] }
-toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
-tower = { version = "0.5.3", default-features = false }
-tower-mcp = { version = "0.30.3", default-features = false, features = ["stateless"] }
-uuid = { version = "1", features = ["serde", "v4"] }
-which = "8"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[dev-dependencies]
-zstd = "0.14"
