@@ -1,7 +1,11 @@
 //! The Codex reviewer launch. The options are the fixed policy of the
 //! previous build, moved unchanged.
 
-use std::{future::Future, io::Read, path::Path};
+use std::{
+    future::Future,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use codex_wrapper::{Codex, CodexBuilder, CodexCommand, ExecCommand, ExecResumeCommand, exec};
 use serde_json::{Value, json};
@@ -24,6 +28,15 @@ pub(super) async fn review(
     stop: impl Future<Output = ()> + Send,
 ) -> Result<Reply> {
     let (permissions, default_permissions) = codex_permissions(cwd, state_dir, None)?;
+    let (home, relinked) = scratch_home(state_dir, &user_home(env)?)?;
+    let mut env = env.clone();
+    env.insert(
+        "CODEX_HOME".into(),
+        home.to_str()
+            .ok_or("Codex requires a UTF-8 state directory.")?
+            .to_owned(),
+    );
+    let env = &env;
     let temporary = tempfile::Builder::new()
         .prefix("seguimi-review-")
         .tempdir()?;
@@ -108,6 +121,7 @@ pub(super) async fn review(
         exec::run_codex_with_stdin_prompt_cancellable(&client, args, turn.prompt, stop).await;
 
     let mut reply = Reply::default();
+    reply.warnings.extend(relinked);
     let stdout = match output {
         Ok(output) => output.stdout,
         Err(error) => {
@@ -185,6 +199,65 @@ pub(super) async fn review(
     Ok(reply)
 }
 
+/// The user's Codex home: `CODEX_HOME`, else `~/.codex`.
+fn user_home(env: &Environment) -> Result<PathBuf> {
+    if let Some(home) = env.get("CODEX_HOME").filter(|home| !home.is_empty()) {
+        return Ok(PathBuf::from(home));
+    }
+    let home = std::env::home_dir()
+        .filter(|path| path.is_absolute())
+        .ok_or("Codex reviewer requires an absolute home directory.")?;
+    Ok(home.join(".codex"))
+}
+
+/// The reviewer's own Codex home, `codex-home` in the state directory. It holds
+/// a link to the user's `auth.json` and nothing else of theirs, so the user's
+/// `AGENTS.md`, config and rules do not reach a review, and reviewer
+/// conversations stay out of the user's Codex history. Codex writes its
+/// sessions, logs and caches there.
+///
+/// The second value is a warning when the link had been replaced by a file
+/// and was made again.
+pub(super) fn scratch_home(
+    state_dir: &Path,
+    user_home: &Path,
+) -> Result<(PathBuf, Option<String>)> {
+    let home = state_dir.join("codex-home");
+    std::fs::create_dir_all(&home)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let link = home.join("auth.json");
+    let target = user_home.join("auth.json");
+    let mut warning = None;
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::read_link(&link)? == target {
+                return Ok((home, None));
+            }
+            std::fs::remove_file(&link)?;
+        }
+        Ok(_) => {
+            // Codex replaced the link with a file of its own. The user's file
+            // is the one to keep using.
+            std::fs::remove_file(&link)?;
+            warning = Some(format!(
+                "The reviewer's Codex home had its own auth.json. It links to {} again.",
+                target.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link)?;
+    #[cfg(not(unix))]
+    return Err("The Codex reviewer needs a Unix system.".into());
+    Ok((home, warning))
+}
+
 fn codex_client(cwd: &Path, binary: &Path, env: &Environment) -> CodexBuilder {
     Codex::builder()
         .binary(binary)
@@ -224,4 +297,57 @@ fn read_reply(path: &Path) -> Result<String> {
         return Err("Codex final reply exceeded the output limit.".into());
     }
     Ok(text)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::scratch_home;
+
+    #[test]
+    fn the_scratch_home_links_only_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user-codex");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("AGENTS.md"), "global rules").unwrap();
+        let state = dir.path().join("state");
+
+        let (home, warning) = scratch_home(&state, &user).unwrap();
+        assert_eq!(home, state.join("codex-home"));
+        assert!(warning.is_none());
+        assert_eq!(
+            std::fs::read_link(home.join("auth.json")).unwrap(),
+            user.join("auth.json")
+        );
+        let names: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["auth.json"]);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        // Again: nothing changes.
+        assert!(scratch_home(&state, &user).unwrap().1.is_none());
+
+        // A file in place of the link is replaced, with a warning.
+        std::fs::remove_file(home.join("auth.json")).unwrap();
+        std::fs::write(home.join("auth.json"), "{}").unwrap();
+        let (_, warning) = scratch_home(&state, &user).unwrap();
+        assert!(warning.unwrap().contains("links to"));
+        assert!(
+            std::fs::symlink_metadata(home.join("auth.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Another user home moves the link.
+        let other = dir.path().join("other-codex");
+        assert!(scratch_home(&state, &other).unwrap().1.is_none());
+        assert_eq!(
+            std::fs::read_link(home.join("auth.json")).unwrap(),
+            other.join("auth.json")
+        );
+    }
 }
