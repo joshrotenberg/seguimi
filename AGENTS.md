@@ -34,6 +34,7 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi/tests/fakes/` | The fake `codex` and `claude` that integration tests put on `PATH` |
 | `crates/seguimi/tests/`, `tests/payloads/` | Integration tests through the binary, with recorded hook payloads |
 | `crates/seguimi/tests/fixtures/` | Fake reviewer CLI and transcripts of the previous build |
+| `harness/` | `seguimi-harness`: drives real Claude Code sessions in a private tmux server against a seguimi build, with scratch state under `target/harness/<run>/`. Runs only with `--yes`, by the lead session |
 
 ## Checks
 
