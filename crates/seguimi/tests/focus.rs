@@ -189,5 +189,5 @@ fn items_of_an_earlier_auto_focus_are_still_delivered() {
     assert_eq!(follower_focus(&machine), "general:0");
     let output = machine.hook(&machine.payload("claude-user-prompt-submit"));
     let printed = String::from_utf8(output.stdout).unwrap();
-    assert!(printed.contains("README.md:2"), "{printed}");
+    assert!(printed.contains("README.md:1"), "{printed}");
 }

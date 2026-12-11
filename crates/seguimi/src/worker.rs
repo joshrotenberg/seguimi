@@ -169,6 +169,8 @@ struct Subject {
     kind: workspace::Kind,
     /// Where the session works now, from its latest hook.
     cwd: PathBuf,
+    /// User prompts before the transcript offset.
+    transcript_turns: u32,
 }
 
 /// The workspace as the review header names it.
@@ -315,7 +317,8 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
     conn.query_row(
         "SELECT f.workspace_id, w.root, f.focus, f.provider, f.session_id, f.checkpoint_commit,
                 f.checkpoint_dirty_hash, f.transcript_offset, s.transcript_path,
-                f.transcript_anchor, f.focus_pinned, f.focus_text, f.reviewer, w.kind, s.cwd
+                f.transcript_anchor, f.focus_pinned, f.focus_text, f.reviewer, w.kind, s.cwd,
+                f.transcript_turns
          FROM followers f
          JOIN workspaces w ON w.id = f.workspace_id
          JOIN sessions s ON s.provider = f.provider AND s.session_id = f.session_id
@@ -352,6 +355,7 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
                 kind: workspace::Kind::parse(&row.get::<_, String>(13)?)
                     .unwrap_or(workspace::Kind::Git),
                 cwd: PathBuf::from(row.get::<_, String>(14)?),
+                transcript_turns: row.get::<_, i64>(15)?.max(0) as u32,
             })
         },
     )
@@ -372,8 +376,9 @@ struct Outcome {
     /// Whether the conversation of this review is a new one.
     fresh: bool,
     warnings: Vec<String>,
-    /// Where the follower stands after a review that ran or was skipped.
-    reached: Option<(changes::State, u64, String)>,
+    /// Where the follower stands after a review that ran or was skipped:
+    /// the workspace state, and the transcript offset, anchor and turns.
+    reached: Option<(changes::State, u64, String, u32)>,
     /// What a review of a plain-dir workspace saw, to save when it ran.
     shadows: Vec<shadow::Update>,
 }
@@ -450,11 +455,13 @@ async fn review(
             anchor: subject.transcript_anchor.as_deref(),
             // The diff shows what an edit wrote.
             reduce_edits: subject.kind != workspace::Kind::Transcript,
+            first_turn: subject.transcript_turns,
         },
     )
     .unwrap_or_else(|_| transcript::Activity {
         offset: subject.transcript_offset,
         anchor: subject.transcript_anchor.clone().unwrap_or_default(),
+        turns: subject.transcript_turns,
         ..transcript::Activity::default()
     });
     let mut outcome = Outcome {
@@ -468,7 +475,12 @@ async fn review(
         model: None,
         fresh: subject.conversation.is_none(),
         warnings: Vec::new(),
-        reached: Some((state.clone(), activity.offset, activity.anchor.clone())),
+        reached: Some((
+            state.clone(),
+            activity.offset,
+            activity.anchor.clone(),
+            activity.turns,
+        )),
         subject: None,
         shadows: Vec::new(),
     };
@@ -674,26 +686,29 @@ async fn review_oneoff(
     let head = seguimi_core::git::head(&root);
     let mut notes = Vec::new();
     // Git changes, and where the transcript is read from.
-    let (changed, from): (Option<changes::Changes>, Option<(u64, Option<String>)>) = match &scope {
+    // Where the transcript is read from: offset, anchor and turns before it.
+    type From = Option<(u64, Option<String>, u32)>;
+    let (changed, from): (Option<changes::Changes>, From) = match &scope {
         oneoff::Scope::SinceLast => {
-            let latest: Option<(Option<String>, i64, Option<String>)> = conn
+            let latest: Option<(Option<String>, i64, Option<String>, u32)> = conn
                 .query_row(
-                    "SELECT checkpoint_commit, transcript_offset, transcript_anchor FROM followers
+                    "SELECT checkpoint_commit, transcript_offset, transcript_anchor,
+                       transcript_turns FROM followers
                      WHERE provider = ?1 AND session_id = ?2 AND workspace_id = ?3
                      ORDER BY updated_at DESC, id LIMIT 1",
                     params![oneoff.provider, oneoff.session_id, oneoff.workspace_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
             match latest {
                 // A plain dir's changes come from the files the activity wrote.
-                Some((_, offset, anchor)) if kind != workspace::Kind::Git => {
-                    (None, Some((offset.max(0) as u64, anchor)))
+                Some((_, offset, anchor, turns)) if kind != workspace::Kind::Git => {
+                    (None, Some((offset.max(0) as u64, anchor, turns)))
                 }
-                None if kind != workspace::Kind::Git => (None, Some((0, None))),
-                Some((checkpoint, offset, anchor)) => (
+                None if kind != workspace::Kind::Git => (None, Some((0, None, 0))),
+                Some((checkpoint, offset, anchor, turns)) => (
                     changes::since(&root, checkpoint.as_deref(), &private),
-                    Some((offset.max(0) as u64, anchor)),
+                    Some((offset.max(0) as u64, anchor, turns)),
                 ),
                 None => {
                     // The commit the session started at: the last one before it.
@@ -711,7 +726,7 @@ async fn review_oneoff(
                     .filter(|out| !out.is_empty());
                     (
                         changes::since(&root, before.or(head.clone()).as_deref(), &private),
-                        Some((0, None)),
+                        Some((0, None, 0)),
                     )
                 }
             }
@@ -738,16 +753,17 @@ async fn review_oneoff(
             (changes::scoped(&root, from, Some(to), None, &private), None)
         }
         oneoff::Scope::Diff => (changes::since(&root, head.as_deref(), &private), None),
-        oneoff::Scope::Transcript => (None, Some((0, None))),
+        oneoff::Scope::Transcript => (None, Some((0, None, 0))),
     };
     let activity = match &from {
-        Some((offset, anchor)) => transcript::read(
+        Some((offset, anchor, turns)) => transcript::read(
             host,
             &transcript_path,
             *offset,
             transcript::Options {
                 anchor: anchor.as_deref(),
                 reduce_edits: changed.is_some(),
+                first_turn: *turns,
             },
         )
         .unwrap_or_default(),
@@ -809,6 +825,7 @@ async fn review_oneoff(
         scope: Some(scope.as_string()),
         kind,
         cwd,
+        transcript_turns: 0,
     };
     let mut outcome = Outcome {
         outcome: "skipped",
@@ -1094,10 +1111,11 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
         ],
     )?;
     match (&outcome.reached, subject) {
-        (Some((reached, offset, anchor)), Some(subject)) => {
+        (Some((reached, offset, anchor, turns)), Some(subject)) => {
             tx.execute(
                 "UPDATE followers SET checkpoint_commit = ?2, checkpoint_dirty_hash = ?3,
-                   transcript_offset = ?4, transcript_anchor = ?8, failures_in_row = 0,
+                   transcript_offset = ?4, transcript_anchor = ?8, transcript_turns = ?9,
+                   failures_in_row = 0,
                    backoff_until = NULL, updated_at = ?5,
                    reviews_since_fresh = CASE WHEN ?7 THEN ?6 ELSE reviews_since_fresh + ?6 END
                  WHERE id = ?1",
@@ -1110,6 +1128,7 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
                     state != "skipped",
                     outcome.fresh && state != "skipped",
                     anchor,
+                    turns,
                 ],
             )?;
             tx.execute(

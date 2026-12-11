@@ -149,7 +149,7 @@ fn a_replaced_transcript_is_read_from_its_last_prompt() {
     for part in [
         "The session's transcript was replaced or rewritten. The activity starts at its last user prompt.\n",
         "## Latest user request\nNow add a size limit.",
-        "## Activity since the last review\nuser: Now add a size limit.\nassistant: Added the limit.\n",
+        "## Activity since the last review\nuser (turn 3): Now add a size limit.\nassistant: Added the limit.\n",
     ] {
         assert!(prompt.contains(part), "missing {part:?} in:\n{prompt}");
     }
@@ -283,11 +283,11 @@ fn recorded_transcripts_of_both_clis_are_filtered() {
     assert_eq!(
         lines(Provider::Claude, "claude-2.1.321.jsonl"),
         [
-            "user: Run the example.",
+            "user (turn 1): Run the example.",
             r#"tool Bash: {"command":"echo one"}"#,
             "result of Bash:\n  one",
             // Sent while the turn was running.
-            "user: Also do this.",
+            "user (turn 2): Also do this.",
             r#"tool mcp__example__lookup: {"key":"a"}"#,
             "result of mcp__example__lookup:\n  two\n  three",
             r#"tool Bash: {"command":"echo denied"}"#,
@@ -295,23 +295,23 @@ fn recorded_transcripts_of_both_clis_are_filtered() {
             "assistant: Done.",
             // A reminder that the host wrote as the user is not here.
             "assistant: API error.",
-            "user: Prompt from a program.",
+            "user (turn 3): Prompt from a program.",
             r#"tool Bash: {"command":"sleep 60"}"#,
             "user: (interrupted the turn)",
-            "user: Try again.",
+            "user (turn 4): Try again.",
             "user: (interrupted the turn)",
         ]
     );
     assert_eq!(
         lines(Provider::Codex, "codex-0.167.0.jsonl"),
         [
-            "user: first prompt",
+            "user (turn 1): first prompt",
             r#"tool exec_command: {"cmd":"echo fixture"}"#,
             "result of exec_command (exit 0):\n  fixture",
             "tool apply_patch: *** Begin Patch\n*** Add File: fixture.txt\n+fixture\n*** End Patch",
             "result of apply_patch:\n  unsupported custom tool call: apply_patch",
             "assistant: fixture answer",
-            "user: interrupted prompt",
+            "user (turn 2): interrupted prompt",
         ]
     );
 }

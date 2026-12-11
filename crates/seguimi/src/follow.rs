@@ -225,6 +225,14 @@ pub fn follow_session(
     };
     // Reviews cover what the session does from here on.
     let (offset, anchor) = transcript::end(&session.transcript_path).unwrap_or_default();
+    // Turn numbers count from the start of the session.
+    let turns = transcript::read(
+        session.provider,
+        &session.transcript_path,
+        0,
+        transcript::Options::default(),
+    )
+    .map_or(0, |whole| whole.turns);
     let (follower, already) = follower::follow(
         conn,
         &follower::New {
@@ -235,6 +243,7 @@ pub fn follow_session(
             checkpoint_dirty_hash: &state.dirty_hash,
             transcript_offset: offset,
             transcript_anchor: (offset > 0).then_some(anchor.as_str()),
+            transcript_turns: turns,
             focus: &spec.focus,
             focus_text: spec.focus_text.as_deref(),
             reviewer: spec.reviewer.as_deref(),

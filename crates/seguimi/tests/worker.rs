@@ -112,7 +112,7 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     assert!(prompt.starts_with("seguimi reviewer."));
     for part in [
         "## Latest user request\nRename parse_price to parse_amount.",
-        "user: Rename parse_price to parse_amount.",
+        "user (turn 1): Rename parse_price to parse_amount.",
         "tool Edit: src/price.rs (-0 +0 lines)",
         "Changed and not shown, because seguimi withholds these files: .env\n",
         "assistant: Renamed it.",

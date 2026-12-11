@@ -167,3 +167,73 @@ fn config_follows_a_plain_directory_that_it_names() {
     );
     assert_eq!(machine.text("SELECT kind FROM workspaces"), "dir");
 }
+
+#[test]
+fn a_design_session_gets_items_located_by_turn() {
+    let machine = Machine::new();
+    assert_silent(&machine.hook(&machine.payload("claude-session-start")));
+    assert!(
+        machine
+            .seguimi(&["follow", "--workspace", "transcript"])
+            .status
+            .success()
+    );
+    machine.plan(
+        1,
+        "reply",
+        r#"{"items":[{"kind":"finding","title":"The plan drops the size limit the user asked for.","detail":"Turn 1 asks for it; the answer never mentions it.","location":{"file":null,"line":null,"heading":null,"turn":1},"quote":"Rename parse_price","fingerprint":"no-limit"}],"results":[],"more":false,"coverage":{"level":"full","reason":"read","commands":"none"}}"#,
+    );
+    machine.say(&[USER, DONE]);
+    machine.stop_and_wait();
+    let prompt = machine.run_file(1, "stdin");
+    assert!(
+        prompt.contains("user (turn 1): Rename parse_price"),
+        "{prompt}"
+    );
+    assert_eq!(
+        machine.text("SELECT location_kind || ' ' || location_json FROM items"),
+        r#"turn {"turn":1}"#
+    );
+    let output = machine.hook(&machine.payload("claude-user-prompt-submit"));
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        printed.contains(" turn 1 The plan drops the size limit the user asked for."),
+        "{printed}"
+    );
+}
+
+#[test]
+fn lines_are_shown_where_the_quote_is_now() {
+    let machine = Machine::new();
+    machine.follow();
+    let file = machine.repo().join("order.rs");
+    fs::write(&file, "fn order() {\n    parse_price(1);\n}\n").unwrap();
+    machine.plan(
+        1,
+        "reply",
+        &common::reply_with_item("old-name", "order.rs", "parse_price(1);"),
+    );
+    machine.say(&[USER, DONE]);
+    machine.stop_and_wait();
+    let id = machine.text("SELECT id FROM items");
+    // Three lines above move the quote from line 2 to line 5.
+    fs::write(
+        &file,
+        "// one\n// two\n// three\nfn order() {\n    parse_price(1);\n}\n",
+    )
+    .unwrap();
+    let output = machine.hook(&machine.payload("claude-user-prompt-submit"));
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(printed.contains(&format!("{id} order.rs:5 ")), "{printed}");
+    let output = machine.seguimi(&["item", &id]);
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        shown.lines().next().unwrap().contains(" order.rs:5 "),
+        "{shown}"
+    );
+    // The stored line stays as the reviewer gave it.
+    assert_eq!(
+        machine.text("SELECT location_json FROM items"),
+        r#"{"file":"order.rs","line":2}"#
+    );
+}

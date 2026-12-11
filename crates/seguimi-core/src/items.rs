@@ -61,8 +61,7 @@ pub struct Location {
     pub file: Option<String>,
     pub line: Option<i64>,
     pub heading: Option<String>,
-    #[allow(dead_code)]
-    turn: Option<i64>,
+    pub turn: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,19 +226,20 @@ pub fn apply(
             .as_deref()
             .map(str::trim)
             .unwrap_or_default();
+        let turn = item.location.turn.filter(|turn| *turn > 0);
         let location = match (file, item.location.line, heading) {
-            ("", _, _) => None,
-            (file, Some(line), _) if line > 0 => {
+            (file, Some(line), _) if line > 0 && !file.is_empty() => {
                 Some(("line", json!({"file": file, "line": line})))
             }
-            (file, _, heading) if !heading.is_empty() => {
+            (file, _, heading) if !heading.is_empty() && !file.is_empty() => {
                 Some(("heading", json!({"file": file, "heading": heading})))
             }
-            _ => None,
+            // A point about the conversation itself.
+            _ => turn.map(|turn| ("turn", json!({"turn": turn}))),
         };
         let Some((location_kind, location)) = location else {
             applied.warnings.push(format!(
-                "Dropped an item without a file and line or heading: {title}"
+                "Dropped an item without a file and line or heading, or a turn: {title}"
             ));
             continue;
         };
@@ -477,15 +477,73 @@ pub fn for_review(
     Ok((open, closed))
 }
 
-/// `file:line` or `file (heading)` from a stored location.
+/// `file:line`, `file (heading)` or `turn N` from a stored location.
 pub fn place(location_json: &str) -> String {
     let location: serde_json::Value = serde_json::from_str(location_json).unwrap_or_default();
+    if let (None, Some(turn)) = (location["file"].as_str(), location["turn"].as_i64()) {
+        return format!("turn {turn}");
+    }
     let file = location["file"].as_str().unwrap_or("?");
     match (location["line"].as_i64(), location["heading"].as_str()) {
         (Some(line), _) => format!("{file}:{line}"),
         (None, Some(heading)) => format!("{file} ({heading})"),
         _ => file.to_owned(),
     }
+}
+
+/// Lines around the stored one searched first for an item's quote.
+const NEAR_LINES: usize = 50;
+
+/// A `file:line` location with the line where the quote is now: near the
+/// stored line, else anywhere in the file, else the stored line. Line
+/// numbers are hints; the quote is the evidence.
+pub fn current(root: &Path, location_json: &str, quote: &str) -> String {
+    let Ok(mut location) = serde_json::from_str::<serde_json::Value>(location_json) else {
+        return location_json.to_owned();
+    };
+    let Some(stored) = location["line"].as_i64().filter(|line| *line > 0) else {
+        return location_json.to_owned();
+    };
+    let Some(first) = quote
+        .lines()
+        .map(normal_space)
+        .find(|line| !line.is_empty())
+    else {
+        return location_json.to_owned();
+    };
+    let Some(path) = file_in(root, location_json) else {
+        return location_json.to_owned();
+    };
+    let text = File::open(&path).ok().and_then(|file| {
+        if file.metadata().ok()?.len() > MAX_SEARCHED_BYTES {
+            return None;
+        }
+        let mut text = String::new();
+        file.take(MAX_SEARCHED_BYTES)
+            .read_to_string(&mut text)
+            .ok()?;
+        Some(text)
+    });
+    let Some(text) = text else {
+        return location_json.to_owned();
+    };
+    let stored = stored as usize;
+    let found: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| normal_space(line).contains(&first))
+        .map(|(index, _)| index + 1)
+        .collect();
+    let distance = |line: &usize| line.abs_diff(stored);
+    let near = found
+        .iter()
+        .copied()
+        .filter(|line| distance(line) <= NEAR_LINES)
+        .min_by_key(distance);
+    if let Some(line) = near.or_else(|| found.iter().copied().min_by_key(distance)) {
+        location["line"] = json!(line);
+    }
+    location.to_string()
 }
 
 /// An item as lists show it.
@@ -610,13 +668,22 @@ impl Detail {
 pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
     let detail = conn
         .query_row(
-            "SELECT id, state, close_reason, kind, focus, location_json, title, detail, quote,
-                    fingerprint, closed_by, close_note, created_at, closed_at, close_evidence,
-                    regression_of
-             FROM items WHERE id = ?1",
+            "SELECT i.id, i.state, i.close_reason, i.kind, i.focus, i.location_json, i.title,
+                    i.detail, i.quote, i.fingerprint, i.closed_by, i.close_note, i.created_at,
+                    i.closed_at, i.close_evidence, i.regression_of, w.root
+             FROM items i LEFT JOIN workspaces w ON w.id = i.workspace_id WHERE i.id = ?1",
             [id],
             |row| {
                 let location: String = row.get(5)?;
+                let root: Option<String> = row.get(16)?;
+                let quote: String = row.get(8)?;
+                // An open item shows where its quote is now.
+                let location = match root {
+                    Some(root) if row.get::<_, String>(1)? == "open" => {
+                        current(Path::new(&root), &location, &quote)
+                    }
+                    _ => location,
+                };
                 Ok(Detail {
                     summary: Summary {
                         id: row.get(0)?,
@@ -628,7 +695,7 @@ pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
                         title: row.get(6)?,
                     },
                     detail: row.get(7)?,
-                    quote: row.get(8)?,
+                    quote,
                     fingerprint: row.get(9)?,
                     closed_by: row.get(10)?,
                     close_note: row.get(11)?,

@@ -70,10 +70,14 @@ pub fn prompt(
         String,
         Option<String>,
         Option<String>,
+        String,
+        Option<String>,
     );
     let pending: Vec<Pending> = conn
         .prepare(
-            "SELECT i.id, i.kind, i.location_json, i.title, i.follower_id, i.regression_of FROM items i
+            "SELECT i.id, i.kind, i.location_json, i.title, i.follower_id, i.regression_of,
+                    i.quote, w.root
+             FROM items i LEFT JOIN workspaces w ON w.id = i.workspace_id
              WHERE i.state = 'open'
                AND (EXISTS (SELECT 1 FROM followers f
                            WHERE f.provider = ?1 AND f.session_id = ?2 AND f.state = 'active'
@@ -98,6 +102,8 @@ pub fn prompt(
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -117,7 +123,12 @@ pub fn prompt(
         "INSERT OR IGNORE INTO deliveries (item_id, provider, session_id, channel, delivered_at)
          VALUES (?1, ?2, ?3, 'prompt', ?4)",
     )?;
-    for (id, kind, location, title, follower, regression_of) in pending {
+    for (id, kind, location, title, follower, regression_of, quote, root) in pending {
+        // Line numbers are hints: show where the quote is now.
+        let location = match &root {
+            Some(root) => crate::items::current(std::path::Path::new(root), &location, &quote),
+            None => location,
+        };
         if kind == "note" {
             notes += 1;
         } else {

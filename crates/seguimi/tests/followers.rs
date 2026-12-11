@@ -89,7 +89,7 @@ fn two_followers_review_one_after_the_other_after_one_turn() {
     // The docs item carries its follower's label.
     let output = machine.hook(&machine.payload("claude-user-prompt-submit"));
     let printed = String::from_utf8(output.stdout).unwrap();
-    assert!(printed.contains(" (docs) README.md:2 "), "{printed}");
+    assert!(printed.contains(" (docs) README.md:1 "), "{printed}");
 }
 
 #[test]
