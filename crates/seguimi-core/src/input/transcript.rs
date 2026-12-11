@@ -1,5 +1,6 @@
-//! A minimal filter over a Claude Code transcript: prompts, visible assistant
-//! text, and tool calls by name and arguments. Everything else is dropped.
+//! A minimal filter over a host transcript, Claude Code's or Codex's: prompts,
+//! visible assistant text, and tool calls by name and arguments. Everything
+//! else is dropped.
 //!
 //! The file is read line by line from a byte offset and never loaded whole.
 
@@ -12,7 +13,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::text::head;
+use crate::{session::Provider, text::head};
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 4 * 1024;
@@ -81,9 +82,125 @@ fn cut(text: &str, limit: usize) -> String {
     }
 }
 
-/// Reads the transcript from `offset`. An offset past the end, after the
-/// file was replaced, starts over.
+/// seguimi's own tool calls are not the session's work.
+fn own_tool(name: &str) -> bool {
+    name.starts_with("mcp__seguimi__") || name.starts_with("mcp__plugin_seguimi_")
+}
+
+impl Activity {
+    fn user(&mut self, text: &str) {
+        self.lines
+            .push(format!("user: {}", cut(text, MAX_TEXT_BYTES)));
+        self.latest_request = Some(cut(text, MAX_REQUEST_BYTES));
+    }
+
+    fn assistant(&mut self, text: &str) {
+        self.lines
+            .push(format!("assistant: {}", cut(text, MAX_TEXT_BYTES)));
+    }
+
+    fn tool(&mut self, name: &str, arguments: &str) {
+        self.lines.push(format!(
+            "tool {name}: {}",
+            cut(arguments, MAX_ARGUMENT_BYTES)
+        ));
+    }
+
+    fn claude(&mut self, line: &[u8]) {
+        if !(contains(line, br#""type":"user""#) || contains(line, br#""type":"assistant""#)) {
+            return;
+        }
+        let Ok(record) = serde_json::from_slice::<Record>(line) else {
+            return;
+        };
+        let Some(message) = record.message else {
+            return;
+        };
+        if record.is_meta || record.is_sidechain {
+            return;
+        }
+        let blocks = match message.content {
+            Content::Text(text) => vec![Block::Text { text }],
+            Content::Blocks(blocks) => blocks,
+        };
+        for block in blocks {
+            match (record.kind.as_str(), block) {
+                ("user", Block::Text { text }) if !text.trim().is_empty() => self.user(&text),
+                ("assistant", Block::Text { text }) if !text.trim().is_empty() => {
+                    self.assistant(&text);
+                }
+                ("assistant", Block::ToolUse { name, input }) if !own_tool(&name) => {
+                    self.tool(&name, &input.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One record of a Codex rollout. Only `response_item` records hold the
+    /// conversation.
+    fn codex(&mut self, line: &[u8]) {
+        if !contains(line, br#""type":"response_item""#) {
+            return;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        if record["type"] != "response_item" {
+            return;
+        }
+        let payload = &record["payload"];
+        match payload["type"].as_str() {
+            Some("message") => {
+                let text: Vec<&str> = payload["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect();
+                let text = text.join("\n");
+                let text = text.trim();
+                match payload["role"].as_str() {
+                    // Codex puts its own context and hook output in user
+                    // messages, in tags.
+                    Some("user") if !text.is_empty() && !text.starts_with('<') => self.user(text),
+                    Some("assistant") if !text.is_empty() => self.assistant(text),
+                    _ => {}
+                }
+            }
+            Some(kind @ ("function_call" | "custom_tool_call" | "local_shell_call")) => {
+                let name = format!(
+                    "{}{}",
+                    payload["namespace"].as_str().unwrap_or_default(),
+                    payload["name"].as_str().unwrap_or(kind)
+                );
+                if own_tool(&name) {
+                    return;
+                }
+                let arguments = ["arguments", "input", "action"]
+                    .into_iter()
+                    .map(|key| &payload[key])
+                    .find(|value| !value.is_null());
+                let arguments = match arguments {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                self.tool(&name, &arguments);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reads a Claude Code transcript from `offset`.
 pub fn read_claude(path: &Path, offset: u64) -> io::Result<Activity> {
+    read(Provider::Claude, path, offset)
+}
+
+/// Reads the transcript of a session of `provider` from `offset`. An offset
+/// past the end, after the file was replaced, starts over.
+pub fn read(provider: Provider, path: &Path, offset: u64) -> io::Result<Activity> {
     let mut file = File::open(path)?;
     let offset = if offset > file.metadata()?.len() {
         0
@@ -105,48 +222,12 @@ pub fn read_claude(path: &Path, offset: u64) -> io::Result<Activity> {
             break;
         }
         activity.offset += read as u64;
-        if line.len() > MAX_LINE_BYTES
-            || !(contains(&line, br#""type":"user""#) || contains(&line, br#""type":"assistant""#))
-        {
+        if line.len() > MAX_LINE_BYTES {
             continue;
         }
-        let Ok(record) = serde_json::from_slice::<Record>(&line) else {
-            continue;
-        };
-        let Some(message) = record.message else {
-            continue;
-        };
-        if record.is_meta || record.is_sidechain {
-            continue;
-        }
-        let blocks = match message.content {
-            Content::Text(text) => vec![Block::Text { text }],
-            Content::Blocks(blocks) => blocks,
-        };
-        for block in blocks {
-            match (record.kind.as_str(), block) {
-                ("user", Block::Text { text }) if !text.trim().is_empty() => {
-                    activity
-                        .lines
-                        .push(format!("user: {}", cut(&text, MAX_TEXT_BYTES)));
-                    activity.latest_request = Some(cut(&text, MAX_REQUEST_BYTES));
-                }
-                ("assistant", Block::Text { text }) if !text.trim().is_empty() => {
-                    activity
-                        .lines
-                        .push(format!("assistant: {}", cut(&text, MAX_TEXT_BYTES)));
-                }
-                // seguimi's own calls are not the session's work.
-                ("assistant", Block::ToolUse { name, input })
-                    if !name.starts_with("mcp__seguimi__") =>
-                {
-                    activity.lines.push(format!(
-                        "tool {name}: {}",
-                        cut(&input.to_string(), MAX_ARGUMENT_BYTES)
-                    ));
-                }
-                _ => {}
-            }
+        match provider {
+            Provider::Claude => activity.claude(&line),
+            Provider::Codex => activity.codex(&line),
         }
     }
     Ok(activity)
@@ -230,5 +311,50 @@ mod tests {
         let activity = read_claude(file.path(), 0).unwrap();
         assert!(activity.lines[0].len() < 4200);
         assert!(activity.lines[0].ends_with("[cut]"));
+    }
+
+    #[test]
+    fn a_codex_rollout_keeps_prompts_text_and_tool_calls() {
+        let file = file(&[
+            r#"{"type":"session_meta","payload":{"id":"x","type":"response_item"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"  <environment_context>x"}]}}"#,
+            r#"{"type":"turn_context","payload":{"cwd":"/work"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"rules"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Rename it."}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch"}}"#,
+            r#"{"type":"response_item","payload":{"type":"local_shell_call","id":"l1","action":{"command":["ls"]}}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}","call_id":"c1"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"secret output"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"close","namespace":"mcp__seguimi__","arguments":"{}","call_id":"c2"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<hook_prompt id=\"1\">[seguimi] s-1</hook_prompt>"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Renamed."}]}}"#,
+        ]);
+        let activity = read(Provider::Codex, file.path(), 0).unwrap();
+        assert_eq!(
+            activity.lines,
+            [
+                "user: Rename it.",
+                "tool apply_patch: *** Begin Patch",
+                r#"tool local_shell_call: {"command":["ls"]}"#,
+                r#"tool exec_command: {"cmd":"cargo test"}"#,
+                "assistant: Renamed.",
+            ]
+        );
+        assert_eq!(activity.latest_request.as_deref(), Some("Rename it."));
+        assert_eq!(activity.offset, file.as_file().metadata().unwrap().len());
+    }
+
+    #[test]
+    fn the_plugin_names_of_seguimis_tools_are_dropped_too() {
+        let file = file(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"mcp__plugin_seguimi_seguimi__close","input":{}}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"mcp__seguimi__item","input":{}}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Read","input":{}}]}}"#,
+        ]);
+        assert_eq!(
+            read_claude(file.path(), 0).unwrap().lines,
+            ["tool Read: {}"]
+        );
     }
 }

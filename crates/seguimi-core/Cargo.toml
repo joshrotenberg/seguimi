@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+claude-wrapper.workspace = true
 codex-wrapper.workspace = true
 regex.workspace = true
 rusqlite.workspace = true

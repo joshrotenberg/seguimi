@@ -68,6 +68,21 @@ fn state_dir() -> Result<std::path::PathBuf> {
     db::state_dir().ok_or_else(|| "no state directory: set HOME or SEGUIMI_STATE_DIR".into())
 }
 
+/// Opens the database for a command. Inside Codex's shell sandbox SQLite
+/// cannot open it, and the command says what works instead.
+fn open_db(state_dir: &std::path::Path) -> Result<db::Db> {
+    db::Db::open(&state_dir.join(db::FILE_NAME), db::Access::Cli).map_err(|error| {
+        let sandboxed = std::env::var_os("CODEX_SANDBOX").is_some_and(|value| !value.is_empty());
+        match error {
+            db::Error::Missing(_) | db::Error::Version { .. } => error.into(),
+            _ if sandboxed => "the database cannot be opened from Codex's shell sandbox. \
+                 Use the seguimi MCP tools instead: items, item, close, follow."
+                .into(),
+            _ => error.into(),
+        }
+    })
+}
+
 fn main() -> ExitCode {
     // A reviewer launch is not a command: it records itself and becomes the
     // provider CLI.

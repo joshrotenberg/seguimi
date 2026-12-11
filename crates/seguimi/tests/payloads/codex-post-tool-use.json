@@ -1,0 +1,1 @@
+{"session_id":"SESSION","turn_id":"01a265ad-d3aa-7331-9201-3073e1629bcc","transcript_path":"TRANSCRIPT","cwd":"CWD","hook_event_name":"PostToolUse","model":"gpt-6.2-sol","permission_mode":"default","tool_name":"TOOL","tool_input":{"command":"ls"},"tool_response":"ok"}

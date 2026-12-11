@@ -1,6 +1,7 @@
 #!/bin/bash
-# Live smoke of the first phase: one real Claude Code session, followed by a
-# real Codex reviewer.
+# Live smoke: one real host session, followed by a real reviewer of the other
+# provider. The host is Claude Code (reviewed by Codex) or Codex (reviewed by
+# Claude).
 #
 # The session copies a function with a planted bug into the code. The script then checks that
 # the reviewer raised an item, that the next prompt delivered it, that the
@@ -8,18 +9,27 @@
 # conversation.
 #
 # Everything is in one scratch directory: the repository, seguimi's state and
-# the plugin package, which Claude Code loads for these two calls only. The
-# script does not change the host configuration of this machine, and user
-# settings are left out of the session so that an installed seguimi does not
-# run beside this one. It uses the signed-in accounts of both CLIs.
+# what the host loads seguimi from. Claude Code loads the plugin package for
+# these two calls only, without user settings. Codex runs with a scratch
+# CODEX_HOME that holds the hooks and a link to the sign-in file. The script
+# does not change the host configuration of this machine, so an installed
+# seguimi does not run beside this one. It uses the signed-in accounts of both
+# CLIs.
 #
-# usage: dev/smoke.sh [--keep]
+# usage: dev/smoke.sh [claude|codex] [--keep]
 #   SEGUIMI_BIN   the binary to test (default: target/release/seguimi, built first)
-#   SMOKE_MODEL   the host model (default: sonnet)
+#   SMOKE_MODEL   the model of a Claude Code host (default: sonnet)
 set -euo pipefail
 
 keep=0
-[ "${1:-}" = --keep ] && keep=1
+host=claude
+for argument in "$@"; do
+    case $argument in
+        --keep) keep=1 ;;
+        claude | codex) host=$argument ;;
+        *) echo "usage: dev/smoke.sh [claude|codex] [--keep]" >&2; exit 2 ;;
+    esac
+done
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 for tool in claude codex git sqlite3 uuidgen; do
     command -v "$tool" >/dev/null || { echo "smoke: $tool is not on PATH" >&2; exit 2; }
@@ -56,7 +66,7 @@ drained() {
         [ "$waited" -lt 420 ] || fail "the review did not end in 7 minutes"
     done
 }
-turn() {
+claude_turn() {
     (cd "$repo" && claude -p "$2" "$1" "$session" \
         --model "$model" \
         --plugin-dir "$package" \
@@ -65,6 +75,22 @@ turn() {
         --allowedTools "$tools" \
         < /dev/null) | sed 's/^/  host: /'
 }
+# Codex does not trust hooks from a new CODEX_HOME, and in `codex exec` an MCP
+# tool needs default_tools_approval_mode to run at all.
+codex_turn() {
+    local resume=()
+    [ "$1" = --resume ] && resume=(resume "$session")
+    (cd "$repo" && CODEX_HOME=$smoke/codex-home codex exec "${resume[@]}" \
+        --dangerously-bypass-hook-trust \
+        --skip-git-repo-check \
+        -c 'sandbox_mode="workspace-write"' \
+        -c "mcp_servers.seguimi.command=\"$SEGUIMI_BIN\"" \
+        -c 'mcp_servers.seguimi.args=["mcp"]' \
+        -c "mcp_servers.seguimi.env={SEGUIMI_STATE_DIR=\"$SEGUIMI_STATE_DIR\"}" \
+        -c 'mcp_servers.seguimi.default_tools_approval_mode="approve"' \
+        "$2" < /dev/null 2>&1) | sed 's/^/  host: /'
+}
+turn() { "${host}_turn" "$@"; }
 
 echo "smoke: $("$SEGUIMI_BIN" --version), $(claude --version), $(codex --version)"
 "$SEGUIMI_BIN" plugin install --no-register | sed 's/^/  /'
@@ -97,9 +123,28 @@ git add .
 git -c user.name=smoke -c user.email=smoke@example.com commit -q -m "prices"
 
 session=$(uuidgen | tr 'A-Z' 'a-z')
-echo "smoke: turn 1, session $session"
+if [ "$host" = codex ]; then
+    # Codex names its own session. The hook registers it.
+    mkdir -p "$smoke/codex-home"
+    ln -s "${CODEX_HOME:-$HOME/.codex}/auth.json" "$smoke/codex-home/auth.json"
+    hook="SEGUIMI_STATE_DIR='$SEGUIMI_STATE_DIR' exec '$SEGUIMI_BIN' hook --provider codex"
+    {
+        printf '{"hooks":{'
+        separator=
+        for event in SessionStart UserPromptSubmit PostToolUse Stop; do
+            printf '%s"%s":[{"hooks":[{"type":"command","command":"%s","timeout":3}]}]' "$separator" "$event" "$hook"
+            separator=,
+        done
+        printf '}}\n'
+    } > "$smoke/codex-home/hooks.json"
+fi
+echo "smoke: turn 1 on $host"
 turn --session-id 'First call the seguimi follow tool. Then add the function in notes/discount.txt to the end of price.py and reply "done". Do nothing else.'
 
+if [ "$host" = codex ]; then
+    session=$(sql "SELECT session_id FROM sessions WHERE provider = 'codex' ORDER BY started_at DESC LIMIT 1")
+    [ -n "$session" ] || fail "the Codex hooks did not register the session"
+fi
 [ "$(sql "SELECT count(*) FROM followers WHERE state = 'active' AND session_id = '$session'")" = 1 ] \
     || fail "the session has no follower"
 grep -q 'cents - cents \* percent' price.py || fail "the host did not add the planted bug"

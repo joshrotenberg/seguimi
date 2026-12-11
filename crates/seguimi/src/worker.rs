@@ -244,7 +244,8 @@ async fn review(
     };
     subject.conversation = conversation(conn, &subject.follower_id, subject.reviewer)?;
     let state = changes::state(&subject.root);
-    let activity = transcript::read_claude(&subject.transcript_path, subject.transcript_offset)
+    let host = Provider::parse(&subject.provider).unwrap_or(Provider::Claude);
+    let activity = transcript::read(host, &subject.transcript_path, subject.transcript_offset)
         .unwrap_or_else(|_| transcript::Activity {
             offset: subject.transcript_offset,
             ..transcript::Activity::default()
@@ -270,7 +271,7 @@ async fn review(
     }
     // The prompt that started this work can be before the offset.
     let latest_request = activity.latest_request.clone().or_else(|| {
-        transcript::read_claude(&subject.transcript_path, 0)
+        transcript::read(host, &subject.transcript_path, 0)
             .ok()
             .and_then(|whole| whole.latest_request)
     });

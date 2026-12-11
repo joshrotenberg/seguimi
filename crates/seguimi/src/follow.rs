@@ -3,7 +3,6 @@
 use std::{fs, path::Path};
 
 use seguimi_core::{
-    db::{self, Access, Db},
     follower, ids,
     input::changes,
     process,
@@ -52,7 +51,7 @@ pub fn run(args: &Args) -> Result<()> {
 
 /// Follows the named session, or the one that this process runs in.
 pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Followed> {
-    let db = Db::open(&state_dir.join(db::FILE_NAME), Access::Cli)?;
+    let db = crate::open_db(state_dir)?;
     let conn = db.conn();
     let session = match session {
         Some((provider, id)) => session::find(conn, provider, id)?
@@ -61,9 +60,6 @@ pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Fol
             "no session found for this process. Run it inside a host session, or pass --session.",
         )?,
     };
-    if session.provider != Provider::Claude {
-        return Err("only Claude Code sessions can be followed for now.".into());
-    }
     let now = ids::now_ms();
     let workspace = workspace::resolve_git(conn, &session.cwd, now)?.ok_or_else(|| {
         format!(

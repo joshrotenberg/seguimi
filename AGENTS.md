@@ -20,7 +20,7 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/input.rs`, `input/` | What a reviewer gets: Git changes, the transcript filter, redaction and marked cuts |
 | `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema, a reply made into items, and item list, detail and close |
 | `crates/seguimi-core/src/delivery.rs` | The only writer of hook output: item lines and their delivery records |
-| `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a reviewer under the fixed policy. `claude.rs` and `deny.rs` are not compiled yet |
+| `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a Codex or Claude reviewer under the fixed policy, and the import of Claude deny rules |
 | `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands |
 | `crates/seguimi/src/mcp.rs` | The stdio MCP server: `items`, `item`, `close`, `follow` |
 | `crates/seguimi/src/plugin.rs` | `plugin install`: the database, the Claude Code plugin package and its registration |

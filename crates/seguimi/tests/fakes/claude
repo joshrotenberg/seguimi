@@ -1,11 +1,73 @@
 #!/bin/bash
-# A stand-in for the Claude Code CLI as a host. It records each call in
-# claude-calls next to its bin directory. A file claude-fail there makes
-# every call fail with the file's text.
+# A stand-in for the Claude Code CLI.
+#
+# As a host, `claude plugin ...` records the call in claude-calls next to its
+# bin directory. A file claude-fail there makes every such call fail with the
+# file's text.
+#
+# As a reviewer, it works like the fake codex: claude/plan-N says what run N
+# does (reply | stray | fail | hang, then the reply or error text), and each
+# run records what it got in claude/run-N.
 set -eu
 root=${0%/*}/..
-printf '%s\n' "$*" >> "$root/claude-calls"
-if [ -f "$root/claude-fail" ]; then
-    /bin/cat "$root/claude-fail" >&2
-    exit 1
+if [ "${1:-}" = plugin ]; then
+    printf '%s\n' "$*" >> "$root/claude-calls"
+    if [ -f "$root/claude-fail" ]; then
+        /bin/cat "$root/claude-fail" >&2
+        exit 1
+    fi
+    exit 0
 fi
+
+directory="$root/claude"
+/bin/mkdir -p "$directory"
+argv=("$@")
+resume=
+schema=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --resume) resume=$2; shift ;;
+        --json-schema) schema=$2; shift ;;
+    esac
+    shift
+done
+
+number=1
+while ! /bin/mkdir "$directory/run-$number" 2>/dev/null; do
+    number=$((number + 1))
+done
+run="$directory/run-$number"
+trap 'exit 130' INT TERM
+printf '%s\n' "${argv[@]}" > "$run/argv"
+/usr/bin/env > "$run/env"
+printf '%s\n' "$$" > "$run/pid"
+pwd -P > "$run/cwd"
+printf '%s\n' "$resume" > "$run/resume"
+printf '%s\n' "$schema" > "$run/schema"
+/bin/cat > "$run/stdin"
+
+plan="$directory/plan-$number"
+directive=reply
+reply='{"items":[],"results":[],"more":false,"coverage":{"level":"full","reason":"read the changes","commands":"ran"}}'
+if [ -f "$plan" ]; then
+    IFS= read -r directive < "$plan"
+    reply=$(/usr/bin/tail -n +2 "$plan")
+fi
+/usr/bin/touch "$run/ready"
+case "$directive" in
+    hang)
+        while :; do /bin/sleep 0.05; done ;;
+    fail)
+        printf '%s\n' "$reply" >&2
+        exit 1 ;;
+esac
+
+native=${resume:-30000000-0000-4000-8000-00000000000$number}
+if [ "$directive" = stray ]; then
+    native=40000000-0000-4000-8000-00000000000$number
+fi
+case "$reply" in
+    "{"*) body='"result":"Use the structured output field.","structured_output":'"$reply" ;;
+    *) body='"result":"'$(printf '%s' "$reply" | /usr/bin/sed 's/["\\]/\\&/g')'"' ;;
+esac
+printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",%s}\n' "$native" "$body"

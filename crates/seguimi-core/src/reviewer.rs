@@ -1,10 +1,10 @@
 //! One-shot reviewer launches, with policy owned by seguimi.
-//!
-//! `claude.rs` and `deny.rs` in `reviewer/` are the Claude launch and the
-//! deny-rule import of the previous build. They are not compiled until the
-//! Claude reviewer is wired in.
 
+mod claude;
 mod codex;
+// `DeniedFiles` is for the reviewer input, which does not use it yet.
+#[allow(dead_code)]
+mod deny;
 mod policy;
 pub mod registry;
 
@@ -141,9 +141,6 @@ impl Launcher {
         {
             return Err("Invalid native reviewer session ID. Expected a hyphenated UUID.".into());
         }
-        if plan.provider != Provider::Codex {
-            return Err("Only the Codex reviewer is available for now.".into());
-        }
         let Ok(binary) = which::which(plan.provider.as_str()) else {
             return Ok(Reply {
                 missing_cli: true,
@@ -174,7 +171,14 @@ impl Launcher {
                 registration: None,
             }
         };
-        let result = codex::review(&self.state_dir, plan, cwd, &command, &env, turn, stop).await;
+        let result = match plan.provider {
+            Provider::Claude => {
+                claude::review(&self.state_dir, plan, cwd, &command, &env, turn, stop).await
+            }
+            Provider::Codex => {
+                codex::review(&self.state_dir, plan, cwd, &command, &env, turn, stop).await
+            }
+        };
         if command.registration.is_some()
             && let Err(error) = registry::finish(&self.state_dir, turn.key)
         {
