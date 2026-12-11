@@ -161,3 +161,28 @@ fn config_sets_the_focus_of_a_session_it_follows() {
     );
     assert_eq!(follower_focus(&machine), "design:1");
 }
+
+#[test]
+fn items_of_an_earlier_auto_focus_are_still_delivered() {
+    let machine = Machine::new();
+    machine.follow();
+    fs::write(
+        machine.repo().join("README.md"),
+        "The tool needs Rust 1.40.\n",
+    )
+    .unwrap();
+    machine.say(&[USER, DONE]);
+    machine.plan(
+        1,
+        "reply",
+        &common::reply_with_item("wrong version", "README.md", "Rust 1.40"),
+    );
+    machine.stop_and_wait();
+    assert_eq!(machine.text("SELECT focus FROM items"), "writing");
+    // The next turn edits code, so the follower is general now.
+    turn_writing(&machine, "src/lib.rs");
+    assert_eq!(follower_focus(&machine), "general:0");
+    let output = machine.hook(&machine.payload("claude-user-prompt-submit"));
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(printed.contains("README.md:2"), "{printed}");
+}
