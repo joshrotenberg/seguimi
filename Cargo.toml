@@ -12,5 +12,10 @@ publish = false
 
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+seguimi-core = { path = "crates/seguimi-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
+ulid = "1"

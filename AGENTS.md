@@ -14,9 +14,13 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | Path | Content |
 | --- | --- |
 | `crates/seguimi-core/src/db.rs`, `db/` | The database: path, access by role, schema and migrations |
+| `crates/seguimi-core/src/session.rs`, `process.rs` | Host sessions and the process identity that binds a command to one |
+| `crates/seguimi-core/src/workspace.rs`, `follower.rs`, `git.rs` | What a follower is pinned to, and followers |
+| `crates/seguimi-core/src/queue.rs` | Requests, coalescing, the worker lock and spawn |
 | `crates/seguimi-core/src/reviewer.rs`, `reviewer/deny.rs`, `input/redact.rs` | Reviewer policy and redaction of the previous build, moved unchanged and not compiled yet |
-| `crates/seguimi/src/main.rs` | The binary |
+| `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs` | The binary: the host hook and the commands |
 | `crates/seguimi/src/plugin.rs` | Plugin installer of the previous build, not compiled yet |
+| `crates/seguimi/tests/`, `tests/payloads/` | Integration tests through the binary, with recorded hook payloads |
 | `crates/seguimi/tests/fixtures/` | Fake reviewer CLI and transcripts of the previous build |
 
 ## Checks

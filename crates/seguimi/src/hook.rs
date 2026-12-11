@@ -1,0 +1,110 @@
+//! `seguimi hook`: one host event in, at most a few lines out.
+//!
+//! A hook never fails the host. It reads the payload, does one short
+//! transaction and exits 0 whatever happens. Only a wrong command line exits
+//! with 2, and that is clap's doing.
+
+use std::{
+    env,
+    io::{self, Read},
+    panic,
+    path::PathBuf,
+};
+
+use seguimi_core::{
+    db::{self, Access, Db},
+    follower, ids, process, queue,
+    session::{self, Provider, Seen},
+};
+use serde::Deserialize;
+
+const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Payload {
+    session_id: String,
+    transcript_path: Option<PathBuf>,
+    cwd: PathBuf,
+    hook_event_name: String,
+    /// Only a subagent has one.
+    agent_id: Option<String>,
+}
+
+pub fn run(provider: Provider) {
+    // A panic must not reach the host either, not even as text.
+    panic::set_hook(Box::new(|_| {}));
+    let _ = panic::catch_unwind(|| {
+        if let Some(output) = handle(provider, io::stdin().lock()) {
+            println!("{output}");
+        }
+    });
+}
+
+fn set(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| value.parse::<u32>().is_ok_and(|depth| depth > 0))
+}
+
+fn handle(provider: Provider, input: impl Read) -> Option<String> {
+    // Reviewer sessions are never followed.
+    if set("SEGUIMI_REVIEWER_DEPTH") || set("SEGUIMI_DISABLE") {
+        return None;
+    }
+    let mut body = Vec::new();
+    input
+        .take(MAX_PAYLOAD_BYTES + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    if body.len() as u64 > MAX_PAYLOAD_BYTES {
+        return None;
+    }
+    let payload: Payload = serde_json::from_slice(&body).ok()?;
+    let start = match payload.hook_event_name.as_str() {
+        "SessionStart" => true,
+        "Stop" => false,
+        _ => return None,
+    };
+    let transcript_path = payload.transcript_path.filter(|path| path.is_absolute())?;
+    if payload.agent_id.is_some_and(|id| !id.is_empty())
+        || !session::valid_id(&payload.session_id)
+        || !payload.cwd.is_absolute()
+    {
+        return None;
+    }
+
+    let state_dir = db::state_dir()?;
+    let mut db = Db::open(&state_dir.join(db::FILE_NAME), Access::Hook).ok()?;
+    let now = ids::now_ms();
+    let tx = db.write().ok()?;
+    session::upsert(
+        &tx,
+        &Seen {
+            provider,
+            session_id: &payload.session_id,
+            transcript_path: &transcript_path,
+            cwd: &payload.cwd,
+            host: process::host(),
+            start,
+        },
+        now,
+    )
+    .ok()?;
+    let mut output = None;
+    let mut queued = 0;
+    if start {
+        let lines: Vec<String> = follower::active(&tx, provider, &payload.session_id)
+            .ok()?
+            .iter()
+            .map(follower::Follower::line)
+            .collect();
+        output = (!lines.is_empty()).then(|| lines.join("\n"));
+    } else {
+        queued = queue::enqueue_stop(&tx, provider, &payload.session_id, now).ok()?;
+    }
+    tx.commit().ok()?;
+    if queued > 0
+        && let Ok(program) = env::current_exe()
+    {
+        let _ = queue::spawn_worker_if_idle(&state_dir, &program);
+    }
+    output
+}

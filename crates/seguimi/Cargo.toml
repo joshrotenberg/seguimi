@@ -13,3 +13,10 @@ categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 clap.workspace = true
+seguimi-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true

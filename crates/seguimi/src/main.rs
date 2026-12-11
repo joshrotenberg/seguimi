@@ -1,18 +1,95 @@
-//! The seguimi binary. Commands arrive with the epics that need them.
+//! The seguimi binary: the host hook, the worker and the commands.
 //!
 //! `plugin.rs` next to this file is the plugin installer of the previous
 //! build, moved here unchanged. It is not compiled until it is wired in.
 
-use clap::{CommandFactory, Parser};
+mod follow;
+mod hook;
+mod worker;
+
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use seguimi_core::{
+    db::{self, Access, Db},
+    session::Provider,
+};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Parser)]
 #[command(
     version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SEGUIMI_BUILD_LABEL"), ")"),
     about
 )]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
 
-fn main() -> std::io::Result<()> {
-    Cli::parse();
-    Cli::command().print_help()
+#[derive(Clone, Copy, ValueEnum)]
+enum Host {
+    Claude,
+    Codex,
+}
+
+impl From<Host> for Provider {
+    fn from(host: Host) -> Self {
+        match host {
+            Host::Claude => Provider::Claude,
+            Host::Codex => Provider::Codex,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Handle one host hook payload from stdin.
+    Hook {
+        #[arg(long, value_enum)]
+        provider: Host,
+    },
+    /// Run queued reviews until the queue stays empty.
+    Worker,
+    /// Add a reviewer to the session this command runs in.
+    Follow(follow::Args),
+    /// Set seguimi up on this machine.
+    #[command(subcommand)]
+    Plugin(Plugin),
+}
+
+#[derive(Subcommand)]
+enum Plugin {
+    /// Create or migrate the database.
+    Install,
+}
+
+fn state_dir() -> Result<std::path::PathBuf> {
+    db::state_dir().ok_or_else(|| "no state directory: set HOME or SEGUIMI_STATE_DIR".into())
+}
+
+fn install() -> Result<()> {
+    let path = state_dir()?.join(db::FILE_NAME);
+    Db::open(&path, Access::Full)?;
+    println!("database ready at {}", path.display());
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Command::Hook { provider } => {
+            hook::run(provider.into());
+            Ok(())
+        }
+        Command::Worker => worker::run(),
+        Command::Follow(args) => follow::run(&args),
+        Command::Plugin(Plugin::Install) => install(),
+    };
+    if let Err(error) = result {
+        eprintln!("seguimi: {error}");
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }

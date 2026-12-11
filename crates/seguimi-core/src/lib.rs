@@ -8,3 +8,10 @@
 //! and `input/redact.rs` (redaction). The epics that need them wire them in.
 
 pub mod db;
+pub mod follower;
+pub mod git;
+pub mod ids;
+pub mod process;
+pub mod queue;
+pub mod session;
+pub mod workspace;
