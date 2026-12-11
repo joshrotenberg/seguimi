@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::{prompt::MAX_ITEMS, text::head};
+use crate::{input::body, prompt::MAX_ITEMS, text::head};
 
 #[derive(Debug, Deserialize)]
 pub struct Reply {
@@ -219,25 +219,55 @@ pub fn apply(
     Ok(applied)
 }
 
-/// The open items a follower raised, for the "Already raised" part.
-pub fn open_of_follower(
+/// Closed items stay in the reviewer's input for this long.
+const CLOSED_SHOWN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// What a review is told about the workspace's items: the open ones, of all
+/// followers, and the ones closed in the last 7 days, newest first.
+pub fn for_review(
     conn: &Connection,
+    workspace_id: &str,
     follower_id: &str,
-) -> rusqlite::Result<Vec<crate::prompt::Raised>> {
-    conn.prepare(
-        "SELECT id, fingerprint, location_json, title FROM items
-         WHERE follower_id = ?1 AND state = 'open' ORDER BY created_at, rank",
-    )?
-    .query_map([follower_id], |row| {
-        let location: String = row.get(2)?;
-        Ok(crate::prompt::Raised {
-            id: row.get(0)?,
-            fingerprint: row.get(1)?,
-            location: place(&location),
-            title: row.get(3)?,
-        })
-    })?
-    .collect()
+    now: i64,
+) -> rusqlite::Result<(Vec<body::Open>, Vec<body::Closed>)> {
+    let open = conn
+        .prepare(
+            "SELECT id, fingerprint, location_json, title, detail, quote, follower_id IS ?2
+             FROM items WHERE workspace_id = ?1 AND state = 'open' ORDER BY created_at, rank",
+        )?
+        .query_map(params![workspace_id, follower_id], |row| {
+            let location: String = row.get(2)?;
+            Ok(body::Open {
+                id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                place: place(&location),
+                title: row.get(3)?,
+                detail: row.get(4)?,
+                quote: row.get(5)?,
+                own: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let closed = conn
+        .prepare(
+            "SELECT id, fingerprint, location_json, title, close_reason, closed_by, close_note
+             FROM items WHERE workspace_id = ?1 AND state = 'closed' AND closed_at > ?2
+             ORDER BY closed_at DESC, id",
+        )?
+        .query_map(params![workspace_id, now - CLOSED_SHOWN_MS], |row| {
+            let location: String = row.get(2)?;
+            Ok(body::Closed {
+                id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                place: place(&location),
+                title: row.get(3)?,
+                reason: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                closed_by: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                note: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((open, closed))
 }
 
 /// `file:line` or `file (heading)` from a stored location.
@@ -563,9 +593,13 @@ mod tests {
         assert_eq!(rows[0].1, "general:broken-caller");
         assert_eq!(place(&rows[0].2), "src/order.rs:12");
         assert_eq!(rows[1].3, "open");
-        let raised = open_of_follower(db.conn(), "f").unwrap();
-        assert_eq!(raised.len(), 2);
-        assert_eq!(raised[1].location, "README.md:3");
+        let (open, closed) = for_review(db.conn(), "w", "f", 10).unwrap();
+        assert_eq!(open.len(), 2);
+        assert_eq!(open[1].place, "README.md:3");
+        assert!(open[0].own && closed.is_empty());
+        // Another follower of the workspace sees them as someone else's.
+        let (open, _) = for_review(db.conn(), "w", "other", 10).unwrap();
+        assert!(!open[0].own);
     }
 
     #[test]

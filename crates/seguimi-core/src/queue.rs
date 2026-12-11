@@ -382,6 +382,12 @@ mod tests {
         let held = try_worker_lock(dir.path()).unwrap().unwrap();
         assert!(try_worker_lock(dir.path()).unwrap().is_none());
         drop(held);
-        assert!(try_worker_lock(dir.path()).unwrap().is_some());
+        // A child that another test forked at that moment holds a copy of the
+        // descriptor until it starts its program.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while try_worker_lock(dir.path()).unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

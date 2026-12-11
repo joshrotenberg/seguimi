@@ -43,6 +43,21 @@ impl Effort {
     }
 }
 
+/// Paths inside `root` that no reviewer may read, relative to it.
+pub fn private_under(root: &Path, state_dir: &Path) -> Vec<String> {
+    policy::private_paths("A", root, state_dir, None, None)
+        .map(|private| {
+            private
+                .paths
+                .iter()
+                .flat_map(|(path, _)| policy::literal_and_canonical(path))
+                .filter_map(|path| Some(path.strip_prefix(root).ok()?.to_str()?.to_owned()))
+                .filter(|path| !path.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Which reviewer runs, and with which model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -120,6 +135,11 @@ pub struct Reply {
 }
 
 impl Launcher {
+    /// seguimi's state directory, which no reviewer may read.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     pub fn new(state_dir: PathBuf) -> Self {
         Self { state_dir }
     }

@@ -24,15 +24,26 @@ const WITHHELD: [&str; 11] = [
 
 const MAX_NEW_FILES: usize = 20;
 const MAX_NEW_FILE_BYTES: u64 = 64 * 1024;
+const MAX_WITHHELD_NAMES: usize = 20;
 
-fn pathspec() -> Vec<String> {
-    let mut spec = vec!["--".to_owned(), ".".to_owned()];
-    spec.extend(WITHHELD.map(|pattern| format!(":(exclude,glob){pattern}")));
+/// The path arguments that leave out, or select, the files that are not
+/// shown. `private` are paths in the workspace that the reviewer may not read.
+fn pathspec(private: &[String], select: bool) -> Vec<String> {
+    let magic = if select { "" } else { "exclude," };
+    let mut spec = vec!["--".to_owned()];
+    if !select {
+        spec.push(".".to_owned());
+    }
+    spec.extend(WITHHELD.map(|pattern| format!(":({magic}glob){pattern}")));
+    spec.extend(
+        private
+            .iter()
+            .map(|path| format!(":({magic}literal){path}")),
+    );
     spec
 }
 
-fn run(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let spec = pathspec();
+fn run(root: &Path, args: &[&str], spec: &[String]) -> Option<Vec<u8>> {
     let args: Vec<&str> = args
         .iter()
         .copied()
@@ -41,13 +52,21 @@ fn run(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     git::run(root, &args)
 }
 
-fn untracked(root: &Path) -> Vec<String> {
-    run(root, &["ls-files", "--others", "--exclude-standard", "-z"])
+fn names(bytes: Option<Vec<u8>>) -> Vec<String> {
+    bytes
         .unwrap_or_default()
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
         .filter_map(|name| String::from_utf8(name.to_vec()).ok())
         .collect()
+}
+
+fn untracked(root: &Path, spec: &[String]) -> Vec<String> {
+    names(run(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        spec,
+    ))
 }
 
 /// Where a workspace stands: its commit, and a hash that changes when the
@@ -60,13 +79,19 @@ pub struct State {
 
 pub fn state(root: &Path) -> State {
     let head = git::head(root);
+    let spec = pathspec(&[], false);
     let mut hash = Sha256::new();
     if head.is_some() {
         hash.update(
-            run(root, &["diff", "--no-ext-diff", "--no-textconv", "HEAD"]).unwrap_or_default(),
+            run(
+                root,
+                &["diff", "--no-ext-diff", "--no-textconv", "HEAD"],
+                &spec,
+            )
+            .unwrap_or_default(),
         );
     }
-    for name in untracked(root) {
+    for name in untracked(root, &spec) {
         // Content is not read here. Size and time change when it does.
         let (size, modified) = fs::metadata(root.join(&name))
             .map(|file| (file.len(), file.modified().ok()))
@@ -88,19 +113,77 @@ fn text(bytes: Option<Vec<u8>>) -> String {
     String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned()
 }
 
+/// The diff of one file, or a new file's content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub name: String,
+    pub text: String,
+}
+
+/// What changed in a workspace since a checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// The checkpoint is not in the history of `HEAD`, so the diff is taken
+    /// from the commit that both share.
+    pub branch_changed: bool,
+    /// One line per commit since the checkpoint.
+    pub commits: String,
+    /// The files that changed, with their line counts.
+    pub stat: String,
+    pub files: Vec<FileChange>,
+    /// Changed files that are named and not shown.
+    pub withheld: Vec<String>,
+}
+
+/// Splits a diff into its files.
+fn files(diff: &str) -> Vec<FileChange> {
+    let mut files: Vec<FileChange> = Vec::new();
+    for line in diff.split_inclusive('\n') {
+        if let Some(header) = line.strip_prefix("diff --git ") {
+            let name = header
+                .trim_end()
+                .rsplit_once(" b/")
+                .map_or(header.trim_end(), |(_, name)| name);
+            files.push(FileChange {
+                name: name.to_owned(),
+                text: String::new(),
+            });
+        }
+        if let Some(file) = files.last_mut() {
+            file.text.push_str(line);
+        }
+    }
+    files
+}
+
 /// Commits after `checkpoint`, the diff from it to the working tree, and new
 /// files. `None` when there is nothing to show.
-pub fn since(root: &Path, checkpoint: Option<&str>) -> Option<String> {
+pub fn since(root: &Path, checkpoint: Option<&str>, private: &[String]) -> Option<Changes> {
     let head = git::head(root);
+    let spec = pathspec(private, false);
+    let hidden = pathspec(private, true);
+    let mut changes = Changes::default();
     // A checkpoint that is gone, after a rewrite of history, falls back to HEAD.
-    let base = checkpoint
+    let checkpoint = checkpoint
         .filter(|base| commit(base))
         .filter(|base| git::run(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_some())
-        .or(head.as_deref());
-    let mut out = String::new();
-    if let Some(base) = base {
-        if head.as_deref() != Some(base) {
-            let log = text(git::run(
+        .map(str::to_owned);
+    let base = match (checkpoint, &head) {
+        (Some(base), Some(_))
+            if git::run(root, &["merge-base", "--is-ancestor", &base, "HEAD"]).is_none() =>
+        {
+            changes.branch_changed = true;
+            let shared = text(git::run(root, &["merge-base", &base, "HEAD"]));
+            Some(shared.trim().to_owned())
+                .filter(|shared| commit(shared))
+                .or(head.clone())
+        }
+        (Some(base), _) => Some(base),
+        (None, _) => head.clone(),
+    };
+    if let Some(base) = &base {
+        if head.as_ref() != Some(base) {
+            changes.commits = text(git::run(
                 root,
                 &[
                     "log",
@@ -111,24 +194,24 @@ pub fn since(root: &Path, checkpoint: Option<&str>) -> Option<String> {
                     &format!("{base}..HEAD"),
                 ],
             ));
-            if !log.is_empty() {
-                out.push_str(&format!("Commits since the last review:\n{log}\n"));
-            }
         }
-        let stat = text(run(
+        changes.stat = text(run(
             root,
             &["diff", "--stat=120", "--no-ext-diff", "--no-textconv", base],
+            &spec,
         ));
-        let diff = text(run(
+        changes.files = files(&text(run(
             root,
             &["diff", "--no-color", "--no-ext-diff", "--no-textconv", base],
+            &spec,
+        )));
+        changes.withheld = names(run(
+            root,
+            &["diff", "--name-only", "--no-ext-diff", "-z", base],
+            &hidden,
         ));
-        if !diff.is_empty() {
-            out.push_str(&format!("{stat}\n{diff}\n"));
-        }
     }
-    let new = untracked(root);
-    for (index, name) in new.iter().enumerate() {
+    for (index, name) in untracked(root, &spec).iter().enumerate() {
         let path = root.join(name);
         let content = (index < MAX_NEW_FILES)
             .then(|| fs::metadata(&path).ok())
@@ -136,10 +219,116 @@ pub fn since(root: &Path, checkpoint: Option<&str>) -> Option<String> {
             .filter(|file| file.is_file() && file.len() <= MAX_NEW_FILE_BYTES)
             .and_then(|_| fs::read_to_string(&path).ok())
             .filter(|content| !content.contains('\0'));
-        match content {
-            Some(content) => out.push_str(&format!("New file {name}:\n{content}\n")),
-            None => out.push_str(&format!("New file {name} (content not shown)\n")),
-        }
+        changes.files.push(FileChange {
+            name: name.clone(),
+            text: match content {
+                Some(content) => format!("New file {name}:\n{content}\n"),
+                None => format!("New file {name} (content not shown)\n"),
+            },
+        });
     }
-    (!out.is_empty()).then_some(out)
+    changes.withheld.extend(untracked(root, &hidden));
+    if changes.withheld.len() > MAX_WITHHELD_NAMES {
+        let more = changes.withheld.len() - MAX_WITHHELD_NAMES;
+        changes.withheld.truncate(MAX_WITHHELD_NAMES);
+        changes.withheld.push(format!("and {more} more"));
+    }
+    let empty =
+        changes.commits.is_empty() && changes.files.is_empty() && changes.withheld.is_empty();
+    (!empty).then_some(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) {
+        let mut all = vec![
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        all.extend(args);
+        assert!(git::run(root, &all).is_some(), "git {args:?}");
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "seed"]);
+        dir
+    }
+
+    #[test]
+    fn changes_are_split_by_file_and_withheld_files_are_only_named() {
+        let dir = repo();
+        let root = dir.path();
+        let base = git::head(root).unwrap();
+        assert_eq!(since(root, Some(&base), &[]), None);
+        fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        fs::write(root.join("b.txt"), "new\n").unwrap();
+        fs::write(root.join(".env"), "TOKEN=hunter2\n").unwrap();
+        fs::create_dir(root.join("private")).unwrap();
+        fs::write(root.join("private/notes"), "mine\n").unwrap();
+        let changes = since(root, Some(&base), &["private".to_owned()]).unwrap();
+        assert!(!changes.branch_changed);
+        assert!(changes.stat.contains("a.txt"));
+        let shown: Vec<&str> = changes
+            .files
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(shown, ["a.txt", "b.txt"]);
+        assert!(
+            changes.files[0]
+                .text
+                .starts_with("diff --git a/a.txt b/a.txt\n")
+        );
+        assert!(changes.files[0].text.ends_with("+two\n"));
+        assert_eq!(changes.files[1].text, "New file b.txt:\nnew\n\n");
+        assert_eq!(changes.withheld, [".env", "private/notes"]);
+        // A tracked withheld file that changes is named too.
+        git(root, &["add", "-f", ".env"]);
+        git(root, &["commit", "-q", "-m", "env"]);
+        let changes = since(root, Some(&base), &[]).unwrap();
+        assert!(changes.withheld.contains(&".env".to_owned()));
+        assert!(
+            changes
+                .files
+                .iter()
+                .all(|file| !file.text.contains("hunter2"))
+        );
+        assert!(changes.commits.ends_with(" env\n"));
+    }
+
+    #[test]
+    fn another_branch_is_compared_from_the_shared_commit() {
+        let dir = repo();
+        let root = dir.path();
+        git(root, &["switch", "-q", "-c", "work"]);
+        fs::write(root.join("work.txt"), "work\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "work"]);
+        let checkpoint = git::head(root).unwrap();
+        git(root, &["switch", "-q", "main"]);
+        fs::write(root.join("main.txt"), "main\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "on main"]);
+        let changes = since(root, Some(&checkpoint), &[]).unwrap();
+        assert!(changes.branch_changed);
+        // Only what main has since the shared commit, not the removal of
+        // the other branch's file.
+        let shown: Vec<&str> = changes
+            .files
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect();
+        assert_eq!(shown, ["main.txt"]);
+        assert!(changes.commits.ends_with(" on main\n"));
+    }
 }

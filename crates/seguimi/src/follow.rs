@@ -1,10 +1,10 @@
 //! `seguimi follow`: add a reviewer to a host session.
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 use seguimi_core::{
     follower, ids,
-    input::changes,
+    input::{changes, transcript},
     process,
     session::{self, Provider},
     workspace,
@@ -68,6 +68,8 @@ pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Fol
         )
     })?;
     let state = changes::state(&workspace.root);
+    // Reviews cover what the session does from here on.
+    let (offset, anchor) = transcript::end(&session.transcript_path).unwrap_or_default();
     let (follower, already) = follower::follow(
         conn,
         &follower::New {
@@ -76,7 +78,8 @@ pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Fol
             workspace_id: &workspace.id,
             checkpoint_commit: state.head.as_deref(),
             checkpoint_dirty_hash: &state.dirty_hash,
-            transcript_offset: fs::metadata(&session.transcript_path).map_or(0, |file| file.len()),
+            transcript_offset: offset,
+            transcript_anchor: (offset > 0).then_some(anchor.as_str()),
         },
         now,
     )?;
