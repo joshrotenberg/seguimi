@@ -16,7 +16,7 @@ use seguimi_core::{
     db::{self, Access, Db},
     failure, focus, follower, ids,
     input::{body, changes, transcript},
-    items, process, prompt,
+    items, oneoff, process, prompt,
     queue::{self, Claimed},
     reviewer::{self, Launcher, Plan, Reply, Turn, registry},
     session::Provider,
@@ -164,6 +164,8 @@ struct Subject {
     session_id: String,
     /// The reviewer conversation to continue, if this review is not fresh.
     conversation: Option<String>,
+    /// What a one-off review covers. A follower's covers its workspace.
+    scope: Option<String>,
 }
 
 /// Only an ID in this form is passed to a provider's resume.
@@ -316,6 +318,7 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
                 transcript_anchor: row.get(9)?,
                 transcript_path: PathBuf::from(row.get::<_, String>(8)?),
                 conversation: None,
+                scope: None,
             })
         },
     )
@@ -366,8 +369,12 @@ async fn review(
     config_dir: Option<&Path>,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<Outcome> {
+    if let Some(oneoff) = &request.oneoff {
+        return review_oneoff(conn, launcher, request, oneoff, config_dir, stop).await;
+    }
     let started_at = ids::now_ms();
-    let Some(mut subject) = subject(conn, &request.follower_id)? else {
+    let follower_id = request.follower_id.as_deref().unwrap_or_default();
+    let Some(mut subject) = subject(conn, follower_id)? else {
         return Ok(Outcome::failed(
             "other",
             "The follower or its session is gone.",
@@ -381,7 +388,7 @@ async fn review(
         host,
         last_reviewer(conn, &subject)?,
     );
-    let mut plan = plan_for(&settings, subject.reviewer);
+    let plan = plan_for(&settings, subject.reviewer);
     subject.plan = plan_key(&plan);
     subject.conversation = conversation(
         conn,
@@ -489,6 +496,7 @@ async fn review(
                 turn_running,
                 focus: &focus,
                 workspace_root: &root_text,
+                scope: "the whole workspace",
                 notes: &notes,
                 carry,
                 open: &open,
@@ -508,6 +516,267 @@ async fn review(
         };
         (prompt::review(&focus, &built.text), built.trimmed_json())
     };
+    launch(
+        launcher,
+        &request.id,
+        plan,
+        &settings,
+        host,
+        subject,
+        build,
+        outcome,
+        timeout,
+        stop,
+    )
+    .await
+}
+
+/// The most file names a `path:` one-off lists for the reviewer.
+const MAX_SCOPE_FILES: usize = 50;
+
+/// A one-off review: always a fresh conversation, items without a follower,
+/// and no checkpoint moves.
+async fn review_oneoff(
+    conn: &Connection,
+    launcher: &Launcher,
+    request: &Claimed,
+    oneoff: &str,
+    config_dir: Option<&Path>,
+    stop: impl Future<Output = ()> + Send,
+) -> Result<Outcome> {
+    let started_at = ids::now_ms();
+    let Ok(oneoff) = serde_json::from_str::<oneoff::Oneoff>(oneoff) else {
+        return Ok(Outcome::failed(
+            "other",
+            "The one-off request cannot be read.",
+        ));
+    };
+    let scope = match oneoff::Scope::parse(&oneoff.scope) {
+        Ok(scope) => scope,
+        Err(error) => return Ok(Outcome::failed("other", &error)),
+    };
+    let found: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT s.transcript_path, w.root, s.started_at FROM sessions s, workspaces w
+             WHERE s.provider = ?1 AND s.session_id = ?2 AND w.id = ?3 AND w.root IS NOT NULL",
+            params![oneoff.provider, oneoff.session_id, oneoff.workspace_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((transcript_path, root, session_started)) = found else {
+        return Ok(Outcome::failed(
+            "other",
+            "The session or its workspace is gone.",
+        ));
+    };
+    let transcript_path = PathBuf::from(transcript_path);
+    let root = PathBuf::from(root);
+    let settings = workspace::settings(conn, config_dir, &oneoff.workspace_id);
+    let timeout = millis("SEGUIMI_REVIEW_TIMEOUT_MS", settings.review_timeout_s);
+    let host = Provider::parse(&oneoff.provider).unwrap_or(Provider::Claude);
+    let reviewer = follower::reviewer_for(&oneoff.reviewer, host, None);
+    let plan = plan_for(&settings, reviewer);
+    let private = reviewer::private_under(&root, launcher.state_dir());
+    let head = seguimi_core::git::head(&root);
+    let mut notes = Vec::new();
+    // Git changes, and where the transcript is read from.
+    let (changed, from): (Option<changes::Changes>, Option<(u64, Option<String>)>) = match &scope {
+        oneoff::Scope::SinceLast => {
+            let latest: Option<(Option<String>, i64, Option<String>)> = conn
+                .query_row(
+                    "SELECT checkpoint_commit, transcript_offset, transcript_anchor FROM followers
+                     WHERE provider = ?1 AND session_id = ?2 AND workspace_id = ?3
+                     ORDER BY updated_at DESC, id LIMIT 1",
+                    params![oneoff.provider, oneoff.session_id, oneoff.workspace_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            match latest {
+                Some((checkpoint, offset, anchor)) => (
+                    changes::since(&root, checkpoint.as_deref(), &private),
+                    Some((offset.max(0) as u64, anchor)),
+                ),
+                None => {
+                    // The commit the session started at: the last one before it.
+                    let before = seguimi_core::git::run(
+                        &root,
+                        &[
+                            "rev-list",
+                            "-1",
+                            &format!("--before=@{}", session_started / 1000),
+                            "HEAD",
+                        ],
+                    )
+                    .and_then(|out| String::from_utf8(out).ok())
+                    .map(|out| out.trim().to_owned())
+                    .filter(|out| !out.is_empty());
+                    (
+                        changes::since(&root, before.or(head.clone()).as_deref(), &private),
+                        Some((0, None)),
+                    )
+                }
+            }
+        }
+        oneoff::Scope::Path(glob) => {
+            let (files, total) = changes::matching(&root, glob, &private, MAX_SCOPE_FILES);
+            if total > 0 {
+                let more = if total > files.len() {
+                    format!(", and {} more", total - files.len())
+                } else {
+                    String::new()
+                };
+                notes.push(format!(
+                    "Files in scope ({total}), to read in full: {}{more}.",
+                    files.join(", ")
+                ));
+            }
+            let changed = head
+                .as_deref()
+                .and_then(|head| changes::scoped(&root, head, None, Some(glob), &private));
+            (changed, None)
+        }
+        oneoff::Scope::Commits(from, to) => {
+            (changes::scoped(&root, from, Some(to), None, &private), None)
+        }
+        oneoff::Scope::Diff => (changes::since(&root, head.as_deref(), &private), None),
+        oneoff::Scope::Transcript => (None, Some((0, None))),
+    };
+    let activity = match &from {
+        Some((offset, anchor)) => transcript::read(
+            host,
+            &transcript_path,
+            *offset,
+            transcript::Options {
+                anchor: anchor.as_deref(),
+                reduce_edits: changed.is_some(),
+            },
+        )
+        .unwrap_or_default(),
+        None => transcript::Activity::default(),
+    };
+    let latest_request = activity.latest_request.clone().or_else(|| {
+        transcript::read(host, &transcript_path, 0, transcript::Options::default())
+            .ok()
+            .and_then(|whole| whole.latest_request)
+    });
+    let (focus, focus_text) = match oneoff.focus.as_deref() {
+        Some(focus) => (focus.to_owned(), oneoff.focus_text.clone()),
+        None => {
+            let names = changed.iter().flat_map(|changes| {
+                changes
+                    .files
+                    .iter()
+                    .map(|file| file.name.as_str())
+                    .chain(changes.withheld.iter().map(String::as_str))
+            });
+            (
+                focus::detect(names).as_str().to_owned(),
+                oneoff.focus_text.clone(),
+            )
+        }
+    };
+    let subject = Subject {
+        follower_id: String::new(),
+        workspace_id: oneoff.workspace_id.clone(),
+        root: root.clone(),
+        focus: focus.clone(),
+        focus_pinned: true,
+        focus_text: focus_text.clone(),
+        reviewer,
+        reviewer_setting: oneoff.reviewer.clone(),
+        plan: plan_key(&plan),
+        checkpoint_commit: None,
+        checkpoint_dirty_hash: None,
+        transcript_path,
+        transcript_offset: 0,
+        transcript_anchor: None,
+        provider: oneoff.provider.clone(),
+        session_id: oneoff.session_id.clone(),
+        conversation: None,
+        scope: Some(scope.as_string()),
+    };
+    let mut outcome = Outcome {
+        outcome: "skipped",
+        failure_kind: None,
+        started_at,
+        input_bytes: None,
+        trimmed_json: None,
+        reply: None,
+        conversation_id: None,
+        model: None,
+        fresh: true,
+        warnings: Vec::new(),
+        reached: None,
+        subject: None,
+    };
+    if changed.is_none() && activity.lines.is_empty() && notes.is_empty() {
+        outcome
+            .warnings
+            .push("Nothing in the scope to review.".to_owned());
+        outcome.subject = Some(subject);
+        return Ok(outcome);
+    }
+    let (open, closed) = items::for_review(conn, &oneoff.workspace_id, "", started_at)?;
+    let root_text = root.to_string_lossy().into_owned();
+    let described = scope.describe();
+    let build = |_carry: bool| {
+        let built = body::build(
+            &body::Parts {
+                trigger: "someone asked for a review",
+                turn_running: false,
+                focus: &focus,
+                workspace_root: &root_text,
+                scope: &described,
+                notes: &notes,
+                carry: true,
+                open: &open,
+                closed: &closed,
+                latest_request: latest_request.as_deref(),
+                activity: &activity.lines,
+                changes: changed.as_ref(),
+            },
+            &body::Limits {
+                total: settings.max_input_kib as usize * 1024,
+                ..body::Limits::default()
+            },
+        );
+        let focus = prompt::Focus {
+            preset: focus::Preset::parse(&focus),
+            text: focus_text.as_deref(),
+        };
+        (prompt::review(&focus, &built.text), built.trimmed_json())
+    };
+    launch(
+        launcher,
+        &request.id,
+        plan,
+        &settings,
+        host,
+        subject,
+        build,
+        outcome,
+        timeout,
+        stop,
+    )
+    .await
+}
+
+/// Runs the reviewer on the prompt that `build` makes, with the fallbacks
+/// and the one retry, and records the reply in `outcome`. `build` gets
+/// whether the reviewer conversation is new.
+#[allow(clippy::too_many_arguments)]
+async fn launch(
+    launcher: &Launcher,
+    key: &str,
+    mut plan: Plan,
+    settings: &config::Settings,
+    host: Provider,
+    subject: Subject,
+    build: impl Fn(bool) -> (String, Option<String>),
+    mut outcome: Outcome,
+    timeout: Duration,
+    stop: impl Future<Output = ()> + Send,
+) -> Result<Outcome> {
     let (mut prompt, trimmed) = build(subject.conversation.is_none());
     outcome.input_bytes = Some(prompt.len());
     outcome.trimmed_json = trimmed;
@@ -518,7 +787,7 @@ async fn review(
     let deadline = Instant::now() + timeout;
     let mut stop = std::pin::pin!(stop);
     let turn = Turn {
-        key: &request.id,
+        key,
         prompt: &prompt,
         resume: resume.as_deref(),
         schema: &schema,
@@ -548,7 +817,7 @@ async fn review(
                 kind.label(),
                 host.as_str()
             ));
-            plan = plan_for(&settings, host);
+            plan = plan_for(settings, host);
             if let Some(subject) = outcome.subject.as_mut() {
                 subject.reviewer = host;
                 subject.plan = plan_key(&plan);
@@ -559,7 +828,7 @@ async fn review(
             outcome.input_bytes = Some(prompt.len());
             outcome.trimmed_json = trimmed;
             let turn = Turn {
-                key: &request.id,
+                key,
                 prompt: &prompt,
                 resume: None,
                 schema: &schema,
@@ -580,7 +849,7 @@ async fn review(
         outcome.input_bytes = Some(prompt.len());
         outcome.trimmed_json = trimmed;
         let turn = Turn {
-            key: &request.id,
+            key,
             prompt: &prompt,
             resume: None,
             schema: &schema,
@@ -593,7 +862,7 @@ async fn review(
     if let (Some(Err(reason)), Some(conversation)) = (&parsed, reply.session_id.clone()) {
         let again = prompt::retry(reason);
         let turn = Turn {
-            key: &request.id,
+            key,
             prompt: &again,
             resume: Some(&conversation),
             schema: &schema,
@@ -658,7 +927,7 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
     if let (Some(reply), Some(subject)) = (&outcome.reply, subject) {
         let target = items::Target {
             workspace_id: &subject.workspace_id,
-            follower_id: &subject.follower_id,
+            follower_id: request.follower_id.as_deref(),
             review_id: &review_id,
             focus,
         };
@@ -690,7 +959,11 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
             outcome.conversation_id,
             outcome.fresh,
             focus,
-            json!({"workspace": subject.map(|subject| &subject.workspace_id)}).to_string(),
+            match subject.and_then(|subject| subject.scope.as_ref()) {
+                Some(scope) => json!({"workspace": subject.map(|subject| &subject.workspace_id), "scope": scope}),
+                None => json!({"workspace": subject.map(|subject| &subject.workspace_id)}),
+            }
+            .to_string(),
             outcome.input_bytes.map(|bytes| bytes as i64),
             state,
             outcome.failure_kind,
@@ -771,8 +1044,10 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
             }
         }
     }
+    // A one-off review keeps no conversation.
     if let Some(subject) = subject
         && state != "skipped"
+        && request.follower_id.is_some()
     {
         let reviewer = subject.reviewer.as_str();
         let kept = outcome

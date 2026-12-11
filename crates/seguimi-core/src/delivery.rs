@@ -61,7 +61,8 @@ pub fn prompt(
 ) -> rusqlite::Result<Option<String>> {
     // An item is in scope when the session has an active follower for its
     // workspace and focus, whoever raised it. An auto follower takes every
-    // preset, since its focus moves with the work.
+    // preset, since its focus moves with the work. The items of a one-off
+    // review the session asked for are in scope for it too.
     type Pending = (
         String,
         String,
@@ -74,11 +75,16 @@ pub fn prompt(
         .prepare(
             "SELECT i.id, i.kind, i.location_json, i.title, i.follower_id, i.regression_of FROM items i
              WHERE i.state = 'open'
-               AND EXISTS (SELECT 1 FROM followers f
+               AND (EXISTS (SELECT 1 FROM followers f
                            WHERE f.provider = ?1 AND f.session_id = ?2 AND f.state = 'active'
                              AND f.workspace_id = i.workspace_id
                              AND (f.focus = i.focus OR (f.focus_pinned = 0
                                   AND i.focus IN ('general', 'writing', 'design'))))
+                    OR (i.follower_id IS NULL AND EXISTS (
+                          SELECT 1 FROM reviews rv JOIN requests rq ON rq.id = rv.request_id
+                          WHERE rv.id = i.review_id
+                            AND json_extract(rq.oneoff_json, '$.provider') = ?1
+                            AND json_extract(rq.oneoff_json, '$.session_id') = ?2)))
                AND NOT EXISTS (SELECT 1 FROM deliveries d
                                WHERE d.item_id = i.id AND d.provider = ?1
                                  AND d.session_id = ?2 AND d.channel = 'prompt')
