@@ -25,16 +25,19 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// One script per version step. A released script never changes.
 const MIGRATIONS: &[&str] = &[include_str!("db/001_baseline.sql")];
 
-const FILE_NAME: &str = "seguimi.db";
+/// The database file inside [`state_dir`].
+pub const FILE_NAME: &str = "seguimi.db";
 
 /// Who opens the database, which decides how long it waits and whether it may
-/// migrate.
+/// create or migrate the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     /// A host hook: 200 ms busy timeout, never creates or migrates.
     Hook,
-    /// The worker, the MCP server or the CLI: 5 s busy timeout, creates the
-    /// file and migrates forward.
+    /// A CLI command: 5 s busy timeout, never creates or migrates.
+    Cli,
+    /// The worker, the MCP server or `plugin install`: 5 s busy timeout,
+    /// creates the file and migrates forward.
     Full,
 }
 
@@ -42,7 +45,7 @@ impl Access {
     pub fn busy_timeout(self) -> Duration {
         match self {
             Access::Hook => Duration::from_millis(200),
-            Access::Full => Duration::from_secs(5),
+            Access::Cli | Access::Full => Duration::from_secs(5),
         }
     }
 }
@@ -51,6 +54,8 @@ impl Access {
 pub enum Error {
     Sqlite(rusqlite::Error),
     Io(io::Error),
+    /// There is no database file, and this caller may not create one.
+    Missing(PathBuf),
     /// The file has a schema version this caller cannot use.
     Version {
         found: i64,
@@ -70,6 +75,11 @@ impl fmt::Display for Error {
         match self {
             Error::Sqlite(error) => write!(f, "database: {error}"),
             Error::Io(error) => write!(f, "state directory: {error}"),
+            Error::Missing(path) => write!(
+                f,
+                "no database at {}. Run `seguimi plugin install` first.",
+                path.display()
+            ),
             Error::Version { found, expected } => write!(
                 f,
                 "database has schema version {found}, this build uses {expected}"
@@ -83,7 +93,7 @@ impl std::error::Error for Error {
         match self {
             Error::Sqlite(error) => Some(error),
             Error::Io(error) => Some(error),
-            Error::Version { .. } => None,
+            Error::Missing(_) | Error::Version { .. } => None,
         }
     }
 }
@@ -146,9 +156,8 @@ impl Db {
     /// Opens the database at `path`.
     ///
     /// With [`Access::Full`] a missing file and its directory are created and
-    /// an older schema is migrated. With [`Access::Hook`] nothing is created
-    /// or changed. Both fail with [`Error::Version`] on a schema they cannot
-    /// use.
+    /// an older schema is migrated. The other kinds create and change nothing:
+    /// they fail with [`Error::Missing`] or [`Error::Version`].
     pub fn open(path: &Path, access: Access) -> Result<Self> {
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         if access == Access::Full {
@@ -156,12 +165,14 @@ impl Db {
                 create_private_dir(dir)?;
             }
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        } else if !path.exists() {
+            return Err(Error::Missing(path.to_owned()));
         }
         let mut conn = Connection::open_with_flags(path, flags)?;
         conn.busy_timeout(access.busy_timeout())?;
         conn.pragma_update(None, "foreign_keys", true)?;
         match access {
-            Access::Hook => {
+            Access::Hook | Access::Cli => {
                 let found = user_version(&conn)?;
                 if found != SCHEMA_VERSION {
                     return Err(Error::Version {
@@ -181,6 +192,13 @@ impl Db {
 
     pub fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    /// Starts a write transaction. It takes the write lock at once, so what
+    /// it reads cannot change before it writes.
+    pub fn write(&mut self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        self.conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
     }
 }
 

@@ -1,0 +1,76 @@
+#!/bin/bash
+# A stand-in for the Codex CLI. A test copies it into its own bin directory
+# and says what each run does with a file next to it:
+#
+#   codex/plan-N    first line: reply | stray | fail | hang. The rest is the
+#                   reply text or the error text. `stray` replies in another
+#                   conversation than the one it was asked to continue.
+#                   Without a plan, run N replies with an empty review.
+#
+# Each run records what it got in codex/run-N.
+set -eu
+
+root=${0%/*}/..
+directory="$root/codex"
+/bin/mkdir -p "$directory"
+if [ "${1:-}" = --version ]; then
+    printf 'codex-cli 0.173.0\n'
+    exit 0
+fi
+
+argv=("$@")
+resume=
+output=
+schema=
+resuming=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output-schema) schema=$2; shift ;;
+        --output-last-message) output=$2; shift ;;
+        -m|--model|--disable|-c) shift ;;
+        resume) resuming=1 ;;
+        -) ;;
+        *) if [ "$resuming" = 1 ] && [[ "$1" != --* ]]; then resume=$1; fi ;;
+    esac
+    shift
+done
+
+number=1
+while ! /bin/mkdir "$directory/run-$number" 2>/dev/null; do
+    number=$((number + 1))
+done
+run="$directory/run-$number"
+trap 'exit 130' INT TERM
+printf '%s\n' "${argv[@]}" > "$run/argv"
+/usr/bin/env > "$run/env"
+printf '%s\n' "$$" > "$run/pid"
+pwd -P > "$run/cwd"
+printf '%s\n' "$resume" > "$run/resume"
+/bin/cat > "$run/stdin"
+/bin/cp "$schema" "$run/schema"
+
+plan="$directory/plan-$number"
+directive=reply
+if [ -f "$plan" ]; then
+    IFS= read -r directive < "$plan"
+fi
+/usr/bin/touch "$run/ready"
+case "$directive" in
+    hang)
+        while :; do /bin/sleep 0.05; done ;;
+    fail)
+        /usr/bin/tail -n +2 "$plan" >&2
+        exit 1 ;;
+esac
+
+native=${resume:-10000000-0000-4000-8000-00000000000$number}
+if [ "$directive" = stray ]; then
+    native=20000000-0000-4000-8000-00000000000$number
+fi
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$native"
+if [ -f "$plan" ]; then
+    /usr/bin/tail -n +2 "$plan" > "$output"
+else
+    printf '%s' '{"items":[],"results":[],"more":false,"coverage":{"level":"full","reason":"read the changes","commands":"ran"}}' > "$output"
+fi
+printf '{"type":"turn.completed"}\n'

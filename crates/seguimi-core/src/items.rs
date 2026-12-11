@@ -1,0 +1,731 @@
+//! Items: what a review raised. This is the reply of a reviewer made into
+//! rows, with both fingerprints and without what is already open.
+
+use rusqlite::{Connection, params};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::{prompt::MAX_ITEMS, text::head};
+
+#[derive(Debug, Deserialize)]
+pub struct Reply {
+    pub items: Vec<Raised>,
+    /// Read for the shape only. Nothing acts on results yet.
+    #[allow(dead_code)]
+    results: Vec<serde_json::Value>,
+    pub more: bool,
+    pub coverage: Coverage,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Raised {
+    pub kind: Kind,
+    pub title: String,
+    pub detail: String,
+    pub location: Location,
+    pub quote: String,
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Finding,
+    Note,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Location {
+    pub file: Option<String>,
+    pub line: Option<i64>,
+    pub heading: Option<String>,
+    #[allow(dead_code)]
+    turn: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Coverage {
+    pub level: String,
+    pub reason: String,
+    pub commands: String,
+}
+
+/// Parses a reviewer's reply. The error is the reason the retry gives.
+pub fn parse(text: &str) -> Result<Reply, String> {
+    serde_json::from_str(text.trim()).map_err(|error| error.to_string())
+}
+
+/// `focus:name`, with the name in lowercase and every other character a dash.
+pub fn fingerprint(focus: &str, name: &str) -> String {
+    let mut normal = String::new();
+    for character in name.trim().chars() {
+        if character.is_ascii_alphanumeric() {
+            normal.push(character.to_ascii_lowercase());
+        } else if !normal.ends_with('-') {
+            normal.push('-');
+        }
+    }
+    let name = normal.trim_matches('-');
+    head(&format!("{focus}:{name}"), 60).to_owned()
+}
+
+/// A hash of the quote and where it is, so the same point matches under
+/// another name.
+pub fn snippet_hash(quote: &str, place: &str) -> String {
+    let quote = quote
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    Sha256::digest(format!("{quote}\0{place}"))[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A short ID that agents type: `s-` and four characters that are hard to
+/// mix up.
+fn short_id(conn: &Connection) -> rusqlite::Result<String> {
+    const ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    loop {
+        let random = ulid::Ulid::new().random();
+        let id: String = (0..4)
+            .map(|index| ALPHABET[(random >> (index * 5)) as usize % 32] as char)
+            .collect();
+        let id = format!("s-{id}");
+        let taken: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM items WHERE id = ?1)",
+            [&id],
+            |row| row.get(0),
+        )?;
+        if !taken {
+            return Ok(id);
+        }
+    }
+}
+
+/// Where the new items of one review go.
+pub struct Target<'a> {
+    pub workspace_id: &'a str,
+    pub follower_id: &'a str,
+    pub review_id: &'a str,
+    pub focus: &'a str,
+}
+
+/// What became of a reply's items.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// IDs of the new open items.
+    pub new: Vec<String>,
+    /// Why items were dropped, one line each.
+    pub warnings: Vec<String>,
+}
+
+/// Writes the items of a reply. An item without a file and a line or heading,
+/// or without a quote, is dropped with a warning. One that matches an open
+/// item of the workspace and focus is dropped as known.
+pub fn apply(
+    conn: &Connection,
+    target: &Target<'_>,
+    raised: &[Raised],
+    now: i64,
+) -> rusqlite::Result<Applied> {
+    let mut applied = Applied::default();
+    if raised.len() > MAX_ITEMS {
+        applied.warnings.push(format!(
+            "The reviewer returned {} items. Only the first {MAX_ITEMS} are kept.",
+            raised.len()
+        ));
+    }
+    for (index, item) in raised.iter().take(MAX_ITEMS).enumerate() {
+        let title = head(item.title.trim(), 120);
+        let quote = head(item.quote.trim(), 300);
+        let file = item
+            .location
+            .file
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        let heading = item
+            .location
+            .heading
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        let location = match (file, item.location.line, heading) {
+            ("", _, _) => None,
+            (file, Some(line), _) if line > 0 => {
+                Some(("line", json!({"file": file, "line": line})))
+            }
+            (file, _, heading) if !heading.is_empty() => {
+                Some(("heading", json!({"file": file, "heading": heading})))
+            }
+            _ => None,
+        };
+        let Some((location_kind, location)) = location else {
+            applied.warnings.push(format!(
+                "Dropped an item without a file and line or heading: {title}"
+            ));
+            continue;
+        };
+        if quote.is_empty() || title.is_empty() {
+            applied
+                .warnings
+                .push(format!("Dropped an item without a quote or title: {title}"));
+            continue;
+        }
+        let fingerprint = fingerprint(target.focus, &item.fingerprint);
+        let snippet = snippet_hash(quote, file);
+        let known: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM items
+               WHERE workspace_id = ?1 AND focus = ?2 AND state = 'open'
+                 AND (fingerprint = ?3 OR snippet_hash = ?4))",
+            params![target.workspace_id, target.focus, fingerprint, snippet],
+            |row| row.get(0),
+        )?;
+        if known {
+            continue;
+        }
+        let id = short_id(conn)?;
+        conn.execute(
+            "INSERT INTO items
+               (id, workspace_id, follower_id, review_id, focus, kind, rank, title, detail,
+                location_kind, location_json, quote, fingerprint, snippet_hash, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'open', ?15)",
+            params![
+                id,
+                target.workspace_id,
+                target.follower_id,
+                target.review_id,
+                target.focus,
+                match item.kind {
+                    Kind::Finding => "finding",
+                    Kind::Note => "note",
+                },
+                index as i64 + 1,
+                title,
+                head(item.detail.trim(), 1200),
+                location_kind,
+                location.to_string(),
+                quote,
+                fingerprint,
+                snippet,
+                now,
+            ],
+        )?;
+        applied.new.push(id);
+    }
+    Ok(applied)
+}
+
+/// The open items a follower raised, for the "Already raised" part.
+pub fn open_of_follower(
+    conn: &Connection,
+    follower_id: &str,
+) -> rusqlite::Result<Vec<crate::prompt::Raised>> {
+    conn.prepare(
+        "SELECT id, fingerprint, location_json, title FROM items
+         WHERE follower_id = ?1 AND state = 'open' ORDER BY created_at, rank",
+    )?
+    .query_map([follower_id], |row| {
+        let location: String = row.get(2)?;
+        Ok(crate::prompt::Raised {
+            id: row.get(0)?,
+            fingerprint: row.get(1)?,
+            location: place(&location),
+            title: row.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+/// `file:line` or `file (heading)` from a stored location.
+pub fn place(location_json: &str) -> String {
+    let location: serde_json::Value = serde_json::from_str(location_json).unwrap_or_default();
+    let file = location["file"].as_str().unwrap_or("?");
+    match (location["line"].as_i64(), location["heading"].as_str()) {
+        (Some(line), _) => format!("{file}:{line}"),
+        (None, Some(heading)) => format!("{file} ({heading})"),
+        _ => file.to_owned(),
+    }
+}
+
+/// An item as lists show it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Summary {
+    pub id: String,
+    pub state: String,
+    pub close_reason: Option<String>,
+    pub kind: String,
+    pub focus: String,
+    /// `file:line` or `file (heading)`.
+    pub location: String,
+    pub title: String,
+}
+
+impl Summary {
+    /// One compact line.
+    pub fn line(&self) -> String {
+        let state = match &self.close_reason {
+            Some(reason) => format!("closed ({reason})"),
+            None => self.state.clone(),
+        };
+        format!(
+            "{} {state} {} {} {}",
+            self.id, self.kind, self.location, self.title
+        )
+    }
+}
+
+/// Which items a list shows.
+pub struct Filter<'a> {
+    /// `None` is every workspace.
+    pub workspaces: Option<&'a [String]>,
+    /// `open`, `closed` or `all`.
+    pub state: &'a str,
+}
+
+/// Items, open first and then newest first.
+pub fn list(conn: &Connection, filter: &Filter<'_>) -> rusqlite::Result<Vec<Summary>> {
+    let rows: Vec<(String, Summary)> = conn
+        .prepare(
+            "SELECT workspace_id, id, state, close_reason, kind, focus, location_json, title
+             FROM items WHERE ?1 = 'all' OR state = ?1
+             ORDER BY state DESC, created_at DESC, rank, id LIMIT 200",
+        )?
+        .query_map([filter.state], |row| {
+            let location: String = row.get(6)?;
+            Ok((
+                row.get(0)?,
+                Summary {
+                    id: row.get(1)?,
+                    state: row.get(2)?,
+                    close_reason: row.get(3)?,
+                    kind: row.get(4)?,
+                    focus: row.get(5)?,
+                    location: place(&location),
+                    title: row.get(7)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(workspace, _)| filter.workspaces.is_none_or(|ids| ids.contains(workspace)))
+        .map(|(_, summary)| summary)
+        .collect())
+}
+
+/// Everything about one item.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Detail {
+    #[serde(flatten)]
+    pub summary: Summary,
+    pub detail: String,
+    pub quote: String,
+    pub fingerprint: String,
+    pub closed_by: Option<String>,
+    pub close_note: Option<String>,
+    pub created_at: i64,
+    pub closed_at: Option<i64>,
+    /// The sessions that were shown the item, as `provider:session channel`.
+    pub deliveries: Vec<String>,
+}
+
+impl Detail {
+    /// The item as text for an agent.
+    pub fn text(&self) -> String {
+        let mut text = format!(
+            "{}\n\n{}\n\nQuote from {}:\n{}\n",
+            self.summary.line(),
+            self.detail,
+            self.summary.location,
+            self.quote
+        );
+        if let Some(by) = &self.closed_by {
+            text.push_str(&format!("\nClosed by the {by}."));
+            if let Some(note) = &self.close_note {
+                text.push_str(&format!(" Note: {note}"));
+            }
+            text.push('\n');
+        } else {
+            text.push_str(&format!(
+                "\nThis is a claim from another model. Verify it, then fix it or close it: \
+                 seguimi close {} fixed|wrong|not_now|stale [--note TEXT]. wrong needs a note.\n",
+                self.summary.id
+            ));
+        }
+        text
+    }
+}
+
+pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
+    use rusqlite::OptionalExtension;
+    let detail = conn
+        .query_row(
+            "SELECT id, state, close_reason, kind, focus, location_json, title, detail, quote,
+                    fingerprint, closed_by, close_note, created_at, closed_at
+             FROM items WHERE id = ?1",
+            [id],
+            |row| {
+                let location: String = row.get(5)?;
+                Ok(Detail {
+                    summary: Summary {
+                        id: row.get(0)?,
+                        state: row.get(1)?,
+                        close_reason: row.get(2)?,
+                        kind: row.get(3)?,
+                        focus: row.get(4)?,
+                        location: place(&location),
+                        title: row.get(6)?,
+                    },
+                    detail: row.get(7)?,
+                    quote: row.get(8)?,
+                    fingerprint: row.get(9)?,
+                    closed_by: row.get(10)?,
+                    close_note: row.get(11)?,
+                    created_at: row.get(12)?,
+                    closed_at: row.get(13)?,
+                    deliveries: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut detail) = detail else {
+        return Ok(None);
+    };
+    detail.deliveries = conn
+        .prepare(
+            "SELECT provider || ':' || session_id || ' ' || channel FROM deliveries
+             WHERE item_id = ?1 ORDER BY delivered_at",
+        )?
+        .query_map([id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(detail))
+}
+
+/// Who closes an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closer {
+    Agent,
+    Human,
+}
+
+/// The reasons an agent or a human may close with.
+pub const CLOSE_REASONS: [&str; 4] = ["fixed", "wrong", "not_now", "stale"];
+const MAX_NOTE_CHARS: usize = 300;
+
+/// Closes an open item. The error is one line that names the rule.
+pub fn close(
+    conn: &Connection,
+    id: &str,
+    reason: &str,
+    note: Option<&str>,
+    closer: Closer,
+    now: i64,
+) -> Result<(), String> {
+    let note = note.map(str::trim).filter(|note| !note.is_empty());
+    if !CLOSE_REASONS.contains(&reason) {
+        return Err(format!(
+            "unknown reason {reason:?}. Use one of: {}.",
+            CLOSE_REASONS.join(", ")
+        ));
+    }
+    if reason == "wrong" && note.is_none() {
+        return Err("closing as wrong needs a note that says why the finding is incorrect.".into());
+    }
+    if note.is_some_and(|note| note.chars().count() > MAX_NOTE_CHARS) {
+        return Err(format!(
+            "the note can have at most {MAX_NOTE_CHARS} characters."
+        ));
+    }
+    let closed = conn
+        .execute(
+            "UPDATE items SET state = 'closed', close_reason = ?2, close_note = ?3, closed_by = ?4,
+               closed_at = ?5
+             WHERE id = ?1 AND state = 'open'",
+            params![
+                id,
+                reason,
+                note,
+                match closer {
+                    Closer::Agent => "agent",
+                    Closer::Human => "human",
+                },
+                now
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    if closed == 1 {
+        return Ok(());
+    }
+    match get(conn, id).map_err(|error| error.to_string())? {
+        Some(item) => Err(format!(
+            "{id} is already closed ({}).",
+            item.summary.close_reason.unwrap_or_default()
+        )),
+        None => Err(format!("no item {id}.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Access, Db};
+
+    fn db() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("seguimi.db"), Access::Full).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO workspaces (id, kind, key, created_at) VALUES ('w', 'git', '/r/.git', 1)",
+                [],
+            )
+            .unwrap();
+        (dir, db)
+    }
+
+    const TARGET: Target<'static> = Target {
+        workspace_id: "w",
+        follower_id: "f",
+        review_id: "r",
+        focus: "general",
+    };
+
+    fn reply(items: &str) -> Reply {
+        parse(&format!(
+            r#"{{"items":{items},"results":[],"more":false,
+                "coverage":{{"level":"full","reason":"read the files","commands":"ran"}}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn item(name: &str, file: &str, line: &str, quote: &str) -> String {
+        format!(
+            r#"{{"kind":"finding","title":"Title of {name}","detail":"Detail.",
+                "location":{{"file":{file},"line":{line},"heading":null,"turn":null}},
+                "quote":"{quote}","fingerprint":"{name}"}}"#
+        )
+    }
+
+    #[test]
+    fn fingerprints_are_normalized() {
+        assert_eq!(
+            fingerprint("general", " Stale Price_Cache! "),
+            "general:stale-price-cache"
+        );
+        assert_eq!(fingerprint("general", &"x".repeat(100)).len(), 60);
+        assert_eq!(
+            snippet_hash("let  A =\n1;", "a.rs"),
+            snippet_hash("let a = 1;", "a.rs")
+        );
+        assert_ne!(
+            snippet_hash("let a = 1;", "a.rs"),
+            snippet_hash("let a = 1;", "b.rs")
+        );
+        assert_eq!(snippet_hash("q", "f").len(), 16);
+    }
+
+    #[test]
+    fn a_reply_becomes_ranked_open_items() {
+        let (_dir, db) = db();
+        let reply = reply(&format!(
+            "[{},{}]",
+            item(
+                "broken caller",
+                r#""src/order.rs""#,
+                "12",
+                "parse_price(raw)"
+            ),
+            item("stale readme", r#""README.md""#, "3", "run install.sh")
+        ));
+        let applied = apply(db.conn(), &TARGET, &reply.items, 5).unwrap();
+        assert_eq!(applied.new.len(), 2);
+        assert!(applied.warnings.is_empty());
+        assert!(
+            applied
+                .new
+                .iter()
+                .all(|id| id.len() == 6 && id.starts_with("s-"))
+        );
+        let rows: Vec<(i64, String, String, String)> = db
+            .conn()
+            .prepare("SELECT rank, fingerprint, location_json, state FROM items ORDER BY rank")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows[0].0, 1);
+        assert_eq!(rows[0].1, "general:broken-caller");
+        assert_eq!(place(&rows[0].2), "src/order.rs:12");
+        assert_eq!(rows[1].3, "open");
+        let raised = open_of_follower(db.conn(), "f").unwrap();
+        assert_eq!(raised.len(), 2);
+        assert_eq!(raised[1].location, "README.md:3");
+    }
+
+    #[test]
+    fn items_without_evidence_and_known_items_are_dropped() {
+        let (_dir, db) = db();
+        let first = reply(&format!(
+            "[{}]",
+            item(
+                "broken caller",
+                r#""src/order.rs""#,
+                "12",
+                "parse_price(raw)"
+            )
+        ));
+        apply(db.conn(), &TARGET, &first.items, 1).unwrap();
+        let second = reply(&format!(
+            "[{},{},{},{},{}]",
+            // The same name, then the same quote under another name.
+            item("Broken Caller", r#""src/other.rs""#, "1", "something else"),
+            item(
+                "renamed point",
+                r#""src/order.rs""#,
+                "14",
+                "parse_price(raw)"
+            ),
+            item("no file", "null", "3", "quote"),
+            item("no quote", r#""a.rs""#, "3", " "),
+            item("fifth", r#""a.rs""#, "9", "kept out by the limit")
+        ));
+        let applied = apply(db.conn(), &TARGET, &second.items, 2).unwrap();
+        assert!(applied.new.is_empty());
+        assert_eq!(applied.warnings.len(), 2, "{:?}", applied.warnings);
+        assert!(applied.warnings[0].contains("Only the first 3"));
+        assert!(applied.warnings[1].contains("without a file"));
+        let count: i64 = db
+            .conn()
+            .query_row("SELECT count(*) FROM items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_reply_that_is_not_the_schema_is_an_error() {
+        assert!(parse("Here is my review: none.").is_err());
+        assert!(parse(r#"{"items":[]}"#).is_err());
+        assert!(parse(&format!(" {} ", r#"{"items":[],"results":[],"more":false,"coverage":{"level":"full","reason":"","commands":"ran"}}"#)).is_ok());
+    }
+
+    #[test]
+    fn close_needs_a_known_reason_and_a_note_for_wrong() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        let reply = reply(&format!(
+            "[{},{}]",
+            item("one", r#""a.rs""#, "1", "first quote"),
+            item("two", r#""b.rs""#, "2", "second quote")
+        ));
+        let ids = apply(conn, &TARGET, &reply.items, 5).unwrap().new;
+        let (one, two) = (ids[0].as_str(), ids[1].as_str());
+
+        let error = close(conn, one, "wrong", Some("  "), Closer::Agent, 9).unwrap_err();
+        assert!(error.contains("needs a note"), "{error}");
+        assert!(
+            close(conn, one, "done", None, Closer::Agent, 9)
+                .unwrap_err()
+                .contains("fixed, wrong, not_now, stale")
+        );
+        assert!(close(conn, one, "superseded", None, Closer::Agent, 9).is_err());
+        assert!(close(conn, one, "fixed", Some(&"n".repeat(301)), Closer::Agent, 9).is_err());
+        assert_eq!(
+            close(conn, "s-none", "fixed", None, Closer::Agent, 9).unwrap_err(),
+            "no item s-none."
+        );
+        assert_eq!(
+            list(
+                conn,
+                &Filter {
+                    workspaces: None,
+                    state: "open"
+                }
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+
+        close(
+            conn,
+            one,
+            "wrong",
+            Some("The test in a_test.rs proves it."),
+            Closer::Agent,
+            9,
+        )
+        .unwrap();
+        close(conn, two, "fixed", None, Closer::Human, 10).unwrap();
+        assert_eq!(
+            close(conn, one, "fixed", None, Closer::Agent, 11).unwrap_err(),
+            format!("{one} is already closed (wrong).")
+        );
+        let detail = get(conn, one).unwrap().unwrap();
+        assert_eq!(detail.summary.close_reason.as_deref(), Some("wrong"));
+        assert_eq!(detail.closed_by.as_deref(), Some("agent"));
+        assert_eq!(
+            detail.close_note.as_deref(),
+            Some("The test in a_test.rs proves it.")
+        );
+        assert_eq!(detail.closed_at, Some(9));
+        assert!(
+            detail
+                .text()
+                .contains("Closed by the agent. Note: The test")
+        );
+        assert_eq!(
+            get(conn, two).unwrap().unwrap().closed_by.as_deref(),
+            Some("human")
+        );
+
+        let none: [String; 0] = [];
+        let all = Filter {
+            workspaces: None,
+            state: "all",
+        };
+        assert_eq!(list(conn, &all).unwrap().len(), 2);
+        assert!(
+            list(
+                conn,
+                &Filter {
+                    workspaces: None,
+                    state: "open"
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            list(
+                conn,
+                &Filter {
+                    workspaces: Some(&none),
+                    state: "all"
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let here = ["w".to_owned()];
+        let closed = list(
+            conn,
+            &Filter {
+                workspaces: Some(&here),
+                state: "closed",
+            },
+        )
+        .unwrap();
+        assert_eq!(closed.len(), 2);
+        assert!(
+            closed[1].line().contains("closed (fixed) finding b.rs:2"),
+            "{}",
+            closed[1].line()
+        );
+    }
+}
