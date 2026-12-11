@@ -18,7 +18,7 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/workspace.rs`, `follower.rs`, `git.rs` | What a follower is pinned to, and followers |
 | `crates/seguimi-core/src/queue.rs` | Requests, coalescing, claim and recovery, the worker lock and spawn |
 | `crates/seguimi-core/src/input/` | What a reviewer gets: the transcript filter (`transcript.rs`), Git changes (`changes.rs`), redaction (`redact.rs`), and the body with its budgets, cap and recorded cuts (`body.rs`) |
-| `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema, a reply made into items, and item list, detail and close |
+| `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema; items from a reply (dedupe, regressions, not_now window), reviewer results and stale checks, and item list, detail and close |
 | `crates/seguimi-core/src/delivery.rs` | The only writer of hook output: item lines and their delivery records |
 | `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a Codex or Claude reviewer under the fixed policy, and the import of Claude deny rules |
 | `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands |

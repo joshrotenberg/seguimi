@@ -466,17 +466,17 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
     let focus = subject.map_or("general", |subject| subject.focus.as_str());
     let mut state = outcome.outcome;
     if let (Some(reply), Some(subject)) = (&outcome.reply, subject) {
-        let applied = items::apply(
-            &tx,
-            &items::Target {
-                workspace_id: &subject.workspace_id,
-                follower_id: &subject.follower_id,
-                review_id: &review_id,
-                focus,
-            },
-            &reply.items,
-            now,
-        )?;
+        let target = items::Target {
+            workspace_id: &subject.workspace_id,
+            follower_id: &subject.follower_id,
+            review_id: &review_id,
+            focus,
+        };
+        // Results first, so that a point raised again after its fix is a
+        // regression.
+        let settled = items::settle(&tx, &target, &subject.root, &reply.results, now)?;
+        outcome.warnings.extend(settled.warnings);
+        let applied = items::apply(&tx, &target, &reply.items, now)?;
         state = if applied.new.is_empty() {
             "empty"
         } else {

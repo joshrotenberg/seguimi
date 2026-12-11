@@ -190,7 +190,7 @@ fn a_new_conversation_is_told_the_open_items_in_full() {
     machine.stop_and_wait();
     let resumed = machine.run_file(2, "stdin");
     assert!(
-        resumed.contains(&format!("## Already raised\nOpen:\n{line}\n")),
+        resumed.contains(&format!("## Already raised\nYours:\n{line}\n")),
         "{resumed}"
     );
     assert!(!resumed.contains("This reviewer conversation is new."));
