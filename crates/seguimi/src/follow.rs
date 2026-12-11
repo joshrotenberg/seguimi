@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use seguimi_core::{
-    follower, ids,
+    focus, follower, ids,
     input::{changes, transcript},
     process,
     session::{self, Provider},
@@ -23,6 +23,20 @@ pub struct Args {
     /// The host of the session named with --session.
     #[arg(long, value_enum, default_value = "claude", requires = "session")]
     provider: crate::Host,
+    /// auto (the default), general, writing, design, or custom with
+    /// --focus-text. Any but auto pins it.
+    #[arg(long)]
+    focus: Option<String>,
+    /// What to look for, in your words. Narrows or redirects the focus.
+    #[arg(long)]
+    focus_text: Option<String>,
+}
+
+/// The focus a follow asks for.
+#[derive(Default)]
+pub struct Want<'a> {
+    pub focus: Option<&'a str>,
+    pub focus_text: Option<&'a str>,
 }
 
 /// A follower that was added or was already there.
@@ -47,15 +61,24 @@ pub fn run(args: &Args) -> Result<()> {
         .session
         .as_deref()
         .map(|id| (Provider::from(args.provider), id));
-    println!("{}", follow(&crate::state_dir()?, session)?.text());
+    let want = Want {
+        focus: args.focus.as_deref(),
+        focus_text: args.focus_text.as_deref(),
+    };
+    println!("{}", follow(&crate::state_dir()?, session, &want)?.text());
     Ok(())
 }
 
 /// Follows the named session, or the one that this process runs in.
-pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Followed> {
+pub fn follow(
+    state_dir: &Path,
+    session: Option<(Provider, &str)>,
+    want: &Want<'_>,
+) -> Result<Followed> {
+    let (focus, text) = focus::validate(want.focus, want.focus_text)?;
     let db = crate::open_db(state_dir)?;
     let session = find(db.conn(), session)?;
-    follow_session(db.conn(), &session, ids::now_ms())
+    follow_session(db.conn(), &session, &focus, text.as_deref(), ids::now_ms())
 }
 
 /// A reviewer's own session is never followed, and neither are the sessions
@@ -82,7 +105,13 @@ pub fn find(conn: &Connection, session: Option<(Provider, &str)>) -> Result<sess
 }
 
 /// Follows a session: its Git workspace, from what it does next.
-pub fn follow_session(conn: &Connection, session: &session::Session, now: i64) -> Result<Followed> {
+pub fn follow_session(
+    conn: &Connection,
+    session: &session::Session,
+    focus: &str,
+    focus_text: Option<&str>,
+    now: i64,
+) -> Result<Followed> {
     let workspace = workspace::resolve_git(conn, &session.cwd, now)?.ok_or_else(|| {
         format!(
             "{} is not in a Git repository. Only Git workspaces can be followed for now.",
@@ -102,6 +131,8 @@ pub fn follow_session(conn: &Connection, session: &session::Session, now: i64) -
             checkpoint_dirty_hash: &state.dirty_hash,
             transcript_offset: offset,
             transcript_anchor: (offset > 0).then_some(anchor.as_str()),
+            focus,
+            focus_text,
         },
         now,
     )?;

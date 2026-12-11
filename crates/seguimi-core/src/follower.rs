@@ -2,9 +2,9 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{ids, session::Provider};
+use crate::{focus, ids, session::Provider};
 
-/// The only focus in Phase 1.
+/// The focus a new auto follower starts with.
 pub const GENERAL: &str = "general";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,27 +39,50 @@ pub struct New<'a> {
     pub transcript_offset: u64,
     /// A hash of the bytes before that offset.
     pub transcript_anchor: Option<&'a str>,
+    /// `auto`, a preset or `custom`, as `focus::validate` returns it.
+    pub focus: &'a str,
+    pub focus_text: Option<&'a str>,
 }
 
-/// Creates the session's `general` follower, or makes a stopped one active
-/// again. Returns it and whether it was already active.
+/// Creates a follower of the session, or makes a stopped or paused one
+/// active again. Returns it and whether it was already active.
+///
+/// An `auto` follower is the session's one unpinned follower: it starts as
+/// `general` and picks its preset again for every review. Any other focus
+/// pins it, and an unpinned follower that has that focus now is pinned.
 pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(Follower, bool)> {
-    let existing: Option<(String, String)> = conn
-        .query_row(
-            "SELECT id, state FROM followers
-             WHERE provider = ?1 AND session_id = ?2 AND focus = ?3",
-            params![new.provider.as_str(), new.session_id, GENERAL],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+    let auto = new.focus == focus::AUTO;
+    let existing: Option<(String, String, String)> = if auto {
+        conn.query_row(
+            "SELECT id, state, focus FROM followers
+             WHERE provider = ?1 AND session_id = ?2 AND focus_pinned = 0",
+            params![new.provider.as_str(), new.session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?;
-    let follower = |id| Follower {
+    } else {
+        conn.query_row(
+            "SELECT id, state, focus FROM followers
+             WHERE provider = ?1 AND session_id = ?2 AND focus = ?3",
+            params![new.provider.as_str(), new.session_id, new.focus],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+    }
+    .optional()?;
+    let follower = |id, focus| Follower {
         id,
-        focus: GENERAL.to_owned(),
+        focus,
         reviewer: new.provider.opposite(),
     };
-    if let Some((id, state)) = existing {
+    if let Some((id, state, focus)) = existing {
+        if !auto || new.focus_text.is_some() {
+            conn.execute(
+                "UPDATE followers SET focus_pinned = ?2, focus_text = coalesce(?3, focus_text)
+                 WHERE id = ?1",
+                params![id, !auto, new.focus_text],
+            )?;
+        }
         if state == "active" {
-            return Ok((follower(id), true));
+            return Ok((follower(id, focus), true));
         }
         conn.execute(
             "UPDATE followers SET state = 'active', paused_until = NULL, failures_in_row = 0,
@@ -78,29 +101,48 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
             ],
         )?;
         crate::queue::resumed(conn, &id, now)?;
-        return Ok((follower(id), false));
+        return Ok((follower(id, focus), false));
     }
+    // A new auto follower starts as general, unless a pinned one has that.
+    let focus = if auto {
+        let taken: Vec<String> = conn
+            .prepare("SELECT focus FROM followers WHERE provider = ?1 AND session_id = ?2")?
+            .query_map(params![new.provider.as_str(), new.session_id], |row| {
+                row.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        focus::Preset::ALL
+            .into_iter()
+            .map(focus::Preset::as_str)
+            .find(|preset| !taken.iter().any(|focus| focus == preset))
+            .unwrap_or(GENERAL)
+            .to_owned()
+    } else {
+        new.focus.to_owned()
+    };
     let id = ids::new_id();
     conn.execute(
         "INSERT INTO followers
-           (id, provider, session_id, workspace_id, focus, reviewer, state,
-            checkpoint_commit, checkpoint_dirty_hash, transcript_offset, transcript_anchor,
-            created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'opposite', 'active', ?6, ?7, ?8, ?10, ?9, ?9)",
+           (id, provider, session_id, workspace_id, focus, focus_text, focus_pinned, reviewer,
+            state, checkpoint_commit, checkpoint_dirty_hash, transcript_offset,
+            transcript_anchor, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?11, ?12, 'opposite', 'active', ?6, ?7, ?8, ?10, ?9, ?9)",
         params![
             id,
             new.provider.as_str(),
             new.session_id,
             new.workspace_id,
-            GENERAL,
+            focus,
             new.checkpoint_commit,
             new.checkpoint_dirty_hash,
             new.transcript_offset as i64,
             now,
-            new.transcript_anchor
+            new.transcript_anchor,
+            new.focus_text,
+            !auto,
         ],
     )?;
-    Ok((follower(id), false))
+    Ok((follower(id, focus), false))
 }
 
 /// The longest pause, in minutes.
@@ -210,7 +252,8 @@ fn select(
 ) -> rusqlite::Result<Vec<String>> {
     conn.prepare(&format!(
         "SELECT id FROM followers
-         WHERE provider = ?1 AND session_id = ?2 AND (?3 IS NULL OR focus = ?3) AND {state}
+         WHERE provider = ?1 AND session_id = ?2 AND {state}
+           AND (?3 IS NULL OR focus = ?3 OR (?3 = 'auto' AND focus_pinned = 0))
          ORDER BY created_at, id"
     ))?
     .query_map(params![provider.as_str(), session_id, focus], |row| {
