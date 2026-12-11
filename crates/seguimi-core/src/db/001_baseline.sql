@@ -97,6 +97,7 @@ CREATE TABLE items (
   closed_by TEXT CHECK (closed_by IN ('reviewer','agent','human')),
   close_note TEXT, close_evidence TEXT,
   regression_of TEXT REFERENCES items(id),
+  quote_missing INTEGER NOT NULL DEFAULT 0, -- reviews in a row: quote gone, no answer
   superseded_by TEXT REFERENCES items(id),
   created_at INTEGER NOT NULL, closed_at INTEGER
 );

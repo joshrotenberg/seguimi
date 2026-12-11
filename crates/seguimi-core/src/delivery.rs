@@ -14,8 +14,11 @@ const MAX_LINES_PER_FOLLOWER: usize = 3;
 const MAX_LINES: usize = 5;
 
 /// One item line. The title gives way when the line would be too long.
-pub fn line(id: &str, location_json: &str, title: &str) -> String {
-    let start = format!("[seguimi] {id} {} ", place(location_json));
+pub fn line(id: &str, location_json: &str, title: &str, regression_of: Option<&str>) -> String {
+    let regression = regression_of
+        .map(|old| format!("regression of {old}: "))
+        .unwrap_or_default();
+    let start = format!("[seguimi] {id} {} {regression}", place(location_json));
     let end = format!(" (seguimi item {id})");
     let room = MAX_LINE_CHARS.saturating_sub(start.chars().count() + end.chars().count());
     let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -42,9 +45,17 @@ pub fn prompt(
 ) -> rusqlite::Result<Option<String>> {
     // An item is in scope when the session has an active follower for its
     // workspace and focus, whoever raised it.
-    let pending: Vec<(String, String, String, String, Option<String>)> = conn
+    type Pending = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    );
+    let pending: Vec<Pending> = conn
         .prepare(
-            "SELECT i.id, i.kind, i.location_json, i.title, i.follower_id FROM items i
+            "SELECT i.id, i.kind, i.location_json, i.title, i.follower_id, i.regression_of FROM items i
              WHERE i.state = 'open'
                AND EXISTS (SELECT 1 FROM followers f
                            WHERE f.provider = ?1 AND f.session_id = ?2 AND f.state = 'active'
@@ -61,6 +72,7 @@ pub fn prompt(
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -72,7 +84,7 @@ pub fn prompt(
         "INSERT OR IGNORE INTO deliveries (item_id, provider, session_id, channel, delivered_at)
          VALUES (?1, ?2, ?3, 'prompt', ?4)",
     )?;
-    for (id, kind, location, title, follower) in pending {
+    for (id, kind, location, title, follower, regression_of) in pending {
         if kind == "note" {
             notes += 1;
         } else {
@@ -83,7 +95,7 @@ pub fn prompt(
                 continue;
             }
             *of_follower += 1;
-            lines.push(line(&id, &location, &title));
+            lines.push(line(&id, &location, &title, regression_of.as_deref()));
         }
         delivered.execute(params![id, provider.as_str(), session_id, now])?;
     }
@@ -138,16 +150,28 @@ mod tests {
     fn a_line_never_passes_the_limit() {
         let location = r#"{"file":"src/cache.rs","line":42}"#;
         assert_eq!(
-            line("s-7k2q", location, "Price changes are\nnot  invalidated."),
+            line(
+                "s-7k2q",
+                location,
+                "Price changes are\nnot  invalidated.",
+                None
+            ),
             "[seguimi] s-7k2q src/cache.rs:42 Price changes are not invalidated. (seguimi item s-7k2q)"
         );
-        let long = line("s-7k2q", location, &"word ".repeat(100));
+        assert_eq!(
+            line("s-7k2r", location, "Old prices are served.", Some("s-7k2q")),
+            "[seguimi] s-7k2r src/cache.rs:42 regression of s-7k2q: Old prices are served. (seguimi item s-7k2r)"
+        );
+        let long = line("s-7k2q", location, &"word ".repeat(100), Some("s-0000"));
         assert_eq!(long.chars().count(), MAX_LINE_CHARS);
         assert!(long.ends_with("… (seguimi item s-7k2q)"), "{long}");
         let path = format!(r#"{{"file":"{}","line":1}}"#, "d/".repeat(200));
-        assert_eq!(line("s-7k2q", &path, "t").chars().count(), MAX_LINE_CHARS);
+        assert_eq!(
+            line("s-7k2q", &path, "t", None).chars().count(),
+            MAX_LINE_CHARS
+        );
         // Characters, not bytes.
-        let wide = line("s-7k2q", location, &"é".repeat(300));
+        let wide = line("s-7k2q", location, &"é".repeat(300), None);
         assert_eq!(wide.chars().count(), MAX_LINE_CHARS);
     }
 

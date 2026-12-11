@@ -262,32 +262,27 @@ fn render(parts: &Parts<'_>, limits: &Limits, room: Room) -> Rendered {
     }
     let header = start("header", &redact_str(&header), limits.header, &mut cuts);
 
-    // Open items are never cut.
+    // Open items are never cut. This reviewer answers for its own.
     let mut items = String::new();
-    if !parts.open.is_empty() {
-        items.push_str("Open:\n");
-    }
-    for item in parts.open {
-        let mut line = format!(
-            "- {} [{}] {} {}{}\n",
-            item.id,
-            item.fingerprint,
-            item.place,
-            item.title,
-            if item.own {
-                ""
-            } else {
-                " (raised by another reviewer)"
-            }
-        );
-        if parts.carry {
-            line.push_str(&format!(
-                "  Detail: {}\n  Quote: {}\n",
-                item.detail.replace('\n', " "),
-                item.quote.replace('\n', " ")
-            ));
+    for (own, heading) in [(true, "Yours:\n"), (false, "Open from other reviewers:\n")] {
+        let group: Vec<&Open> = parts.open.iter().filter(|item| item.own == own).collect();
+        if !group.is_empty() {
+            items.push_str(heading);
         }
-        items.push_str(&redact_str(&line));
+        for item in group {
+            let mut line = format!(
+                "- {} [{}] {} {}\n",
+                item.id, item.fingerprint, item.place, item.title
+            );
+            if parts.carry {
+                line.push_str(&format!(
+                    "  Detail: {}\n  Quote: {}\n",
+                    item.detail.replace('\n', " "),
+                    item.quote.replace('\n', " ")
+                ));
+            }
+            items.push_str(&redact_str(&line));
+        }
     }
     let closed: Vec<String> = parts
         .closed
@@ -502,9 +497,10 @@ mod tests {
              Trigger: a turn ended. The turn has ended. Focus: general. Workspace: the Git repository at /repo. Scope: the whole workspace.\n\
              The transcript was replaced.\n\n\
              ## Already raised\n\
-             Open:\n\
+             Yours:\n\
              - s-7k2q [general:stale-price-cache] src/cache.rs:42 Old prices are served.\n\
-             - s-0000 [general:stale-price-cache] src/cache.rs:42 Old prices are served. (raised by another reviewer)\n\
+             Open from other reviewers:\n\
+             - s-0000 [general:stale-price-cache] src/cache.rs:42 Old prices are served.\n\
              Closed in the last 7 days:\n\
              - s-1111 [general:missing-limit] src/cache.rs:7 The cache has no size limit. Closed as wrong by the agent: The limit is in config.rs.\n\n\
              ## Latest user request\nadd a cache\n\n\
