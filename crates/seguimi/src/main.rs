@@ -1,21 +1,16 @@
 //! The seguimi binary: the host hook, the worker and the commands.
-//!
-//! `plugin.rs` next to this file is the plugin installer of the previous
-//! build, moved here unchanged. It is not compiled until it is wired in.
 
 mod follow;
 mod hook;
 mod items;
 mod mcp;
+mod plugin;
 mod worker;
 
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use seguimi_core::{
-    db::{self, Access, Db},
-    session::Provider,
-};
+use seguimi_core::{db, session::Provider};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
@@ -66,24 +61,11 @@ enum Command {
     Mcp,
     /// Set seguimi up on this machine.
     #[command(subcommand)]
-    Plugin(Plugin),
-}
-
-#[derive(Subcommand)]
-enum Plugin {
-    /// Create or migrate the database.
-    Install,
+    Plugin(plugin::PluginCommand),
 }
 
 fn state_dir() -> Result<std::path::PathBuf> {
     db::state_dir().ok_or_else(|| "no state directory: set HOME or SEGUIMI_STATE_DIR".into())
-}
-
-fn install() -> Result<()> {
-    let path = state_dir()?.join(db::FILE_NAME);
-    Db::open(&path, Access::Full)?;
-    println!("database ready at {}", path.display());
-    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -105,7 +87,7 @@ fn main() -> ExitCode {
         Command::Item(args) => items::run_item(&args),
         Command::Close(args) => items::run_close(&args),
         Command::Mcp => mcp::run(),
-        Command::Plugin(Plugin::Install) => install(),
+        Command::Plugin(command) => plugin::run(&command),
     };
     if let Err(error) = result {
         eprintln!("seguimi: {error}");

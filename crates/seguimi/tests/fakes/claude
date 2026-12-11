@@ -1,0 +1,11 @@
+#!/bin/bash
+# A stand-in for the Claude Code CLI as a host. It records each call in
+# claude-calls next to its bin directory. A file claude-fail there makes
+# every call fail with the file's text.
+set -eu
+root=${0%/*}/..
+printf '%s\n' "$*" >> "$root/claude-calls"
+if [ -f "$root/claude-fail" ]; then
+    /bin/cat "$root/claude-fail" >&2
+    exit 1
+fi

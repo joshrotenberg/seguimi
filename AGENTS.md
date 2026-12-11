@@ -23,8 +23,9 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a reviewer under the fixed policy. `claude.rs` and `deny.rs` are not compiled yet |
 | `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands |
 | `crates/seguimi/src/mcp.rs` | The stdio MCP server: `items`, `item`, `close`, `follow` |
-| `crates/seguimi/src/plugin.rs` | Plugin installer of the previous build, not compiled yet |
-| `crates/seguimi/tests/fakes/` | The fake reviewer CLI that integration tests put on `PATH` |
+| `crates/seguimi/src/plugin.rs` | `plugin install`: the database, the Claude Code plugin package and its registration |
+| `dev/smoke.sh` | The live smoke: one real Claude Code session and a real Codex reviewer, in a scratch directory |
+| `crates/seguimi/tests/fakes/` | The fake `codex` and `claude` that integration tests put on `PATH` |
 | `crates/seguimi/tests/`, `tests/payloads/` | Integration tests through the binary, with recorded hook payloads |
 | `crates/seguimi/tests/fixtures/` | Fake reviewer CLI and transcripts of the previous build |
 
