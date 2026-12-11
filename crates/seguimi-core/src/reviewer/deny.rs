@@ -4,10 +4,8 @@ use std::{borrow::Cow, collections::HashSet, io::Read, path::Path};
 
 use serde_json::Value;
 
-use crate::{
-    Result,
-    reviewer::{claude_path_pattern, literal_and_canonical},
-};
+use super::{claude::claude_path_pattern, policy::literal_and_canonical};
+use crate::Result;
 
 const RULE_LIMIT: usize = 1024;
 

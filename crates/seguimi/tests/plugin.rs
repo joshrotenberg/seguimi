@@ -8,10 +8,7 @@ use common::Machine;
 use serde_json::Value;
 
 fn with_claude() -> Machine {
-    let machine = Machine::new();
-    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/claude");
-    fs::copy(fake, machine.bin().join("claude")).unwrap();
-    machine
+    Machine::new().with_claude()
 }
 
 fn package(machine: &Machine) -> std::path::PathBuf {

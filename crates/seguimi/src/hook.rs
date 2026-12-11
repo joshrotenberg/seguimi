@@ -23,6 +23,7 @@ enum Event {
     Start,
     Stop,
     Prompt,
+    Tool,
 }
 
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
@@ -35,6 +36,8 @@ struct Payload {
     hook_event_name: String,
     /// Only a subagent has one.
     agent_id: Option<String>,
+    /// The tool of a `PostToolUse` event.
+    tool_name: Option<String>,
 }
 
 pub fn run(provider: Provider) {
@@ -69,6 +72,7 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
         "SessionStart" => Event::Start,
         "Stop" => Event::Stop,
         "UserPromptSubmit" => Event::Prompt,
+        "PostToolUse" => Event::Tool,
         _ => return None,
     };
     let start = event == Event::Start;
@@ -99,7 +103,15 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
     .ok()?;
     let mut output = None;
     let mut queued = 0;
-    if event == Event::Prompt {
+    if event == Event::Tool {
+        // seguimi's own calls are not the session's work.
+        let own = payload
+            .tool_name
+            .is_some_and(|name| name.to_ascii_lowercase().contains("seguimi"));
+        if !own {
+            session::count_tool_call(&tx, provider, &payload.session_id).ok()?;
+        }
+    } else if event == Event::Prompt {
         // The lines are recorded as delivered in this transaction, and
         // printed only once it has committed.
         output = delivery::prompt(&tx, provider, &payload.session_id, now).ok()?;

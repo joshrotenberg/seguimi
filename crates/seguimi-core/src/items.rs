@@ -1,21 +1,42 @@
 //! Items: what a review raised. This is the reply of a reviewer made into
 //! rows, with both fingerprints and without what is already open.
 
-use rusqlite::{Connection, params};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::Read,
+    path::{Component, Path},
+};
+
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::{prompt::MAX_ITEMS, text::head};
+use crate::{input::body, prompt::MAX_ITEMS, text::head};
 
 #[derive(Debug, Deserialize)]
 pub struct Reply {
     pub items: Vec<Raised>,
-    /// Read for the shape only. Nothing acts on results yet.
-    #[allow(dead_code)]
-    results: Vec<serde_json::Value>,
+    pub results: Vec<Checked>,
     pub more: bool,
     pub coverage: Coverage,
+}
+
+/// The reviewer's answer about one of its follower's open items.
+#[derive(Debug, Deserialize)]
+pub struct Checked {
+    pub id: String,
+    pub status: Status,
+    pub evidence: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    StillOpen,
+    Fixed,
+    CantTell,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,13 +139,65 @@ pub struct Target<'a> {
 pub struct Applied {
     /// IDs of the new open items.
     pub new: Vec<String>,
+    /// New items that raise a fixed item again: the new ID and the old one.
+    pub regressions: Vec<(String, String)>,
     /// Why items were dropped, one line each.
     pub warnings: Vec<String>,
 }
 
+/// An item closed as `not_now` holds back the same point for this long.
+pub const NOT_NOW_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What a new item does, given the items of the workspace and focus that
+/// match it by either fingerprint.
+#[derive(Debug, PartialEq, Eq)]
+enum Match {
+    New,
+    /// It is open already.
+    Known(String),
+    /// It was fixed and is back.
+    Regression(String),
+    /// It was deferred lately.
+    Deferred(String),
+}
+
+fn matching(
+    conn: &Connection,
+    target: &Target<'_>,
+    fingerprint: &str,
+    snippet: &str,
+    now: i64,
+) -> rusqlite::Result<Match> {
+    // The open item first, then the closed one that was closed last.
+    let found: Option<(String, String, Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT id, state, close_reason, closed_at FROM items
+             WHERE workspace_id = ?1 AND focus = ?2
+               AND (fingerprint = ?3 OR snippet_hash = ?4)
+             ORDER BY state = 'open' DESC, closed_at DESC, created_at DESC
+             LIMIT 1",
+            params![target.workspace_id, target.focus, fingerprint, snippet],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    Ok(match found {
+        None => Match::New,
+        Some((id, state, _, _)) if state == "open" => Match::Known(id),
+        Some((id, _, Some(reason), _)) if reason == "fixed" => Match::Regression(id),
+        Some((id, _, Some(reason), Some(at)))
+            if reason == "not_now" && now - at < NOT_NOW_TTL_MS =>
+        {
+            Match::Deferred(id)
+        }
+        Some(_) => Match::New,
+    })
+}
+
 /// Writes the items of a reply. An item without a file and a line or heading,
-/// or without a quote, is dropped with a warning. One that matches an open
-/// item of the workspace and focus is dropped as known.
+/// or without a quote, is dropped with a warning. One that matches an item of
+/// the workspace and focus by either fingerprint is dropped when that item is
+/// open, or was closed as `not_now` less than a day ago. One that matches a
+/// fixed item is a regression of it.
 pub fn apply(
     conn: &Connection,
     target: &Target<'_>,
@@ -177,22 +250,25 @@ pub fn apply(
         }
         let fingerprint = fingerprint(target.focus, &item.fingerprint);
         let snippet = snippet_hash(quote, file);
-        let known: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM items
-               WHERE workspace_id = ?1 AND focus = ?2 AND state = 'open'
-                 AND (fingerprint = ?3 OR snippet_hash = ?4))",
-            params![target.workspace_id, target.focus, fingerprint, snippet],
-            |row| row.get(0),
-        )?;
-        if known {
-            continue;
-        }
+        let regression_of = match matching(conn, target, &fingerprint, &snippet, now)? {
+            Match::New => None,
+            Match::Known(_) => continue,
+            Match::Deferred(old) => {
+                applied.warnings.push(format!(
+                    "Dropped an item that {old} deferred as not_now less than a day ago: {title}"
+                ));
+                continue;
+            }
+            Match::Regression(old) => Some(old),
+        };
         let id = short_id(conn)?;
         conn.execute(
             "INSERT INTO items
                (id, workspace_id, follower_id, review_id, focus, kind, rank, title, detail,
-                location_kind, location_json, quote, fingerprint, snippet_hash, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'open', ?15)",
+                location_kind, location_json, quote, fingerprint, snippet_hash, state, created_at,
+                regression_of)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'open', ?15,
+                     ?16)",
             params![
                 id,
                 target.workspace_id,
@@ -212,32 +288,192 @@ pub fn apply(
                 fingerprint,
                 snippet,
                 now,
+                regression_of,
             ],
         )?;
+        if let Some(old) = regression_of {
+            applied.regressions.push((id.clone(), old));
+        }
         applied.new.push(id);
     }
     Ok(applied)
 }
 
-/// The open items a follower raised, for the "Already raised" part.
-pub fn open_of_follower(
+/// What a review's results and the files did to the follower's open items.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// Closed as fixed by the reviewer, with evidence.
+    pub fixed: Vec<String>,
+    /// Closed as stale: the file is gone, or the quote is gone and two
+    /// reviews in a row could not tell.
+    pub stale: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Reviews in a row that may not tell about an item whose quote is gone.
+const QUOTE_MISSING_REVIEWS: i64 = 2;
+/// Files larger than this are not searched for a quote.
+const MAX_SEARCHED_BYTES: u64 = 4 * 1024 * 1024;
+
+fn normal_space(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Where an item's file is, if its path stays inside the workspace.
+fn file_in(root: &Path, location_json: &str) -> Option<std::path::PathBuf> {
+    let location: serde_json::Value = serde_json::from_str(location_json).ok()?;
+    let file = Path::new(location["file"].as_str()?);
+    let inside = file
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+    inside.then(|| root.join(file))
+}
+
+/// Whether the file has the quote, with whitespace collapsed. `None` when
+/// the file cannot be searched.
+fn has_quote(path: &Path, quote: &str) -> Option<bool> {
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_SEARCHED_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_SEARCHED_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(normal_space(&text).contains(&normal_space(quote)))
+}
+
+/// Applies a review's results to its follower's open items and checks that
+/// each still points at something. A result for another item is ignored.
+pub fn settle(
     conn: &Connection,
+    target: &Target<'_>,
+    root: &Path,
+    results: &[Checked],
+    now: i64,
+) -> rusqlite::Result<Settled> {
+    let mut settled = Settled::default();
+    let open: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT id, location_json, quote FROM items
+             WHERE follower_id = ?1 AND state = 'open' ORDER BY created_at, rank",
+        )?
+        .query_map([target.follower_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut answers: HashMap<&str, &Checked> = HashMap::new();
+    for result in results {
+        if open.iter().any(|(id, _, _)| *id == result.id) {
+            answers.insert(&result.id, result);
+        } else {
+            settled.warnings.push(format!(
+                "Ignored a result for {}, which is not an open item of this follower.",
+                head(&result.id, 40)
+            ));
+        }
+    }
+    let close = |id: &str, reason: &str, note: Option<&str>, evidence: Option<&str>| {
+        conn.execute(
+            "UPDATE items SET state = 'closed', close_reason = ?2, closed_by = 'reviewer',
+               close_note = ?3, close_evidence = ?4, closed_at = ?5
+             WHERE id = ?1 AND state = 'open'",
+            params![id, reason, note, evidence, now],
+        )
+    };
+    for (id, location, quote) in &open {
+        let answer = answers.get(id.as_str());
+        let evidence = answer
+            .filter(|answer| answer.status == Status::Fixed)
+            .and_then(|answer| answer.evidence.as_deref())
+            .map(str::trim)
+            .filter(|evidence| !evidence.is_empty());
+        if let Some(evidence) = evidence {
+            close(id, "fixed", None, Some(head(evidence, 400)))?;
+            settled.fixed.push(id.clone());
+            continue;
+        }
+        let Some(path) = file_in(root, location) else {
+            continue;
+        };
+        if !path.exists() {
+            close(id, "stale", Some("The file is gone."), None)?;
+            settled.stale.push(id.clone());
+            continue;
+        }
+        let still_open = answer.is_some_and(|answer| answer.status == Status::StillOpen);
+        if still_open || has_quote(&path, quote) != Some(false) {
+            conn.execute("UPDATE items SET quote_missing = 0 WHERE id = ?1", [id])?;
+            continue;
+        }
+        let missing: i64 = conn.query_row(
+            "UPDATE items SET quote_missing = quote_missing + 1 WHERE id = ?1
+             RETURNING quote_missing",
+            [id],
+            |row| row.get(0),
+        )?;
+        if missing >= QUOTE_MISSING_REVIEWS {
+            close(
+                id,
+                "stale",
+                Some("The quote is gone from the file, and two reviews in a row could not tell."),
+                None,
+            )?;
+            settled.stale.push(id.clone());
+        }
+    }
+    Ok(settled)
+}
+
+/// Closed items stay in the reviewer's input for this long.
+const CLOSED_SHOWN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// What a review is told about the workspace's items: the open ones, of all
+/// followers, and the ones closed in the last 7 days, newest first.
+pub fn for_review(
+    conn: &Connection,
+    workspace_id: &str,
     follower_id: &str,
-) -> rusqlite::Result<Vec<crate::prompt::Raised>> {
-    conn.prepare(
-        "SELECT id, fingerprint, location_json, title FROM items
-         WHERE follower_id = ?1 AND state = 'open' ORDER BY created_at, rank",
-    )?
-    .query_map([follower_id], |row| {
-        let location: String = row.get(2)?;
-        Ok(crate::prompt::Raised {
-            id: row.get(0)?,
-            fingerprint: row.get(1)?,
-            location: place(&location),
-            title: row.get(3)?,
-        })
-    })?
-    .collect()
+    now: i64,
+) -> rusqlite::Result<(Vec<body::Open>, Vec<body::Closed>)> {
+    let open = conn
+        .prepare(
+            "SELECT id, fingerprint, location_json, title, detail, quote, follower_id IS ?2
+             FROM items WHERE workspace_id = ?1 AND state = 'open' ORDER BY created_at, rank",
+        )?
+        .query_map(params![workspace_id, follower_id], |row| {
+            let location: String = row.get(2)?;
+            Ok(body::Open {
+                id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                place: place(&location),
+                title: row.get(3)?,
+                detail: row.get(4)?,
+                quote: row.get(5)?,
+                own: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let closed = conn
+        .prepare(
+            "SELECT id, fingerprint, location_json, title, close_reason, closed_by, close_note
+             FROM items WHERE workspace_id = ?1 AND state = 'closed' AND closed_at > ?2
+             ORDER BY closed_at DESC, id",
+        )?
+        .query_map(params![workspace_id, now - CLOSED_SHOWN_MS], |row| {
+            let location: String = row.get(2)?;
+            Ok(body::Closed {
+                id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                place: place(&location),
+                title: row.get(3)?,
+                reason: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                closed_by: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                note: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((open, closed))
 }
 
 /// `file:line` or `file (heading)` from a stored location.
@@ -327,6 +563,8 @@ pub struct Detail {
     pub fingerprint: String,
     pub closed_by: Option<String>,
     pub close_note: Option<String>,
+    pub close_evidence: Option<String>,
+    pub regression_of: Option<String>,
     pub created_at: i64,
     pub closed_at: Option<i64>,
     /// The sessions that were shown the item, as `provider:session channel`.
@@ -343,10 +581,18 @@ impl Detail {
             self.summary.location,
             self.quote
         );
+        if let Some(old) = &self.regression_of {
+            text.push_str(&format!(
+                "\nA regression of {old}, which was closed as fixed.\n"
+            ));
+        }
         if let Some(by) = &self.closed_by {
             text.push_str(&format!("\nClosed by the {by}."));
             if let Some(note) = &self.close_note {
                 text.push_str(&format!(" Note: {note}"));
+            }
+            if let Some(evidence) = &self.close_evidence {
+                text.push_str(&format!(" Evidence: {evidence}"));
             }
             text.push('\n');
         } else {
@@ -361,11 +607,11 @@ impl Detail {
 }
 
 pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
-    use rusqlite::OptionalExtension;
     let detail = conn
         .query_row(
             "SELECT id, state, close_reason, kind, focus, location_json, title, detail, quote,
-                    fingerprint, closed_by, close_note, created_at, closed_at
+                    fingerprint, closed_by, close_note, created_at, closed_at, close_evidence,
+                    regression_of
              FROM items WHERE id = ?1",
             [id],
             |row| {
@@ -387,6 +633,8 @@ pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
                     close_note: row.get(11)?,
                     created_at: row.get(12)?,
                     closed_at: row.get(13)?,
+                    close_evidence: row.get(14)?,
+                    regression_of: row.get(15)?,
                     deliveries: Vec::new(),
                 })
             },
@@ -563,9 +811,13 @@ mod tests {
         assert_eq!(rows[0].1, "general:broken-caller");
         assert_eq!(place(&rows[0].2), "src/order.rs:12");
         assert_eq!(rows[1].3, "open");
-        let raised = open_of_follower(db.conn(), "f").unwrap();
-        assert_eq!(raised.len(), 2);
-        assert_eq!(raised[1].location, "README.md:3");
+        let (open, closed) = for_review(db.conn(), "w", "f", 10).unwrap();
+        assert_eq!(open.len(), 2);
+        assert_eq!(open[1].place, "README.md:3");
+        assert!(open[0].own && closed.is_empty());
+        // Another follower of the workspace sees them as someone else's.
+        let (open, _) = for_review(db.conn(), "w", "other", 10).unwrap();
+        assert!(!open[0].own);
     }
 
     #[test]

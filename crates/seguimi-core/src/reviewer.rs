@@ -1,10 +1,10 @@
 //! One-shot reviewer launches, with policy owned by seguimi.
-//!
-//! `claude.rs` and `deny.rs` in `reviewer/` are the Claude launch and the
-//! deny-rule import of the previous build. They are not compiled until the
-//! Claude reviewer is wired in.
 
+mod claude;
 mod codex;
+// `DeniedFiles` is for the reviewer input, which does not use it yet.
+#[allow(dead_code)]
+mod deny;
 mod policy;
 pub mod registry;
 
@@ -41,6 +41,21 @@ impl Effort {
             Self::High => "high",
         }
     }
+}
+
+/// Paths inside `root` that no reviewer may read, relative to it.
+pub fn private_under(root: &Path, state_dir: &Path) -> Vec<String> {
+    policy::private_paths("A", root, state_dir, None, None)
+        .map(|private| {
+            private
+                .paths
+                .iter()
+                .flat_map(|(path, _)| policy::literal_and_canonical(path))
+                .filter_map(|path| Some(path.strip_prefix(root).ok()?.to_str()?.to_owned()))
+                .filter(|path| !path.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Which reviewer runs, and with which model.
@@ -120,6 +135,11 @@ pub struct Reply {
 }
 
 impl Launcher {
+    /// seguimi's state directory, which no reviewer may read.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     pub fn new(state_dir: PathBuf) -> Self {
         Self { state_dir }
     }
@@ -140,9 +160,6 @@ impl Launcher {
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_err() || id.len() != 36)
         {
             return Err("Invalid native reviewer session ID. Expected a hyphenated UUID.".into());
-        }
-        if plan.provider != Provider::Codex {
-            return Err("Only the Codex reviewer is available for now.".into());
         }
         let Ok(binary) = which::which(plan.provider.as_str()) else {
             return Ok(Reply {
@@ -174,7 +191,14 @@ impl Launcher {
                 registration: None,
             }
         };
-        let result = codex::review(&self.state_dir, plan, cwd, &command, &env, turn, stop).await;
+        let result = match plan.provider {
+            Provider::Claude => {
+                claude::review(&self.state_dir, plan, cwd, &command, &env, turn, stop).await
+            }
+            Provider::Codex => {
+                codex::review(&self.state_dir, plan, cwd, &command, &env, turn, stop).await
+            }
+        };
         if command.registration.is_some()
             && let Err(error) = registry::finish(&self.state_dir, turn.key)
         {

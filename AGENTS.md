@@ -17,10 +17,11 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/session.rs`, `process.rs` | Host sessions and the process identity that binds a command to one |
 | `crates/seguimi-core/src/workspace.rs`, `follower.rs`, `git.rs` | What a follower is pinned to, and followers |
 | `crates/seguimi-core/src/queue.rs` | Requests, coalescing, claim and recovery, the worker lock and spawn |
-| `crates/seguimi-core/src/input.rs`, `input/` | What a reviewer gets: Git changes, the transcript filter, redaction and marked cuts |
-| `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema, a reply made into items, and item list, detail and close |
+| `crates/seguimi-core/src/input/` | What a reviewer gets: the transcript filter (`transcript.rs`), Git changes (`changes.rs`), redaction (`redact.rs`), and the body with its budgets, cap and recorded cuts (`body.rs`) |
+| `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema; items from a reply (dedupe, regressions, not_now window), reviewer results and stale checks, and item list, detail and close |
+| `crates/seguimi-core/src/failure.rs` | Failure classes from reviewer error text, which ones pause a follower, and back-off times |
 | `crates/seguimi-core/src/delivery.rs` | The only writer of hook output: item lines and their delivery records |
-| `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a reviewer under the fixed policy. `claude.rs` and `deny.rs` are not compiled yet |
+| `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a Codex or Claude reviewer under the fixed policy, and the import of Claude deny rules |
 | `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands |
 | `crates/seguimi/src/mcp.rs` | The stdio MCP server: `items`, `item`, `close`, `follow` |
 | `crates/seguimi/src/plugin.rs` | `plugin install`: the database, the Claude Code plugin package and its registration |
@@ -69,3 +70,5 @@ cargo +1.95 check --all-targets
 The first release is small on purpose. It is not a way to run agents, share findings between
 sessions or react to outside events. [docs/release-scope.md](docs/release-scope.md) lists what stays
 and what is parked. Open an issue before you add a feature or bring a parked one back.
+
+Tests move time with `SEGUIMI_CLOCK_OFFSET_MS` (milliseconds added to the clock of hooks, the worker and the CLI; reviewer processes ignore it).

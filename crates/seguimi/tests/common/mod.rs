@@ -56,6 +56,49 @@ impl Machine {
         machine
     }
 
+    /// Puts the fake `claude` on this machine's `PATH`.
+    pub fn with_claude(self) -> Self {
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/claude");
+        fs::copy(fake, self.bin().join("claude")).unwrap();
+        self
+    }
+
+    /// Like [`Machine::plan`], for the fake reviewer of `provider`.
+    pub fn plan_of(&self, provider: &str, number: usize, directive: &str, text: &str) {
+        let directory = self.dir.path().join(provider);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join(format!("plan-{number}")),
+            format!("{directive}\n{text}"),
+        )
+        .unwrap();
+    }
+
+    /// Like [`Machine::run_file`], for the fake reviewer of `provider`.
+    pub fn run_file_of(&self, provider: &str, number: usize, name: &str) -> String {
+        let path = self
+            .dir
+            .path()
+            .join(format!("{provider}/run-{number}/{name}"));
+        fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    pub fn runs_of(&self, provider: &str) -> usize {
+        (1..)
+            .take_while(|number| {
+                self.dir
+                    .path()
+                    .join(format!("{provider}/run-{number}/ready"))
+                    .exists()
+            })
+            .count()
+    }
+
+    /// Runs the hook of `provider` with `stdin`.
+    pub fn hook_of(&self, provider: &str, stdin: &str) -> Output {
+        run_with_stdin(self.command(&["hook", "--provider", provider]), stdin)
+    }
+
     pub fn bin(&self) -> PathBuf {
         self.dir.path().join("bin")
     }

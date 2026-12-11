@@ -37,6 +37,8 @@ pub struct New<'a> {
     pub checkpoint_dirty_hash: &'a str,
     /// Transcript size at follow time. Reviews cover activity after it.
     pub transcript_offset: u64,
+    /// A hash of the bytes before that offset.
+    pub transcript_anchor: Option<&'a str>,
 }
 
 /// Creates the session's `general` follower, or makes a stopped one active
@@ -60,9 +62,10 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
             return Ok((follower(id), true));
         }
         conn.execute(
-            "UPDATE followers SET state = 'active', paused_until = NULL, workspace_id = ?2,
+            "UPDATE followers SET state = 'active', paused_until = NULL, failures_in_row = 0,
+               backoff_until = NULL, workspace_id = ?2,
                checkpoint_commit = ?3, checkpoint_dirty_hash = ?4, transcript_offset = ?5,
-               updated_at = ?6
+               transcript_anchor = ?7, updated_at = ?6
              WHERE id = ?1",
             params![
                 id,
@@ -70,17 +73,20 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
                 new.checkpoint_commit,
                 new.checkpoint_dirty_hash,
                 new.transcript_offset as i64,
-                now
+                now,
+                new.transcript_anchor
             ],
         )?;
+        crate::queue::resumed(conn, &id, now)?;
         return Ok((follower(id), false));
     }
     let id = ids::new_id();
     conn.execute(
         "INSERT INTO followers
            (id, provider, session_id, workspace_id, focus, reviewer, state,
-            checkpoint_commit, checkpoint_dirty_hash, transcript_offset, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'opposite', 'active', ?6, ?7, ?8, ?9, ?9)",
+            checkpoint_commit, checkpoint_dirty_hash, transcript_offset, transcript_anchor,
+            created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'opposite', 'active', ?6, ?7, ?8, ?10, ?9, ?9)",
         params![
             id,
             new.provider.as_str(),
@@ -90,7 +96,8 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
             new.checkpoint_commit,
             new.checkpoint_dirty_hash,
             new.transcript_offset as i64,
-            now
+            now,
+            new.transcript_anchor
         ],
     )?;
     Ok((follower(id), false))

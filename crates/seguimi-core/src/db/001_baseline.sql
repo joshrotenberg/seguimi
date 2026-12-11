@@ -39,6 +39,7 @@ CREATE TABLE followers (
   paused_until INTEGER,
   checkpoint_commit TEXT, checkpoint_dirty_hash TEXT, -- diff baseline
   transcript_offset INTEGER NOT NULL DEFAULT 0,
+  transcript_anchor TEXT,              -- hash of the 256 bytes before the offset
   reviews_since_fresh INTEGER NOT NULL DEFAULT 0,
   failures_in_row INTEGER NOT NULL DEFAULT 0, backoff_until INTEGER,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
@@ -96,6 +97,7 @@ CREATE TABLE items (
   closed_by TEXT CHECK (closed_by IN ('reviewer','agent','human')),
   close_note TEXT, close_evidence TEXT,
   regression_of TEXT REFERENCES items(id),
+  quote_missing INTEGER NOT NULL DEFAULT 0, -- reviews in a row: quote gone, no answer
   superseded_by TEXT REFERENCES items(id),
   created_at INTEGER NOT NULL, closed_at INTEGER
 );
@@ -108,3 +110,9 @@ CREATE TABLE deliveries (
   delivered_at INTEGER NOT NULL,
   PRIMARY KEY (item_id, provider, session_id, channel)
 );
+
+CREATE TABLE events (                      -- append-only log for `seguimi log` and stats
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+  kind TEXT NOT NULL, follower_id TEXT, item_id TEXT, review_id TEXT, data_json TEXT
+);
+CREATE INDEX events_at ON events(at);

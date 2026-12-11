@@ -9,6 +9,7 @@
 
 pub mod db;
 pub mod delivery;
+pub mod failure;
 pub mod follower;
 pub mod git;
 pub mod ids;

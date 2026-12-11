@@ -5,7 +5,7 @@ use std::{env, path::Path};
 
 use rusqlite::{Connection, OptionalExtension};
 use seguimi_core::{
-    db::{self, Access, Db},
+    db::Db,
     git, ids,
     items::{self, Closer, Detail, Filter, Summary},
     process, session,
@@ -68,7 +68,7 @@ pub struct CloseArgs {
 }
 
 pub fn open(state_dir: &Path) -> Result<Db> {
-    Ok(Db::open(&state_dir.join(db::FILE_NAME), Access::Cli)?)
+    crate::open_db(state_dir)
 }
 
 /// The workspace of the repository that `dir` is in, if seguimi knows it.
