@@ -55,6 +55,10 @@ struct FollowInput {
     focus: Option<String>,
     /// What to look for, in the user's words. Narrows or redirects the focus.
     focus_text: Option<String>,
+    /// opposite (the default), claude, codex, or alternate.
+    reviewer: Option<String>,
+    /// A short name for this follower, shown in its lines.
+    label: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -178,6 +182,8 @@ fn router(state_dir: PathBuf) -> McpRouter {
                         &follow::Want {
                             focus: input.focus.as_deref(),
                             focus_text: input.focus_text.as_deref(),
+                            reviewer: input.reviewer.as_deref(),
+                            label: input.label.as_deref(),
                         },
                     )?;
                     Ok((

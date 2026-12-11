@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use seguimi_core::{
     config,
     db::{self, Access, Db},
-    failure, focus, ids,
+    failure, focus, follower, ids,
     input::{body, changes, transcript},
     items, process, prompt,
     queue::{self, Claimed},
@@ -148,7 +148,13 @@ struct Subject {
     /// Set by the caller; an auto follower picks its preset every review.
     focus_pinned: bool,
     focus_text: Option<String>,
+    /// The provider of this review.
     reviewer: Provider,
+    /// `opposite`, `claude`, `codex` or `alternate`.
+    reviewer_setting: String,
+    /// The model and effort of this review, so that a change starts a new
+    /// conversation.
+    plan: String,
     checkpoint_commit: Option<String>,
     checkpoint_dirty_hash: Option<String>,
     transcript_path: PathBuf,
@@ -172,6 +178,7 @@ fn conversation(
     conn: &Connection,
     follower_id: &str,
     reviewer: Provider,
+    plan: &str,
     fresh_after: i64,
 ) -> rusqlite::Result<Option<String>> {
     let found: Option<String> = conn
@@ -179,13 +186,51 @@ fn conversation(
             "SELECT r.conversation_id FROM reviewer_sessions r
              JOIN followers f ON f.id = r.follower_id
              WHERE r.follower_id = ?1 AND r.provider = ?2 AND r.retired_at IS NULL
-               AND r.reviews < ?3 AND f.failures_in_row = 0
+               AND r.reviews < ?3 AND f.failures_in_row = 0 AND r.plan = ?4
              ORDER BY r.created_at DESC LIMIT 1",
-            params![follower_id, reviewer.as_str(), fresh_after],
+            params![follower_id, reviewer.as_str(), fresh_after, plan],
             |row| row.get(0),
         )
         .optional()?;
     Ok(found.filter(|id| hyphenated_uuid(id)))
+}
+
+/// The model and effort of a reviewer, from config.
+fn plan_for(settings: &config::Settings, provider: Provider) -> Plan {
+    let (model, effort) = match provider {
+        Provider::Claude => (settings.claude_model.clone(), None),
+        Provider::Codex => (
+            settings.codex_model.clone(),
+            settings.codex_effort.as_deref(),
+        ),
+    };
+    Plan {
+        provider,
+        model,
+        effort: effort.and_then(reviewer::Effort::parse),
+    }
+}
+
+fn plan_key(plan: &Plan) -> String {
+    format!(
+        "{}|{}",
+        plan.model.as_deref().unwrap_or_default(),
+        plan.effort.map(reviewer::Effort::name).unwrap_or_default()
+    )
+}
+
+/// The provider of the follower's last review that ran.
+fn last_reviewer(conn: &Connection, subject: &Subject) -> rusqlite::Result<Option<Provider>> {
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT reviewer_provider FROM reviews
+             WHERE follower_id = ?1 AND outcome IN ('items', 'empty')
+             ORDER BY started_at DESC, id DESC LIMIT 1",
+            [&subject.follower_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(last.as_deref().and_then(Provider::parse))
 }
 
 /// Moves an auto follower to the preset that fits what changed, and retires
@@ -243,7 +288,7 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
     conn.query_row(
         "SELECT f.workspace_id, w.root, f.focus, f.provider, f.session_id, f.checkpoint_commit,
                 f.checkpoint_dirty_hash, f.transcript_offset, s.transcript_path,
-                f.transcript_anchor, f.focus_pinned, f.focus_text
+                f.transcript_anchor, f.focus_pinned, f.focus_text, f.reviewer
          FROM followers f
          JOIN workspaces w ON w.id = f.workspace_id
          JOIN sessions s ON s.provider = f.provider AND s.session_id = f.session_id
@@ -259,7 +304,10 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
                 focus_pinned: row.get(10)?,
                 focus_text: row.get(11)?,
                 // Every follower has the opposite reviewer for now.
+                // Set from the setting once the last review is known.
                 reviewer: Provider::parse(&provider).map_or(Provider::Codex, Provider::opposite),
+                reviewer_setting: row.get(12)?,
+                plan: String::new(),
                 session_id: row.get(4)?,
                 provider,
                 checkpoint_commit: row.get(5)?,
@@ -327,14 +375,22 @@ async fn review(
     };
     let settings = workspace::settings(conn, config_dir, &subject.workspace_id);
     let timeout = millis("SEGUIMI_REVIEW_TIMEOUT_MS", settings.review_timeout_s);
+    let host = Provider::parse(&subject.provider).unwrap_or(Provider::Claude);
+    subject.reviewer = follower::reviewer_for(
+        &subject.reviewer_setting,
+        host,
+        last_reviewer(conn, &subject)?,
+    );
+    let mut plan = plan_for(&settings, subject.reviewer);
+    subject.plan = plan_key(&plan);
     subject.conversation = conversation(
         conn,
         &subject.follower_id,
         subject.reviewer,
+        &subject.plan,
         settings.fresh_after,
     )?;
     let state = changes::state(&subject.root);
-    let host = Provider::parse(&subject.provider).unwrap_or(Provider::Claude);
     let activity = transcript::read(
         host,
         &subject.transcript_path,
@@ -447,18 +503,6 @@ async fn review(
     let (mut prompt, trimmed) = build(subject.conversation.is_none());
     outcome.input_bytes = Some(prompt.len());
     outcome.trimmed_json = trimmed;
-    let (model, effort) = match subject.reviewer {
-        Provider::Claude => (settings.claude_model.clone(), None),
-        Provider::Codex => (
-            settings.codex_model.clone(),
-            settings.codex_effort.as_deref(),
-        ),
-    };
-    let plan = Plan {
-        provider: subject.reviewer,
-        model,
-        effort: effort.and_then(reviewer::Effort::parse),
-    };
     let schema = prompt::schema().to_string();
     let root = subject.root.clone();
     let resume = subject.conversation.clone();
@@ -481,6 +525,41 @@ async fn review(
         },
         Err(error) => return Err(error),
     };
+    // A reviewer that is missing or signed out, when config lets the host's
+    // own provider stand in.
+    if settings.fallback_same && plan.provider != host && reply.error.is_some() {
+        let kind = failure::classify(
+            reply.error.as_deref().unwrap_or_default(),
+            reply.missing_cli,
+            reply.timed_out,
+        );
+        if matches!(kind, failure::Kind::MissingCli | failure::Kind::Signin) {
+            outcome.warnings.push(format!(
+                "The {} reviewer is {}, so {} reviewed instead, as fallback = \"same\" allows.",
+                plan.provider.as_str(),
+                kind.label(),
+                host.as_str()
+            ));
+            plan = plan_for(&settings, host);
+            if let Some(subject) = outcome.subject.as_mut() {
+                subject.reviewer = host;
+                subject.plan = plan_key(&plan);
+            }
+            outcome.fresh = true;
+            let (again, trimmed) = build(true);
+            prompt = again;
+            outcome.input_bytes = Some(prompt.len());
+            outcome.trimmed_json = trimmed;
+            let turn = Turn {
+                key: &request.id,
+                prompt: &prompt,
+                resume: None,
+                schema: &schema,
+                deadline,
+            };
+            reply = launcher.review(&plan, &root, turn, stop.as_mut()).await?;
+        }
+    }
     // A conversation that cannot be continued is replaced in the same review.
     if resume.is_some() && reply.error.is_some() && !reply.timed_out && !reply.missing_cli {
         outcome.warnings.push(format!(
@@ -702,10 +781,16 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
         if let Some(conversation) = kept {
             tx.execute(
                 "INSERT INTO reviewer_sessions
-                   (follower_id, provider, conversation_id, reviews, created_at)
-                 VALUES (?1, ?2, ?3, 1, ?4)
+                   (follower_id, provider, conversation_id, reviews, created_at, plan)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5)
                  ON CONFLICT DO UPDATE SET reviews = reviews + 1",
-                params![subject.follower_id, reviewer, conversation, now],
+                params![
+                    subject.follower_id,
+                    reviewer,
+                    conversation,
+                    now,
+                    subject.plan
+                ],
             )?;
         }
     }

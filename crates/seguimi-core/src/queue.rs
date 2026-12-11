@@ -229,9 +229,15 @@ pub fn claim_with(
     )?;
     let due: Vec<(String, String, String)> = conn
         .prepare(
-            "SELECT id, follower_id, kind FROM requests
-             WHERE state = 'queued' AND not_before <= ?1 AND follower_id IS NOT NULL
-             ORDER BY CASE kind WHEN 'now' THEN 0 WHEN 'stop' THEN 1 ELSE 2 END, created_at, id",
+            "SELECT r.id, r.follower_id, r.kind FROM requests r
+             JOIN followers f ON f.id = r.follower_id
+             WHERE r.state = 'queued' AND r.not_before <= ?1
+               -- One review at a time per host session, over all its followers.
+               AND NOT EXISTS (
+                 SELECT 1 FROM requests running JOIN followers other ON other.id = running.follower_id
+                 WHERE running.state = 'running' AND other.provider = f.provider
+                   AND other.session_id = f.session_id)
+             ORDER BY CASE r.kind WHEN 'now' THEN 0 WHEN 'stop' THEN 1 ELSE 2 END, r.created_at, r.id",
         )?
         .query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -522,11 +528,35 @@ mod tests {
         // A later trigger joins the waiting request.
         assert!(!enqueue(conn, "f", Kind::Tools, now + 1, now + 1).unwrap());
         assert_eq!(claim(conn, 7, due - 1).unwrap(), None);
-        assert_eq!(claim(conn, 7, due).unwrap().unwrap().follower_id, "f");
+        let claimed = claim(conn, 7, due).unwrap().unwrap();
+        assert_eq!(claimed.follower_id, "f");
+        finish(conn, &claimed.id, "done", "r").unwrap();
         // A review someone asked for does not wait for the workspace budget.
         reviews_at(conn, "f", [due]);
         enqueue(conn, "f", Kind::Now, due, due).unwrap();
         assert_eq!(claim(conn, 7, due).unwrap().unwrap().kind, Kind::Now);
+    }
+
+    #[test]
+    fn one_review_at_a_time_per_session() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        // A second follower of the same session.
+        conn.execute_batch(
+            "INSERT INTO followers (id, provider, session_id, workspace_id, focus, reviewer,
+               state, created_at, updated_at)
+             SELECT 'h', provider, session_id, workspace_id, 'writing', 'opposite', 'active', 1, 1
+             FROM followers WHERE id = 'f';",
+        )
+        .unwrap();
+        let now = 10 * HOUR_MS;
+        enqueue(conn, "f", Kind::Stop, now, now).unwrap();
+        enqueue(conn, "h", Kind::Stop, now, now).unwrap();
+        let first = claim(conn, 7, now).unwrap().unwrap();
+        assert_eq!(claim(conn, 7, now).unwrap(), None);
+        finish(conn, &first.id, "done", "r").unwrap();
+        let second = claim(conn, 7, now).unwrap().unwrap();
+        assert_ne!(first.follower_id, second.follower_id);
     }
 
     #[test]
