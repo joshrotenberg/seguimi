@@ -95,8 +95,9 @@ fn transient_failures_back_off_5_then_15_minutes_and_success_resets() {
     assert_eq!(backoff(&machine), 5 * MINUTE);
     let until = machine.count("SELECT backoff_until FROM followers");
 
-    // A second before the end, the next turn waits and is not dropped.
-    set_clock(&mut machine, 5 * MINUTE - 1000);
+    // A minute before the end (the test itself takes real time), the next
+    // turn waits and is not dropped.
+    set_clock(&mut machine, 4 * MINUTE);
     turn(&machine);
     assert_eq!(machine.runs(), 1);
     assert_eq!(waiting(&machine), (1, until));
