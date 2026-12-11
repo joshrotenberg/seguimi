@@ -35,7 +35,10 @@ fn install_writes_the_package_and_registers_it() {
     let binary = env!("CARGO_BIN_EXE_seguimi");
     let hooks = json(&root.join("seguimi/hooks/hooks.json"));
     let events: Vec<&String> = hooks["hooks"].as_object().unwrap().keys().collect();
-    assert_eq!(events, ["SessionStart", "UserPromptSubmit", "Stop"]);
+    assert_eq!(
+        events,
+        ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"]
+    );
     for event in events {
         let hook = &hooks["hooks"][event][0]["hooks"][0];
         assert_eq!(hook["type"], "command");
