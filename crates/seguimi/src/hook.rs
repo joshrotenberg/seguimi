@@ -93,7 +93,14 @@ fn follow_by_config(
     headless: bool,
     now: i64,
 ) -> Option<()> {
-    let (key, root) = workspace::git_key(cwd)?;
+    let (key, root) = match workspace::git_key(cwd) {
+        Some(found) => found,
+        // A plain directory that the config names.
+        None => {
+            let root = cwd.canonicalize().ok()?;
+            (root.to_string_lossy().into_owned(), root)
+        }
+    };
     let settings = config::workspace(config::dir().as_deref(), &root, &key);
     if !config::follows(&settings, &root) || (headless && settings.skip_headless) {
         return None;

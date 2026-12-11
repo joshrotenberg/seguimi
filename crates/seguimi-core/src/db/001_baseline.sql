@@ -114,6 +114,20 @@ CREATE TABLE deliveries (
   PRIMARY KEY (item_id, provider, session_id, channel)
 );
 
+CREATE TABLE item_scopes (                 -- typed keys + free tags
+  item_id TEXT NOT NULL REFERENCES items(id),
+  key TEXT NOT NULL,                       -- workspace|branch|worktree|path|focus|session|tag|branch_only
+  value TEXT NOT NULL,
+  PRIMARY KEY (item_id, key, value)
+);
+
+CREATE TABLE shadows (                     -- plain-dir workspaces: what the last review saw
+  workspace_id TEXT NOT NULL, path TEXT NOT NULL,
+  content_hash TEXT NOT NULL, blob BLOB,   -- capped 256 KiB per file
+  seen_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, path)
+);
+
 CREATE TABLE events (                      -- append-only log for `seguimi log` and stats
   id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
   kind TEXT NOT NULL, follower_id TEXT, item_id TEXT, review_id TEXT, data_json TEXT

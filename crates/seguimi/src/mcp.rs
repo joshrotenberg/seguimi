@@ -80,6 +80,9 @@ struct FollowInput {
     label: Option<String>,
     /// Review mid-turn after this many tool calls (a number), or "off".
     trigger_tools: Option<serde_json::Value>,
+    /// "auto" (the default: the Git repository, else the directory) or
+    /// "transcript" (the conversation alone, no files).
+    workspace: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -206,6 +209,7 @@ fn router(state_dir: PathBuf) -> McpRouter {
                             reviewer: input.reviewer.as_deref(),
                             label: input.label.as_deref(),
                             trigger_tools: input.trigger_tools.clone(),
+                            workspace: input.workspace.as_deref(),
                         },
                     )?;
                     Ok((

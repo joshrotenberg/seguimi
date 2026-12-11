@@ -52,6 +52,9 @@ pub struct Activity {
     /// The file was not the one the offset was taken from, so the read
     /// started over and kept what follows the last prompt.
     pub reset: bool,
+    /// Files that the session's tool calls wrote, as the calls name them,
+    /// oldest first. Relative paths are relative to the session's cwd.
+    pub written: Vec<String>,
 }
 
 /// How a read treats what it finds.
@@ -214,6 +217,21 @@ fn reduced_edit(tool: &str, input: &Value) -> Option<String> {
         "NotebookEdit" => Some(path.to_owned()),
         _ => None,
     }
+}
+
+/// The files a Codex patch adds, updates, deletes or moves to.
+fn patch_files(patch: &str) -> impl Iterator<Item = String> + '_ {
+    patch.lines().filter_map(|line| {
+        [
+            "*** Add File: ",
+            "*** Update File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ]
+        .into_iter()
+        .find_map(|mark| Some(line.strip_prefix(mark)?.trim().to_owned()))
+        .filter(|path| !path.is_empty())
+    })
 }
 
 /// A Codex patch as its files and size.
@@ -382,6 +400,13 @@ impl Filter<'_> {
                 ("assistant", Some("tool_use")) => {
                     let tool = block["name"].as_str().unwrap_or("tool");
                     let input = &block["input"];
+                    if matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+                        && let Some(path) = input["file_path"]
+                            .as_str()
+                            .or_else(|| input["notebook_path"].as_str())
+                    {
+                        self.activity.written.push(path.to_owned());
+                    }
                     let arguments = self
                         .options
                         .reduce_edits
@@ -459,6 +484,11 @@ impl Filter<'_> {
                     Value::String(command) => Some(command.clone()),
                     _ => parsed["cmd"].as_str().map(str::to_owned),
                 };
+                if tool == "apply_patch" {
+                    // A function call carries the patch as `input` in JSON.
+                    let patch = parsed["input"].as_str().unwrap_or(&arguments);
+                    self.activity.written.extend(patch_files(patch));
+                }
                 let arguments = if self.options.reduce_edits && tool == "apply_patch" {
                     reduced_patch(&arguments)
                 } else {

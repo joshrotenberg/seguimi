@@ -15,7 +15,7 @@ use seguimi_core::{
     config,
     db::{self, Access, Db},
     failure, focus, follower, ids,
-    input::{body, changes, transcript},
+    input::{body, changes, shadow, transcript},
     items, oneoff, process, prompt,
     queue::{self, Claimed},
     reviewer::{self, Launcher, Plan, Reply, Turn, registry},
@@ -166,6 +166,31 @@ struct Subject {
     conversation: Option<String>,
     /// What a one-off review covers. A follower's covers its workspace.
     scope: Option<String>,
+    kind: workspace::Kind,
+    /// Where the session works now, from its latest hook.
+    cwd: PathBuf,
+}
+
+/// The workspace as the review header names it.
+fn describe(kind: workspace::Kind, root: &Path) -> String {
+    match kind {
+        workspace::Kind::Git => format!("the Git repository at {}", root.display()),
+        workspace::Kind::Dir => format!("the directory {}", root.display()),
+        workspace::Kind::Transcript => "the session's transcript alone, with no files".to_owned(),
+    }
+}
+
+/// The input budgets. A transcript workspace has no diff, so its activity
+/// gets more room.
+fn limits(settings: &config::Settings, kind: workspace::Kind) -> body::Limits {
+    let mut limits = body::Limits {
+        total: settings.max_input_kib as usize * 1024,
+        ..body::Limits::default()
+    };
+    if kind == workspace::Kind::Transcript {
+        limits.activity = 56 * 1024;
+    }
+    limits
 }
 
 /// Only an ID in this form is passed to a provider's resume.
@@ -290,18 +315,23 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
     conn.query_row(
         "SELECT f.workspace_id, w.root, f.focus, f.provider, f.session_id, f.checkpoint_commit,
                 f.checkpoint_dirty_hash, f.transcript_offset, s.transcript_path,
-                f.transcript_anchor, f.focus_pinned, f.focus_text, f.reviewer
+                f.transcript_anchor, f.focus_pinned, f.focus_text, f.reviewer, w.kind, s.cwd
          FROM followers f
          JOIN workspaces w ON w.id = f.workspace_id
          JOIN sessions s ON s.provider = f.provider AND s.session_id = f.session_id
-         WHERE f.id = ?1 AND w.root IS NOT NULL",
+         WHERE f.id = ?1",
         [follower_id],
         |row| {
             let provider: String = row.get(3)?;
             Ok(Subject {
                 follower_id: follower_id.to_owned(),
                 workspace_id: row.get(0)?,
-                root: PathBuf::from(row.get::<_, String>(1)?),
+                // A transcript workspace has no root: the reviewer runs in
+                // the session's cwd.
+                root: PathBuf::from(
+                    row.get::<_, Option<String>>(1)?
+                        .unwrap_or(row.get::<_, String>(14)?),
+                ),
                 focus: row.get(2)?,
                 focus_pinned: row.get(10)?,
                 focus_text: row.get(11)?,
@@ -319,6 +349,9 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
                 transcript_path: PathBuf::from(row.get::<_, String>(8)?),
                 conversation: None,
                 scope: None,
+                kind: workspace::Kind::parse(&row.get::<_, String>(13)?)
+                    .unwrap_or(workspace::Kind::Git),
+                cwd: PathBuf::from(row.get::<_, String>(14)?),
             })
         },
     )
@@ -341,6 +374,8 @@ struct Outcome {
     warnings: Vec<String>,
     /// Where the follower stands after a review that ran or was skipped.
     reached: Option<(changes::State, u64, String)>,
+    /// What a review of a plain-dir workspace saw, to save when it ran.
+    shadows: Vec<shadow::Update>,
 }
 
 impl Outcome {
@@ -358,6 +393,7 @@ impl Outcome {
             fresh: true,
             warnings: vec![text::bounded_redaction(error, 2000)],
             reached: None,
+            shadows: Vec::new(),
         }
     }
 }
@@ -397,7 +433,15 @@ async fn review(
         &subject.plan,
         settings.fresh_after,
     )?;
-    let state = changes::state(&subject.root);
+    let git = subject.kind == workspace::Kind::Git;
+    let state = if git {
+        changes::state(&subject.root)
+    } else {
+        changes::State {
+            head: None,
+            dirty_hash: String::new(),
+        }
+    };
     let activity = transcript::read(
         host,
         &subject.transcript_path,
@@ -405,7 +449,7 @@ async fn review(
         transcript::Options {
             anchor: subject.transcript_anchor.as_deref(),
             // The diff shows what an edit wrote.
-            reduce_edits: true,
+            reduce_edits: subject.kind != workspace::Kind::Transcript,
         },
     )
     .unwrap_or_else(|_| transcript::Activity {
@@ -426,9 +470,25 @@ async fn review(
         warnings: Vec::new(),
         reached: Some((state.clone(), activity.offset, activity.anchor.clone())),
         subject: None,
+        shadows: Vec::new(),
     };
-    let unchanged = state.head == subject.checkpoint_commit
-        && Some(&state.dirty_hash) == subject.checkpoint_dirty_hash.as_ref();
+    // A session that left its workspace is not reviewed until it returns,
+    // and its work waits for then.
+    if subject.kind != workspace::Kind::Transcript
+        && !workspace::contains(&subject.root, &subject.cwd)
+    {
+        outcome.reached = None;
+        outcome.warnings.push(format!(
+            "outside_workspace: the session works in {}, outside {}.",
+            subject.cwd.display(),
+            subject.root.display()
+        ));
+        outcome.subject = Some(subject);
+        return Ok(outcome);
+    }
+    let unchanged = !git
+        || (state.head == subject.checkpoint_commit
+            && Some(&state.dirty_hash) == subject.checkpoint_dirty_hash.as_ref());
     if unchanged && activity.lines.is_empty() {
         outcome.subject = Some(subject);
         return Ok(outcome);
@@ -444,11 +504,27 @@ async fn review(
         .ok()
         .and_then(|whole| whole.latest_request)
     });
-    let changed = changes::since(
-        &subject.root,
-        subject.checkpoint_commit.as_deref(),
-        &reviewer::private_under(&subject.root, launcher.state_dir()),
-    );
+    let private = reviewer::private_under(&subject.root, launcher.state_dir());
+    let changed = match subject.kind {
+        workspace::Kind::Git => changes::since(
+            &subject.root,
+            subject.checkpoint_commit.as_deref(),
+            &private,
+        ),
+        workspace::Kind::Dir => {
+            let (changed, updates) = shadow::changes(
+                conn,
+                &subject.workspace_id,
+                &subject.root,
+                &subject.cwd,
+                &activity.written,
+                &private,
+            )?;
+            outcome.shadows = updates;
+            changed
+        }
+        workspace::Kind::Transcript => None,
+    };
     if !subject.focus_pinned
         && let Some(preset) = switch_focus(conn, &subject, changed.as_ref(), started_at)?
     {
@@ -470,7 +546,8 @@ async fn review(
                 .to_owned(),
         );
     }
-    let root_text = subject.root.to_string_lossy().into_owned();
+    let kind = subject.kind;
+    let workspace_text = describe(kind, &subject.root);
     let focus = subject.focus.clone();
     let focus_text = subject.focus_text.clone();
     let (trigger, turn_running) = match request.kind {
@@ -495,7 +572,7 @@ async fn review(
                 trigger,
                 turn_running,
                 focus: &focus,
-                workspace_root: &root_text,
+                workspace: &workspace_text,
                 scope: "the whole workspace",
                 notes: &notes,
                 carry,
@@ -505,10 +582,7 @@ async fn review(
                 activity: &activity.lines,
                 changes: changed.as_ref(),
             },
-            &body::Limits {
-                total: settings.max_input_kib as usize * 1024,
-                ..body::Limits::default()
-            },
+            &limits(&settings, kind),
         );
         let focus = prompt::Focus {
             preset: focus::Preset::parse(&focus),
@@ -555,15 +629,25 @@ async fn review_oneoff(
         Ok(scope) => scope,
         Err(error) => return Ok(Outcome::failed("other", &error)),
     };
-    let found: Option<(String, String, i64)> = conn
+    type Found = (String, String, i64, String, String);
+    let found: Option<Found> = conn
         .query_row(
-            "SELECT s.transcript_path, w.root, s.started_at FROM sessions s, workspaces w
-             WHERE s.provider = ?1 AND s.session_id = ?2 AND w.id = ?3 AND w.root IS NOT NULL",
+            "SELECT s.transcript_path, coalesce(w.root, s.cwd), s.started_at, w.kind, s.cwd
+             FROM sessions s, workspaces w
+             WHERE s.provider = ?1 AND s.session_id = ?2 AND w.id = ?3",
             params![oneoff.provider, oneoff.session_id, oneoff.workspace_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((transcript_path, root, session_started)) = found else {
+    let Some((transcript_path, root, session_started, kind, cwd)) = found else {
         return Ok(Outcome::failed(
             "other",
             "The session or its workspace is gone.",
@@ -571,6 +655,16 @@ async fn review_oneoff(
     };
     let transcript_path = PathBuf::from(transcript_path);
     let root = PathBuf::from(root);
+    let cwd = PathBuf::from(cwd);
+    let kind = workspace::Kind::parse(&kind).unwrap_or(workspace::Kind::Git);
+    if kind != workspace::Kind::Git
+        && !matches!(scope, oneoff::Scope::SinceLast | oneoff::Scope::Transcript)
+    {
+        return Ok(Outcome::failed(
+            "other",
+            "This scope needs a Git workspace.",
+        ));
+    }
     let settings = workspace::settings(conn, config_dir, &oneoff.workspace_id);
     let timeout = millis("SEGUIMI_REVIEW_TIMEOUT_MS", settings.review_timeout_s);
     let host = Provider::parse(&oneoff.provider).unwrap_or(Provider::Claude);
@@ -592,6 +686,11 @@ async fn review_oneoff(
                 )
                 .optional()?;
             match latest {
+                // A plain dir's changes come from the files the activity wrote.
+                Some((_, offset, anchor)) if kind != workspace::Kind::Git => {
+                    (None, Some((offset.max(0) as u64, anchor)))
+                }
+                None if kind != workspace::Kind::Git => (None, Some((0, None))),
                 Some((checkpoint, offset, anchor)) => (
                     changes::since(&root, checkpoint.as_deref(), &private),
                     Some((offset.max(0) as u64, anchor)),
@@ -654,6 +753,20 @@ async fn review_oneoff(
         .unwrap_or_default(),
         None => transcript::Activity::default(),
     };
+    let changed = if kind == workspace::Kind::Dir && scope == oneoff::Scope::SinceLast {
+        // Seen, not saved: a follower's next review still shows it.
+        shadow::changes(
+            conn,
+            &oneoff.workspace_id,
+            &root,
+            &cwd,
+            &activity.written,
+            &reviewer::private_under(&root, launcher.state_dir()),
+        )?
+        .0
+    } else {
+        changed
+    };
     let latest_request = activity.latest_request.clone().or_else(|| {
         transcript::read(host, &transcript_path, 0, transcript::Options::default())
             .ok()
@@ -694,6 +807,8 @@ async fn review_oneoff(
         session_id: oneoff.session_id.clone(),
         conversation: None,
         scope: Some(scope.as_string()),
+        kind,
+        cwd,
     };
     let mut outcome = Outcome {
         outcome: "skipped",
@@ -708,6 +823,7 @@ async fn review_oneoff(
         warnings: Vec::new(),
         reached: None,
         subject: None,
+        shadows: Vec::new(),
     };
     if changed.is_none() && activity.lines.is_empty() && notes.is_empty() {
         outcome
@@ -717,7 +833,7 @@ async fn review_oneoff(
         return Ok(outcome);
     }
     let (open, closed) = items::for_review(conn, &oneoff.workspace_id, "", started_at)?;
-    let root_text = root.to_string_lossy().into_owned();
+    let workspace_text = describe(kind, &root);
     let described = scope.describe();
     let build = |_carry: bool| {
         let built = body::build(
@@ -725,7 +841,7 @@ async fn review_oneoff(
                 trigger: "someone asked for a review",
                 turn_running: false,
                 focus: &focus,
-                workspace_root: &root_text,
+                workspace: &workspace_text,
                 scope: &described,
                 notes: &notes,
                 carry: true,
@@ -735,10 +851,7 @@ async fn review_oneoff(
                 activity: &activity.lines,
                 changes: changed.as_ref(),
             },
-            &body::Limits {
-                total: settings.max_input_kib as usize * 1024,
-                ..body::Limits::default()
-            },
+            &limits(&settings, kind),
         );
         let focus = prompt::Focus {
             preset: focus::Preset::parse(&focus),
@@ -1004,7 +1117,11 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
                  WHERE provider = ?1 AND session_id = ?2",
                 params![subject.provider, subject.session_id],
             )?;
+            shadow::save(&tx, &subject.workspace_id, &outcome.shadows, now)?;
         }
+        // A review skipped with no place to reach, such as outside the
+        // workspace, leaves the follower as it was.
+        _ if state != "failed" => {}
         _ => {
             let kind = failure::Kind::parse(outcome.failure_kind.unwrap_or("other"));
             let failures: Option<i64> = tx

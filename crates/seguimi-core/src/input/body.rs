@@ -64,7 +64,8 @@ pub struct Parts<'a> {
     pub trigger: &'a str,
     pub turn_running: bool,
     pub focus: &'a str,
-    pub workspace_root: &'a str,
+    /// The workspace, such as "the Git repository at /repo".
+    pub workspace: &'a str,
     /// What the review covers, such as "the whole workspace".
     pub scope: &'a str,
     /// More lines for the header, such as a transcript that was replaced.
@@ -248,7 +249,7 @@ fn render(parts: &Parts<'_>, limits: &Limits, room: Room) -> Rendered {
     let mut cuts = Vec::new();
 
     let mut header = format!(
-        "Trigger: {}. The turn {}. Focus: {}. Workspace: the Git repository at {}. Scope: {}.\n",
+        "Trigger: {}. The turn {}. Focus: {}. Workspace: {}. Scope: {}.\n",
         parts.trigger,
         if parts.turn_running {
             "is still running"
@@ -256,7 +257,7 @@ fn render(parts: &Parts<'_>, limits: &Limits, room: Room) -> Rendered {
             "has ended"
         },
         parts.focus,
-        parts.workspace_root,
+        parts.workspace,
         parts.scope,
     );
     for note in parts.notes {
@@ -448,7 +449,7 @@ mod tests {
             trigger: "a turn ended",
             turn_running: false,
             focus: "general",
-            workspace_root: "/repo",
+            workspace: "the Git repository at /repo",
             scope: "the whole workspace",
             notes: &[],
             carry: false,
