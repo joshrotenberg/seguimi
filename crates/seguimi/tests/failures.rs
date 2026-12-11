@@ -4,7 +4,10 @@
 
 mod common;
 
-use std::fs;
+use std::{
+    fs, thread,
+    time::{Duration, Instant},
+};
 
 use common::{DONE, Machine, USER, wait_for};
 
@@ -30,9 +33,11 @@ fn set_clock(machine: &mut Machine, offset_ms: i64) {
 /// Ends a turn, with the machine's clock, and waits until the worker is done
 /// with everything that is due.
 fn turn(machine: &Machine) {
-    // A worker that is still there runs on the clock it started with.
+    // A worker that is still there runs on the clock it started with. It
+    // removes its pid file just before it lets go of the lock, so wait for
+    // the process itself.
     let pid = machine.state().join("worker.pid");
-    wait_for("the last worker to exit", || !pid.exists());
+    exited(&pid);
     machine.say(&[DONE]);
     assert!(
         machine
@@ -46,14 +51,42 @@ fn turn(machine: &Machine) {
         .iter()
         .find(|(name, _)| *name == "SEGUIMI_CLOCK_OFFSET_MS")
         .map_or(0, |(_, offset)| offset.parse::<i64>().unwrap());
-    wait_for("the due work to be done", || {
-        machine.count(&format!(
-            "SELECT count(*) FROM requests WHERE state = 'running'
-               OR (state = 'queued' AND not_before
-                   <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) + {offset})"
-        )) == 0
+    // On a timeout, the panic shows the queue.
+    let due = format!(
+        "SELECT count(*) FROM requests WHERE state = 'running'
+           OR (state = 'queued' AND not_before
+               <= CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) + {offset})"
+    );
+    let started = Instant::now();
+    while machine.count(&due) > 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "timed out waiting for the due work. offset {offset}, worker {:?}, requests {}",
+            fs::read_to_string(&pid).ok(),
+            machine.text(
+                "SELECT group_concat(state || ' ' || kind || ' ' || not_before || ' '
+                   || coalesce(claimed_by, '-'), ', ') FROM requests"
+            ),
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    exited(&pid);
+}
+
+/// Waits until the worker named in `pid_file` is gone.
+fn exited(pid_file: &std::path::Path) {
+    let Ok(pid) = fs::read_to_string(pid_file) else {
+        return;
+    };
+    let pid = pid.split_whitespace().next().unwrap_or_default().to_owned();
+    wait_for("the worker to exit", || {
+        !std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
     });
-    wait_for("the worker to exit", || !pid.exists());
 }
 
 fn follower(machine: &Machine) -> String {
