@@ -63,6 +63,27 @@ pub struct FollowerSpec {
     /// `None` is `defaults.reviewer`.
     pub reviewer: Option<String>,
     pub label: Option<String>,
+    /// `Some(None)` is off; `None` is `defaults.trigger_tools`.
+    pub trigger_tools: Option<Option<i64>>,
+}
+
+/// A `trigger_tools` argument: a count from 1 to 10000 (also as text, as the
+/// CLI gives it), or `off`.
+pub fn trigger_tools_arg(value: &serde_json::Value) -> Option<Option<i64>> {
+    match value {
+        serde_json::Value::String(off) if off == "off" => Some(None),
+        serde_json::Value::String(text) => trigger_tools(&Value::Integer(text.parse().ok()?)),
+        serde_json::Value::Number(number) => trigger_tools(&Value::Integer(number.as_i64()?)),
+        _ => None,
+    }
+}
+
+/// A `trigger_tools` value: a count from 1 to 10000, or `off`.
+pub fn trigger_tools(value: &Value) -> Option<Option<i64>> {
+    match value {
+        Value::String(off) if off == "off" => Some(None),
+        _ => Some(Some(int(value, 1, 10_000)?)),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,12 +311,7 @@ fn apply(
             }
             settings.focus = focus.to_owned();
         }
-        ("defaults", "trigger_tools") => {
-            settings.trigger_tools = match value {
-                Value::String(off) if off == "off" => None,
-                _ => Some(int(value, 1, 10_000)?),
-            }
-        }
+        ("defaults", "trigger_tools") => settings.trigger_tools = trigger_tools(value)?,
         ("defaults", "fresh_after") => settings.fresh_after = int(value, 1, 1000)?,
         ("defaults", "gate") => settings.gate = value.as_bool()?,
         ("reviewer.claude", "model") => settings.claude_model = text(value)?,
@@ -382,11 +398,18 @@ fn follower_specs(value: &Value) -> Result<Vec<FollowerSpec>, String> {
                     "label must be a word of at most {MAX_LABEL_CHARS} characters"
                 ));
             }
+            let trigger = match table.get("trigger_tools") {
+                None => None,
+                Some(value) => {
+                    Some(trigger_tools(value).ok_or("trigger_tools must be a count or off")?)
+                }
+            };
             Ok(FollowerSpec {
                 focus,
                 focus_text,
                 reviewer,
                 label,
+                trigger_tools: trigger,
             })
         })
         .collect()
@@ -694,6 +717,7 @@ mod tests {
                     focus: "writing".to_owned(),
                     reviewer: Some("claude".to_owned()),
                     label: Some("docs".to_owned()),
+                    trigger_tools: Some(None),
                     ..FollowerSpec::default()
                 },
             ]

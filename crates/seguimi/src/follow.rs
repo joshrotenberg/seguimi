@@ -37,6 +37,10 @@ pub struct Args {
     /// A short name for this follower, shown in its lines.
     #[arg(long)]
     label: Option<String>,
+    /// Review mid-turn after this many tool calls, or off. The default comes
+    /// from config (15).
+    #[arg(long)]
+    trigger_tools: Option<String>,
 }
 
 /// What a follow asks for.
@@ -46,6 +50,8 @@ pub struct Want<'a> {
     pub focus_text: Option<&'a str>,
     pub reviewer: Option<&'a str>,
     pub label: Option<&'a str>,
+    /// A count or `off`.
+    pub trigger_tools: Option<serde_json::Value>,
 }
 
 /// A follow request, checked.
@@ -55,6 +61,8 @@ pub struct Spec {
     pub focus_text: Option<String>,
     pub reviewer: Option<String>,
     pub label: Option<String>,
+    /// `Some(None)` is off; `None` is the config default.
+    pub trigger_tools: Option<Option<i64>>,
 }
 
 impl Want<'_> {
@@ -77,11 +85,19 @@ impl Want<'_> {
             )
             .into());
         }
+        let trigger_tools = match &self.trigger_tools {
+            None => None,
+            Some(value) => Some(
+                config::trigger_tools_arg(value)
+                    .ok_or("trigger_tools is a count from 1 to 10000, or off")?,
+            ),
+        };
         Ok(Spec {
             focus,
             focus_text,
             reviewer: self.reviewer.map(str::to_owned),
             label: self.label.map(str::to_owned),
+            trigger_tools,
         })
     }
 }
@@ -93,6 +109,7 @@ impl From<&config::FollowerSpec> for Spec {
             focus_text: spec.focus_text.clone(),
             reviewer: spec.reviewer.clone(),
             label: spec.label.clone(),
+            trigger_tools: spec.trigger_tools,
         }
     }
 }
@@ -124,6 +141,7 @@ pub fn run(args: &Args) -> Result<()> {
         focus_text: args.focus_text.as_deref(),
         reviewer: args.reviewer.as_deref(),
         label: args.label.as_deref(),
+        trigger_tools: args.trigger_tools.clone().map(serde_json::Value::String),
     };
     println!("{}", follow(&crate::state_dir()?, session, &want)?.text());
     Ok(())
@@ -177,6 +195,7 @@ pub fn follow_session(
             session.cwd.display()
         )
     })?;
+    let settings = workspace::settings(conn, config::dir().as_deref(), &workspace.id);
     let state = changes::state(&workspace.root);
     // Reviews cover what the session does from here on.
     let (offset, anchor) = transcript::end(&session.transcript_path).unwrap_or_default();
@@ -194,6 +213,8 @@ pub fn follow_session(
             focus_text: spec.focus_text.as_deref(),
             reviewer: spec.reviewer.as_deref(),
             label: spec.label.as_deref(),
+            trigger_tools: spec.trigger_tools.unwrap_or(settings.trigger_tools),
+            trigger_set: spec.trigger_tools.is_some(),
         },
         now,
     )?;

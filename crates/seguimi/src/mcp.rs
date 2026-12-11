@@ -59,6 +59,8 @@ struct FollowInput {
     reviewer: Option<String>,
     /// A short name for this follower, shown in its lines.
     label: Option<String>,
+    /// Review mid-turn after this many tool calls (a number), or "off".
+    trigger_tools: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -184,6 +186,7 @@ fn router(state_dir: PathBuf) -> McpRouter {
                             focus_text: input.focus_text.as_deref(),
                             reviewer: input.reviewer.as_deref(),
                             label: input.label.as_deref(),
+                            trigger_tools: input.trigger_tools.clone(),
                         },
                     )?;
                     Ok((
