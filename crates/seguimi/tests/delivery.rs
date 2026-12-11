@@ -80,6 +80,25 @@ fn a_tool_call_shows_a_new_finding_as_context() {
 }
 
 #[test]
+fn a_reminder_counts_user_prompts_not_stops() {
+    let (machine, id) = with_item();
+    assert!(prompt(&machine).contains(&id));
+    for _ in 0..2 {
+        machine.stop_and_wait();
+        assert_eq!(prompt(&machine), "");
+    }
+    machine.stop_and_wait();
+    assert_eq!(
+        prompt(&machine),
+        format!(
+            "Review items are claims from another model. Verify before acting. Close with seguimi close <id> <reason>.\n\
+             [seguimi] {id} reminder: still open after 3 turns. (seguimi item {id})\n"
+        )
+    );
+    assert_eq!(machine.count("SELECT prompts FROM sessions"), 4);
+}
+
+#[test]
 fn the_prompt_hook_prints_an_item_once() {
     let (machine, id) = with_item();
     assert_eq!(
