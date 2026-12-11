@@ -33,11 +33,9 @@ fn set_clock(machine: &mut Machine, offset_ms: i64) {
 /// Ends a turn, with the machine's clock, and waits until the worker is done
 /// with everything that is due.
 fn turn(machine: &Machine) {
-    // A worker that is still there runs on the clock it started with. It
-    // removes its pid file just before it lets go of the lock, so wait for
-    // the process itself.
+    // A worker that is still there runs on the clock it started with.
     let pid = machine.state().join("worker.pid");
-    exited(&pid);
+    quiet(machine);
     machine.say(&[DONE]);
     assert!(
         machine
@@ -71,6 +69,30 @@ fn turn(machine: &Machine) {
         thread::sleep(Duration::from_millis(20));
     }
     exited(&pid);
+}
+
+/// Waits until no worker runs or is about to: the lock stays free for a
+/// while. A worker that a hook started can take a moment to take the lock,
+/// and one that leaves removes its pid file just before it lets go.
+fn quiet(machine: &Machine) {
+    let pid = machine.state().join("worker.pid");
+    let lock = machine.state().join("worker.lock");
+    let started = Instant::now();
+    let mut free_since = Instant::now();
+    loop {
+        let held = fs::File::open(&lock).is_ok_and(|file| file.try_lock().is_err());
+        if held || pid.exists() {
+            exited(&pid);
+            free_since = Instant::now();
+        } else if free_since.elapsed() > Duration::from_millis(300) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a worker did not stop"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Waits until the worker named in `pid_file` is gone.

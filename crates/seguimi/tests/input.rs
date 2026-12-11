@@ -88,7 +88,11 @@ fn a_large_session_is_cut_to_the_cap_and_the_cuts_are_recorded() {
         "Changed and not shown, because seguimi withholds these files: .env\n",
         "## Latest user request\nRename parse_price to parse_amount.",
     ] {
-        assert!(prompt.contains(part), "missing {part:?}");
+        assert!(
+            prompt.contains(part),
+            "missing {part:?} in\n{}",
+            &prompt[prompt.find("## Activity").unwrap_or(0)..]
+        );
     }
     assert!(!prompt.contains("assistant: step 00.00 "));
     assert!(!prompt.contains("hunter2"));
