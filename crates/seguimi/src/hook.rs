@@ -12,9 +12,11 @@ use std::{
 };
 
 use seguimi_core::{
+    config,
     db::{self, Access, Db},
     delivery, follower, ids, process, queue,
     session::{self, Provider, Seen},
+    workspace,
 };
 use serde::Deserialize;
 
@@ -38,6 +40,25 @@ struct Payload {
     agent_id: Option<String>,
     /// The tool of a `PostToolUse` event.
     tool_name: Option<String>,
+}
+
+/// Follows a new session when the config says so.
+fn follow_by_config(
+    conn: &rusqlite::Connection,
+    provider: Provider,
+    session_id: &str,
+    cwd: &std::path::Path,
+    headless: bool,
+    now: i64,
+) -> Option<()> {
+    let (key, root) = workspace::git_key(cwd)?;
+    let settings = config::workspace(config::dir().as_deref(), &root, &key);
+    if !config::follows(&settings, &root) || (headless && settings.skip_headless) {
+        return None;
+    }
+    let session = session::find(conn, provider, session_id).ok()??;
+    crate::follow::follow_session(conn, &session, now).ok()?;
+    Some(())
 }
 
 pub fn run(provider: Provider) {
@@ -88,6 +109,7 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
     let mut db = Db::open(&state_dir.join(db::FILE_NAME), Access::Hook).ok()?;
     let now = ids::now_ms();
     let tx = db.write().ok()?;
+    let host = process::host();
     session::upsert(
         &tx,
         &Seen {
@@ -95,7 +117,7 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
             session_id: &payload.session_id,
             transcript_path: &transcript_path,
             cwd: &payload.cwd,
-            host: process::host(),
+            host,
             start,
         },
         now,
@@ -116,6 +138,23 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
         // printed only once it has committed.
         output = delivery::prompt(&tx, provider, &payload.session_id, now).ok()?;
     } else if start {
+        let headless = host
+            .and_then(|host| process::args(host.pid))
+            .is_some_and(|args| process::headless(provider == Provider::Codex, &args));
+        if headless {
+            session::mark_headless(&tx, provider, &payload.session_id).ok()?;
+        }
+        // A session that had followers, even stopped ones, keeps what it chose.
+        if !follower::any(&tx, provider, &payload.session_id).ok()? {
+            follow_by_config(
+                &tx,
+                provider,
+                &payload.session_id,
+                &payload.cwd,
+                headless,
+                now,
+            );
+        }
         let lines: Vec<String> = follower::active(&tx, provider, &payload.session_id)
             .ok()?
             .iter()

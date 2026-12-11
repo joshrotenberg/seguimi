@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use rusqlite::Connection;
+
 use seguimi_core::{
     follower, ids,
     input::{changes, transcript},
@@ -52,15 +54,35 @@ pub fn run(args: &Args) -> Result<()> {
 /// Follows the named session, or the one that this process runs in.
 pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Followed> {
     let db = crate::open_db(state_dir)?;
-    let conn = db.conn();
-    let session = match session {
+    let session = find(db.conn(), session)?;
+    follow_session(db.conn(), &session, ids::now_ms())
+}
+
+/// A reviewer's own session is never followed, and neither are the sessions
+/// it would start.
+pub fn refuse_in_reviewer() -> Result<()> {
+    if crate::in_reviewer() {
+        return Err(
+            "this runs inside a seguimi reviewer, whose sessions are never followed".into(),
+        );
+    }
+    Ok(())
+}
+
+/// The named session, or the one that this process runs in.
+pub fn find(conn: &Connection, session: Option<(Provider, &str)>) -> Result<session::Session> {
+    refuse_in_reviewer()?;
+    Ok(match session {
         Some((provider, id)) => session::find(conn, provider, id)?
             .ok_or_else(|| format!("no session {id}. Its SessionStart hook has not run."))?,
         None => session::find_by_host(conn, process::ancestor_identities())?.ok_or(
             "no session found for this process. Run it inside a host session, or pass --session.",
         )?,
-    };
-    let now = ids::now_ms();
+    })
+}
+
+/// Follows a session: its Git workspace, from what it does next.
+pub fn follow_session(conn: &Connection, session: &session::Session, now: i64) -> Result<Followed> {
     let workspace = workspace::resolve_git(conn, &session.cwd, now)?.ok_or_else(|| {
         format!(
             "{} is not in a Git repository. Only Git workspaces can be followed for now.",

@@ -36,7 +36,7 @@ fn follow_binds_to_the_session_of_its_host_and_pins_the_repository() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "[seguimi] following: codex reviewer, general focus.\n"
+        "[seguimi] following: codex reviewer, general focus. seguimi unfollow to stop.\n"
     );
     let (session, focus, reviewer, state, commit, offset, key): (
         String,
@@ -90,7 +90,7 @@ fn follow_binds_to_the_session_of_its_host_and_pins_the_repository() {
     assert_eq!(start.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&start.stdout),
-        "[seguimi] following: codex reviewer, general focus.\n"
+        "[seguimi] following: codex reviewer, general focus. seguimi unfollow to stop.\n"
     );
 }
 

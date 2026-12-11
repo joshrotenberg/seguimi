@@ -12,7 +12,9 @@ use tower_mcp::{
 };
 
 use crate::{
-    Result, follow,
+    Result,
+    controls::{self, Control},
+    follow,
     items::{self, State},
 };
 
@@ -48,6 +50,20 @@ struct CloseInput {
 
 #[derive(Deserialize, JsonSchema)]
 struct FollowInput {}
+
+#[derive(Deserialize, JsonSchema)]
+struct FocusInput {
+    /// Only the follower with this focus. Without it, all of them.
+    focus: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PauseInput {
+    /// How long, 1 to 480.
+    minutes: i64,
+    /// Only the follower with this focus. Without it, all of them.
+    focus: Option<String>,
+}
 
 /// A result as both text and structured content. An error is one line.
 fn respond(result: Result<(String, Value)>) -> tower_mcp::Result<CallToolResult> {
@@ -139,6 +155,7 @@ fn router(state_dir: PathBuf) -> McpRouter {
             }
         })
         .build();
+    let follow_dir = state_dir.clone();
     let follow_tool = ToolBuilder::new("follow")
         .description(
             "Add an independent reviewer to this session. Call it only if the user or the \
@@ -146,7 +163,7 @@ fn router(state_dir: PathBuf) -> McpRouter {
         )
         .idempotent()
         .handler(move |_: FollowInput| {
-            let dir = state_dir.clone();
+            let dir = follow_dir.clone();
             async move {
                 respond((|| {
                     let followed = follow::follow(&dir, None)?;
@@ -162,7 +179,60 @@ fn router(state_dir: PathBuf) -> McpRouter {
             }
         })
         .build();
+    let dir = state_dir.clone();
+    let unfollow_tool = ToolBuilder::new("unfollow")
+        .description("Stop the reviewers of this session. Config does not follow it again.")
+        .idempotent()
+        .handler(move |input: FocusInput| {
+            let dir = dir.clone();
+            async move {
+                respond(controls::apply(
+                    &dir,
+                    None,
+                    input.focus.as_deref(),
+                    &Control::Unfollow,
+                ))
+            }
+        })
+        .build();
+    let dir = state_dir.clone();
+    let pause_tool = ToolBuilder::new("pause")
+        .description("Pause the reviewers of this session for some minutes.")
+        .idempotent()
+        .handler(move |input: PauseInput| {
+            let dir = dir.clone();
+            async move {
+                respond(controls::apply(
+                    &dir,
+                    None,
+                    input.focus.as_deref(),
+                    &Control::Pause {
+                        minutes: input.minutes,
+                    },
+                ))
+            }
+        })
+        .build();
+    let dir = state_dir.clone();
+    let resume_tool = ToolBuilder::new("resume")
+        .description("Resume paused reviewers of this session.")
+        .idempotent()
+        .handler(move |input: FocusInput| {
+            let dir = dir.clone();
+            async move {
+                respond(controls::apply(
+                    &dir,
+                    None,
+                    input.focus.as_deref(),
+                    &Control::Resume,
+                ))
+            }
+        })
+        .build();
     base.tool(items_tool)
+        .tool(unfollow_tool)
+        .tool(pause_tool)
+        .tool(resume_tool)
         .tool(item_tool)
         .tool(close_tool)
         .tool(follow_tool)

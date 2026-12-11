@@ -7,6 +7,7 @@
 //! deny-rule import of the previous build. They are not compiled until the
 //! Claude reviewer is wired in.
 
+pub mod config;
 pub mod db;
 pub mod delivery;
 pub mod failure;

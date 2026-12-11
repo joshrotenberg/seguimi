@@ -4,12 +4,38 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
 
-use crate::{git, ids};
+use crate::{config, git, ids};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workspace {
     pub id: String,
     pub root: PathBuf,
+}
+
+/// The settings of a workspace, by its ID: the user's alone when it is gone
+/// or has no root.
+pub fn settings(conn: &Connection, config_dir: Option<&Path>, id: &str) -> config::Settings {
+    let found: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT root, key FROM workspaces WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok();
+    match found {
+        Some((Some(root), key)) => config::workspace(config_dir, Path::new(&root), &key),
+        _ => config::user(config_dir),
+    }
+}
+
+/// The key of a Git workspace for `cwd`, and its root, without touching the
+/// database.
+pub fn git_key(cwd: &Path) -> Option<(String, PathBuf)> {
+    let repository = git::repository(cwd)?;
+    Some((
+        repository.common_dir.to_string_lossy().into_owned(),
+        repository.root,
+    ))
 }
 
 /// The workspace of the repository that contains `cwd`, created on first use.

@@ -37,7 +37,7 @@ fn renamed() -> Machine {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "[seguimi] following: claude reviewer, general focus.\n"
+        "[seguimi] following: claude reviewer, general focus. seguimi unfollow to stop.\n"
     );
     fs::write(
         machine.repo().join("src/price.rs"),

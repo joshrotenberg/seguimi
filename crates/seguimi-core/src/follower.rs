@@ -19,7 +19,7 @@ impl Follower {
     /// The line a session gets when it is followed.
     pub fn line(&self) -> String {
         format!(
-            "[seguimi] following: {} reviewer, {} focus.",
+            "[seguimi] following: {} reviewer, {} focus. seguimi unfollow to stop.",
             self.reviewer.as_str(),
             self.focus
         )
@@ -101,6 +101,122 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
         ],
     )?;
     Ok((follower(id), false))
+}
+
+/// The longest pause, in minutes.
+pub const MAX_PAUSE_MINUTES: i64 = 480;
+
+/// Whether the session ever had a follower, in any state. A session that
+/// was unfollowed keeps its stopped followers, so config does not follow it
+/// again.
+pub fn any(conn: &Connection, provider: Provider, session_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM followers WHERE provider = ?1 AND session_id = ?2)",
+        params![provider.as_str(), session_id],
+        |row| row.get(0),
+    )
+}
+
+/// Makes followers whose pause has ended active again.
+pub fn wake(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE followers SET state = 'active', paused_until = NULL, updated_at = ?1
+         WHERE state = 'paused' AND paused_until IS NOT NULL AND paused_until <= ?1",
+        [now],
+    )
+}
+
+/// Stops the session's followers, of one focus or all. Their queued
+/// requests are dropped. Returns how many stopped.
+pub fn unfollow(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+    focus: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    let ids = select(conn, provider, session_id, focus, "state != 'stopped'")?;
+    for id in &ids {
+        conn.execute(
+            "UPDATE followers SET state = 'stopped', paused_until = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![id, now],
+        )?;
+        conn.execute(
+            "UPDATE requests SET state = 'skipped' WHERE follower_id = ?1 AND state = 'queued'",
+            [id],
+        )?;
+    }
+    Ok(ids.len())
+}
+
+/// Pauses the session's followers that are not stopped until `until`.
+/// Queued requests wait for it. Returns how many paused.
+pub fn pause(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+    focus: Option<&str>,
+    until: i64,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    let ids = select(conn, provider, session_id, focus, "state != 'stopped'")?;
+    for id in &ids {
+        conn.execute(
+            "UPDATE followers SET state = 'paused', paused_until = ?2, updated_at = ?3
+             WHERE id = ?1",
+            params![id, until, now],
+        )?;
+        conn.execute(
+            "UPDATE requests SET not_before = max(not_before, ?2)
+             WHERE follower_id = ?1 AND state = 'queued' AND kind != 'now'",
+            params![id, until],
+        )?;
+    }
+    Ok(ids.len())
+}
+
+/// Makes the session's paused followers active, whatever paused them, and
+/// clears their back-off. Returns how many resumed.
+pub fn resume(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+    focus: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    let ids = select(conn, provider, session_id, focus, "state = 'paused'")?;
+    for id in &ids {
+        conn.execute(
+            "UPDATE followers SET state = 'active', paused_until = NULL, failures_in_row = 0,
+               backoff_until = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![id, now],
+        )?;
+        conn.execute(
+            "UPDATE requests SET not_before = ?2 WHERE follower_id = ?1 AND state = 'queued'",
+            params![id, now],
+        )?;
+    }
+    Ok(ids.len())
+}
+
+fn select(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+    focus: Option<&str>,
+    state: &str,
+) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(&format!(
+        "SELECT id FROM followers
+         WHERE provider = ?1 AND session_id = ?2 AND (?3 IS NULL OR focus = ?3) AND {state}
+         ORDER BY created_at, id"
+    ))?
+    .query_map(params![provider.as_str(), session_id, focus], |row| {
+        row.get(0)
+    })?
+    .collect()
 }
 
 /// The session's active followers, oldest first.
