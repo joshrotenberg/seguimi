@@ -122,7 +122,7 @@ pub fn count_tool_call(
 /// Starts a turn: its counts begin at zero.
 pub fn start_turn(conn: &Connection, provider: Provider, session_id: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE sessions SET turn_tool_calls = 0, turn_own_calls = 0
+        "UPDATE sessions SET turn_tool_calls = 0, turn_own_calls = 0, prompts = prompts + 1
          WHERE provider = ?1 AND session_id = ?2",
         params![provider.as_str(), session_id],
     )?;

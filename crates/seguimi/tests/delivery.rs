@@ -45,6 +45,41 @@ fn prompt(machine: &Machine) -> String {
 }
 
 #[test]
+fn a_tool_call_shows_a_new_finding_as_context() {
+    let (machine, id) = with_item();
+    let output = stdout(&machine.hook(&machine.payload("claude-post-tool-use")));
+    let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    assert_eq!(
+        value["hookSpecificOutput"]["additionalContext"],
+        format!(
+            "Review items are claims from another model. Verify before acting. Close with seguimi close <id> <reason>.\n\
+             [seguimi] {id} order.rs:2 The caller still uses the old name. (seguimi item {id})"
+        )
+    );
+    // Shown once: not by the next call, nor by the prompt.
+    assert_eq!(
+        stdout(&machine.hook(&machine.payload("claude-post-tool-use"))),
+        ""
+    );
+    assert_eq!(prompt(&machine), "");
+
+    // A new session start counts it, and items filters by kind.
+    let start = stdout(&machine.hook(&machine.payload("claude-session-start")));
+    assert!(
+        start.ends_with("[seguimi] 1 open finding here (seguimi items)\n"),
+        "{start}"
+    );
+    let list = |kind: &str| {
+        let mut command = machine.command(&["items", "--kind", kind]);
+        command.current_dir(machine.repo());
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    };
+    assert!(list("finding").starts_with(&format!("{id} open finding")));
+    assert_eq!(list("note"), "No open items.\n");
+}
+
+#[test]
 fn the_prompt_hook_prints_an_item_once() {
     let (machine, id) = with_item();
     assert_eq!(
@@ -105,7 +140,9 @@ fn hooks_at_the_same_time_print_an_item_once() {
     let mut lines: Vec<&str> = outputs
         .iter()
         .flat_map(|output| output.lines())
-        .filter(|line| line.starts_with("[seguimi] s-"))
+        // Each hook is a prompt, so later ones remind of what earlier ones
+        // printed.
+        .filter(|line| line.starts_with("[seguimi] s-") && !line.contains(" reminder: "))
         .collect();
     // Three lines per follower at a time, so two hooks printed the five.
     assert_eq!(lines.len(), 5, "{outputs:?}");
@@ -115,7 +152,10 @@ fn hooks_at_the_same_time_print_an_item_once() {
     for line in outputs.iter().flat_map(|output| output.lines()) {
         assert!(line.chars().count() <= 150, "{line}");
     }
-    assert_eq!(machine.count("SELECT count(*) FROM deliveries"), 5);
+    assert_eq!(
+        machine.count("SELECT count(*) FROM deliveries WHERE channel = 'prompt'"),
+        5
+    );
     assert_eq!(prompt(&machine), "");
 }
 

@@ -207,15 +207,15 @@ fn room_at(
     })
 }
 
-/// When the gates let this request run: now, or a later time. A follower
-/// that waits to be resumed never lets it.
+/// When the gates let this request run: now, or a later time, with the gate
+/// that holds it. A follower that waits to be resumed never lets it.
 fn due_at(
     conn: &Connection,
     follower_id: &str,
     kind: Kind,
     now: i64,
     caps: &dyn Fn(&str) -> Caps,
-) -> rusqlite::Result<i64> {
+) -> rusqlite::Result<(i64, &'static str)> {
     let (state, paused_until, backoff_until, workspace, wrong_streak): (
         String,
         Option<i64>,
@@ -240,10 +240,10 @@ fn due_at(
     let global = room_at(conn, None, caps.global, now)?;
     // A review that someone asked for waits only for the global cap.
     if kind == Kind::Now {
-        return Ok(global);
+        return Ok((global, "budget"));
     }
     if state == "paused" && paused_until.is_none() {
-        return Ok(UNTIL_RESUMED);
+        return Ok((UNTIL_RESUMED, "paused"));
     }
     let workspace = room_at(conn, Some(&workspace), caps.workspace, now)?;
     // A slowed follower waits the gap after its last review.
@@ -258,15 +258,15 @@ fn due_at(
         now
     };
     Ok([
-        global,
-        workspace,
-        paused_until.unwrap_or(now),
-        backoff_until.unwrap_or(now),
-        slowed,
+        (global, "budget"),
+        (workspace, "budget"),
+        (paused_until.unwrap_or(now), "paused"),
+        (backoff_until.unwrap_or(now), "backoff"),
+        (slowed, "slowdown"),
     ]
     .into_iter()
-    .max()
-    .unwrap_or(now))
+    .max_by_key(|(at, _)| *at)
+    .unwrap_or((now, "budget")))
 }
 
 /// Takes the strongest due request that its gates let run. A request that a
@@ -305,7 +305,7 @@ pub fn claim_with(
         let at = room_at(conn, None, caps("").global, now)?;
         if at > now {
             conn.execute(
-                "UPDATE requests SET not_before = ?2 WHERE id = ?1",
+                "UPDATE requests SET not_before = ?2, held = 'budget' WHERE id = ?1",
                 params![id, at],
             )?;
         } else {
@@ -337,11 +337,11 @@ pub fn claim_with(
         .collect::<rusqlite::Result<_>>()?;
     for (id, follower_id, kind) in due {
         let kind = Kind::parse(&kind).unwrap_or(Kind::Stop);
-        let at = due_at(conn, &follower_id, kind, now, caps)?;
+        let (at, held) = due_at(conn, &follower_id, kind, now, caps)?;
         if at > now {
             conn.execute(
-                "UPDATE requests SET not_before = ?2 WHERE id = ?1",
-                params![id, at],
+                "UPDATE requests SET not_before = ?2, held = ?3 WHERE id = ?1",
+                params![id, at, held],
             )?;
             continue;
         }

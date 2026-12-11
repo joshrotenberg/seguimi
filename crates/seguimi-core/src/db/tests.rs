@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 use super::*;
 
-const TABLES: [&str; 12] = [
+const TABLES: [&str; 13] = [
     "deliveries",
     "events",
     "followers",
@@ -20,6 +20,7 @@ const TABLES: [&str; 12] = [
     "reviews",
     "sessions",
     "shadows",
+    "status_lines",
     "suppressions",
     "workspaces",
 ];
@@ -64,6 +65,7 @@ fn full_access_creates_the_schema_from_nothing() {
             "events_at",
             "items_open",
             "requests_queue",
+            "status_lines_session",
             "suppressions_workspace"
         ]
     );
