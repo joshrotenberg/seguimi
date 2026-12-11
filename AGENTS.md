@@ -18,9 +18,11 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/workspace.rs`, `follower.rs`, `git.rs` | What a follower is pinned to, and followers |
 | `crates/seguimi-core/src/queue.rs` | Requests, coalescing, claim and recovery, the worker lock and spawn |
 | `crates/seguimi-core/src/input.rs`, `input/` | What a reviewer gets: Git changes, the transcript filter, redaction and marked cuts |
-| `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema, and a reply made into items |
+| `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema, a reply made into items, and item list, detail and close |
+| `crates/seguimi-core/src/delivery.rs` | The only writer of hook output: item lines and their delivery records |
 | `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a reviewer under the fixed policy. `claude.rs` and `deny.rs` are not compiled yet |
-| `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs` | The binary: the host hook, the worker and the commands |
+| `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands |
+| `crates/seguimi/src/mcp.rs` | The stdio MCP server: `items`, `item`, `close`, `follow` |
 | `crates/seguimi/src/plugin.rs` | Plugin installer of the previous build, not compiled yet |
 | `crates/seguimi/tests/fakes/` | The fake reviewer CLI that integration tests put on `PATH` |
 | `crates/seguimi/tests/`, `tests/payloads/` | Integration tests through the binary, with recorded hook payloads |

@@ -13,10 +13,17 @@ use std::{
 
 use seguimi_core::{
     db::{self, Access, Db},
-    follower, ids, process, queue,
+    delivery, follower, ids, process, queue,
     session::{self, Provider, Seen},
 };
 use serde::Deserialize;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Start,
+    Stop,
+    Prompt,
+}
 
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
 
@@ -58,11 +65,13 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
         return None;
     }
     let payload: Payload = serde_json::from_slice(&body).ok()?;
-    let start = match payload.hook_event_name.as_str() {
-        "SessionStart" => true,
-        "Stop" => false,
+    let event = match payload.hook_event_name.as_str() {
+        "SessionStart" => Event::Start,
+        "Stop" => Event::Stop,
+        "UserPromptSubmit" => Event::Prompt,
         _ => return None,
     };
+    let start = event == Event::Start;
     let transcript_path = payload.transcript_path.filter(|path| path.is_absolute())?;
     if payload.agent_id.is_some_and(|id| !id.is_empty())
         || !session::valid_id(&payload.session_id)
@@ -90,7 +99,11 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
     .ok()?;
     let mut output = None;
     let mut queued = 0;
-    if start {
+    if event == Event::Prompt {
+        // The lines are recorded as delivered in this transaction, and
+        // printed only once it has committed.
+        output = delivery::prompt(&tx, provider, &payload.session_id, now).ok()?;
+    } else if start {
         let lines: Vec<String> = follower::active(&tx, provider, &payload.session_id)
             .ok()?
             .iter()

@@ -1,0 +1,176 @@
+//! `seguimi items`, `item` and `close`, and the same operations for the MCP
+//! tools. Every one is a short read or write of the database.
+
+use std::{env, path::Path};
+
+use rusqlite::{Connection, OptionalExtension};
+use seguimi_core::{
+    db::{self, Access, Db},
+    git, ids,
+    items::{self, Closer, Detail, Filter, Summary},
+    process, session,
+};
+use serde_json::{Value, json};
+
+use crate::Result;
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum State {
+    Open,
+    Closed,
+    All,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(clap::Args)]
+pub struct ListArgs {
+    /// Which items to list.
+    #[arg(long, value_enum, default_value = "open")]
+    state: State,
+    /// Items of every workspace, not only the repository of this directory.
+    #[arg(long)]
+    all: bool,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+pub struct ItemArgs {
+    /// The item, such as s-7k2q.
+    id: String,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+pub struct CloseArgs {
+    /// The item, such as s-7k2q.
+    id: String,
+    /// fixed, wrong, not_now or stale.
+    reason: String,
+    /// Why. Needed for wrong, at most 300 characters.
+    #[arg(long)]
+    note: Option<String>,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn open(state_dir: &Path) -> Result<Db> {
+    Ok(Db::open(&state_dir.join(db::FILE_NAME), Access::Cli)?)
+}
+
+/// The workspace of the repository that `dir` is in, if seguimi knows it.
+fn workspace_of(conn: &Connection, dir: &Path) -> rusqlite::Result<Option<String>> {
+    let Some(repository) = git::repository(dir) else {
+        return Ok(None);
+    };
+    conn.query_row(
+        "SELECT id FROM workspaces WHERE key = ?1",
+        [repository.common_dir.to_string_lossy()],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Items of the repository of this directory, or of every workspace.
+pub fn list(conn: &Connection, state: State, all: bool) -> Result<Vec<Summary>> {
+    let here = match env::current_dir() {
+        Ok(dir) if !all => workspace_of(conn, &dir)?,
+        _ => None,
+    };
+    let workspaces: Vec<String> = here.into_iter().collect();
+    Ok(items::list(
+        conn,
+        &Filter {
+            // Outside a known repository there is nothing to narrow to.
+            workspaces: (!all && !workspaces.is_empty()).then_some(&workspaces),
+            state: state.as_str(),
+        },
+    )?)
+}
+
+pub fn list_text(items: &[Summary], state: State) -> String {
+    if items.is_empty() {
+        return match state {
+            State::Open => "No open items.".to_owned(),
+            State::Closed => "No closed items.".to_owned(),
+            State::All => "No items.".to_owned(),
+        };
+    }
+    items
+        .iter()
+        .map(Summary::line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn get(conn: &Connection, id: &str) -> Result<Detail> {
+    items::get(conn, id)?.ok_or_else(|| format!("no item {id}.").into())
+}
+
+/// Closes an item and returns it as it is now.
+pub fn close(
+    conn: &Connection,
+    id: &str,
+    reason: &str,
+    note: Option<&str>,
+    closer: Closer,
+) -> Result<Detail> {
+    items::close(conn, id, reason, note, closer, ids::now_ms())?;
+    get(conn, id)
+}
+
+fn print(json: bool, value: Value, text: &str) {
+    if json {
+        println!("{value}");
+    } else {
+        println!("{}", text.trim_end());
+    }
+}
+
+pub fn run_list(args: &ListArgs) -> Result<()> {
+    let db = open(&crate::state_dir()?)?;
+    let items = list(db.conn(), args.state, args.all)?;
+    print(
+        args.json,
+        json!({"items": items}),
+        &list_text(&items, args.state),
+    );
+    Ok(())
+}
+
+pub fn run_item(args: &ItemArgs) -> Result<()> {
+    let db = open(&crate::state_dir()?)?;
+    let item = get(db.conn(), &args.id)?;
+    print(args.json, json!(item), &item.text());
+    Ok(())
+}
+
+pub fn run_close(args: &CloseArgs) -> Result<()> {
+    let db = open(&crate::state_dir()?)?;
+    let conn = db.conn();
+    // Inside a host session the agent closes. Anywhere else, a human does.
+    let closer = match session::find_by_host(conn, process::ancestor_identities())? {
+        Some(_) => Closer::Agent,
+        None => Closer::Human,
+    };
+    let item = close(conn, &args.id, &args.reason, args.note.as_deref(), closer)?;
+    print(
+        args.json,
+        json!(item),
+        &format!("closed {} ({})", item.summary.id, args.reason),
+    );
+    Ok(())
+}

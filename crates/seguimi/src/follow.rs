@@ -1,6 +1,6 @@
 //! `seguimi follow`: add a reviewer to a host session.
 
-use std::fs;
+use std::{fs, path::Path};
 
 use seguimi_core::{
     db::{self, Access, Db},
@@ -24,11 +24,38 @@ pub struct Args {
     provider: crate::Host,
 }
 
+/// A follower that was added or was already there.
+pub struct Followed {
+    pub follower: follower::Follower,
+    pub already: bool,
+}
+
+impl Followed {
+    pub fn text(&self) -> String {
+        let line = self.follower.line();
+        if self.already {
+            format!("{line}\nIt was already following.")
+        } else {
+            line
+        }
+    }
+}
+
 pub fn run(args: &Args) -> Result<()> {
-    let db = Db::open(&crate::state_dir()?.join(db::FILE_NAME), Access::Cli)?;
+    let session = args
+        .session
+        .as_deref()
+        .map(|id| (Provider::from(args.provider), id));
+    println!("{}", follow(&crate::state_dir()?, session)?.text());
+    Ok(())
+}
+
+/// Follows the named session, or the one that this process runs in.
+pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Followed> {
+    let db = Db::open(&state_dir.join(db::FILE_NAME), Access::Cli)?;
     let conn = db.conn();
-    let session = match &args.session {
-        Some(id) => session::find(conn, Provider::from(args.provider), id)?
+    let session = match session {
+        Some((provider, id)) => session::find(conn, provider, id)?
             .ok_or_else(|| format!("no session {id}. Its SessionStart hook has not run."))?,
         None => session::find_by_host(conn, process::ancestor_identities())?.ok_or(
             "no session found for this process. Run it inside a host session, or pass --session.",
@@ -57,9 +84,5 @@ pub fn run(args: &Args) -> Result<()> {
         },
         now,
     )?;
-    println!("{}", follower.line());
-    if already {
-        println!("It was already following.");
-    }
-    Ok(())
+    Ok(Followed { follower, already })
 }

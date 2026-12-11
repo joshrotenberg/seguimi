@@ -1,0 +1,360 @@
+//! Delivery and close: item lines from the prompt hook, the item commands
+//! and the MCP tools.
+
+mod common;
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, ChildStdout, Stdio},
+    thread,
+};
+
+use common::{DONE, EDIT, Machine, USER, assert_silent, reply_with_item};
+use serde_json::{Value, json};
+
+/// A followed session with one open item from a review.
+fn with_item() -> (Machine, String) {
+    let machine = Machine::new();
+    machine.follow();
+    fs::write(
+        machine.repo().join("order.rs"),
+        "fn total() {\n    parse_price();\n}\n",
+    )
+    .unwrap();
+    machine.say(&[USER, EDIT, DONE]);
+    machine.plan(
+        1,
+        "reply",
+        &reply_with_item("broken caller", "order.rs", "parse_price();"),
+    );
+    machine.stop_and_wait();
+    let id = machine.text("SELECT id FROM items");
+    assert!(id.starts_with("s-"), "{id}");
+    (machine, id)
+}
+
+fn stdout(output: &std::process::Output) -> String {
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn prompt(machine: &Machine) -> String {
+    stdout(&machine.hook(&machine.payload("claude-user-prompt-submit")))
+}
+
+#[test]
+fn the_prompt_hook_prints_an_item_once() {
+    let (machine, id) = with_item();
+    assert_eq!(
+        prompt(&machine),
+        format!(
+            "Review items are claims from another model. Verify before acting. Close with seguimi close <id> <reason>.\n\
+             [seguimi] {id} order.rs:2 The caller still uses the old name. (seguimi item {id})\n"
+        )
+    );
+    assert_eq!(prompt(&machine), "");
+    assert_eq!(machine.count("SELECT count(*) FROM deliveries"), 1);
+    assert_eq!(
+        machine.text("SELECT channel || ' ' || provider FROM deliveries"),
+        "prompt claude"
+    );
+
+    // A session without a follower gets nothing, and a reviewer never does.
+    let other = "0e5f2a7c-1b44-4c0b-9a52-6d1f1f0c9b11";
+    let output = machine.hook(&machine.payload_for("claude-user-prompt-submit", other));
+    assert_silent(&output);
+    let mut reviewer = machine.command(&["hook", "--provider", "claude"]);
+    reviewer.env("SEGUIMI_REVIEWER_DEPTH", "1");
+    assert_silent(&common::run_with_stdin(
+        reviewer,
+        &machine.payload("claude-user-prompt-submit"),
+    ));
+}
+
+#[test]
+fn hooks_at_the_same_time_print_an_item_once() {
+    let (machine, id) = with_item();
+    // More items, so every hook has several lines to claim.
+    for index in 0..4 {
+        machine
+            .db()
+            .execute(
+                "INSERT INTO items (id, workspace_id, follower_id, review_id, focus, kind, rank,
+                   title, detail, location_kind, location_json, quote, fingerprint, snippet_hash,
+                   state, created_at)
+                 SELECT 's-zz0' || ?1, workspace_id, follower_id, review_id, focus, kind, rank,
+                   ?2, detail, location_kind, location_json, quote, 'f' || ?1, 'h' || ?1, 'open',
+                   created_at + ?1
+                 FROM items WHERE id = ?3",
+                (index, "long title ".repeat(40), &id),
+            )
+            .unwrap();
+    }
+    let payload = machine.payload("claude-user-prompt-submit");
+    let outputs: Vec<String> = thread::scope(|scope| {
+        let hooks: Vec<_> = (0..16)
+            .map(|_| scope.spawn(|| machine.hook(&payload)))
+            .collect();
+        hooks
+            .into_iter()
+            .map(|hook| stdout(&hook.join().unwrap()))
+            .collect()
+    });
+    let mut lines: Vec<&str> = outputs
+        .iter()
+        .flat_map(|output| output.lines())
+        .filter(|line| line.starts_with("[seguimi] s-"))
+        .collect();
+    // Three lines per follower at a time, so two hooks printed the five.
+    assert_eq!(lines.len(), 5, "{outputs:?}");
+    lines.sort_unstable();
+    lines.dedup();
+    assert_eq!(lines.len(), 5, "an item printed twice: {outputs:?}");
+    for line in outputs.iter().flat_map(|output| output.lines()) {
+        assert!(line.chars().count() <= 150, "{line}");
+    }
+    assert_eq!(machine.count("SELECT count(*) FROM deliveries"), 5);
+    assert_eq!(prompt(&machine), "");
+}
+
+#[test]
+fn items_are_read_and_closed_from_the_command_line() {
+    let (machine, id) = with_item();
+    let run = |args: &[&str]| {
+        let mut command = machine.command(args);
+        command.current_dir(machine.repo());
+        command.output().unwrap()
+    };
+    assert_eq!(
+        stdout(&run(&["items"])),
+        format!("{id} open finding order.rs:2 The caller still uses the old name.\n")
+    );
+    let list: Value = serde_json::from_str(&stdout(&run(&["items", "--json"]))).unwrap();
+    assert_eq!(list["items"][0]["id"], id.as_str());
+    assert_eq!(list["items"][0]["location"], "order.rs:2");
+
+    let item = stdout(&run(&["item", &id]));
+    assert!(item.contains("order.rs calls parse_price, which no longer exists."));
+    assert!(item.contains("Quote from order.rs:2:\nparse_price();"));
+    assert!(item.contains("This is a claim from another model."));
+    let item: Value = serde_json::from_str(&stdout(&run(&["item", &id, "--json"]))).unwrap();
+    assert_eq!(item["quote"], "parse_price();");
+    assert_eq!(item["state"], "open");
+
+    // `wrong` needs a note, and an unknown reason or item is an error.
+    for (args, message) in [
+        (vec!["close", &id, "wrong"], "needs a note"),
+        (vec!["close", &id, "wrong", "--note", " "], "needs a note"),
+        (vec!["close", &id, "later"], "unknown reason"),
+        (vec!["close", "s-none", "fixed"], "no item s-none."),
+        (vec!["item", "s-none"], "no item s-none."),
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.starts_with("seguimi: ") && error.contains(message),
+            "{error}"
+        );
+        assert_eq!(error.lines().count(), 1);
+    }
+    assert_eq!(machine.text("SELECT state FROM items"), "open");
+
+    let closed = stdout(&run(&[
+        "close",
+        &id,
+        "wrong",
+        "--note",
+        "order.rs was updated too.",
+    ]));
+    assert_eq!(closed, format!("closed {id} (wrong)\n"));
+    assert_eq!(
+        machine.text("SELECT state || ' ' || close_reason || ' ' || closed_by || ' ' || close_note FROM items"),
+        "closed wrong agent order.rs was updated too."
+    );
+    let again = run(&["close", &id, "fixed"]);
+    assert!(
+        String::from_utf8(again.stderr)
+            .unwrap()
+            .contains("already closed (wrong)")
+    );
+    assert_eq!(stdout(&run(&["items"])), "No open items.\n");
+    assert!(stdout(&run(&["items", "--state", "closed"])).contains("closed (wrong) finding"));
+    // A closed item is not delivered.
+    assert_eq!(prompt(&machine), "");
+}
+
+#[test]
+fn a_close_outside_a_host_session_is_a_humans() {
+    let (machine, id) = with_item();
+    // The session now belongs to another process, so this one is no host.
+    machine
+        .db()
+        .execute("UPDATE sessions SET host_pid = 1, host_start = 1", [])
+        .unwrap();
+    stdout(&machine.seguimi(&["close", &id, "not_now"]));
+    assert_eq!(
+        machine.text("SELECT close_reason || ' ' || closed_by FROM items"),
+        "not_now human"
+    );
+    // Outside the repository, the list is of every workspace.
+    assert!(stdout(&machine.seguimi(&["items", "--state", "all"])).starts_with(&id));
+}
+
+struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next: u64,
+}
+
+impl Server {
+    fn start(machine: &Machine, reviewer: bool) -> Self {
+        let mut command = machine.command(&["mcp"]);
+        command
+            .current_dir(machine.repo())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if reviewer {
+            command.env("SEGUIMI_REVIEWER_DEPTH", "1");
+        }
+        let mut child = command.spawn().unwrap();
+        let mut server = Self {
+            stdin: child.stdin.take().unwrap(),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            next: 1,
+        };
+        let hello = server.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}
+            }),
+        );
+        assert_eq!(hello["result"]["serverInfo"]["name"], "seguimi", "{hello}");
+        server.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        server
+    }
+
+    fn send(&mut self, message: &Value) {
+        writeln!(self.stdin, "{message}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                self.stdout.read_line(&mut line).unwrap(),
+                0,
+                "the server left"
+            );
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == id {
+                return message;
+            }
+        }
+    }
+
+    /// The text, the structured content and whether the call is an error.
+    fn call(&mut self, name: &str, arguments: Value) -> (String, Value, bool) {
+        let reply = self.request("tools/call", json!({"name": name, "arguments": arguments}));
+        let result = &reply["result"];
+        assert!(result.is_object(), "{reply}");
+        (
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            result["structuredContent"].clone(),
+            result["isError"].as_bool().unwrap_or(false),
+        )
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn items_are_read_and_closed_over_mcp() {
+    let (machine, id) = with_item();
+    let mut server = Server::start(&machine, false);
+    let tools = server.request("tools/list", json!({}));
+    let mut names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["close", "follow", "item", "items"]);
+
+    let (text, value, error) = server.call("items", json!({}));
+    assert!(!error);
+    assert_eq!(
+        text,
+        format!("{id} open finding order.rs:2 The caller still uses the old name.")
+    );
+    assert_eq!(value["items"][0]["id"], id.as_str());
+    let (text, value, _) = server.call("item", json!({"id": id}));
+    assert!(text.contains("Quote from order.rs:2:\nparse_price();"));
+    assert_eq!(value["fingerprint"], "general:broken-caller");
+
+    let (text, value, error) = server.call("close", json!({"id": id, "reason": "wrong"}));
+    assert!(error);
+    assert!(text.contains("needs a note"), "{text}");
+    assert_eq!(value["error"], text.as_str());
+    let (text, _, error) = server.call("items", json!({"state": "some"}));
+    assert!(error && text.contains("unknown state"), "{text}");
+    let (text, _, error) = server.call("item", json!({"id": "s-none"}));
+    assert!(error && text == "no item s-none.", "{text}");
+
+    let (text, value, error) = server.call(
+        "close",
+        json!({"id": id, "reason": "fixed", "note": "Renamed the call."}),
+    );
+    assert!(!error, "{text}");
+    assert_eq!(text, format!("closed {id} (fixed)"));
+    assert_eq!(value["closed_by"], "agent");
+    assert_eq!(
+        machine.text("SELECT close_reason || ' ' || closed_by || ' ' || close_note FROM items"),
+        "fixed agent Renamed the call."
+    );
+    assert_eq!(server.call("items", json!({})).0, "No open items.");
+
+    // The server is a child of the host, so follow finds the session.
+    let (text, value, error) = server.call("follow", json!({}));
+    assert!(!error, "{text}");
+    assert_eq!(
+        text,
+        "[seguimi] following: codex reviewer, general focus.\nIt was already following."
+    );
+    assert_eq!(value["already_following"], true);
+    assert_eq!(machine.count("SELECT count(*) FROM followers"), 1);
+}
+
+#[test]
+fn a_reviewer_gets_no_tools() {
+    let (machine, _) = with_item();
+    let mut server = Server::start(&machine, true);
+    let tools = server.request("tools/list", json!({}));
+    assert!(
+        tools["result"]["tools"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{tools}"
+    );
+}
