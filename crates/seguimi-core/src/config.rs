@@ -39,13 +39,30 @@ pub fn private_file(dir: &Path, workspace_key: &str) -> PathBuf {
     dir.join("workspaces").join(format!("{hash}.toml"))
 }
 
-/// Who chooses the reviewer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReviewerChoice {
-    Opposite,
-    Claude,
-    Codex,
-    Alternate,
+/// The reviewer settings a follower can have.
+pub const REVIEWERS: [&str; 4] = ["opposite", "claude", "codex", "alternate"];
+
+/// The longest follower label.
+pub const MAX_LABEL_CHARS: usize = 24;
+
+/// Checks a follower label: a short word.
+pub fn valid_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.chars().count() <= MAX_LABEL_CHARS
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// One `[[follower]]` table of a workspace file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FollowerSpec {
+    /// As `focus::validate` returns it.
+    pub focus: String,
+    pub focus_text: Option<String>,
+    /// `None` is `defaults.reviewer`.
+    pub reviewer: Option<String>,
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +73,14 @@ pub struct Settings {
     pub skip_headless: bool,
     /// The workspace's own answer to whether its sessions are followed.
     pub enabled: Option<bool>,
-    pub reviewer: ReviewerChoice,
+    /// One of [`REVIEWERS`].
+    pub reviewer: String,
+    /// Whether a follower whose reviewer is missing or signed out may fall
+    /// back to the host's own provider.
+    pub fallback_same: bool,
+    /// The followers a session gets when config follows it. Empty is one
+    /// follower with the defaults.
+    pub followers: Vec<FollowerSpec>,
     pub focus: String,
     /// `None` is off.
     pub trigger_tools: Option<i64>,
@@ -87,7 +111,9 @@ impl Default for Settings {
             auto: Vec::new(),
             skip_headless: true,
             enabled: None,
-            reviewer: ReviewerChoice::Opposite,
+            reviewer: "opposite".to_owned(),
+            fallback_same: false,
+            followers: Vec::new(),
             focus: "auto".to_owned(),
             trigger_tools: Some(15),
             fresh_after: 8,
@@ -130,6 +156,7 @@ const KEYS: &[(&str, &str, Reach)] = &[
     ("follow", "skip_headless", Reach::User),
     ("follow", "enabled", Reach::WorkspaceOnly),
     ("defaults", "reviewer", Reach::Workspace),
+    ("defaults", "fallback", Reach::User),
     ("defaults", "focus", Reach::Workspace),
     ("defaults", "trigger_tools", Reach::Workspace),
     ("defaults", "fresh_after", Reach::Workspace),
@@ -243,11 +270,16 @@ fn apply(
         ("follow", "skip_headless") => settings.skip_headless = value.as_bool()?,
         ("follow", "enabled") => settings.enabled = Some(value.as_bool()?),
         ("defaults", "reviewer") => {
-            settings.reviewer = match value.as_str()? {
-                "opposite" => ReviewerChoice::Opposite,
-                "claude" => ReviewerChoice::Claude,
-                "codex" => ReviewerChoice::Codex,
-                "alternate" => ReviewerChoice::Alternate,
+            let reviewer = value.as_str()?;
+            if !REVIEWERS.contains(&reviewer) {
+                return None;
+            }
+            settings.reviewer = reviewer.to_owned();
+        }
+        ("defaults", "fallback") => {
+            settings.fallback_same = match value.as_str()? {
+                "same" => true,
+                "none" => false,
                 _ => return None,
             }
         }
@@ -310,11 +342,67 @@ fn apply(
     Some(())
 }
 
+/// The `[[follower]]` tables of one file. They replace those of earlier
+/// files as a whole.
+fn follower_specs(value: &Value) -> Result<Vec<FollowerSpec>, String> {
+    let tables = value.as_array().ok_or("not a list of tables")?;
+    tables
+        .iter()
+        .map(|table| {
+            let table = table.as_table().ok_or("not a table")?;
+            let text = |key: &str| -> Result<Option<String>, String> {
+                match table.get(key) {
+                    None => Ok(None),
+                    Some(value) => value
+                        .as_str()
+                        .map(|text| Some(text.to_owned()))
+                        .ok_or(format!("{key} is not text")),
+                }
+            };
+            for key in table.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "focus" | "focus_text" | "reviewer" | "label" | "trigger_tools" | "gate"
+                ) {
+                    return Err(format!("unknown key {key}"));
+                }
+            }
+            let (focus, focus_text) =
+                crate::focus::validate(text("focus")?.as_deref(), text("focus_text")?.as_deref())?;
+            let reviewer = text("reviewer")?;
+            if reviewer
+                .as_deref()
+                .is_some_and(|reviewer| !REVIEWERS.contains(&reviewer))
+            {
+                return Err("reviewer must be opposite, claude, codex or alternate".to_owned());
+            }
+            let label = text("label")?;
+            if label.as_deref().is_some_and(|label| !valid_label(label)) {
+                return Err(format!(
+                    "label must be a word of at most {MAX_LABEL_CHARS} characters"
+                ));
+            }
+            Ok(FollowerSpec {
+                focus,
+                focus_text,
+                reviewer,
+                label,
+            })
+        })
+        .collect()
+}
+
 /// Layers the files in order, each over the one before.
 fn layered(layers: &[(Layer, bool)], mut warnings: Vec<String>) -> Settings {
     let mut settings = Settings::default();
     for (layer, workspace) in layers {
         unknown(layer, &mut warnings);
+        if let Some(tables) = layer.table.get("follower") {
+            match follower_specs(tables) {
+                Ok(specs) => settings.followers = specs,
+                Err(error) => warnings.push(format!("{}: follower: {error}, ignored", layer.name)),
+            }
+        }
         let shared = layer.name.ends_with(SHARED_FILE);
         for (section, key, reach) in KEYS {
             let Some(value) = lookup(&layer.table, section, key) else {
@@ -516,7 +604,7 @@ mod tests {
         files.private("[defaults]\nreviewer = \"codex\"\n");
         let settings = files.settings();
         assert_eq!(settings.fresh_after, 6);
-        assert_eq!(settings.reviewer, ReviewerChoice::Codex);
+        assert_eq!(settings.reviewer, "codex");
         assert_eq!(settings.codex_model.as_deref(), Some("gpt-a"));
         assert_eq!(settings.codex_effort.as_deref(), Some("high"));
         assert!(settings.warnings.is_empty(), "{:?}", settings.warnings);
@@ -567,7 +655,7 @@ mod tests {
         files.shared("[defaults]\nfresh_after = 5\n[[follower]]\nfocus = \"writing\"\n");
         files.private("not toml at all [");
         let settings = files.settings();
-        assert_eq!(settings.reviewer, ReviewerChoice::Opposite);
+        assert_eq!(settings.reviewer, "opposite");
         assert_eq!(settings.fresh_after, 5);
         assert_eq!(settings.trigger_tools, None);
         assert_eq!(settings.max_input_kib, 80);
@@ -586,6 +674,39 @@ mod tests {
             );
         }
         assert!(!warnings.contains("follower"));
+    }
+
+    #[test]
+    fn follower_tables_replace_earlier_ones_as_a_whole() {
+        let files = Files::new();
+        files.shared(
+            "[[follower]]\nfocus = \"auto\"\n\n[[follower]]\nfocus = \"writing\"\nreviewer = \"claude\"\nlabel = \"docs\"\ntrigger_tools = \"off\"\n",
+        );
+        let settings = files.settings();
+        assert_eq!(
+            settings.followers,
+            [
+                FollowerSpec {
+                    focus: "auto".to_owned(),
+                    ..FollowerSpec::default()
+                },
+                FollowerSpec {
+                    focus: "writing".to_owned(),
+                    reviewer: Some("claude".to_owned()),
+                    label: Some("docs".to_owned()),
+                    ..FollowerSpec::default()
+                },
+            ]
+        );
+        assert!(settings.warnings.is_empty(), "{:?}", settings.warnings);
+        files.private("[[follower]]\nfocus = \"design\"\n");
+        assert_eq!(files.settings().followers.len(), 1);
+        files.private("[[follower]]\nreviewer = \"gemini\"\n");
+        let settings = files.settings();
+        assert_eq!(settings.followers.len(), 2);
+        assert_eq!(settings.warnings.len(), 1, "{:?}", settings.warnings);
+        assert!(valid_label("docs-2"));
+        assert!(!valid_label("two words"));
     }
 
     #[test]

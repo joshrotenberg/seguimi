@@ -132,6 +132,11 @@ fn an_auto_follower_keeps_its_focus_when_a_pinned_one_has_the_new_one() {
     );
     assert!(machine.seguimi(&["follow"]).status.success());
     assert_eq!(follower_focus(&machine), "writing:1,general:0");
+    // Not 20 seconds apart, for the test.
+    machine
+        .db()
+        .execute("UPDATE followers SET stagger_ms = 0", [])
+        .unwrap();
     turn_writing(&machine, "README.md");
     assert_eq!(follower_focus(&machine), "writing:1,general:0");
     // Unfollow by focus: auto names the unpinned one.

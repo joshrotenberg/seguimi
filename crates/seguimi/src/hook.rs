@@ -57,7 +57,25 @@ fn follow_by_config(
         return None;
     }
     let session = session::find(conn, provider, session_id).ok()??;
-    crate::follow::follow_session(conn, &session, &settings.focus, None, now).ok()?;
+    let specs: Vec<crate::follow::Spec> = if settings.followers.is_empty() {
+        vec![crate::follow::Spec {
+            focus: settings.focus.clone(),
+            reviewer: Some(settings.reviewer.clone()),
+            ..crate::follow::Spec::default()
+        }]
+    } else {
+        settings
+            .followers
+            .iter()
+            .map(|spec| crate::follow::Spec {
+                reviewer: spec.reviewer.clone().or(Some(settings.reviewer.clone())),
+                ..crate::follow::Spec::from(spec)
+            })
+            .collect()
+    };
+    for spec in &specs {
+        crate::follow::follow_session(conn, &session, spec, now).ok()?;
+    }
     Some(())
 }
 

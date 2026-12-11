@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use seguimi_core::{
-    focus, follower, ids,
+    config, focus, follower, ids,
     input::{changes, transcript},
     process,
     session::{self, Provider},
@@ -30,13 +30,71 @@ pub struct Args {
     /// What to look for, in your words. Narrows or redirects the focus.
     #[arg(long)]
     focus_text: Option<String>,
+    /// opposite (the default: the other provider than the host), claude,
+    /// codex, or alternate (both, taking turns).
+    #[arg(long)]
+    reviewer: Option<String>,
+    /// A short name for this follower, shown in its lines.
+    #[arg(long)]
+    label: Option<String>,
 }
 
-/// The focus a follow asks for.
+/// What a follow asks for.
 #[derive(Default)]
 pub struct Want<'a> {
     pub focus: Option<&'a str>,
     pub focus_text: Option<&'a str>,
+    pub reviewer: Option<&'a str>,
+    pub label: Option<&'a str>,
+}
+
+/// A follow request, checked.
+#[derive(Clone, Debug, Default)]
+pub struct Spec {
+    pub focus: String,
+    pub focus_text: Option<String>,
+    pub reviewer: Option<String>,
+    pub label: Option<String>,
+}
+
+impl Want<'_> {
+    pub fn check(&self) -> Result<Spec> {
+        let (focus, focus_text) = focus::validate(self.focus, self.focus_text)?;
+        if let Some(reviewer) = self.reviewer
+            && !config::REVIEWERS.contains(&reviewer)
+        {
+            return Err(format!(
+                "unknown reviewer {reviewer}: use opposite, claude, codex or alternate"
+            )
+            .into());
+        }
+        if let Some(label) = self.label
+            && !config::valid_label(label)
+        {
+            return Err(format!(
+                "a label is one word of at most {} characters",
+                config::MAX_LABEL_CHARS
+            )
+            .into());
+        }
+        Ok(Spec {
+            focus,
+            focus_text,
+            reviewer: self.reviewer.map(str::to_owned),
+            label: self.label.map(str::to_owned),
+        })
+    }
+}
+
+impl From<&config::FollowerSpec> for Spec {
+    fn from(spec: &config::FollowerSpec) -> Self {
+        Self {
+            focus: spec.focus.clone(),
+            focus_text: spec.focus_text.clone(),
+            reviewer: spec.reviewer.clone(),
+            label: spec.label.clone(),
+        }
+    }
 }
 
 /// A follower that was added or was already there.
@@ -64,6 +122,8 @@ pub fn run(args: &Args) -> Result<()> {
     let want = Want {
         focus: args.focus.as_deref(),
         focus_text: args.focus_text.as_deref(),
+        reviewer: args.reviewer.as_deref(),
+        label: args.label.as_deref(),
     };
     println!("{}", follow(&crate::state_dir()?, session, &want)?.text());
     Ok(())
@@ -75,10 +135,10 @@ pub fn follow(
     session: Option<(Provider, &str)>,
     want: &Want<'_>,
 ) -> Result<Followed> {
-    let (focus, text) = focus::validate(want.focus, want.focus_text)?;
+    let spec = want.check()?;
     let db = crate::open_db(state_dir)?;
     let session = find(db.conn(), session)?;
-    follow_session(db.conn(), &session, &focus, text.as_deref(), ids::now_ms())
+    follow_session(db.conn(), &session, &spec, ids::now_ms())
 }
 
 /// A reviewer's own session is never followed, and neither are the sessions
@@ -108,8 +168,7 @@ pub fn find(conn: &Connection, session: Option<(Provider, &str)>) -> Result<sess
 pub fn follow_session(
     conn: &Connection,
     session: &session::Session,
-    focus: &str,
-    focus_text: Option<&str>,
+    spec: &Spec,
     now: i64,
 ) -> Result<Followed> {
     let workspace = workspace::resolve_git(conn, &session.cwd, now)?.ok_or_else(|| {
@@ -131,8 +190,10 @@ pub fn follow_session(
             checkpoint_dirty_hash: &state.dirty_hash,
             transcript_offset: offset,
             transcript_anchor: (offset > 0).then_some(anchor.as_str()),
-            focus,
-            focus_text,
+            focus: &spec.focus,
+            focus_text: spec.focus_text.as_deref(),
+            reviewer: spec.reviewer.as_deref(),
+            label: spec.label.as_deref(),
         },
         now,
     )?;

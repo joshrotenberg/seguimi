@@ -50,6 +50,7 @@ CREATE TABLE reviewer_sessions (           -- resumed reviewer conversations
   follower_id TEXT NOT NULL REFERENCES followers(id),
   provider    TEXT NOT NULL,               -- reviewer provider
   conversation_id TEXT NOT NULL,           -- hyphenated UUID only
+  plan        TEXT NOT NULL DEFAULT '',    -- model and effort it started with
   reviews     INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, retired_at INTEGER,
   PRIMARY KEY (follower_id, provider, conversation_id)

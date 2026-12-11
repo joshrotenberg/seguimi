@@ -1,7 +1,7 @@
 //! The only writer of what a hook adds to a session: one line per item,
 //! never the detail. The agent reads the detail with `seguimi item`.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{items::place, session::Provider};
 
@@ -15,10 +15,26 @@ const MAX_LINES: usize = 5;
 
 /// One item line. The title gives way when the line would be too long.
 pub fn line(id: &str, location_json: &str, title: &str, regression_of: Option<&str>) -> String {
+    labelled(id, None, location_json, title, regression_of)
+}
+
+/// An item line with the label of the follower that raised it, for a
+/// session with more than one follower.
+pub fn labelled(
+    id: &str,
+    label: Option<&str>,
+    location_json: &str,
+    title: &str,
+    regression_of: Option<&str>,
+) -> String {
     let regression = regression_of
         .map(|old| format!("regression of {old}: "))
         .unwrap_or_default();
-    let start = format!("[seguimi] {id} {} {regression}", place(location_json));
+    let label = label.map(|label| format!("({label}) ")).unwrap_or_default();
+    let start = format!(
+        "[seguimi] {id} {label}{} {regression}",
+        place(location_json)
+    );
     let end = format!(" (seguimi item {id})");
     let room = MAX_LINE_CHARS.saturating_sub(start.chars().count() + end.chars().count());
     let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -79,6 +95,14 @@ pub fn prompt(
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    // Labels tell several followers of the session apart.
+    let followers: i64 = conn.query_row(
+        "SELECT count(*) FROM followers WHERE provider = ?1 AND session_id = ?2
+           AND state = 'active'",
+        params![provider.as_str(), session_id],
+        |row| row.get(0),
+    )?;
+    let mut label_of = conn.prepare("SELECT label FROM followers WHERE id = ?1")?;
     let mut lines = Vec::new();
     let mut notes = 0;
     let mut waiting = 0;
@@ -91,6 +115,13 @@ pub fn prompt(
         if kind == "note" {
             notes += 1;
         } else {
+            let label: Option<String> = match &follower {
+                Some(follower) if followers > 1 => label_of
+                    .query_row([follower], |row| row.get(0))
+                    .optional()?
+                    .flatten(),
+                _ => None,
+            };
             let of_follower = per_follower.entry(follower).or_default();
             if lines.len() >= MAX_LINES || *of_follower >= MAX_LINES_PER_FOLLOWER {
                 // It stays undelivered and comes with a later prompt.
@@ -98,7 +129,13 @@ pub fn prompt(
                 continue;
             }
             *of_follower += 1;
-            lines.push(line(&id, &location, &title, regression_of.as_deref()));
+            lines.push(labelled(
+                &id,
+                label.as_deref(),
+                &location,
+                &title,
+                regression_of.as_deref(),
+            ));
         }
         delivered.execute(params![id, provider.as_str(), session_id, now])?;
     }
