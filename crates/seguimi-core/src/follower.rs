@@ -1,0 +1,115 @@
+//! Followers: one standing reviewer on one host session.
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::{ids, session::Provider};
+
+/// The only focus in Phase 1.
+pub const GENERAL: &str = "general";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Follower {
+    pub id: String,
+    pub focus: String,
+    /// The reviewer provider, with `opposite` resolved.
+    pub reviewer: Provider,
+}
+
+impl Follower {
+    /// The line a session gets when it is followed.
+    pub fn line(&self) -> String {
+        format!(
+            "[seguimi] following: {} reviewer, {} focus.",
+            self.reviewer.as_str(),
+            self.focus
+        )
+    }
+}
+
+/// What a new follower starts from.
+pub struct New<'a> {
+    pub provider: Provider,
+    pub session_id: &'a str,
+    pub workspace_id: &'a str,
+    /// `HEAD` at follow time. Reviews cover changes after it.
+    pub checkpoint_commit: Option<&'a str>,
+    /// Transcript size at follow time. Reviews cover activity after it.
+    pub transcript_offset: u64,
+}
+
+/// Creates the session's `general` follower, or makes a stopped one active
+/// again. Returns it and whether it was already active.
+pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(Follower, bool)> {
+    let existing: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, state FROM followers
+             WHERE provider = ?1 AND session_id = ?2 AND focus = ?3",
+            params![new.provider.as_str(), new.session_id, GENERAL],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let follower = |id| Follower {
+        id,
+        focus: GENERAL.to_owned(),
+        reviewer: new.provider.opposite(),
+    };
+    if let Some((id, state)) = existing {
+        if state == "active" {
+            return Ok((follower(id), true));
+        }
+        conn.execute(
+            "UPDATE followers SET state = 'active', paused_until = NULL, workspace_id = ?2,
+               checkpoint_commit = ?3, checkpoint_dirty_hash = NULL, transcript_offset = ?4,
+               updated_at = ?5
+             WHERE id = ?1",
+            params![
+                id,
+                new.workspace_id,
+                new.checkpoint_commit,
+                new.transcript_offset as i64,
+                now
+            ],
+        )?;
+        return Ok((follower(id), false));
+    }
+    let id = ids::new_id();
+    conn.execute(
+        "INSERT INTO followers
+           (id, provider, session_id, workspace_id, focus, reviewer, state,
+            checkpoint_commit, transcript_offset, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'opposite', 'active', ?6, ?7, ?8, ?8)",
+        params![
+            id,
+            new.provider.as_str(),
+            new.session_id,
+            new.workspace_id,
+            GENERAL,
+            new.checkpoint_commit,
+            new.transcript_offset as i64,
+            now
+        ],
+    )?;
+    Ok((follower(id), false))
+}
+
+/// The session's active followers, oldest first.
+pub fn active(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+) -> rusqlite::Result<Vec<Follower>> {
+    conn.prepare(
+        "SELECT id, focus, reviewer FROM followers
+         WHERE provider = ?1 AND session_id = ?2 AND state = 'active'
+         ORDER BY created_at, id",
+    )?
+    .query_map(params![provider.as_str(), session_id], |row| {
+        let reviewer: String = row.get(2)?;
+        Ok(Follower {
+            id: row.get(0)?,
+            focus: row.get(1)?,
+            reviewer: Provider::parse(&reviewer).unwrap_or(provider.opposite()),
+        })
+    })?
+    .collect()
+}

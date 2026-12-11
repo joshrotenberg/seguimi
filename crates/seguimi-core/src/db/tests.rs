@@ -81,10 +81,9 @@ fn opening_again_keeps_the_data() {
 #[test]
 fn hook_access_does_not_create_the_file() {
     let (_dir, path) = scratch();
-    assert!(matches!(
-        Db::open(&path, Access::Hook),
-        Err(Error::Sqlite(_))
-    ));
+    for access in [Access::Hook, Access::Cli] {
+        assert!(matches!(Db::open(&path, access), Err(Error::Missing(_))));
+    }
     assert!(!path.exists());
     assert!(!path.parent().unwrap().exists());
 }
@@ -94,13 +93,15 @@ fn hook_access_does_not_migrate() {
     let (_dir, path) = scratch();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     set_version(&path, 0);
-    assert!(matches!(
-        Db::open(&path, Access::Hook),
-        Err(Error::Version {
-            found: 0,
-            expected: 1
-        })
-    ));
+    for access in [Access::Hook, Access::Cli] {
+        assert!(matches!(
+            Db::open(&path, access),
+            Err(Error::Version {
+                found: 0,
+                expected: 1
+            })
+        ));
+    }
     assert!(names(&Connection::open(&path).unwrap(), "table").is_empty());
 }
 
