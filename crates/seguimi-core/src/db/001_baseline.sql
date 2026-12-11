@@ -39,6 +39,7 @@ CREATE TABLE followers (
   paused_until INTEGER,
   checkpoint_commit TEXT, checkpoint_dirty_hash TEXT, -- diff baseline
   transcript_offset INTEGER NOT NULL DEFAULT 0,
+  transcript_anchor TEXT,              -- hash of the 256 bytes before the offset
   reviews_since_fresh INTEGER NOT NULL DEFAULT 0,
   failures_in_row INTEGER NOT NULL DEFAULT 0, backoff_until INTEGER,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,

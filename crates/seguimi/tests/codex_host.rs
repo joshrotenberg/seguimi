@@ -8,8 +8,8 @@ use common::{Machine, assert_silent, reply_with_item};
 
 const USER: &str = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Rename parse_price to parse_amount."}]}}"#;
 const CONTEXT: &str = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/work</cwd>\n</environment_context>"}]}}"#;
-const PATCH: &str = r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Update File: src/price.rs"}}"#;
-const OUTPUT: &str = r#"{"type":"response_item","payload":{"type":"custom_tool_call_output","output":"Success. hunter2hunter2"}}"#;
+const PATCH: &str = r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c1","input":"*** Begin Patch\n*** Update File: src/price.rs\n@@\n-pub fn parse_price() {}\n+pub fn parse_amount() {}\n*** End Patch"}}"#;
+const OUTPUT: &str = r#"{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"{\"output\":\"Success.\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6 is not kept\\n\",\"metadata\":{\"exit_code\":0}}"}}"#;
 const DONE: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Renamed it."}]}}"#;
 
 fn hook(machine: &Machine, name: &str) -> std::process::Output {
@@ -74,19 +74,21 @@ fn a_codex_turn_is_reviewed_by_claude_and_the_item_is_delivered() {
     assert_eq!(machine.runs_of("codex"), 0);
     let id = machine.text("SELECT id FROM items");
 
-    // The reviewer got the Codex session's activity, without tool output or
-    // Codex's own context.
+    // The reviewer got the Codex session's activity: the patch as its file
+    // and size, the start of its result, and nothing of Codex's own context.
     let prompt = machine.run_file_of("claude", 1, "stdin");
     for part in [
         "## Latest user request\nRename parse_price to parse_amount.",
         "user: Rename parse_price to parse_amount.",
-        "tool apply_patch: *** Update File: src/price.rs",
+        "tool apply_patch: update src/price.rs (+1 -1 lines)",
+        "result of apply_patch (exit 0):\n  Success.\n  line 2\n  line 3\n  line 4\n  line 5\n  [1 more lines cut]",
+        "Trigger: a turn ended. The turn has ended. Focus: general.",
         "assistant: Renamed it.",
         "+pub fn parse_amount() {}",
     ] {
         assert!(prompt.contains(part), "missing {part:?} in:\n{prompt}");
     }
-    assert!(!prompt.contains("hunter2"));
+    assert!(!prompt.contains("line 6"));
     assert!(!prompt.contains("environment_context"));
 
     // The next prompt of the Codex session prints the item once.

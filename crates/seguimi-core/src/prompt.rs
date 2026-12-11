@@ -3,11 +3,6 @@
 
 use serde_json::{Value, json};
 
-use crate::{
-    input::{keep_newest, keep_start, redact::redact_str},
-    text::head,
-};
-
 /// Marks a reviewer conversation in the provider's history.
 pub const HEAD: &str = "seguimi reviewer. This conversation reviews another agent's session. It is read-only and not a working session.\n";
 
@@ -174,78 +169,9 @@ pub fn schema() -> Value {
     })
 }
 
-/// An open item, as the reviewer is reminded of it.
-pub struct Raised {
-    pub id: String,
-    pub fingerprint: String,
-    pub location: String,
-    pub title: String,
-}
-
-/// What one review is about. Budgets are in bytes.
-pub struct Body<'a> {
-    pub workspace_root: &'a str,
-    /// Open items of this follower.
-    pub raised: &'a [Raised],
-    pub latest_request: Option<&'a str>,
-    pub activity: &'a [String],
-    pub changes: Option<&'a str>,
-}
-
-const ITEMS_BUDGET: usize = 8 * 1024;
-const REQUEST_BUDGET: usize = 8 * 1024;
-const ACTIVITY_BUDGET: usize = 24 * 1024;
-const CHANGES_BUDGET: usize = 32 * 1024;
-
-impl Body<'_> {
-    fn text(&self) -> String {
-        let mut raised = String::new();
-        for item in self.raised {
-            raised.push_str(&format!(
-                "- {} [{}] {} {}\n",
-                item.id, item.fingerprint, item.location, item.title
-            ));
-        }
-        let raised = if raised.is_empty() {
-            "Nothing is open.\n".to_owned()
-        } else {
-            format!("Yours:\n{}", keep_start(&redact_str(&raised), ITEMS_BUDGET))
-        };
-        let request = self.latest_request.map_or_else(
-            || "(not in the part of the session that this review has)".to_owned(),
-            |request| head(&redact_str(request), REQUEST_BUDGET).to_owned(),
-        );
-        let activity: Vec<String> = self
-            .activity
-            .iter()
-            .map(|line| redact_str(line).into_owned())
-            .collect();
-        let activity = if activity.is_empty() {
-            "(none)\n".to_owned()
-        } else {
-            keep_newest(&activity, ACTIVITY_BUDGET)
-        };
-        let changes = self.changes.map_or_else(
-            || "(none)\n".to_owned(),
-            |changes| keep_start(&redact_str(changes), CHANGES_BUDGET),
-        );
-        format!(
-            "## Review\nTrigger: a turn ended. Focus: general. Workspace: the Git repository at {root}.\n\n\
-             ## Already raised\n{raised}\n\
-             ## Latest user request\n{request}\n\n\
-             ## Activity since the last review\n{activity}\n\
-             ## Changes since the last review\n{changes}",
-            root = self.workspace_root,
-        )
-    }
-}
-
-/// The whole prompt of a review.
-pub fn review(body: &Body<'_>) -> String {
-    format!(
-        "{HEAD}{BASE}\nThe caller's focus:\n```text\n{GENERAL}\n```\n\n{}",
-        body.text()
-    )
+/// The whole prompt of a review: the fixed text, the focus and the body.
+pub fn review(body: &str) -> String {
+    format!("{HEAD}{BASE}\nThe caller's focus:\n```text\n{GENERAL}\n```\n\n{body}")
 }
 
 /// Asks for the last reply again, in the same conversation.
@@ -260,34 +186,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_prompt_has_its_parts_in_order_and_no_secret() {
-        let raised = [Raised {
-            id: "s-7k2q".into(),
-            fingerprint: "general:stale-price-cache".into(),
-            location: "src/cache.rs:42".into(),
-            title: "Old prices are served.".into(),
-        }];
-        let activity = [
-            "user: add a cache".to_owned(),
-            "assistant: Done.".to_owned(),
-        ];
-        let changes = "+token = \"ghp_0123456789abcdefghijklmnopqrstuvwxyzAB\"\n";
-        let prompt = review(&Body {
-            workspace_root: "/repo",
-            raised: &raised,
-            latest_request: Some("add a cache"),
-            activity: &activity,
-            changes: Some(changes),
-        });
+    fn the_prompt_is_the_fixed_text_then_the_focus_then_the_body() {
+        let prompt = review("## Review\nthe body");
         assert!(prompt.starts_with(HEAD));
         let order = [
             "Check before you report. Open the files the activity touched.",
+            "from a part that is marked as cut.",
             "The caller's focus:",
-            "## Review",
-            "## Already raised\nYours:\n- s-7k2q [general:stale-price-cache] src/cache.rs:42",
-            "## Latest user request\nadd a cache",
-            "## Activity since the last review\nuser: add a cache\nassistant: Done.",
-            "## Changes since the last review\n+token",
+            "## Review\nthe body",
         ];
         let mut from = 0;
         for part in order {
@@ -295,7 +201,7 @@ mod tests {
                 .find(part)
                 .unwrap_or_else(|| panic!("missing or out of order: {part}"));
         }
-        assert!(!prompt.contains("ghp_0123456789"));
+        assert!(prompt.ends_with("the body"));
         assert!(!prompt.contains('\u{2014}'));
     }
 

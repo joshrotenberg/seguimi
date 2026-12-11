@@ -14,10 +14,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use seguimi_core::{
     db::{self, Access, Db},
     ids,
-    input::{changes, transcript},
+    input::{body, changes, transcript},
     items, process, prompt,
     queue::{self, Claimed},
-    reviewer::{Launcher, Plan, Reply, Turn, registry},
+    reviewer::{self, Launcher, Plan, Reply, Turn, registry},
     session::Provider,
     text,
 };
@@ -126,6 +126,7 @@ struct Subject {
     checkpoint_dirty_hash: Option<String>,
     transcript_path: PathBuf,
     transcript_offset: u64,
+    transcript_anchor: Option<String>,
     provider: String,
     session_id: String,
     /// The reviewer conversation to continue, if this review is not fresh.
@@ -165,7 +166,8 @@ fn conversation(
 fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subject>> {
     conn.query_row(
         "SELECT f.workspace_id, w.root, f.focus, f.provider, f.session_id, f.checkpoint_commit,
-                f.checkpoint_dirty_hash, f.transcript_offset, s.transcript_path
+                f.checkpoint_dirty_hash, f.transcript_offset, s.transcript_path,
+                f.transcript_anchor
          FROM followers f
          JOIN workspaces w ON w.id = f.workspace_id
          JOIN sessions s ON s.provider = f.provider AND s.session_id = f.session_id
@@ -185,6 +187,7 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
                 checkpoint_commit: row.get(5)?,
                 checkpoint_dirty_hash: row.get(6)?,
                 transcript_offset: row.get::<_, i64>(7)?.max(0) as u64,
+                transcript_anchor: row.get(9)?,
                 transcript_path: PathBuf::from(row.get::<_, String>(8)?),
                 conversation: None,
             })
@@ -200,6 +203,7 @@ struct Outcome {
     subject: Option<Subject>,
     started_at: i64,
     input_bytes: Option<usize>,
+    trimmed_json: Option<String>,
     reply: Option<items::Reply>,
     conversation_id: Option<String>,
     model: Option<String>,
@@ -207,7 +211,7 @@ struct Outcome {
     fresh: bool,
     warnings: Vec<String>,
     /// Where the follower stands after a review that ran or was skipped.
-    reached: Option<(changes::State, u64)>,
+    reached: Option<(changes::State, u64, String)>,
 }
 
 impl Outcome {
@@ -218,6 +222,7 @@ impl Outcome {
             subject: None,
             started_at: ids::now_ms(),
             input_bytes: None,
+            trimmed_json: None,
             reply: None,
             conversation_id: None,
             model: None,
@@ -245,22 +250,33 @@ async fn review(
     subject.conversation = conversation(conn, &subject.follower_id, subject.reviewer)?;
     let state = changes::state(&subject.root);
     let host = Provider::parse(&subject.provider).unwrap_or(Provider::Claude);
-    let activity = transcript::read(host, &subject.transcript_path, subject.transcript_offset)
-        .unwrap_or_else(|_| transcript::Activity {
-            offset: subject.transcript_offset,
-            ..transcript::Activity::default()
-        });
+    let activity = transcript::read(
+        host,
+        &subject.transcript_path,
+        subject.transcript_offset,
+        transcript::Options {
+            anchor: subject.transcript_anchor.as_deref(),
+            // The diff shows what an edit wrote.
+            reduce_edits: true,
+        },
+    )
+    .unwrap_or_else(|_| transcript::Activity {
+        offset: subject.transcript_offset,
+        anchor: subject.transcript_anchor.clone().unwrap_or_default(),
+        ..transcript::Activity::default()
+    });
     let mut outcome = Outcome {
         outcome: "skipped",
         failure_kind: None,
         started_at,
         input_bytes: None,
+        trimmed_json: None,
         reply: None,
         conversation_id: None,
         model: None,
         fresh: subject.conversation.is_none(),
         warnings: Vec::new(),
-        reached: Some((state.clone(), activity.offset)),
+        reached: Some((state.clone(), activity.offset, activity.anchor.clone())),
         subject: None,
     };
     let unchanged = state.head == subject.checkpoint_commit
@@ -271,20 +287,65 @@ async fn review(
     }
     // The prompt that started this work can be before the offset.
     let latest_request = activity.latest_request.clone().or_else(|| {
-        transcript::read(host, &subject.transcript_path, 0)
-            .ok()
-            .and_then(|whole| whole.latest_request)
+        transcript::read(
+            host,
+            &subject.transcript_path,
+            0,
+            transcript::Options::default(),
+        )
+        .ok()
+        .and_then(|whole| whole.latest_request)
     });
-    let changed = changes::since(&subject.root, subject.checkpoint_commit.as_deref());
-    let raised = items::open_of_follower(conn, &subject.follower_id)?;
-    let prompt = prompt::review(&prompt::Body {
-        workspace_root: &subject.root.to_string_lossy(),
-        raised: &raised,
-        latest_request: latest_request.as_deref(),
-        activity: &activity.lines,
-        changes: changed.as_deref(),
-    });
+    let changed = changes::since(
+        &subject.root,
+        subject.checkpoint_commit.as_deref(),
+        &reviewer::private_under(&subject.root, launcher.state_dir()),
+    );
+    let (open, closed) = items::for_review(
+        conn,
+        &subject.workspace_id,
+        &subject.follower_id,
+        started_at,
+    )?;
+    let mut notes = Vec::new();
+    if activity.reset {
+        notes.push(
+            "The session's transcript was replaced or rewritten. The activity starts at its last user prompt."
+                .to_owned(),
+        );
+    }
+    let root_text = subject.root.to_string_lossy().into_owned();
+    let focus = subject.focus.clone();
+    // A new conversation knows nothing of the open items, so it gets them in full.
+    let build = |carry: bool| {
+        let mut notes = notes.clone();
+        if carry && !open.is_empty() {
+            notes.push(
+                "This reviewer conversation is new. The open items are from earlier ones."
+                    .to_owned(),
+            );
+        }
+        let built = body::build(
+            &body::Parts {
+                trigger: "a turn ended",
+                turn_running: false,
+                focus: &focus,
+                workspace_root: &root_text,
+                notes: &notes,
+                carry,
+                open: &open,
+                closed: &closed,
+                latest_request: latest_request.as_deref(),
+                activity: &activity.lines,
+                changes: changed.as_ref(),
+            },
+            &body::Limits::default(),
+        );
+        (prompt::review(&built.text), built.trimmed_json())
+    };
+    let (mut prompt, trimmed) = build(subject.conversation.is_none());
     outcome.input_bytes = Some(prompt.len());
+    outcome.trimmed_json = trimmed;
     let plan = Plan {
         provider: subject.reviewer,
         model: None,
@@ -319,6 +380,10 @@ async fn review(
             text::bounded_redaction(reply.error.as_deref().unwrap_or_default(), 500)
         ));
         outcome.fresh = true;
+        let (again, trimmed) = build(true);
+        prompt = again;
+        outcome.input_bytes = Some(prompt.len());
+        outcome.trimmed_json = trimmed;
         let turn = Turn {
             key: &request.id,
             prompt: &prompt,
@@ -423,8 +488,9 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
         "INSERT INTO reviews
            (id, request_id, follower_id, reviewer_provider, model, conversation_id, fresh, focus,
             scope_json, input_bytes, outcome, failure_kind, coverage, more, warnings_json,
-            started_at, ended_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            started_at, ended_at, trimmed_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18)",
         params![
             review_id,
             request.id,
@@ -448,13 +514,15 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
             (!outcome.warnings.is_empty()).then(|| json!(outcome.warnings).to_string()),
             outcome.started_at,
             now,
+            outcome.trimmed_json,
         ],
     )?;
     match (&outcome.reached, subject) {
-        (Some((reached, offset)), Some(subject)) => {
+        (Some((reached, offset, anchor)), Some(subject)) => {
             tx.execute(
                 "UPDATE followers SET checkpoint_commit = ?2, checkpoint_dirty_hash = ?3,
-                   transcript_offset = ?4, failures_in_row = 0, updated_at = ?5,
+                   transcript_offset = ?4, transcript_anchor = ?8, failures_in_row = 0,
+                   updated_at = ?5,
                    reviews_since_fresh = CASE WHEN ?7 THEN ?6 ELSE reviews_since_fresh + ?6 END
                  WHERE id = ?1",
                 params![
@@ -465,6 +533,7 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
                     now,
                     state != "skipped",
                     outcome.fresh && state != "skipped",
+                    anchor,
                 ],
             )?;
             tx.execute(
