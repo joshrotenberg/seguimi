@@ -1,0 +1,110 @@
+-- Schema version 1. Timestamps are integer Unix milliseconds. IDs are ULIDs
+-- as text unless noted.
+
+CREATE TABLE sessions (
+  provider        TEXT NOT NULL CHECK (provider IN ('claude','codex')),
+  session_id      TEXT NOT NULL,            -- native ID
+  transcript_path TEXT NOT NULL,
+  cwd             TEXT NOT NULL,            -- latest cwd from hook payload
+  host_pid        INTEGER, host_start INTEGER, -- host process identity, for follow binding
+  headless        INTEGER NOT NULL DEFAULT 0, -- claude -p / codex exec
+  is_reviewer     INTEGER NOT NULL DEFAULT 0, -- SEGUIMI_REVIEWER_DEPTH > 0
+  started_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, ended_at INTEGER,
+  tool_calls_since_review INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (provider, session_id)
+);
+
+CREATE TABLE workspaces (
+  id         TEXT PRIMARY KEY,
+  kind       TEXT NOT NULL CHECK (kind IN ('git','dir','transcript')),
+  key        TEXT NOT NULL UNIQUE,  -- git common dir | abs path | 'session:'||provider||':'||session_id
+  root       TEXT,                  -- worktree root or dir; NULL for transcript
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE followers (
+  id           TEXT PRIMARY KEY,
+  provider     TEXT NOT NULL, session_id TEXT NOT NULL,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  focus        TEXT NOT NULL,          -- preset name or 'custom'
+  focus_text   TEXT,                   -- caller text for custom or extra guidance
+  focus_pinned INTEGER NOT NULL DEFAULT 0, -- 0 = auto, rechecked each review
+  reviewer     TEXT NOT NULL,          -- 'opposite' | 'claude' | 'codex' | 'alternate'
+  trigger_stop INTEGER NOT NULL DEFAULT 1,
+  trigger_tools INTEGER,               -- N tool calls; NULL = off
+  stagger_ms   INTEGER NOT NULL DEFAULT 0,
+  gate         INTEGER NOT NULL DEFAULT 0, -- Stop-hook gate, off by default
+  label        TEXT,
+  state        TEXT NOT NULL CHECK (state IN ('active','paused','stopped')),
+  paused_until INTEGER,
+  checkpoint_commit TEXT, checkpoint_dirty_hash TEXT, -- diff baseline
+  transcript_offset INTEGER NOT NULL DEFAULT 0,
+  reviews_since_fresh INTEGER NOT NULL DEFAULT 0,
+  failures_in_row INTEGER NOT NULL DEFAULT 0, backoff_until INTEGER,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  UNIQUE (provider, session_id, focus)
+);
+
+CREATE TABLE reviewer_sessions (           -- resumed reviewer conversations
+  follower_id TEXT NOT NULL REFERENCES followers(id),
+  provider    TEXT NOT NULL,               -- reviewer provider
+  conversation_id TEXT NOT NULL,           -- hyphenated UUID only
+  reviews     INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, retired_at INTEGER,
+  PRIMARY KEY (follower_id, provider, conversation_id)
+);
+
+CREATE TABLE requests (
+  id          TEXT PRIMARY KEY,
+  follower_id TEXT REFERENCES followers(id), -- NULL for one-off review_now
+  kind        TEXT NOT NULL CHECK (kind IN ('stop','tools','now')),
+  oneoff_json TEXT,                        -- review_now params (focus, scope, provider)
+  not_before  INTEGER NOT NULL,            -- stagger / back-off
+  state       TEXT NOT NULL CHECK (state IN ('queued','running','done','failed','skipped','coalesced')),
+  claimed_by  INTEGER, claimed_at INTEGER, -- worker pid
+  review_id   TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX requests_queue ON requests(state, not_before);
+
+CREATE TABLE reviews (
+  id TEXT PRIMARY KEY, request_id TEXT NOT NULL, follower_id TEXT,
+  reviewer_provider TEXT NOT NULL, model TEXT, conversation_id TEXT, fresh INTEGER NOT NULL,
+  focus TEXT NOT NULL, scope_json TEXT NOT NULL,
+  input_bytes INTEGER, trimmed_json TEXT,   -- what was cut and why
+  outcome TEXT NOT NULL CHECK (outcome IN ('items','empty','skipped','failed')),
+  failure_kind TEXT,                        -- signin | missing_cli | no_sandbox | timeout | usage_limit | other
+  coverage TEXT, more INTEGER, warnings_json TEXT,
+  started_at INTEGER NOT NULL, ended_at INTEGER
+);
+
+CREATE TABLE items (
+  id TEXT PRIMARY KEY,                     -- short form shown to agents: s-XXXX (base32, 4-6 chars)
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  follower_id TEXT, review_id TEXT NOT NULL,
+  focus TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('finding','note')),
+  severity TEXT,                           -- undecided; unused in Phase 1
+  rank INTEGER NOT NULL,                   -- 1..3 within review
+  title TEXT NOT NULL, detail TEXT NOT NULL,
+  location_kind TEXT NOT NULL CHECK (location_kind IN ('line','heading','turn')),
+  location_json TEXT NOT NULL,             -- {file,line} | {file,heading,quote} | {turn,quote}
+  quote TEXT NOT NULL,                     -- evidence quote, <= 300 chars
+  fingerprint TEXT NOT NULL,               -- reviewer name + location + snippet hash
+  snippet_hash TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('open','closed')),
+  close_reason TEXT CHECK (close_reason IN ('fixed','wrong','not_now','stale','superseded')),
+  closed_by TEXT CHECK (closed_by IN ('reviewer','agent','human')),
+  close_note TEXT, close_evidence TEXT,
+  regression_of TEXT REFERENCES items(id),
+  superseded_by TEXT REFERENCES items(id),
+  created_at INTEGER NOT NULL, closed_at INTEGER
+);
+CREATE INDEX items_open ON items(workspace_id, state);
+
+CREATE TABLE deliveries (
+  item_id TEXT NOT NULL REFERENCES items(id),
+  provider TEXT NOT NULL, session_id TEXT NOT NULL,
+  channel TEXT NOT NULL CHECK (channel IN ('post_tool','prompt','gate','session_start','reminder')),
+  delivered_at INTEGER NOT NULL,
+  PRIMARY KEY (item_id, provider, session_id, channel)
+);
