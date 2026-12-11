@@ -62,7 +62,8 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
             return Ok((follower(id), true));
         }
         conn.execute(
-            "UPDATE followers SET state = 'active', paused_until = NULL, workspace_id = ?2,
+            "UPDATE followers SET state = 'active', paused_until = NULL, failures_in_row = 0,
+               backoff_until = NULL, workspace_id = ?2,
                checkpoint_commit = ?3, checkpoint_dirty_hash = ?4, transcript_offset = ?5,
                transcript_anchor = ?7, updated_at = ?6
              WHERE id = ?1",
@@ -76,6 +77,7 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
                 new.transcript_anchor
             ],
         )?;
+        crate::queue::resumed(conn, &id, now)?;
         return Ok((follower(id), false));
     }
     let id = ids::new_id();

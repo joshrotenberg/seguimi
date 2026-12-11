@@ -110,3 +110,9 @@ CREATE TABLE deliveries (
   delivered_at INTEGER NOT NULL,
   PRIMARY KEY (item_id, provider, session_id, channel)
 );
+
+CREATE TABLE events (                      -- append-only log for `seguimi log` and stats
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+  kind TEXT NOT NULL, follower_id TEXT, item_id TEXT, review_id TEXT, data_json TEXT
+);
+CREATE INDEX events_at ON events(at);
