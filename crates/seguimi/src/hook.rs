@@ -212,7 +212,19 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
         // review.
         let calls = session::count_tool_call(&tx, provider, &payload.session_id, own).ok()?;
         if !own {
-            queued = queue::enqueue_tools(&tx, provider, &payload.session_id, calls, now).ok()?;
+            let config_dir = config::dir();
+            let slowdown_after = |workspace_id: &str| {
+                workspace::settings(&tx, config_dir.as_deref(), workspace_id).slowdown_after_wrong
+            };
+            queued = queue::enqueue_tools(
+                &tx,
+                provider,
+                &payload.session_id,
+                calls,
+                now,
+                &slowdown_after,
+            )
+            .ok()?;
         }
     } else if event == Event::Prompt {
         session::start_turn(&tx, provider, &payload.session_id).ok()?;

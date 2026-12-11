@@ -223,7 +223,11 @@ fn a_new_conversation_is_told_the_open_items_in_full() {
     let after = machine.run_file(4, "stdin");
     assert!(
         after.contains(&format!(
-            "## Already raised\nClosed in the last 7 days:\n- {id} [general:broken-caller] a.rs:2 The caller still uses the old name. Closed as wrong by the agent: The caller is generated.\n"
+            "## Already raised\n\
+             Closed as wrong; do not raise these again:\n\
+             - [general:broken-caller] a.rs:2 The caller still uses the old name. Note: The caller is generated.\n\
+             Closed in the last 7 days:\n\
+             - {id} [general:broken-caller] a.rs:2 The caller still uses the old name. Closed as wrong by the agent: The caller is generated.\n"
         )),
         "{after}"
     );
@@ -233,11 +237,16 @@ fn a_new_conversation_is_told_the_open_items_in_full() {
         .unwrap();
     machine.say(&[DONE]);
     machine.stop_and_wait();
+    // The suppression stays after the seven days.
+    let later = machine.run_file(5, "stdin");
     assert!(
-        machine
-            .run_file(5, "stdin")
-            .contains("## Already raised\nNothing is open.\n")
+        later.contains(
+            "## Already raised\nClosed as wrong; do not raise these again:\n\
+             - [general:broken-caller] a.rs:2 The caller still uses the old name. Note: The caller is generated.\n\n"
+        ),
+        "{later}"
     );
+    assert!(!later.contains("Closed in the last 7 days"));
 }
 
 #[test]

@@ -72,6 +72,10 @@ enum Command {
     Scope(items::ScopeArgs),
     /// Add a tag to an item, or remove it.
     Tag(items::TagArgs),
+    /// List points closed as wrong, which reviewers may not raise again.
+    Suppressions(items::SuppressionsArgs),
+    /// Let a suppressed point be raised again. Not from inside a session.
+    Unsuppress(items::UnsuppressArgs),
     /// Serve the session tools over stdio.
     Mcp,
     /// Set seguimi up on this machine.
@@ -128,6 +132,8 @@ fn main() -> ExitCode {
         Command::Close(args) => items::run_close(&args),
         Command::Scope(args) => items::run_scope(&args),
         Command::Tag(args) => items::run_tag(&args),
+        Command::Suppressions(args) => items::run_suppressions(&args),
+        Command::Unsuppress(args) => items::run_unsuppress(&args),
         Command::Mcp => mcp::run(),
         Command::Plugin(command) => plugin::run(&command),
     };

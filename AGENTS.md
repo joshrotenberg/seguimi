@@ -16,9 +16,9 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/db.rs`, `db/` | The database: path, access by role, schema and migrations |
 | `crates/seguimi-core/src/session.rs`, `process.rs` | Host sessions and the process identity that binds a command to one |
 | `crates/seguimi-core/src/workspace.rs`, `follower.rs`, `git.rs` | What a follower is pinned to (a Git repository, a plain directory or a transcript alone), followers, and the Git questions (branch, merge base) |
-| `crates/seguimi-core/src/queue.rs` | Requests, coalescing, claim and recovery, the worker lock and spawn |
+| `crates/seguimi-core/src/queue.rs` | Requests, coalescing, claim and its gates (caps, pause, back-off, slow-down after wrong closes), recovery, the worker lock and spawn |
 | `crates/seguimi-core/src/input/` | What a reviewer gets: the transcript filter (`transcript.rs`), Git changes (`changes.rs`), shadow copies of a plain directory (`shadow.rs`), redaction (`redact.rs`), and the body with its budgets, cap and recorded cuts (`body.rs`) |
-| `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema; items from a reply (dedupe, regressions, not_now window, scope keys, `branch_only`, tags), reviewer results and stale checks, lines re-resolved by quote, and item list, detail, close, scope and tag |
+| `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema; items from a reply (dedupe, suppressions, regressions, not_now window, scope keys, `branch_only`, tags), reviewer results and stale checks, lines re-resolved by quote, item list, detail, close, scope and tag, and suppressions made by `wrong` closes with the run of wrong closes that slows a follower |
 | `crates/seguimi-core/src/failure.rs` | Failure classes from reviewer error text, which ones pause a follower, and back-off times |
 | `crates/seguimi-core/src/config.rs` | The three config files, which keys each may set, precedence, warnings, `follow.auto` globs |
 | `crates/seguimi-core/src/focus.rs` | Focus presets and their text, auto choice from changed files, checks on caller focus text |
@@ -27,7 +27,7 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a Codex or Claude reviewer under the fixed policy, the Codex reviewer's own home (`codex-home` in the state directory, with the user's `auth.json` linked in), and the import of Claude deny rules |
 | `crates/seguimi/src/controls.rs` | `unfollow`, `pause`, `resume` for CLI and MCP |
 | `crates/seguimi/src/oneoff.rs` | `review-now` and MCP `review_now`, with the wait |
-| `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands |
+| `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands, among them `suppressions` and `unsuppress` (CLI only, refused inside a host session) |
 | `crates/seguimi/src/mcp.rs` | The stdio MCP server: `items`, `item`, `close`, `scope`, `tag`, `follow`, `review_now` and the controls |
 | `crates/seguimi/src/plugin.rs` | `plugin install`: the database, the Claude Code plugin package and its registration |
 | `dev/smoke.sh` | The live smoke: one real Claude Code session and a real Codex reviewer, in a scratch directory |
