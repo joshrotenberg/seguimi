@@ -13,7 +13,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use seguimi_core::{
     db::{self, Access, Db},
-    ids,
+    failure, ids,
     input::{body, changes, transcript},
     items, process, prompt,
     queue::{self, Claimed},
@@ -48,7 +48,7 @@ fn millis(name: &str, default: u64) -> Duration {
 
 pub fn run(args: &Args) -> Result<()> {
     let state_dir = crate::state_dir()?;
-    let Some(_lock) = queue::try_worker_lock(&state_dir)? else {
+    let Some(lock) = queue::try_worker_lock(&state_dir)? else {
         return Ok(());
     };
     let pid_file = state_dir.join("worker.pid");
@@ -67,7 +67,20 @@ pub fn run(args: &Args) -> Result<()> {
         result
     })();
     let _ = fs::remove_file(pid_file);
+    drop(lock);
+    // A hook that queued work while this worker was leaving found the lock
+    // held and started no worker. The queue shows it now.
+    if result.is_ok() && !args.once && due_work(&state_dir) {
+        let _ = env::current_exe().map(|program| queue::spawn_worker_if_idle(&state_dir, &program));
+    }
     result
+}
+
+fn due_work(state_dir: &Path) -> bool {
+    Db::open(&state_dir.join(db::FILE_NAME), Access::Cli)
+        .ok()
+        .and_then(|db| queue::next_due(db.conn()).ok().flatten())
+        .is_some_and(|due| due <= ids::now_ms())
 }
 
 async fn work(db: &mut Db, state_dir: &Path, once: bool) -> Result<()> {
@@ -444,13 +457,8 @@ fn parse(
     let Some(error) = &reply.error else {
         return Some(items::parse(&reply.text));
     };
-    outcome.failure_kind = Some(if reply.missing_cli {
-        "missing_cli"
-    } else if reply.timed_out {
-        "timeout"
-    } else {
-        "other"
-    });
+    outcome.failure_kind =
+        Some(failure::classify(error, reply.missing_cli, reply.timed_out).as_str());
     outcome.warnings.push(text::bounded_redaction(error, 2000));
     None
 }
@@ -522,7 +530,7 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
             tx.execute(
                 "UPDATE followers SET checkpoint_commit = ?2, checkpoint_dirty_hash = ?3,
                    transcript_offset = ?4, transcript_anchor = ?8, failures_in_row = 0,
-                   updated_at = ?5,
+                   backoff_until = NULL, updated_at = ?5,
                    reviews_since_fresh = CASE WHEN ?7 THEN ?6 ELSE reviews_since_fresh + ?6 END
                  WHERE id = ?1",
                 params![
@@ -543,11 +551,42 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
             )?;
         }
         _ => {
-            tx.execute(
-                "UPDATE followers SET failures_in_row = failures_in_row + 1, updated_at = ?2
-                 WHERE id = ?1",
-                params![request.follower_id, now],
-            )?;
+            let kind = failure::Kind::parse(outcome.failure_kind.unwrap_or("other"));
+            let failures: Option<i64> = tx
+                .query_row(
+                    "UPDATE followers SET failures_in_row = failures_in_row + 1, updated_at = ?2
+                     WHERE id = ?1 RETURNING failures_in_row",
+                    params![request.follower_id, now],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(failures) = failures {
+                if kind.permanent() {
+                    // The same review would fail again. It waits for the
+                    // user, and its work stays for then.
+                    tx.execute(
+                        "UPDATE followers SET state = 'paused', paused_until = NULL,
+                           backoff_until = NULL
+                         WHERE id = ?1 AND state = 'active'",
+                        [&request.follower_id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO events (at, kind, follower_id, review_id, data_json)
+                         VALUES (?1, 'paused', ?2, ?3, ?4)",
+                        params![
+                            now,
+                            request.follower_id,
+                            review_id,
+                            json!({"failure": kind.as_str(), "reason": kind.label()}).to_string()
+                        ],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE followers SET backoff_until = ?2 WHERE id = ?1",
+                        params![request.follower_id, now + failure::backoff_ms(failures)],
+                    )?;
+                }
+            }
         }
     }
     if let Some(subject) = subject
