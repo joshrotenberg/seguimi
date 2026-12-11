@@ -5,6 +5,8 @@
 
 mod follow;
 mod hook;
+mod items;
+mod mcp;
 mod worker;
 
 use std::process::ExitCode;
@@ -54,6 +56,14 @@ enum Command {
     Worker(worker::Args),
     /// Add a reviewer to the session this command runs in.
     Follow(follow::Args),
+    /// List review items of this repository.
+    Items(items::ListArgs),
+    /// Show one review item.
+    Item(items::ItemArgs),
+    /// Close a review item with a reason.
+    Close(items::CloseArgs),
+    /// Serve the session tools over stdio.
+    Mcp,
     /// Set seguimi up on this machine.
     #[command(subcommand)]
     Plugin(Plugin),
@@ -91,6 +101,10 @@ fn main() -> ExitCode {
         }
         Command::Worker(args) => worker::run(&args),
         Command::Follow(args) => follow::run(&args),
+        Command::Items(args) => items::run_list(&args),
+        Command::Item(args) => items::run_item(&args),
+        Command::Close(args) => items::run_close(&args),
+        Command::Mcp => mcp::run(),
         Command::Plugin(Plugin::Install) => install(),
     };
     if let Err(error) = result {

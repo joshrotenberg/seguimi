@@ -251,6 +251,224 @@ pub fn place(location_json: &str) -> String {
     }
 }
 
+/// An item as lists show it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Summary {
+    pub id: String,
+    pub state: String,
+    pub close_reason: Option<String>,
+    pub kind: String,
+    pub focus: String,
+    /// `file:line` or `file (heading)`.
+    pub location: String,
+    pub title: String,
+}
+
+impl Summary {
+    /// One compact line.
+    pub fn line(&self) -> String {
+        let state = match &self.close_reason {
+            Some(reason) => format!("closed ({reason})"),
+            None => self.state.clone(),
+        };
+        format!(
+            "{} {state} {} {} {}",
+            self.id, self.kind, self.location, self.title
+        )
+    }
+}
+
+/// Which items a list shows.
+pub struct Filter<'a> {
+    /// `None` is every workspace.
+    pub workspaces: Option<&'a [String]>,
+    /// `open`, `closed` or `all`.
+    pub state: &'a str,
+}
+
+/// Items, open first and then newest first.
+pub fn list(conn: &Connection, filter: &Filter<'_>) -> rusqlite::Result<Vec<Summary>> {
+    let rows: Vec<(String, Summary)> = conn
+        .prepare(
+            "SELECT workspace_id, id, state, close_reason, kind, focus, location_json, title
+             FROM items WHERE ?1 = 'all' OR state = ?1
+             ORDER BY state DESC, created_at DESC, rank, id LIMIT 200",
+        )?
+        .query_map([filter.state], |row| {
+            let location: String = row.get(6)?;
+            Ok((
+                row.get(0)?,
+                Summary {
+                    id: row.get(1)?,
+                    state: row.get(2)?,
+                    close_reason: row.get(3)?,
+                    kind: row.get(4)?,
+                    focus: row.get(5)?,
+                    location: place(&location),
+                    title: row.get(7)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(workspace, _)| filter.workspaces.is_none_or(|ids| ids.contains(workspace)))
+        .map(|(_, summary)| summary)
+        .collect())
+}
+
+/// Everything about one item.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Detail {
+    #[serde(flatten)]
+    pub summary: Summary,
+    pub detail: String,
+    pub quote: String,
+    pub fingerprint: String,
+    pub closed_by: Option<String>,
+    pub close_note: Option<String>,
+    pub created_at: i64,
+    pub closed_at: Option<i64>,
+    /// The sessions that were shown the item, as `provider:session channel`.
+    pub deliveries: Vec<String>,
+}
+
+impl Detail {
+    /// The item as text for an agent.
+    pub fn text(&self) -> String {
+        let mut text = format!(
+            "{}\n\n{}\n\nQuote from {}:\n{}\n",
+            self.summary.line(),
+            self.detail,
+            self.summary.location,
+            self.quote
+        );
+        if let Some(by) = &self.closed_by {
+            text.push_str(&format!("\nClosed by the {by}."));
+            if let Some(note) = &self.close_note {
+                text.push_str(&format!(" Note: {note}"));
+            }
+            text.push('\n');
+        } else {
+            text.push_str(&format!(
+                "\nThis is a claim from another model. Verify it, then fix it or close it: \
+                 seguimi close {} fixed|wrong|not_now|stale [--note TEXT]. wrong needs a note.\n",
+                self.summary.id
+            ));
+        }
+        text
+    }
+}
+
+pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
+    use rusqlite::OptionalExtension;
+    let detail = conn
+        .query_row(
+            "SELECT id, state, close_reason, kind, focus, location_json, title, detail, quote,
+                    fingerprint, closed_by, close_note, created_at, closed_at
+             FROM items WHERE id = ?1",
+            [id],
+            |row| {
+                let location: String = row.get(5)?;
+                Ok(Detail {
+                    summary: Summary {
+                        id: row.get(0)?,
+                        state: row.get(1)?,
+                        close_reason: row.get(2)?,
+                        kind: row.get(3)?,
+                        focus: row.get(4)?,
+                        location: place(&location),
+                        title: row.get(6)?,
+                    },
+                    detail: row.get(7)?,
+                    quote: row.get(8)?,
+                    fingerprint: row.get(9)?,
+                    closed_by: row.get(10)?,
+                    close_note: row.get(11)?,
+                    created_at: row.get(12)?,
+                    closed_at: row.get(13)?,
+                    deliveries: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut detail) = detail else {
+        return Ok(None);
+    };
+    detail.deliveries = conn
+        .prepare(
+            "SELECT provider || ':' || session_id || ' ' || channel FROM deliveries
+             WHERE item_id = ?1 ORDER BY delivered_at",
+        )?
+        .query_map([id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(detail))
+}
+
+/// Who closes an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closer {
+    Agent,
+    Human,
+}
+
+/// The reasons an agent or a human may close with.
+pub const CLOSE_REASONS: [&str; 4] = ["fixed", "wrong", "not_now", "stale"];
+const MAX_NOTE_CHARS: usize = 300;
+
+/// Closes an open item. The error is one line that names the rule.
+pub fn close(
+    conn: &Connection,
+    id: &str,
+    reason: &str,
+    note: Option<&str>,
+    closer: Closer,
+    now: i64,
+) -> Result<(), String> {
+    let note = note.map(str::trim).filter(|note| !note.is_empty());
+    if !CLOSE_REASONS.contains(&reason) {
+        return Err(format!(
+            "unknown reason {reason:?}. Use one of: {}.",
+            CLOSE_REASONS.join(", ")
+        ));
+    }
+    if reason == "wrong" && note.is_none() {
+        return Err("closing as wrong needs a note that says why the finding is incorrect.".into());
+    }
+    if note.is_some_and(|note| note.chars().count() > MAX_NOTE_CHARS) {
+        return Err(format!(
+            "the note can have at most {MAX_NOTE_CHARS} characters."
+        ));
+    }
+    let closed = conn
+        .execute(
+            "UPDATE items SET state = 'closed', close_reason = ?2, close_note = ?3, closed_by = ?4,
+               closed_at = ?5
+             WHERE id = ?1 AND state = 'open'",
+            params![
+                id,
+                reason,
+                note,
+                match closer {
+                    Closer::Agent => "agent",
+                    Closer::Human => "human",
+                },
+                now
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    if closed == 1 {
+        return Ok(());
+    }
+    match get(conn, id).map_err(|error| error.to_string())? {
+        Some(item) => Err(format!(
+            "{id} is already closed ({}).",
+            item.summary.close_reason.unwrap_or_default()
+        )),
+        None => Err(format!("no item {id}.")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +612,120 @@ mod tests {
         assert!(parse("Here is my review: none.").is_err());
         assert!(parse(r#"{"items":[]}"#).is_err());
         assert!(parse(&format!(" {} ", r#"{"items":[],"results":[],"more":false,"coverage":{"level":"full","reason":"","commands":"ran"}}"#)).is_ok());
+    }
+
+    #[test]
+    fn close_needs_a_known_reason_and_a_note_for_wrong() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        let reply = reply(&format!(
+            "[{},{}]",
+            item("one", r#""a.rs""#, "1", "first quote"),
+            item("two", r#""b.rs""#, "2", "second quote")
+        ));
+        let ids = apply(conn, &TARGET, &reply.items, 5).unwrap().new;
+        let (one, two) = (ids[0].as_str(), ids[1].as_str());
+
+        let error = close(conn, one, "wrong", Some("  "), Closer::Agent, 9).unwrap_err();
+        assert!(error.contains("needs a note"), "{error}");
+        assert!(
+            close(conn, one, "done", None, Closer::Agent, 9)
+                .unwrap_err()
+                .contains("fixed, wrong, not_now, stale")
+        );
+        assert!(close(conn, one, "superseded", None, Closer::Agent, 9).is_err());
+        assert!(close(conn, one, "fixed", Some(&"n".repeat(301)), Closer::Agent, 9).is_err());
+        assert_eq!(
+            close(conn, "s-none", "fixed", None, Closer::Agent, 9).unwrap_err(),
+            "no item s-none."
+        );
+        assert_eq!(
+            list(
+                conn,
+                &Filter {
+                    workspaces: None,
+                    state: "open"
+                }
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+
+        close(
+            conn,
+            one,
+            "wrong",
+            Some("The test in a_test.rs proves it."),
+            Closer::Agent,
+            9,
+        )
+        .unwrap();
+        close(conn, two, "fixed", None, Closer::Human, 10).unwrap();
+        assert_eq!(
+            close(conn, one, "fixed", None, Closer::Agent, 11).unwrap_err(),
+            format!("{one} is already closed (wrong).")
+        );
+        let detail = get(conn, one).unwrap().unwrap();
+        assert_eq!(detail.summary.close_reason.as_deref(), Some("wrong"));
+        assert_eq!(detail.closed_by.as_deref(), Some("agent"));
+        assert_eq!(
+            detail.close_note.as_deref(),
+            Some("The test in a_test.rs proves it.")
+        );
+        assert_eq!(detail.closed_at, Some(9));
+        assert!(
+            detail
+                .text()
+                .contains("Closed by the agent. Note: The test")
+        );
+        assert_eq!(
+            get(conn, two).unwrap().unwrap().closed_by.as_deref(),
+            Some("human")
+        );
+
+        let none: [String; 0] = [];
+        let all = Filter {
+            workspaces: None,
+            state: "all",
+        };
+        assert_eq!(list(conn, &all).unwrap().len(), 2);
+        assert!(
+            list(
+                conn,
+                &Filter {
+                    workspaces: None,
+                    state: "open"
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            list(
+                conn,
+                &Filter {
+                    workspaces: Some(&none),
+                    state: "all"
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let here = ["w".to_owned()];
+        let closed = list(
+            conn,
+            &Filter {
+                workspaces: Some(&here),
+                state: "closed",
+            },
+        )
+        .unwrap();
+        assert_eq!(closed.len(), 2);
+        assert!(
+            closed[1].line().contains("closed (fixed) finding b.rs:2"),
+            "{}",
+            closed[1].line()
+        );
     }
 }

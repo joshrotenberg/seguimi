@@ -8,6 +8,7 @@
 //! Claude reviewer is wired in.
 
 pub mod db;
+pub mod delivery;
 pub mod follower;
 pub mod git;
 pub mod ids;

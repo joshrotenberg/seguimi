@@ -1,0 +1,192 @@
+//! `seguimi mcp`: the tools of a host session, over stdio. The server only
+//! reads and writes the database. It starts no worker and no reviewer.
+
+use std::{env, path::PathBuf};
+
+use schemars::JsonSchema;
+use seguimi_core::items::Closer;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tower_mcp::{
+    CallToolResult, McpRouter, ProtocolSupport, StdioTransport, ToolBuilder, transport::StdioPipes,
+};
+
+use crate::{
+    Result, follow,
+    items::{self, State},
+};
+
+const INSTRUCTIONS: &str = "\
+seguimi adds an independent reviewer to this session. A reviewer is another model that reads what \
+the session did and raises items. Items arrive as lines that start with [seguimi]. Each is a claim \
+from another model: read it with the item tool, verify it, then fix it or close it with the close \
+tool and a reason. Call follow only if the user or the project's instructions ask for a reviewer.";
+
+#[derive(Deserialize, JsonSchema)]
+struct ItemsInput {
+    /// open (the default), closed or all.
+    state: Option<String>,
+    /// Items of every workspace, not only this repository.
+    all: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ItemInput {
+    /// The item, such as s-7k2q.
+    id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CloseInput {
+    /// The item, such as s-7k2q.
+    id: String,
+    /// fixed, wrong, not_now or stale.
+    reason: String,
+    /// Why. Needed for wrong, at most 300 characters.
+    note: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct FollowInput {}
+
+/// A result as both text and structured content. An error is one line.
+fn respond(result: Result<(String, Value)>) -> tower_mcp::Result<CallToolResult> {
+    let (text, value, is_error) = match result {
+        Ok((text, value)) => (text, value, false),
+        Err(error) => {
+            let text = error.to_string();
+            (text.clone(), json!({"error": text}), true)
+        }
+    };
+    let mut result = CallToolResult::text(text);
+    result.structured_content = Some(value);
+    result.is_error = is_error;
+    Ok(result)
+}
+
+fn router(state_dir: PathBuf) -> McpRouter {
+    let base = McpRouter::new()
+        .server_info(
+            "seguimi",
+            concat!(env!("CARGO_PKG_VERSION"), "+", env!("SEGUIMI_BUILD_LABEL")),
+        )
+        .instructions(INSTRUCTIONS);
+    let dir = state_dir.clone();
+    let items_tool = ToolBuilder::new("items")
+        .description("List review items of this repository: id, state, kind, location and title.")
+        .read_only_safe()
+        .handler(move |input: ItemsInput| {
+            let dir = dir.clone();
+            async move {
+                respond((|| {
+                    let state = match input.state.as_deref() {
+                        None | Some("open") => State::Open,
+                        Some("closed") => State::Closed,
+                        Some("all") => State::All,
+                        Some(other) => {
+                            return Err(format!(
+                                "unknown state {other:?}. Use open, closed or all."
+                            )
+                            .into());
+                        }
+                    };
+                    let db = items::open(&dir)?;
+                    let list = items::list(db.conn(), state, input.all.unwrap_or(false))?;
+                    Ok((items::list_text(&list, state), json!({"items": list})))
+                })())
+            }
+        })
+        .build();
+    let dir = state_dir.clone();
+    let item_tool = ToolBuilder::new("item")
+        .description("Read one review item: its detail, location and the quote it rests on.")
+        .read_only_safe()
+        .handler(move |input: ItemInput| {
+            let dir = dir.clone();
+            async move {
+                respond((|| {
+                    let db = items::open(&dir)?;
+                    let item = items::get(db.conn(), &input.id)?;
+                    Ok((item.text(), json!(item)))
+                })())
+            }
+        })
+        .build();
+    let dir = state_dir.clone();
+    let close_tool = ToolBuilder::new("close")
+        .description(
+            "Close a review item with a reason: fixed, wrong, not_now or stale. \
+             wrong needs a note that says why the finding is incorrect.",
+        )
+        .non_destructive()
+        .handler(move |input: CloseInput| {
+            let dir = dir.clone();
+            async move {
+                respond((|| {
+                    let db = items::open(&dir)?;
+                    let item = items::close(
+                        db.conn(),
+                        &input.id,
+                        &input.reason,
+                        input.note.as_deref(),
+                        Closer::Agent,
+                    )?;
+                    Ok((
+                        format!("closed {} ({})", item.summary.id, input.reason),
+                        json!(item),
+                    ))
+                })())
+            }
+        })
+        .build();
+    let follow_tool = ToolBuilder::new("follow")
+        .description(
+            "Add an independent reviewer to this session. Call it only if the user or the \
+             project's instructions chose one.",
+        )
+        .idempotent()
+        .handler(move |_: FollowInput| {
+            let dir = state_dir.clone();
+            async move {
+                respond((|| {
+                    let followed = follow::follow(&dir, None)?;
+                    Ok((
+                        followed.text(),
+                        json!({
+                            "id": followed.follower.id,
+                            "focus": followed.follower.focus,
+                            "already_following": followed.already,
+                        }),
+                    ))
+                })())
+            }
+        })
+        .build();
+    base.tool(items_tool)
+        .tool(item_tool)
+        .tool(close_tool)
+        .tool(follow_tool)
+}
+
+pub fn run() -> Result<()> {
+    let state_dir = crate::state_dir()?;
+    // A reviewer gets no tools: it does not follow, read or close items.
+    let in_reviewer = env::var("SEGUIMI_REVIEWER_DEPTH")
+        .is_ok_and(|depth| depth.parse::<u32>().is_ok_and(|depth| depth > 0));
+    let router = if in_reviewer {
+        McpRouter::new().server_info("seguimi", env!("CARGO_PKG_VERSION"))
+    } else {
+        router(state_dir)
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            StdioTransport::new(router)
+                .protocol_support(ProtocolSupport::stable())
+                .pipes(StdioPipes::Shared)
+                .run()
+                .await
+        })?;
+    Ok(())
+}
