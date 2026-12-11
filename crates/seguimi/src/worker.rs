@@ -169,6 +169,12 @@ struct Subject {
     kind: workspace::Kind,
     /// Where the session works now, from its latest hook.
     cwd: PathBuf,
+    /// The branch and worktree root the session is on at review time, in a
+    /// Git workspace.
+    branch: Option<String>,
+    worktree: Option<String>,
+    /// With `scope.branch_only_auto`: the files the branch changed.
+    branch_files: Option<std::collections::BTreeSet<String>>,
     /// User prompts before the transcript offset.
     transcript_turns: u32,
 }
@@ -184,6 +190,25 @@ fn describe(kind: workspace::Kind, root: &Path) -> String {
 
 /// The input budgets. A transcript workspace has no diff, so its activity
 /// gets more room.
+/// The branch, worktree and, with `scope.branch_only_auto`, the files the
+/// branch changed, where the session works now. Nothing outside Git.
+fn on_branch(subject: &mut Subject, settings: &config::Settings) {
+    if subject.kind != workspace::Kind::Git {
+        return;
+    }
+    let dir = if workspace::contains(&subject.root, &subject.cwd) {
+        subject.cwd.clone()
+    } else {
+        subject.root.clone()
+    };
+    subject.branch = seguimi_core::git::branch(&dir);
+    subject.worktree =
+        seguimi_core::git::repository(&dir).map(|repo| repo.root.display().to_string());
+    if settings.branch_only_auto {
+        subject.branch_files = seguimi_core::git::branch_files(&dir);
+    }
+}
+
 fn limits(settings: &config::Settings, kind: workspace::Kind) -> body::Limits {
     let mut limits = body::Limits {
         total: settings.max_input_kib as usize * 1024,
@@ -356,6 +381,9 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
                     .unwrap_or(workspace::Kind::Git),
                 cwd: PathBuf::from(row.get::<_, String>(14)?),
                 transcript_turns: row.get::<_, i64>(15)?.max(0) as u32,
+                branch: None,
+                worktree: None,
+                branch_files: None,
             })
         },
     )
@@ -422,6 +450,7 @@ async fn review(
         ));
     };
     let settings = workspace::settings(conn, config_dir, &subject.workspace_id);
+    on_branch(&mut subject, &settings);
     let timeout = millis("SEGUIMI_REVIEW_TIMEOUT_MS", settings.review_timeout_s);
     let host = Provider::parse(&subject.provider).unwrap_or(Provider::Claude);
     subject.reviewer = follower::reviewer_for(
@@ -549,6 +578,7 @@ async fn review(
         conn,
         &subject.workspace_id,
         &subject.follower_id,
+        subject.branch.as_deref(),
         started_at,
     )?;
     let mut notes = Vec::new();
@@ -826,7 +856,12 @@ async fn review_oneoff(
         kind,
         cwd,
         transcript_turns: 0,
+        branch: None,
+        worktree: None,
+        branch_files: None,
     };
+    let mut subject = subject;
+    on_branch(&mut subject, &settings);
     let mut outcome = Outcome {
         outcome: "skipped",
         failure_kind: None,
@@ -849,7 +884,13 @@ async fn review_oneoff(
         outcome.subject = Some(subject);
         return Ok(outcome);
     }
-    let (open, closed) = items::for_review(conn, &oneoff.workspace_id, "", started_at)?;
+    let (open, closed) = items::for_review(
+        conn,
+        &oneoff.workspace_id,
+        "",
+        subject.branch.as_deref(),
+        started_at,
+    )?;
     let workspace_text = describe(kind, &root);
     let described = scope.describe();
     let build = |_carry: bool| {
@@ -1055,11 +1096,16 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
     let focus = subject.map_or("general", |subject| subject.focus.as_str());
     let mut state = outcome.outcome;
     if let (Some(reply), Some(subject)) = (&outcome.reply, subject) {
+        let session = format!("{}:{}", subject.provider, subject.session_id);
         let target = items::Target {
             workspace_id: &subject.workspace_id,
             follower_id: request.follower_id.as_deref(),
             review_id: &review_id,
             focus,
+            session: Some(&session),
+            branch: subject.branch.as_deref(),
+            worktree: subject.worktree.as_deref(),
+            branch_files: subject.branch_files.as_ref(),
         };
         // Results first, so that a point raised again after its fix is a
         // regression.

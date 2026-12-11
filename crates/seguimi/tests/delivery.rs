@@ -310,8 +310,38 @@ fn items_are_read_and_closed_over_mcp() {
             "pause",
             "resume",
             "review_now",
+            "scope",
+            "tag",
             "unfollow"
         ]
+    );
+
+    // Scope and tags.
+    let (text, value, error) = server.call("scope", json!({"id": id, "branch_only": true}));
+    assert!(!error, "{text}");
+    assert_eq!(text, format!("{id} is only for its branch"));
+    assert!(
+        value["scopes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("branch_only=main"))
+    );
+    let (text, _, error) = server.call("tag", json!({"id": id, "tag": "billing"}));
+    assert!(!error);
+    assert_eq!(text, format!("tagged {id} billing"));
+    let (text, _, error) = server.call("tag", json!({"id": id, "tag": "two words"}));
+    assert!(error, "{text}");
+    let (text, _, _) = server.call("item", json!({"id": id}));
+    assert!(
+        text.contains("Scope: branch=main, branch_only=main, path=order.rs, tag=billing."),
+        "{text}"
+    );
+    let (_, value, _) = server.call("scope", json!({"id": id, "branch_only": false}));
+    assert!(
+        !value["scopes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("branch_only=main"))
     );
 
     let (text, value, error) = server.call("items", json!({}));

@@ -50,6 +50,26 @@ struct CloseInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct ScopeInput {
+    /// The item, such as s-7k2q.
+    id: String,
+    /// true: only sessions on the branch it was raised on see it. false:
+    /// every branch does.
+    branch_only: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TagInput {
+    /// The item, such as s-7k2q.
+    id: String,
+    /// One word of at most 40 letters, digits or ._:/-
+    tag: String,
+    /// Remove the tag instead.
+    #[serde(default)]
+    remove: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct ReviewNowInput {
     /// general, writing, design, or custom with focus_text. Without it, one
     /// that fits what the scope covers.
@@ -189,6 +209,48 @@ fn router(state_dir: PathBuf) -> McpRouter {
             }
         })
         .build();
+    let dir = state_dir.clone();
+    let scope_tool = ToolBuilder::new("scope")
+        .description(
+            "Show a review item only to sessions on the branch it was raised on \
+             (branch_only true), or on every branch (false).",
+        )
+        .non_destructive()
+        .handler(move |input: ScopeInput| {
+            let dir = dir.clone();
+            async move {
+                respond((|| {
+                    let db = items::open(&dir)?;
+                    let item = items::set_branch_only(db.conn(), &input.id, input.branch_only)?;
+                    let text = if input.branch_only {
+                        format!("{} is only for its branch", item.summary.id)
+                    } else {
+                        format!("{} is for every branch", item.summary.id)
+                    };
+                    Ok((text, json!(item)))
+                })())
+            }
+        })
+        .build();
+    let dir = state_dir.clone();
+    let tag_tool = ToolBuilder::new("tag")
+        .description("Add a free tag to a review item, or remove it with remove: true.")
+        .non_destructive()
+        .handler(move |input: TagInput| {
+            let dir = dir.clone();
+            async move {
+                respond((|| {
+                    let db = items::open(&dir)?;
+                    let item = items::tag(db.conn(), &input.id, &input.tag, input.remove)?;
+                    let verb = if input.remove { "untagged" } else { "tagged" };
+                    Ok((
+                        format!("{verb} {} {}", item.summary.id, input.tag.trim()),
+                        json!(item),
+                    ))
+                })())
+            }
+        })
+        .build();
     let follow_dir = state_dir.clone();
     let follow_tool = ToolBuilder::new("follow")
         .description(
@@ -310,6 +372,8 @@ fn router(state_dir: PathBuf) -> McpRouter {
         .tool(resume_tool)
         .tool(item_tool)
         .tool(close_tool)
+        .tool(scope_tool)
+        .tool(tag_tool)
         .tool(follow_tool)
         .tool(review_now_tool)
 }

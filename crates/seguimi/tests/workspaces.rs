@@ -237,3 +237,58 @@ fn lines_are_shown_where_the_quote_is_now() {
         r#"{"file":"order.rs","line":2}"#
     );
 }
+
+#[test]
+fn an_item_on_a_file_the_branch_changed_stays_on_that_branch() {
+    let machine = Machine::new();
+    let config = machine.dir.path().join(".config/seguimi");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[scope]\nbranch_only_auto = true\n",
+    )
+    .unwrap();
+    machine.follow();
+    machine.git(&["switch", "-q", "-c", "feature"]);
+    fs::write(
+        machine.repo().join("billing.rs"),
+        "fn bill() {\n    parse_price(1);\n}\n",
+    )
+    .unwrap();
+    machine.plan(
+        1,
+        "reply",
+        &common::reply_with_item("old-name", "billing.rs", "parse_price(1);"),
+    );
+    machine.say(&[USER, DONE]);
+    machine.stop_and_wait();
+    let id = machine.text("SELECT id FROM items");
+    assert_eq!(
+        machine.text("SELECT value FROM item_scopes WHERE key = 'branch_only'"),
+        "feature"
+    );
+
+    // On main the session is not shown the item.
+    machine.git(&["switch", "-q", "main"]);
+    let output = machine.hook(&machine.payload("claude-user-prompt-submit"));
+    assert!(output.stdout.is_empty(), "{output:?}");
+
+    // For every branch again, it is shown on main too.
+    let output = machine.seguimi(&["scope", &id, "--branch-only", "false"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{id} is for every branch\n")
+    );
+    let output = machine.hook(&machine.payload("claude-user-prompt-submit"));
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(printed.contains(&id), "{printed}");
+
+    let output = machine.seguimi(&["tag", &id, "billing"]);
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8(machine.seguimi(&["item", &id]).stdout).unwrap();
+    assert!(
+        shown.contains("Scope: branch=feature, path=billing.rs, tag=billing."),
+        "{shown}"
+    );
+}

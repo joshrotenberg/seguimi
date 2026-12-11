@@ -73,12 +73,32 @@ pub fn prompt(
         String,
         Option<String>,
     );
+    // An item only for one branch is shown on that branch. The branch is
+    // asked of Git only when such an item is open.
+    let branch_only: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM item_scopes sc JOIN items i ON i.id = sc.item_id
+                        WHERE sc.key = 'branch_only' AND i.state = 'open')",
+        [],
+        |row| row.get(0),
+    )?;
+    let branch = if branch_only {
+        conn.query_row(
+            "SELECT cwd FROM sessions WHERE provider = ?1 AND session_id = ?2",
+            params![provider.as_str(), session_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|cwd| crate::git::branch(std::path::Path::new(&cwd)))
+    } else {
+        None
+    };
     let pending: Vec<Pending> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT i.id, i.kind, i.location_json, i.title, i.follower_id, i.regression_of,
                     i.quote, w.root
              FROM items i LEFT JOIN workspaces w ON w.id = i.workspace_id
-             WHERE i.state = 'open'
+             WHERE i.state = 'open' AND NOT {}
                AND (EXISTS (SELECT 1 FROM followers f
                            WHERE f.provider = ?1 AND f.session_id = ?2 AND f.state = 'active'
                              AND f.workspace_id = i.workspace_id
@@ -93,8 +113,9 @@ pub fn prompt(
                                WHERE d.item_id = i.id AND d.provider = ?1
                                  AND d.session_id = ?2 AND d.channel = 'prompt')
              ORDER BY i.created_at, i.rank, i.id",
-        )?
-        .query_map(params![provider.as_str(), session_id], |row| {
+            crate::items::other_branch("i.id", "?3")
+        ))?
+        .query_map(params![provider.as_str(), session_id, branch], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
