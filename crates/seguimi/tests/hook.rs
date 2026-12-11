@@ -4,7 +4,8 @@ mod common;
 
 use std::{fs, thread, time::Instant};
 
-use common::{Machine, SESSION, assert_silent, wait_for};
+use common::{Machine, SESSION, assert_silent};
+use seguimi_core::queue::try_worker_lock;
 
 #[test]
 fn session_start_registers_the_session_under_its_host() {
@@ -123,33 +124,40 @@ fn follow_says_what_is_missing() {
 #[test]
 fn stop_queues_one_request_and_starts_the_worker() {
     let machine = Machine::new();
-    // Without a follower a turn end queues nothing.
+    // Without a follower a turn end queues nothing and starts no worker.
     assert_silent(&machine.hook(&machine.payload("claude-stop")));
     assert_eq!(machine.count("SELECT count(*) FROM requests"), 0);
-    assert!(!machine.state().join("worker.pid").exists());
 
     machine.follow();
-    assert_silent(&machine.hook(&machine.payload("claude-stop")));
-    assert_silent(&machine.hook(&machine.payload("claude-stop")));
-    assert_eq!(
-        machine.count("SELECT count(*) FROM requests WHERE kind = 'stop' AND state = 'queued'"),
-        1
-    );
-    assert_eq!(machine.count("SELECT count(*) FROM requests"), 1);
-    wait_for("the worker to record itself", || {
-        machine.state().join("worker.pid").exists()
-    });
+    {
+        // While a worker holds the lock, requests wait in the queue.
+        let _worker = try_worker_lock(&machine.state()).unwrap().unwrap();
+        assert_silent(&machine.hook(&machine.payload("claude-stop")));
+        assert_silent(&machine.hook(&machine.payload("claude-stop")));
+        assert_eq!(
+            machine.count("SELECT count(*) FROM requests WHERE kind = 'stop' AND state = 'queued'"),
+            1
+        );
+        assert_eq!(machine.count("SELECT count(*) FROM requests"), 1);
 
-    // A subagent's turn end is not the session's.
-    machine.db().execute("DELETE FROM requests", []).unwrap();
-    assert_silent(&machine.hook(&machine.payload("claude-subagent-stop")));
-    assert_eq!(machine.count("SELECT count(*) FROM requests"), 0);
+        // A subagent's turn end is not the session's.
+        machine.db().execute("DELETE FROM requests", []).unwrap();
+        assert_silent(&machine.hook(&machine.payload("claude-subagent-stop")));
+        assert_eq!(machine.count("SELECT count(*) FROM requests"), 0);
+    }
+
+    // With the lock free, the hook starts a worker, which takes the request.
+    assert_silent(&machine.hook(&machine.payload("claude-stop")));
+    machine.wait_idle();
+    assert_eq!(machine.count("SELECT count(*) FROM requests"), 1);
+    assert_eq!(machine.count("SELECT count(*) FROM reviews"), 1);
 }
 
 #[test]
 fn twenty_hooks_at_once_queue_one_request() {
     let machine = Machine::new();
     machine.follow();
+    let _worker = try_worker_lock(&machine.state()).unwrap().unwrap();
     let payload = machine.payload("claude-stop");
     thread::scope(|scope| {
         let hooks: Vec<_> = (0..20)
@@ -234,6 +242,9 @@ fn a_wrong_command_line_exits_with_two() {
 fn hook_p95_is_under_50_ms() {
     let machine = Machine::new();
     machine.follow();
+    // A held lock keeps workers out of the measurement. The hook still
+    // inserts and probes the lock each time.
+    let _worker = try_worker_lock(&machine.state()).unwrap().unwrap();
     let payload = machine.payload("claude-stop");
     let mut times: Vec<_> = (0..200)
         .map(|_| {

@@ -11,6 +11,8 @@ pub struct Identity {
 struct Process {
     identity: Identity,
     parent: u32,
+    group: u32,
+    zombie: bool,
     name: String,
 }
 
@@ -42,6 +44,8 @@ fn inspect(pid: u32) -> Option<Process> {
             start: data.pbi_start_tvsec * 1_000_000 + data.pbi_start_tvusec,
         },
         parent: data.pbi_ppid,
+        group: data.pbi_pgid,
+        zombie: data.pbi_status == libc::SZOMB,
         name: String::from_utf8_lossy(name.split(|c| *c == 0).next()?).into_owned(),
     })
 }
@@ -52,12 +56,15 @@ fn inspect(pid: u32) -> Option<Process> {
     let (_, rest) = stat.split_once('(')?;
     let (name, rest) = rest.rsplit_once(')')?;
     let mut fields = rest.split_whitespace();
-    fields.next()?; // State.
+    let zombie = fields.next()? == "Z";
     let parent = fields.next()?.parse().ok()?;
-    let start = fields.nth(17)?.parse().ok()?; // Start time, field 22.
+    let group = fields.next()?.parse().ok()?;
+    let start = fields.nth(16)?.parse().ok()?; // Start time, field 22.
     Some(Process {
         identity: Identity { pid, start },
         parent,
+        group,
+        zombie,
         name: name.to_owned(),
     })
 }
@@ -80,6 +87,26 @@ fn ancestors() -> impl Iterator<Item = Process> {
 /// This process.
 pub fn identity() -> Option<Identity> {
     inspect(std::process::id()).map(|process| process.identity)
+}
+
+/// The start time of a process, as [`Identity::start`] has it.
+pub fn start_of(pid: u32) -> Option<u64> {
+    inspect(pid).map(|process| process.identity.start)
+}
+
+/// This process, if it leads its own process group.
+pub fn group_leader() -> Option<Identity> {
+    let pid = std::process::id();
+    let process = inspect(pid)?;
+    (process.group == pid).then_some(process.identity)
+}
+
+/// True while this process exists, has not exited and leads its group.
+pub fn leads_running_group(identity: Identity) -> bool {
+    identity.pid > 1
+        && inspect(identity.pid).is_some_and(|process| {
+            process.identity == identity && process.group == identity.pid && !process.zombie
+        })
 }
 
 /// Every ancestor of this process, nearest first.

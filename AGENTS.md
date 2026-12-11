@@ -16,10 +16,13 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/db.rs`, `db/` | The database: path, access by role, schema and migrations |
 | `crates/seguimi-core/src/session.rs`, `process.rs` | Host sessions and the process identity that binds a command to one |
 | `crates/seguimi-core/src/workspace.rs`, `follower.rs`, `git.rs` | What a follower is pinned to, and followers |
-| `crates/seguimi-core/src/queue.rs` | Requests, coalescing, the worker lock and spawn |
-| `crates/seguimi-core/src/reviewer.rs`, `reviewer/deny.rs`, `input/redact.rs` | Reviewer policy and redaction of the previous build, moved unchanged and not compiled yet |
-| `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs` | The binary: the host hook and the commands |
+| `crates/seguimi-core/src/queue.rs` | Requests, coalescing, claim and recovery, the worker lock and spawn |
+| `crates/seguimi-core/src/input.rs`, `input/` | What a reviewer gets: Git changes, the transcript filter, redaction and marked cuts |
+| `crates/seguimi-core/src/prompt.rs`, `items.rs` | The fixed prompt and reply schema, and a reply made into items |
+| `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a reviewer under the fixed policy. `claude.rs` and `deny.rs` are not compiled yet |
+| `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs` | The binary: the host hook, the worker and the commands |
 | `crates/seguimi/src/plugin.rs` | Plugin installer of the previous build, not compiled yet |
+| `crates/seguimi/tests/fakes/` | The fake reviewer CLI that integration tests put on `PATH` |
 | `crates/seguimi/tests/`, `tests/payloads/` | Integration tests through the binary, with recorded hook payloads |
 | `crates/seguimi/tests/fixtures/` | Fake reviewer CLI and transcripts of the previous build |
 
@@ -42,9 +45,8 @@ cargo +1.95 check --all-targets
   to the launch options against the real CLIs, and record the result in `SPEC.md`.
 - **Tests never touch the real machine.** They do not read or write `~/.claude`, `~/.codex`,
   `~/.config`, `~/.local/state` or `~/.local/share`, and do not start a real `claude` or `codex`. Use
-  temporary directories and the fake CLIs. For live tests, point `SEGUIMI_STATE_DIR`,
-  `SEGUIMI_CONFIG` and `SEGUIMI_RUNTIME_DIR` at a scratch directory. The last one needs a build with
-  debug assertions, as `cargo build` makes. A release build ignores it.
+  temporary directories and the fake CLIs. For live tests, point `SEGUIMI_STATE_DIR` at a scratch
+  directory.
 - **Tool outputs are compact.** IDs, statuses, titles and counts come first. Long text is cut and
   marked. Lists have small pages, and more detail is an option. Every document that a tool returns
   has a schema.

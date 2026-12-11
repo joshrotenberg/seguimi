@@ -3,15 +3,23 @@
 //! Every role is short-lived and keeps its state in one SQLite file, so [`db`]
 //! is the base of the rest.
 //!
-//! Three files were moved from the previous build unchanged and are not
-//! compiled yet: `reviewer.rs` and `reviewer/deny.rs` (the reviewer policy)
-//! and `input/redact.rs` (redaction). The epics that need them wire them in.
+//! `reviewer/claude.rs` and `reviewer/deny.rs` are the Claude launch and the
+//! deny-rule import of the previous build. They are not compiled until the
+//! Claude reviewer is wired in.
 
 pub mod db;
 pub mod follower;
 pub mod git;
 pub mod ids;
+pub mod input;
+pub mod items;
 pub mod process;
+pub mod prompt;
 pub mod queue;
+pub mod reviewer;
 pub mod session;
+pub mod text;
 pub mod workspace;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T> = std::result::Result<T, Error>;
