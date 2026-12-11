@@ -57,7 +57,7 @@ fn follow_by_config(
         return None;
     }
     let session = session::find(conn, provider, session_id).ok()??;
-    crate::follow::follow_session(conn, &session, now).ok()?;
+    crate::follow::follow_session(conn, &session, &settings.focus, None, now).ok()?;
     Some(())
 }
 

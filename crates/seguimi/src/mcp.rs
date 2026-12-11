@@ -49,7 +49,13 @@ struct CloseInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct FollowInput {}
+struct FollowInput {
+    /// auto (the default), general, writing, design, or custom with
+    /// focus_text. Any but auto pins it.
+    focus: Option<String>,
+    /// What to look for, in the user's words. Narrows or redirects the focus.
+    focus_text: Option<String>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 struct FocusInput {
@@ -162,11 +168,18 @@ fn router(state_dir: PathBuf) -> McpRouter {
              project's instructions chose one.",
         )
         .idempotent()
-        .handler(move |_: FollowInput| {
+        .handler(move |input: FollowInput| {
             let dir = follow_dir.clone();
             async move {
                 respond((|| {
-                    let followed = follow::follow(&dir, None)?;
+                    let followed = follow::follow(
+                        &dir,
+                        None,
+                        &follow::Want {
+                            focus: input.focus.as_deref(),
+                            focus_text: input.focus_text.as_deref(),
+                        },
+                    )?;
                     Ok((
                         followed.text(),
                         json!({

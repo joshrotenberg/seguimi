@@ -88,7 +88,11 @@ fn a_large_session_is_cut_to_the_cap_and_the_cuts_are_recorded() {
         "Changed and not shown, because seguimi withholds these files: .env\n",
         "## Latest user request\nRename parse_price to parse_amount.",
     ] {
-        assert!(prompt.contains(part), "missing {part:?}");
+        assert!(
+            prompt.contains(part),
+            "missing {part:?} in\n{}",
+            &prompt[prompt.find("## Activity").unwrap_or(0)..]
+        );
     }
     assert!(!prompt.contains("assistant: step 00.00 "));
     assert!(!prompt.contains("hunter2"));
@@ -168,17 +172,17 @@ fn a_replaced_transcript_is_read_from_its_last_prompt() {
 #[test]
 fn a_new_conversation_is_told_the_open_items_in_full() {
     let machine = followed();
-    fs::write(machine.repo().join("a.txt"), "one\nparse_price();\n").unwrap();
+    fs::write(machine.repo().join("a.rs"), "one\nparse_price();\n").unwrap();
     machine.say(&[USER, DONE]);
     machine.plan(
         1,
         "reply",
-        &reply_with_item("broken caller", "a.txt", "parse_price();"),
+        &reply_with_item("broken caller", "a.rs", "parse_price();"),
     );
     machine.stop_and_wait();
     let id = machine.text("SELECT id FROM items");
     let line =
-        format!("- {id} [general:broken-caller] a.txt:2 The caller still uses the old name.\n");
+        format!("- {id} [general:broken-caller] a.rs:2 The caller still uses the old name.\n");
     assert!(
         machine
             .run_file(1, "stdin")
@@ -219,7 +223,7 @@ fn a_new_conversation_is_told_the_open_items_in_full() {
     let after = machine.run_file(4, "stdin");
     assert!(
         after.contains(&format!(
-            "## Already raised\nClosed in the last 7 days:\n- {id} [general:broken-caller] a.txt:2 The caller still uses the old name. Closed as wrong by the agent: The caller is generated.\n"
+            "## Already raised\nClosed in the last 7 days:\n- {id} [general:broken-caller] a.rs:2 The caller still uses the old name. Closed as wrong by the agent: The caller is generated.\n"
         )),
         "{after}"
     );

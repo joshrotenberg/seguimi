@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use seguimi_core::{
     config,
     db::{self, Access, Db},
-    failure, ids,
+    failure, focus, ids,
     input::{body, changes, transcript},
     items, process, prompt,
     queue::{self, Claimed},
@@ -145,6 +145,9 @@ struct Subject {
     workspace_id: String,
     root: PathBuf,
     focus: String,
+    /// Set by the caller; an auto follower picks its preset every review.
+    focus_pinned: bool,
+    focus_text: Option<String>,
     reviewer: Provider,
     checkpoint_commit: Option<String>,
     checkpoint_dirty_hash: Option<String>,
@@ -185,11 +188,62 @@ fn conversation(
     Ok(found.filter(|id| hyphenated_uuid(id)))
 }
 
+/// Moves an auto follower to the preset that fits what changed, and retires
+/// its conversations. A turn with no file changes keeps the focus of a
+/// follower that has reviewed file changes before: `design` is for sessions
+/// that edit nothing. Keeps its focus when another follower of the session
+/// has the new one. Returns the new preset when it moved.
+fn switch_focus(
+    conn: &Connection,
+    subject: &Subject,
+    changed: Option<&changes::Changes>,
+    now: i64,
+) -> rusqlite::Result<Option<focus::Preset>> {
+    let names = changed.into_iter().flat_map(|changes| {
+        changes
+            .files
+            .iter()
+            .map(|file| file.name.as_str())
+            .chain(changes.withheld.iter().map(String::as_str))
+    });
+    let preset = focus::detect(names);
+    if preset.as_str() == subject.focus {
+        return Ok(None);
+    }
+    if preset == focus::Preset::Design {
+        let reviewed_files: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM reviews WHERE follower_id = ?1
+               AND focus IN ('general', 'writing') AND outcome != 'skipped')",
+            [&subject.follower_id],
+            |row| row.get(0),
+        )?;
+        if reviewed_files {
+            return Ok(None);
+        }
+    }
+    let moved = conn.execute(
+        "UPDATE followers SET focus = ?2, updated_at = ?3
+         WHERE id = ?1 AND NOT EXISTS (
+           SELECT 1 FROM followers other
+           WHERE other.provider = followers.provider AND other.session_id = followers.session_id
+             AND other.focus = ?2)",
+        params![subject.follower_id, preset.as_str(), now],
+    )?;
+    if moved == 0 {
+        return Ok(None);
+    }
+    conn.execute(
+        "UPDATE reviewer_sessions SET retired_at = ?2 WHERE follower_id = ?1 AND retired_at IS NULL",
+        params![subject.follower_id, now],
+    )?;
+    Ok(Some(preset))
+}
+
 fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subject>> {
     conn.query_row(
         "SELECT f.workspace_id, w.root, f.focus, f.provider, f.session_id, f.checkpoint_commit,
                 f.checkpoint_dirty_hash, f.transcript_offset, s.transcript_path,
-                f.transcript_anchor
+                f.transcript_anchor, f.focus_pinned, f.focus_text
          FROM followers f
          JOIN workspaces w ON w.id = f.workspace_id
          JOIN sessions s ON s.provider = f.provider AND s.session_id = f.session_id
@@ -202,6 +256,8 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
                 workspace_id: row.get(0)?,
                 root: PathBuf::from(row.get::<_, String>(1)?),
                 focus: row.get(2)?,
+                focus_pinned: row.get(10)?,
+                focus_text: row.get(11)?,
                 // Every follower has the opposite reviewer for now.
                 reviewer: Provider::parse(&provider).map_or(Provider::Codex, Provider::opposite),
                 session_id: row.get(4)?,
@@ -330,6 +386,14 @@ async fn review(
         subject.checkpoint_commit.as_deref(),
         &reviewer::private_under(&subject.root, launcher.state_dir()),
     );
+    if !subject.focus_pinned
+        && let Some(preset) = switch_focus(conn, &subject, changed.as_ref(), started_at)?
+    {
+        // A new focus is a new conversation.
+        subject.focus = preset.as_str().to_owned();
+        subject.conversation = None;
+        outcome.fresh = true;
+    }
     let (open, closed) = items::for_review(
         conn,
         &subject.workspace_id,
@@ -345,6 +409,7 @@ async fn review(
     }
     let root_text = subject.root.to_string_lossy().into_owned();
     let focus = subject.focus.clone();
+    let focus_text = subject.focus_text.clone();
     // A new conversation knows nothing of the open items, so it gets them in full.
     let build = |carry: bool| {
         let mut notes = notes.clone();
@@ -373,7 +438,11 @@ async fn review(
                 ..body::Limits::default()
             },
         );
-        (prompt::review(&built.text), built.trimmed_json())
+        let focus = prompt::Focus {
+            preset: focus::Preset::parse(&focus),
+            text: focus_text.as_deref(),
+        };
+        (prompt::review(&focus, &built.text), built.trimmed_json())
     };
     let (mut prompt, trimmed) = build(subject.conversation.is_none());
     outcome.input_bytes = Some(prompt.len());

@@ -5,7 +5,7 @@ mod common;
 
 use std::fs;
 
-use common::{DONE, Machine, SESSION, USER};
+use common::{DONE, Machine, SESSION, USER, assert_silent};
 use serde_json::json;
 
 /// A repository with `src/order.rs`, followed, with a first turn said.
@@ -24,7 +24,15 @@ fn followed() -> Machine {
     .unwrap();
     machine.git(&["add", "."]);
     machine.git(&["commit", "-q", "-m", "order"]);
-    machine.follow();
+    // The turns here edit nothing, which an auto follower would review as
+    // design. These tests are about items, so the focus is fixed.
+    assert_silent(&machine.hook(&machine.payload("claude-session-start")));
+    assert!(
+        machine
+            .seguimi(&["follow", "--focus", "general"])
+            .status
+            .success()
+    );
     machine.say(&[USER]);
     machine
 }
