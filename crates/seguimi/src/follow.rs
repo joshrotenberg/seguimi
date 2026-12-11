@@ -4,7 +4,9 @@ use std::fs;
 
 use seguimi_core::{
     db::{self, Access, Db},
-    follower, git, ids, process,
+    follower, ids,
+    input::changes,
+    process,
     session::{self, Provider},
     workspace,
 };
@@ -42,14 +44,15 @@ pub fn run(args: &Args) -> Result<()> {
             session.cwd.display()
         )
     })?;
-    let head = git::head(&workspace.root);
+    let state = changes::state(&workspace.root);
     let (follower, already) = follower::follow(
         conn,
         &follower::New {
             provider: session.provider,
             session_id: &session.session_id,
             workspace_id: &workspace.id,
-            checkpoint_commit: head.as_deref(),
+            checkpoint_commit: state.head.as_deref(),
+            checkpoint_dirty_hash: &state.dirty_hash,
             transcript_offset: fs::metadata(&session.transcript_path).map_or(0, |file| file.len()),
         },
         now,

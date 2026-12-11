@@ -51,7 +51,7 @@ enum Command {
         provider: Host,
     },
     /// Run queued reviews until the queue stays empty.
-    Worker,
+    Worker(worker::Args),
     /// Add a reviewer to the session this command runs in.
     Follow(follow::Args),
     /// Set seguimi up on this machine.
@@ -77,12 +77,19 @@ fn install() -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    // A reviewer launch is not a command: it records itself and becomes the
+    // provider CLI.
+    #[cfg(unix)]
+    if let Some(Err(error)) = seguimi_core::reviewer::exec_registered_review() {
+        eprintln!("seguimi: {error}");
+        return ExitCode::FAILURE;
+    }
     let result = match Cli::parse().command {
         Command::Hook { provider } => {
             hook::run(provider.into());
             Ok(())
         }
-        Command::Worker => worker::run(),
+        Command::Worker(args) => worker::run(&args),
         Command::Follow(args) => follow::run(&args),
         Command::Plugin(Plugin::Install) => install(),
     };
