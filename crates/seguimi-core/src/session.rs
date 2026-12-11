@@ -99,17 +99,47 @@ pub fn mark_headless(
 }
 
 /// Counts one tool call of the session since its last review.
+/// seguimi's own calls count only toward telling a turn that did nothing
+/// else. Returns the session's tool calls since its last review.
 pub fn count_tool_call(
     conn: &Connection,
     provider: Provider,
     session_id: &str,
-) -> rusqlite::Result<()> {
+    own: bool,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "UPDATE sessions SET
+           tool_calls_since_review = tool_calls_since_review + (1 - ?3),
+           turn_tool_calls = turn_tool_calls + (1 - ?3),
+           turn_own_calls = turn_own_calls + ?3
+         WHERE provider = ?1 AND session_id = ?2
+         RETURNING tool_calls_since_review",
+        params![provider.as_str(), session_id, own],
+        |row| row.get(0),
+    )
+}
+
+/// Starts a turn: its counts begin at zero.
+pub fn start_turn(conn: &Connection, provider: Provider, session_id: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE sessions SET tool_calls_since_review = tool_calls_since_review + 1
+        "UPDATE sessions SET turn_tool_calls = 0, turn_own_calls = 0
          WHERE provider = ?1 AND session_id = ?2",
         params![provider.as_str(), session_id],
     )?;
     Ok(())
+}
+
+/// Ends a turn. Returns false for a turn whose only tool calls were
+/// seguimi's own, such as closing items, which needs no review.
+pub fn end_turn(conn: &Connection, provider: Provider, session_id: &str) -> rusqlite::Result<bool> {
+    let (work, own): (i64, i64) = conn.query_row(
+        "SELECT turn_tool_calls, turn_own_calls FROM sessions
+         WHERE provider = ?1 AND session_id = ?2",
+        params![provider.as_str(), session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    start_turn(conn, provider, session_id)?;
+    Ok(work > 0 || own == 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

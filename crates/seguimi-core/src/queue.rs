@@ -98,6 +98,32 @@ pub fn enqueue_stop(
     Ok(followers.len())
 }
 
+/// Queues a mid-turn review for each active follower of the session whose
+/// `trigger_tools` the count has reached. Returns how many followers
+/// have one queued.
+pub fn enqueue_tools(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+    tool_calls: i64,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    let followers: Vec<String> = conn
+        .prepare(
+            "SELECT id FROM followers
+             WHERE provider = ?1 AND session_id = ?2 AND state = 'active'
+               AND trigger_tools IS NOT NULL AND ?3 >= trigger_tools",
+        )?
+        .query_map(params![provider.as_str(), session_id, tool_calls], |row| {
+            row.get(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in &followers {
+        enqueue(conn, id, Kind::Tools, now, now)?;
+    }
+    Ok(followers.len())
+}
+
 /// Reviews that may start in any 60 minutes, by default. Skipped ones do not
 /// count.
 pub const GLOBAL_REVIEWS_PER_HOUR: i64 = 30;

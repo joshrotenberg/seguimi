@@ -40,6 +40,48 @@ struct Payload {
     agent_id: Option<String>,
     /// The tool of a `PostToolUse` event.
     tool_name: Option<String>,
+    tool_input: Option<serde_json::Value>,
+}
+
+impl Payload {
+    /// Whether the tool call is seguimi's own: one of its MCP tools, or a
+    /// shell command that runs the `seguimi` binary.
+    fn own_call(&self) -> bool {
+        if self
+            .tool_name
+            .as_deref()
+            .is_some_and(|name| name.to_ascii_lowercase().contains("seguimi"))
+        {
+            return true;
+        }
+        let command = match self
+            .tool_input
+            .as_ref()
+            .and_then(|input| input.get("command"))
+        {
+            Some(serde_json::Value::String(command)) => command.clone(),
+            Some(serde_json::Value::Array(parts)) => parts
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => return false,
+        };
+        // `bash -lc "seguimi items"` as Codex runs it, or the command itself.
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let program = match words.as_slice() {
+            [shell, flag, rest @ ..] if shell.ends_with("sh") && flag.starts_with('-') => rest
+                .first()
+                .map(|word| word.trim_matches(|c| c == '"' || c == '\'')),
+            [first, ..] => Some(*first),
+            [] => None,
+        };
+        program.is_some_and(|program| {
+            std::path::Path::new(program)
+                .file_name()
+                .is_some_and(|name| name == "seguimi")
+        })
+    }
 }
 
 /// Follows a new session when the config says so.
@@ -115,11 +157,26 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
         _ => return None,
     };
     let start = event == Event::Start;
-    let transcript_path = payload.transcript_path.filter(|path| path.is_absolute())?;
-    if payload.agent_id.is_some_and(|id| !id.is_empty())
-        || !session::valid_id(&payload.session_id)
-        || !payload.cwd.is_absolute()
-    {
+    let own = payload.own_call();
+    if !session::valid_id(&payload.session_id) {
+        return None;
+    }
+    // A subagent's hooks only count its tool calls toward the session's.
+    if payload.agent_id.as_deref().is_some_and(|id| !id.is_empty()) {
+        if event == Event::Tool {
+            let state_dir = db::state_dir()?;
+            let mut db = Db::open(&state_dir.join(db::FILE_NAME), Access::Hook).ok()?;
+            let tx = db.write().ok()?;
+            session::count_tool_call(&tx, provider, &payload.session_id, own).ok()?;
+            tx.commit().ok()?;
+        }
+        return None;
+    }
+    let transcript_path = payload
+        .transcript_path
+        .clone()
+        .filter(|path| path.is_absolute())?;
+    if !session::valid_id(&payload.session_id) || !payload.cwd.is_absolute() {
         return None;
     }
 
@@ -144,14 +201,14 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
     let mut output = None;
     let mut queued = 0;
     if event == Event::Tool {
-        // seguimi's own calls are not the session's work.
-        let own = payload
-            .tool_name
-            .is_some_and(|name| name.to_ascii_lowercase().contains("seguimi"));
+        // seguimi's own calls are not the session's work, and never start a
+        // review.
+        let calls = session::count_tool_call(&tx, provider, &payload.session_id, own).ok()?;
         if !own {
-            session::count_tool_call(&tx, provider, &payload.session_id).ok()?;
+            queued = queue::enqueue_tools(&tx, provider, &payload.session_id, calls, now).ok()?;
         }
     } else if event == Event::Prompt {
+        session::start_turn(&tx, provider, &payload.session_id).ok()?;
         // The lines are recorded as delivered in this transaction, and
         // printed only once it has committed.
         output = delivery::prompt(&tx, provider, &payload.session_id, now).ok()?;
@@ -179,7 +236,7 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
             .map(follower::Follower::line)
             .collect();
         output = (!lines.is_empty()).then(|| lines.join("\n"));
-    } else {
+    } else if session::end_turn(&tx, provider, &payload.session_id).ok()? {
         queued = queue::enqueue_stop(&tx, provider, &payload.session_id, now).ok()?;
     }
     tx.commit().ok()?;

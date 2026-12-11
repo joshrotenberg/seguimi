@@ -11,6 +11,8 @@ CREATE TABLE sessions (
   is_reviewer     INTEGER NOT NULL DEFAULT 0, -- SEGUIMI_REVIEWER_DEPTH > 0
   started_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, ended_at INTEGER,
   tool_calls_since_review INTEGER NOT NULL DEFAULT 0,
+  turn_tool_calls INTEGER NOT NULL DEFAULT 0, -- this turn's, not seguimi's own
+  turn_own_calls  INTEGER NOT NULL DEFAULT 0, -- this turn's calls of seguimi
   PRIMARY KEY (provider, session_id)
 );
 

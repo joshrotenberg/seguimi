@@ -77,6 +77,10 @@ pub struct New<'a> {
     /// is `opposite` for a new one.
     pub reviewer: Option<&'a str>,
     pub label: Option<&'a str>,
+    /// Tool calls that start a mid-turn review; `None` is off. Set on a new
+    /// follower, and on an existing one when `trigger_set` is true.
+    pub trigger_tools: Option<i64>,
+    pub trigger_set: bool,
 }
 
 /// Creates a follower of the session, or makes a stopped or paused one
@@ -107,9 +111,18 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
         conn.execute(
             "UPDATE followers SET focus_pinned = max(focus_pinned, ?2),
                focus_text = coalesce(?3, focus_text), reviewer = coalesce(?4, reviewer),
-               label = coalesce(?5, label)
+               label = coalesce(?5, label),
+               trigger_tools = CASE WHEN ?7 THEN ?6 ELSE trigger_tools END
              WHERE id = ?1",
-            params![id, !auto, new.focus_text, new.reviewer, new.label],
+            params![
+                id,
+                !auto,
+                new.focus_text,
+                new.reviewer,
+                new.label,
+                new.trigger_tools,
+                new.trigger_set
+            ],
         )?;
         let state: String =
             conn.query_row("SELECT state FROM followers WHERE id = ?1", [&id], |row| {
@@ -166,8 +179,9 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
         "INSERT INTO followers
            (id, provider, session_id, workspace_id, focus, focus_text, focus_pinned, reviewer,
             state, checkpoint_commit, checkpoint_dirty_hash, transcript_offset,
-            transcript_anchor, created_at, updated_at, label, stagger_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?11, ?12, ?13, 'active', ?6, ?7, ?8, ?10, ?9, ?9, ?14, ?15)",
+            transcript_anchor, created_at, updated_at, label, stagger_ms, trigger_tools)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?11, ?12, ?13, 'active', ?6, ?7, ?8, ?10, ?9, ?9, ?14, ?15,
+                 ?16)",
         params![
             id,
             new.provider.as_str(),
@@ -184,6 +198,7 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
             new.reviewer.unwrap_or("opposite"),
             new.label,
             others * STAGGER_MS,
+            new.trigger_tools,
         ],
     )?;
     Ok((get(conn, &id)?, false))

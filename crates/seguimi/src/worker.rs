@@ -466,6 +466,14 @@ async fn review(
     let root_text = subject.root.to_string_lossy().into_owned();
     let focus = subject.focus.clone();
     let focus_text = subject.focus_text.clone();
+    let (trigger, turn_running) = match request.kind {
+        queue::Kind::Tools => (
+            "the session made many tool calls since the last review",
+            true,
+        ),
+        queue::Kind::Now => ("someone asked for a review", false),
+        queue::Kind::Stop => ("a turn ended", false),
+    };
     // A new conversation knows nothing of the open items, so it gets them in full.
     let build = |carry: bool| {
         let mut notes = notes.clone();
@@ -477,8 +485,8 @@ async fn review(
         }
         let built = body::build(
             &body::Parts {
-                trigger: "a turn ended",
-                turn_running: false,
+                trigger,
+                turn_running,
                 focus: &focus,
                 workspace_root: &root_text,
                 notes: &notes,
