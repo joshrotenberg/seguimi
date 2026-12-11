@@ -27,7 +27,12 @@ impl Machine {
     /// A machine with a database and a repository with one commit.
     pub fn new() -> Self {
         let machine = Self::bare();
-        assert!(machine.seguimi(&["plugin", "install"]).status.success());
+        assert!(
+            machine
+                .seguimi(&["plugin", "install", "--no-register"])
+                .status
+                .success()
+        );
         machine
     }
 
@@ -147,6 +152,7 @@ impl Machine {
             .env_remove("CODEX_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env_remove("SEGUIMI_REVIEWER_DEPTH")
             .env_remove("SEGUIMI_DISABLE");
         for (name, value) in &self.env {

@@ -152,6 +152,11 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     assert_eq!(machine.runs(), 2);
     assert_eq!(review(&machine).0, "empty");
     assert_eq!(machine.count("SELECT count(*) FROM items"), 1);
+    // It continued the conversation of the first review.
+    assert_eq!(
+        machine.run_file(2, "resume").trim(),
+        "10000000-0000-4000-8000-000000000001"
+    );
     let second = machine.run_file(2, "stdin");
     assert!(second.contains("[general:broken-caller] src/order.rs:2"));
     assert!(!second.contains("user: Rename"));
@@ -413,4 +418,113 @@ fn a_second_worker_exits_while_one_holds_the_lock() {
     assert!(machine.seguimi(&["worker", "--once"]).status.success());
     assert_eq!(machine.text("SELECT state FROM requests"), "queued");
     assert_eq!(machine.runs(), 0);
+}
+
+const FIRST: &str = "10000000-0000-4000-8000-000000000001";
+
+/// Ends a turn with new activity and returns the review's `fresh` and outcome.
+fn turn(machine: &Machine) -> (i64, String) {
+    machine.say(&[DONE]);
+    machine.stop_and_wait();
+    machine
+        .db()
+        .query_row(
+            "SELECT fresh, outcome FROM reviews ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn conversations(machine: &Machine) -> Vec<(String, i64, bool)> {
+    machine
+        .db()
+        .prepare(
+            "SELECT conversation_id, reviews, retired_at IS NOT NULL FROM reviewer_sessions
+             ORDER BY created_at, conversation_id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn a_follower_keeps_one_reviewer_conversation() {
+    let machine = renamed();
+    assert_eq!(turn(&machine), (1, "empty".into()));
+    assert_eq!(machine.run_file(1, "resume").trim(), "");
+    assert_eq!(turn(&machine), (0, "empty".into()));
+    assert_eq!(turn(&machine), (0, "empty".into()));
+    assert_eq!(machine.run_file(3, "resume").trim(), FIRST);
+    assert!(machine.run_file(3, "argv").contains("exec\nresume\n"));
+    assert_eq!(conversations(&machine), [(FIRST.to_owned(), 3, false)]);
+    assert_eq!(
+        machine.count("SELECT reviews_since_fresh FROM followers"),
+        3
+    );
+
+    // After eight reviews the next one starts a new conversation.
+    machine
+        .db()
+        .execute("UPDATE reviewer_sessions SET reviews = 8", [])
+        .unwrap();
+    assert_eq!(turn(&machine), (1, "empty".into()));
+    assert_eq!(machine.run_file(4, "resume").trim(), "");
+    assert_eq!(
+        conversations(&machine),
+        [
+            (FIRST.to_owned(), 8, true),
+            ("10000000-0000-4000-8000-000000000004".to_owned(), 1, false)
+        ]
+    );
+    assert_eq!(
+        machine.count("SELECT reviews_since_fresh FROM followers"),
+        1
+    );
+}
+
+#[test]
+fn a_conversation_that_cannot_be_continued_is_replaced() {
+    let machine = renamed();
+    assert_eq!(turn(&machine), (1, "empty".into()));
+    // The resume fails, and the same review runs again in a new conversation.
+    machine.plan(2, "fail", "error: no rollout found for thread");
+    assert_eq!(turn(&machine), (1, "empty".into()));
+    assert_eq!(machine.runs(), 3);
+    assert_eq!(machine.run_file(2, "resume").trim(), FIRST);
+    assert_eq!(machine.run_file(3, "resume").trim(), "");
+    assert!(
+        review(&machine)
+            .2
+            .unwrap()
+            .contains("could not be continued")
+    );
+    let third = "10000000-0000-4000-8000-000000000003";
+    assert_eq!(
+        conversations(&machine),
+        [(FIRST.to_owned(), 1, true), (third.to_owned(), 1, false)]
+    );
+
+    // A reply from another conversation than the one continued is an error,
+    // and is handled the same way.
+    machine.plan(4, "stray", "{}");
+    assert_eq!(turn(&machine), (1, "empty".into()));
+    assert_eq!(machine.runs(), 5);
+    assert_eq!(machine.run_file(4, "resume").trim(), third);
+    assert_eq!(machine.run_file(5, "resume").trim(), "");
+    let warnings = review(&machine).2.unwrap();
+    assert!(
+        warnings.contains("unexpected native reviewer session ID"),
+        "{warnings}"
+    );
+    assert_eq!(
+        conversations(&machine).last().unwrap(),
+        &("10000000-0000-4000-8000-000000000005".to_owned(), 1, false)
+    );
+    assert_eq!(
+        machine.count("SELECT count(*) FROM reviewer_sessions WHERE retired_at IS NULL"),
+        1
+    );
 }

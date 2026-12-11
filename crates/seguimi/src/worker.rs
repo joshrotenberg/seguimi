@@ -128,6 +128,38 @@ struct Subject {
     transcript_offset: u64,
     provider: String,
     session_id: String,
+    /// The reviewer conversation to continue, if this review is not fresh.
+    conversation: Option<String>,
+}
+
+/// A conversation is replaced after this many reviews.
+const FRESH_AFTER: i64 = 8;
+
+/// Only an ID in this form is passed to a provider's resume.
+fn hyphenated_uuid(id: &str) -> bool {
+    id.len() == 36 && uuid::Uuid::try_parse(id).is_ok()
+}
+
+/// The follower's open conversation with this reviewer. A review is fresh
+/// when there is none, when it has had its share of reviews, and after a
+/// review that failed.
+fn conversation(
+    conn: &Connection,
+    follower_id: &str,
+    reviewer: Provider,
+) -> rusqlite::Result<Option<String>> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT r.conversation_id FROM reviewer_sessions r
+             JOIN followers f ON f.id = r.follower_id
+             WHERE r.follower_id = ?1 AND r.provider = ?2 AND r.retired_at IS NULL
+               AND r.reviews < ?3 AND f.failures_in_row = 0
+             ORDER BY r.created_at DESC LIMIT 1",
+            params![follower_id, reviewer.as_str(), FRESH_AFTER],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.filter(|id| hyphenated_uuid(id)))
 }
 
 fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subject>> {
@@ -154,6 +186,7 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
                 checkpoint_dirty_hash: row.get(6)?,
                 transcript_offset: row.get::<_, i64>(7)?.max(0) as u64,
                 transcript_path: PathBuf::from(row.get::<_, String>(8)?),
+                conversation: None,
             })
         },
     )
@@ -170,6 +203,8 @@ struct Outcome {
     reply: Option<items::Reply>,
     conversation_id: Option<String>,
     model: Option<String>,
+    /// Whether the conversation of this review is a new one.
+    fresh: bool,
     warnings: Vec<String>,
     /// Where the follower stands after a review that ran or was skipped.
     reached: Option<(changes::State, u64)>,
@@ -186,6 +221,7 @@ impl Outcome {
             reply: None,
             conversation_id: None,
             model: None,
+            fresh: true,
             warnings: vec![text::bounded_redaction(error, 2000)],
             reached: None,
         }
@@ -200,12 +236,13 @@ async fn review(
     stop: impl Future<Output = ()> + Send,
 ) -> Result<Outcome> {
     let started_at = ids::now_ms();
-    let Some(subject) = subject(conn, &request.follower_id)? else {
+    let Some(mut subject) = subject(conn, &request.follower_id)? else {
         return Ok(Outcome::failed(
             "other",
             "The follower or its session is gone.",
         ));
     };
+    subject.conversation = conversation(conn, &subject.follower_id, subject.reviewer)?;
     let state = changes::state(&subject.root);
     let activity = transcript::read_claude(&subject.transcript_path, subject.transcript_offset)
         .unwrap_or_else(|_| transcript::Activity {
@@ -220,6 +257,7 @@ async fn review(
         reply: None,
         conversation_id: None,
         model: None,
+        fresh: subject.conversation.is_none(),
         warnings: Vec::new(),
         reached: Some((state.clone(), activity.offset)),
         subject: None,
@@ -253,25 +291,52 @@ async fn review(
     };
     let schema = prompt::schema().to_string();
     let root = subject.root.clone();
+    let resume = subject.conversation.clone();
     outcome.subject = Some(subject);
     let deadline = Instant::now() + timeout;
     let mut stop = std::pin::pin!(stop);
     let turn = Turn {
         key: &request.id,
         prompt: &prompt,
-        resume: None,
+        resume: resume.as_deref(),
         schema: &schema,
         deadline,
     };
-    let mut reply = launcher.review(&plan, &root, turn, stop.as_mut()).await?;
+    let mut reply = match launcher.review(&plan, &root, turn, stop.as_mut()).await {
+        Ok(reply) => reply,
+        // Also a reply from another conversation than the one continued.
+        Err(error) if resume.is_some() => Reply {
+            error: Some(error.to_string()),
+            ..Reply::default()
+        },
+        Err(error) => return Err(error),
+    };
+    // A conversation that cannot be continued is replaced in the same review.
+    if resume.is_some() && reply.error.is_some() && !reply.timed_out && !reply.missing_cli {
+        outcome.warnings.push(format!(
+            "The reviewer conversation could not be continued, so a new one was started: {}",
+            text::bounded_redaction(reply.error.as_deref().unwrap_or_default(), 500)
+        ));
+        outcome.fresh = true;
+        let turn = Turn {
+            key: &request.id,
+            prompt: &prompt,
+            resume: None,
+            schema: &schema,
+            deadline,
+        };
+        reply = launcher.review(&plan, &root, turn, stop.as_mut()).await?;
+    }
     let mut parsed = parse(&mut outcome, &reply);
     // One retry, in the same conversation, for a reply that is not the schema.
     if let (Some(Err(reason)), Some(conversation)) = (&parsed, reply.session_id.clone()) {
         let again = prompt::retry(reason);
         let turn = Turn {
+            key: &request.id,
             prompt: &again,
             resume: Some(&conversation),
-            ..turn
+            schema: &schema,
+            deadline,
         };
         reply = launcher.review(&plan, &root, turn, stop.as_mut()).await?;
         parsed = parse(&mut outcome, &reply);
@@ -358,7 +423,7 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
            (id, request_id, follower_id, reviewer_provider, model, conversation_id, fresh, focus,
             scope_json, input_bytes, outcome, failure_kind, coverage, more, warnings_json,
             started_at, ended_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             review_id,
             request.id,
@@ -366,6 +431,7 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
             subject.map_or("codex", |subject| subject.reviewer.as_str()),
             outcome.model,
             outcome.conversation_id,
+            outcome.fresh,
             focus,
             json!({"workspace": subject.map(|subject| &subject.workspace_id)}).to_string(),
             outcome.input_bytes.map(|bytes| bytes as i64),
@@ -388,7 +454,7 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
             tx.execute(
                 "UPDATE followers SET checkpoint_commit = ?2, checkpoint_dirty_hash = ?3,
                    transcript_offset = ?4, failures_in_row = 0, updated_at = ?5,
-                   reviews_since_fresh = reviews_since_fresh + ?6
+                   reviews_since_fresh = CASE WHEN ?7 THEN ?6 ELSE reviews_since_fresh + ?6 END
                  WHERE id = ?1",
                 params![
                     subject.follower_id,
@@ -397,6 +463,7 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
                     *offset as i64,
                     now,
                     state != "skipped",
+                    outcome.fresh && state != "skipped",
                 ],
             )?;
             tx.execute(
@@ -410,6 +477,31 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
                 "UPDATE followers SET failures_in_row = failures_in_row + 1, updated_at = ?2
                  WHERE id = ?1",
                 params![request.follower_id, now],
+            )?;
+        }
+    }
+    if let Some(subject) = subject
+        && state != "skipped"
+    {
+        let reviewer = subject.reviewer.as_str();
+        let kept = outcome
+            .conversation_id
+            .as_deref()
+            .filter(|id| state != "failed" && hyphenated_uuid(id));
+        // A failed review ends its conversation, and a new one replaces the old.
+        tx.execute(
+            "UPDATE reviewer_sessions SET retired_at = ?4
+             WHERE follower_id = ?1 AND provider = ?2 AND retired_at IS NULL
+               AND conversation_id IS NOT ?3",
+            params![subject.follower_id, reviewer, kept, now],
+        )?;
+        if let Some(conversation) = kept {
+            tx.execute(
+                "INSERT INTO reviewer_sessions
+                   (follower_id, provider, conversation_id, reviews, created_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT DO UPDATE SET reviews = reviews + 1",
+                params![subject.follower_id, reviewer, conversation, now],
             )?;
         }
     }
