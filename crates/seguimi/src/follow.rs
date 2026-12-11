@@ -45,6 +45,11 @@ pub struct Args {
     /// transcript (the session's transcript alone, no files).
     #[arg(long)]
     workspace: Option<String>,
+    /// Block the end of a turn once while a finding is open, so the session
+    /// fixes or closes it first. Claude Code sessions only. The default comes
+    /// from config (off).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    gate: Option<bool>,
 }
 
 /// What a follow asks for.
@@ -58,6 +63,7 @@ pub struct Want<'a> {
     pub trigger_tools: Option<serde_json::Value>,
     /// `auto` or `transcript`.
     pub workspace: Option<&'a str>,
+    pub gate: Option<bool>,
 }
 
 /// A follow request, checked.
@@ -71,6 +77,8 @@ pub struct Spec {
     pub trigger_tools: Option<Option<i64>>,
     /// A workspace of the transcript alone.
     pub transcript: bool,
+    /// `None` is the config default.
+    pub gate: Option<bool>,
 }
 
 impl Want<'_> {
@@ -114,6 +122,7 @@ impl Want<'_> {
             label: self.label.map(str::to_owned),
             trigger_tools,
             transcript,
+            gate: self.gate,
         })
     }
 }
@@ -127,6 +136,7 @@ impl From<&config::FollowerSpec> for Spec {
             label: spec.label.clone(),
             trigger_tools: spec.trigger_tools,
             transcript: false,
+            gate: spec.gate,
         }
     }
 }
@@ -160,6 +170,7 @@ pub fn run(args: &Args) -> Result<()> {
         label: args.label.as_deref(),
         trigger_tools: args.trigger_tools.clone().map(serde_json::Value::String),
         workspace: args.workspace.as_deref(),
+        gate: args.gate,
     };
     println!("{}", follow(&crate::state_dir()?, session, &want)?.text());
     Ok(())
@@ -174,8 +185,15 @@ pub fn follow(
     let spec = want.check()?;
     let db = crate::open_db(state_dir)?;
     let session = find(db.conn(), session)?;
+    if spec.gate == Some(true) && session.provider == Provider::Codex {
+        return Err(GATE_ON_CODEX.into());
+    }
     follow_session(db.conn(), &session, &spec, ids::now_ms())
 }
+
+/// Why `--gate` is refused on a Codex session.
+pub const GATE_ON_CODEX: &str =
+    "the stop gate is for Claude Code sessions: how Codex blocks a stop is not tested yet";
 
 /// A reviewer's own session is never followed, and neither are the sessions
 /// it would start.
@@ -250,6 +268,9 @@ pub fn follow_session(
             label: spec.label.as_deref(),
             trigger_tools: spec.trigger_tools.unwrap_or(settings.trigger_tools),
             trigger_set: spec.trigger_tools.is_some(),
+            // A Codex session never has one, whatever the config says.
+            gate: spec.gate.unwrap_or(settings.gate) && session.provider == Provider::Claude,
+            gate_set: spec.gate.is_some(),
         },
         now,
     )?;

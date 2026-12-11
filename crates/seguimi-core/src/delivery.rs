@@ -496,6 +496,74 @@ pub fn post_tool(
     Ok(output(vec![HEADING.to_owned(), line]))
 }
 
+/// The last line of a blocked stop.
+pub const GATE_ASK: &str = "Fix or close these before ending the turn.";
+
+/// Why a Claude `Stop` hook blocks the stop, if it does: the open findings
+/// that a gate follower of the session covers and that have not gone out on
+/// the gate channel, regressions first, then the oldest. It blocks at most
+/// once per user turn and once per item, so it cannot loop. Recorded as for
+/// [`prompt`].
+pub fn gate(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+    now: i64,
+) -> rusqlite::Result<Option<String>> {
+    let turn = turn(conn, provider, session_id)?;
+    let blocked: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM deliveries
+                        WHERE provider = ?1 AND session_id = ?2 AND channel = 'gate'
+                          AND turn = ?3)",
+        params![provider.as_str(), session_id, turn],
+        |row| row.get(0),
+    )?;
+    if blocked {
+        return Ok(None);
+    }
+    let branch = branch(conn, provider, session_id)?;
+    let due = rows(
+        conn,
+        provider,
+        session_id,
+        branch.as_deref(),
+        "i.state = 'open' AND i.kind = 'finding'
+         AND EXISTS (SELECT 1 FROM followers g
+           WHERE g.provider = ?1 AND g.session_id = ?2 AND g.state = 'active' AND g.gate = 1
+             AND g.workspace_id = i.workspace_id
+             AND (g.focus = i.focus OR (g.focus_pinned = 0
+                  AND i.focus IN ('general', 'writing', 'design'))))
+         AND NOT EXISTS (SELECT 1 FROM deliveries d
+           WHERE d.item_id = i.id AND d.provider = ?1 AND d.session_id = ?2
+             AND d.channel = 'gate')",
+        &[],
+    )?;
+    if due.is_empty() {
+        return Ok(None);
+    }
+    let labels = labels(conn, provider, session_id)?;
+    let mut recorder = Recorder::new(conn, provider, session_id, now, turn)?;
+    let mut lines = vec![HEADING.to_owned()];
+    let waiting = due.len().saturating_sub(MAX_LINES);
+    for row in due.into_iter().take(MAX_LINES) {
+        let label = row.follower.as_ref().and_then(|id| labels.get(id));
+        lines.push(labelled(
+            &row.id,
+            label.map(String::as_str),
+            &row.location,
+            &row.title,
+            row.regression_of.as_deref(),
+        ));
+        recorder.record(&row.id, "gate")?;
+    }
+    if waiting > 0 {
+        // They block a later turn.
+        lines.push(format!("[seguimi] {waiting} more open (seguimi items)"));
+    }
+    lines.push(GATE_ASK.to_owned());
+    Ok(output(lines))
+}
+
 /// What a `SessionStart` hook adds after the following lines: how many
 /// findings are open for the session.
 pub fn session_start(
@@ -1130,5 +1198,77 @@ mod tests {
         );
         let lines = vec!["x".repeat(3000); 4];
         assert_eq!(output(lines).unwrap().len(), 3000 * 2 + 1);
+    }
+
+    #[test]
+    fn the_gate_blocks_once_per_turn_and_once_per_item() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        session(conn, 1);
+        add(conn, "s-0001", "finding", "f", 1);
+        add(conn, "s-0002", "note", "f", 2);
+        // Off by default.
+        assert_eq!(gate(conn, Provider::Claude, "s", 10).unwrap(), None);
+        conn.execute("UPDATE followers SET gate = 1 WHERE id = 'f'", [])
+            .unwrap();
+        // A finding the prompt already showed still blocks; a note never does.
+        assert!(
+            prompt(conn, Provider::Claude, "s", 11, Limits::default())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            gate(conn, Provider::Claude, "s", 12).unwrap().unwrap(),
+            format!(
+                "{HEADING}\n[seguimi] s-0001 src/a.rs:4 Title of s-0001 (seguimi item s-0001)\n{GATE_ASK}"
+            )
+        );
+        // Not again in this turn, even for a new finding.
+        add(conn, "s-0003", "finding", "f", 3);
+        assert_eq!(gate(conn, Provider::Claude, "s", 13).unwrap(), None);
+        // The next turn blocks for the new one only, regressions first.
+        session(conn, 2);
+        add(conn, "s-0004", "finding", "f", 4);
+        conn.execute(
+            "UPDATE items SET regression_of = 's-0001' WHERE id = 's-0004'",
+            [],
+        )
+        .unwrap();
+        let next = gate(conn, Provider::Claude, "s", 14).unwrap().unwrap();
+        assert_eq!(ids(&next), ["0004", "0003"]);
+        session(conn, 3);
+        assert_eq!(gate(conn, Provider::Claude, "s", 15).unwrap(), None);
+        // Another session's follower without the gate is not blocked.
+        assert_eq!(gate(conn, Provider::Claude, "t", 16).unwrap(), None);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM deliveries WHERE channel = 'gate'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn the_gate_shows_five_and_keeps_the_rest_for_a_later_turn() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        session(conn, 1);
+        conn.execute("UPDATE followers SET gate = 1 WHERE id = 'f'", [])
+            .unwrap();
+        for n in 0..7 {
+            add(conn, &format!("s-000{n}"), "finding", "f", n);
+        }
+        let first = gate(conn, Provider::Claude, "s", 10).unwrap().unwrap();
+        assert_eq!(ids(&first), ["0000", "0001", "0002", "0003", "0004"]);
+        assert!(
+            first.contains("[seguimi] 2 more open (seguimi items)\n"),
+            "{first}"
+        );
+        session(conn, 2);
+        let second = gate(conn, Provider::Claude, "s", 11).unwrap().unwrap();
+        assert_eq!(ids(&second), ["0005", "0006"]);
     }
 }

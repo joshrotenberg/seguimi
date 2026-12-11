@@ -23,7 +23,7 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/config.rs` | The three config files, which keys each may set, precedence, warnings, `follow.auto` globs |
 | `crates/seguimi-core/src/focus.rs` | Focus presets and their text, auto choice from changed files, checks on caller focus text |
 | `crates/seguimi-core/src/oneoff.rs` | One-off reviews: scopes, what a request carries, and its status |
-| `crates/seguimi-core/src/delivery.rs` | The only writer of hook output: item lines at the prompt, one new finding at a tool call, reminders, stale lines, status lines and the open count at session start, with their caps and delivery records. No severity: regressions first, then the oldest |
+| `crates/seguimi-core/src/delivery.rs` | The only writer of hook output: item lines at the prompt, one new finding at a tool call, reminders, stale lines, status lines, the open count at session start and the Claude Stop gate (once per item and per user turn), with their caps and delivery records. No severity: regressions first, then the oldest |
 | `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a Codex or Claude reviewer under the fixed policy, the Codex reviewer's own home (`codex-home` in the state directory, with the user's `auth.json` linked in), and the import of Claude deny rules |
 | `crates/seguimi/src/controls.rs` | `unfollow`, `pause`, `resume` for CLI and MCP |
 | `crates/seguimi/src/oneoff.rs` | `review-now` and MCP `review_now`, with the wait |

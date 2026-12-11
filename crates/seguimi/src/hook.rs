@@ -41,6 +41,9 @@ struct Payload {
     /// The tool of a `PostToolUse` event.
     tool_name: Option<String>,
     tool_input: Option<serde_json::Value>,
+    /// True on a `Stop` that comes after a stop hook blocked the last one.
+    #[serde(default)]
+    stop_hook_active: bool,
 }
 
 impl Payload {
@@ -294,8 +297,19 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
             lines.extend(delivery::session_start(&tx, provider, &payload.session_id).ok()?);
         }
         output = (!lines.is_empty()).then(|| lines.join("\n"));
-    } else if session::end_turn(&tx, provider, &payload.session_id).ok()? {
-        queued = queue::enqueue_stop(&tx, provider, &payload.session_id, now).ok()?;
+    } else {
+        // The gate blocks a stop once; the turn goes on, and the stop after
+        // it ends the turn. Codex has no gate until its output is tested.
+        let gate = if provider == Provider::Claude && !payload.stop_hook_active {
+            delivery::gate(&tx, provider, &payload.session_id, now).ok()?
+        } else {
+            None
+        };
+        if let Some(reason) = gate {
+            output = Some(serde_json::json!({"decision": "block", "reason": reason}).to_string());
+        } else if session::end_turn(&tx, provider, &payload.session_id).ok()? {
+            queued = queue::enqueue_stop(&tx, provider, &payload.session_id, now).ok()?;
+        }
     }
     tx.commit().ok()?;
     if queued > 0
