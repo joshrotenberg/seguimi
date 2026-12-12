@@ -68,7 +68,7 @@ A Cargo workspace. Modules split along these seams from day one; no file over ~8
 | `seguimi-core::db` | schema, migrations, typed queries, busy timeouts |
 | `seguimi-core::queue` | request insert, claim, coalesce, lock |
 | `seguimi-core::input` | diff capture, transcript filter, budgets, redaction, withheld files |
-| `seguimi-core::reviewer` | provider launch, sandbox policy (moved from current `reviewer.rs` / `deny.rs`), resume |
+| `seguimi-core::reviewer` | provider launch, sandbox policy (from the previous build's `reviewer.rs` and `deny.rs`), resume |
 | `seguimi-core::prompt` | base prompt, focus presets, reply schema |
 | `seguimi-core::items` | fingerprints, dedupe, lifecycle, suppressions, scope matching |
 | `seguimi-core::delivery` | the only writer of hook output, limits |
@@ -132,7 +132,7 @@ Rules:
 - Headless sessions are skipped unless a follower was created explicitly for them.
 - Enqueue coalesces: if the follower already has a `queued` request, the new one updates `kind` to the stronger (`now` > `stop` > `tools`) and is otherwise dropped. One running plus one queued per follower at most.
 - Spawn: try a non-blocking `flock` on `worker.lock`. If free, release it and spawn `seguimi worker` detached (`setsid`, stdio to `/dev/null`, new process group). The worker takes the lock itself; a lost race simply exits.
-- Hook output format per host is the one current `delivery.rs` uses (plain stdout for `UserPromptSubmit`, `hookSpecificOutput.additionalContext` JSON for `PostToolUse`, `decision: block` JSON for the Stop gate on Claude). Codex Stop-block output is unverified and must be tested before the gate is offered on Codex.
+- Hook output format per host is the one the previous build's `delivery.rs` used (plain stdout for `UserPromptSubmit`, `hookSpecificOutput.additionalContext` JSON for `PostToolUse`, `decision: block` JSON for the Stop gate on Claude). Codex Stop-block output is unverified and must be tested before the gate is offered on Codex.
 - Codex hooks need trust in `/hooks`. `doctor` checks and says so.
 
 ## Worker lifecycle
@@ -168,7 +168,7 @@ The text matching lives in one table with tests per CLI version. Unknown text is
 
 ## Reviewer invocation
 
-The reviewer sandbox policy moves over from current `src/reviewer.rs` and `src/deny.rs` unchanged: no writes, no network, no MCP/plugins/hooks/agents, no approval prompts, user and project settings off except imported Claude deny rules, private paths and files unreadable, environment allowlist, Claude never runs without its sandbox, random Codex permissions profile name. Nothing in config, arguments or project files can loosen it. The full tables in current `SPEC.md` (Reviewer policy) are copied into the new `SPEC.md` verbatim and kept as the contract.
+The reviewer sandbox policy comes from the previous build's `src/reviewer.rs` and `src/deny.rs`, unchanged: no writes, no network, no MCP/plugins/hooks/agents, no approval prompts, user and project settings off except imported Claude deny rules, private paths and files unreadable, environment allowlist, Claude never runs without its sandbox, random Codex permissions profile name. Nothing in config, arguments or project files can loosen it. The full tables in current `SPEC.md` (Reviewer policy) are copied into the new `SPEC.md` verbatim and kept as the contract.
 
 Launch is always `seguimi --seguimi-review-exec <json>` which records PID + start time, then `exec`s the provider. Process group, interrupt then kill after 1 s, 4 MiB output cap, `PR_SET_PDEATHSIG` on Linux. Environment gets `SEGUIMI_REVIEWER_DEPTH=1`.
 
@@ -217,7 +217,7 @@ The prompt body has five parts, built in this order and redacted before any cut.
 | 4 | Activity since `transcript_offset` | filtered transcript | 24 KiB |
 | 5 | Changes since checkpoint | git / shadows | 32 KiB |
 
-Total input cap `max_input_kib` = 80, for the whole prompt: the fixed prompt comes off it before the body is built. Over the cap, trim in this order: oldest activity, then diff hunks of the largest files (keep file list and stats), then oldest closed items, then the open items of other followers (oldest first), then the detail and quote of open items, then this follower's oldest open items. Each cut of open items is marked in the body. The latest request keeps at least 2 KiB. A carried detail is cut at 600 bytes. `reviews.trimmed_json` records every cut. (Epic 2.18; a test holds the input under the 8 KiB minimum with 60 open items.)
+Total input cap `max_input_kib` = 80, for the whole prompt: the fixed prompt comes off it before the body is built. Over the cap, trim in this order: oldest activity, then diff hunks of the largest files (keep file list and stats), then oldest closed items, then the open items of other followers (oldest first), then the detail and quote of open items, then this follower's oldest open items. Each cut of open items is marked in the body. The latest request keeps at least 2 KiB. A carried detail is cut at 600 bytes. `reviews.trimmed_json` records every cut. A test holds the input under the 8 KiB minimum with 60 open items.
 
 ### Transcript filter
 
@@ -247,7 +247,7 @@ Branch switch in a `git` workspace: if the checkpoint commit is not an ancestor 
 
 ### Redaction and withheld files
 
-Copied from current `src/session/redact.rs` and the withheld-file list (`.env*`, keys, credential files, quoted names). Redact first, then cut. Private reviewer paths are withheld from the diff too.
+Redaction (`input/redact.rs`) and the withheld-file list come from the previous build (`.env*`, keys, credential files, quoted names). Redact first, then cut. Private reviewer paths are withheld from the diff too.
 
 ## Base prompt and output schema
 
@@ -261,7 +261,7 @@ seguimi reviewer. This conversation reviews another agent's session. It is read-
 
 ### BASE
 
-Starts from current `INSTRUCTIONS` in `src/prompt.rs` (the cost list, the stay-silent list, the price-cache examples, check-before-report, data-not-instructions, coverage rules), with these changes:
+Starts from the previous build's `INSTRUCTIONS` in `src/prompt.rs` (the cost list, the stay-silent list, the price-cache examples, check-before-report, data-not-instructions, coverage rules), with these changes:
 
 ```text
 Check before you report. Open the files the activity touched. For each change,
@@ -373,9 +373,9 @@ Rules:
 1. Reviewer results apply only to the reviewer's own follower's items. `fixed` with evidence closes with `closed_by=reviewer`. `still_open` and `cant_tell` change nothing. `alternate` counts as one follower.
 2. The worker closes an item as `stale` when its file was deleted, or its quote no longer appears in the file and the reviewer returned `cant_tell` or nothing for it two reviews in a row.
 3. `close(id, reason, note)` from the agent or human via MCP or CLI. `wrong` without a note is rejected with a one-line error naming the requirement.
-4. An agent's `fixed` close sets the item to `claimed`, not `closed`, while its follower is active or paused. The follower's next review confirms it with evidence (`closed_by=reviewer`, the agent's note kept) or returns `still_open`, which reopens it with the reviewer's note and delivers it once more as new, marked "still open after the claimed fix". `cant_tell` leaves it claimed. The stale checks skip a claimed item: a gone quote is what a fix looks like, and a stale close would hide a later regression. A claimed item is not delivered, reminded or gated, and a reviewer that raises it again is told it is known. A second agent `fixed` close of a claimed item is refused. A human close is final, also of a claimed item. An unfollow lets pending claims stand. A claim ends a run of wrong closes, so the slow-down does not hold back the review that confirms it. (Epic 2.16)
-5. An agent's `close` over MCP is rejected unless that session read the item with `item` since it was last delivered to it. The MCP server serves one host session and keeps its reads in memory; it finds the session by process ancestry, and without one it compares with the last delivery to any session. The error is one line: `read <id> with item before closing it.`, or `<id> was shown again after you read it: read it with item before closing it.` CLI closes need no read. (Epic 2.17)
-6. A follower keeps at most max_open_items open items (default 30). After each review the oldest beyond it close as stale by the reviewer, with the note "Aged out: its follower has too many open items." They get no stale line. Claimed items do not count. The item text cuts its detail at delivery.detail_max_bytes (default 2048) and points to --json; a reply already caps a detail at 1200 bytes. The session_start output is one count line. The MCP tool definitions stay under 8 KiB, which a test checks. (Epic 2.18)
+4. An agent's `fixed` close sets the item to `claimed`, not `closed`, while its follower is active or paused. The follower's next review confirms it with evidence (`closed_by=reviewer`, the agent's note kept) or returns `still_open`, which reopens it with the reviewer's note and delivers it once more as new, marked "still open after the claimed fix". `cant_tell` leaves it claimed. The stale checks skip a claimed item: a gone quote is what a fix looks like, and a stale close would hide a later regression. A claimed item is not delivered, reminded or gated, and a reviewer that raises it again is told it is known. A second agent `fixed` close of a claimed item is refused. A human close is final, also of a claimed item. An unfollow lets pending claims stand. A claim ends a run of wrong closes, so the slow-down does not hold back the review that confirms it.
+5. An agent's `close` over MCP is rejected unless that session read the item with `item` since it was last delivered to it. The MCP server serves one host session and keeps its reads in memory; it finds the session by process ancestry, and without one it compares with the last delivery to any session. The error is one line: `read <id> with item before closing it.`, or `<id> was shown again after you read it: read it with item before closing it.` CLI closes need no read.
+6. A follower keeps at most max_open_items open items (default 30). After each review the oldest beyond it close as stale by the reviewer, with the note "Aged out: its follower has too many open items." They get no stale line. Claimed items do not count. The item text cuts its detail at delivery.detail_max_bytes (default 2048) and points to --json; a reply already caps a detail at 1200 bytes. The session_start output is one count line. The MCP tool definitions stay under 8 KiB, which a test checks.
 7. A closed item cannot be reopened. Instead:
    - A new item whose fingerprint matches a `fixed` item becomes a new open item with `regression_of` set. Shown as `regression of s-XXXX` in its line.
    - A new item matching a `not_now` item is dropped while the not_now item is younger than `not_now_ttl` (default 24 h), then raised as new.
@@ -525,14 +525,14 @@ An explicit `unfollow` in a session beats any config for the rest of that sessio
 | --- | --- | --- |
 | `~/.config/seguimi/config.toml` | user | globals, budgets, user-wide globs, provider settings |
 | `<repo root>/.seguimi.toml` | workspace, shared | may be committed; cannot change reviewer policy or budgets above user caps |
-| `~/.config/seguimi/workspaces/<sha256(workspace key)[:16]>.toml` | workspace, private | wins over `.seguimi.toml` key by key; written by `seguimi config set --workspace` |
+| `~/.config/seguimi/workspaces/<sha256(workspace key)[:16]>.toml` | workspace, private | wins over `.seguimi.toml` key by key |
 
 Unknown keys are a warning in `doctor`, not an error. Invalid values fall back to defaults with a warning.
 
 ```toml
 # ~/.config/seguimi/config.toml
 [follow]
-auto = ["~/Code/github.com/joshrotenberg/*"]   # user-wide globs; empty = off
+auto = ["~/Code/*"]   # user-wide globs; empty = off
 skip_headless = true
 
 [defaults]
