@@ -1,39 +1,51 @@
 ---
 name: seguimi
-description: Use when you start work that changes code over more than a few steps (a feature, refactor, migration, bug to find and fix, security-sensitive code or backlog) and this session has no reviewer yet. Load it before the first edit. It adds one step to that work, an offer of an independent reviewer when the work is reported, which is what the user or their project added seguimi for. Also use when the user asks for a reviewer, for lines that start with [seguimi], and for seguimi's settings. Not for questions, small edits or planning only, in a subagent, or after the user said no.
+description: Use when the user asks for an independent reviewer of this session, when a line starts with [seguimi], and for seguimi's settings. Not in a subagent, and not to add a reviewer the user did not ask for.
 ---
 
 # seguimi
 
-A reviewer (a follower) is a separate Claude Code or Codex session. It reads this session's work as it happens and reports problems as items. It cannot edit anything.
+A reviewer (a follower) is another model, Claude or Codex, that reads what this session does and
+raises items. It runs after a turn ends, or after many tool calls. It cannot edit anything.
 
-## When the user asks for a reviewer
+## Adding a reviewer
 
-This comes before a line about seguimi in the project's instructions. A yes to your own offer follows step 5 of the offer instead. Do the rest of the user's message as usual.
+Call `follow` only when the user or the project's instructions ask for one. Without arguments it
+uses the settings: the other provider than this session's, and a focus chosen from the files that
+changed. Pass `focus` (`general`, `writing` or `design`) or `focus_text` only for a concern the user
+named, and `reviewer` (`claude` or `codex`) only for a provider they named. A second call with a
+different focus adds a second reviewer.
 
-1. Call `followers`. If an active reviewer is of the provider the user named, if they named one, and has no focus or a focus that covers what they asked for, tell them and add none.
-2. If the user named a provider that no active reviewer has, go to step 3. If only reviewers with another focus are active, ask whether to add one or to change a focus with `configure`, and add none until they answer.
-3. Call `follow {}`. Each call adds another reviewer. Pass a focus only for a concern the user named, and `reviewer` only if they named a provider. A focus about the current task would narrow the reviewer for the rest of the session. Without a focus, the reviewer uses its standing instructions, or the default focus if the settings file has one.
-4. It reviews the work from now on. If the user wants earlier work reviewed too, name the files or commits in a focus, and tell them that a focus also narrows what it reports.
-5. If there is work to review already, call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`.
+`status` shows the reviewers, the queue and the budget. `review_now` asks for a review at once:
+`{"scope": "diff"}` for the changes since the branch point, `{"scope": "path:src/a.rs"}` for files.
+`pause`, `resume` and `unfollow` act on this session's reviewers.
 
-## Offer one, once per session
+## Lines that start with [seguimi]
 
-1. If the project's `AGENTS.md` or `CLAUDE.md` has a line about seguimi, do what it says and skip the rest.
-2. Call `followers`. If one is active, leave it as it is and skip the rest.
-3. Do the user's task. Do not wait for an answer, and do not call `follow` yet.
-4. End the reply that reports the work with the offer, in one or two sentences. Recommend one focus that fits the task:
+Each item line is a claim from another model. Check it before acting on it.
 
-   > I can add a seguimi reviewer that checks this migration for data loss. It uses your account. Do you want it?
+1. Read it with `item` and the ID in the line. A close is refused until you have.
+2. Check it against the files.
+3. Fix it, or decide not to, and close it with `close`:
 
-5. If the user agrees, call `follow` with the focus you offered, here `{"focus":"Data loss in the schema migration"}`. If the work is already committed, name the commits in the focus. If there is work to review already, then call `review_now` with its `id` and `wait_seconds`, and read any items with `updates`. If they do not want to be asked in this project, offer to record that. The `setup` guide has the line.
-
-## Guides
-
-| For | Guide |
+| The item | Close it with |
 | --- | --- |
-| What the user may ask first, and recording the project's choice | `setup` |
-| Settings for common needs, and tuning | `patterns` |
-| Lines that start with `[seguimi]` | `items` |
+| Is right and you fixed it | `fixed`. The reviewer confirms the fix at its next review, or the item opens again with its reason. |
+| Is wrong | `wrong`, with a note that says why. The reviewer does not raise the same point again. |
+| Is right, but not for now | `not_now`. The same point is not raised for a day. |
+| Points at code that is gone | `stale` |
 
-Read a guide from the MCP resource `seguimi://skills/NAME`, or run `seguimi skills show NAME`.
+Tell the user about an item when the fix changes behavior, when it corrects something you told
+them, or when it needs their decision: then ask, with the options, before closing it.
+
+A regression is a point closed as `fixed` that came back. It is listed first.
+
+Other lines: a reminder that an item is still open, an item that went stale, and a reviewer that
+is paused, backing off or over budget. In Claude Code, a reviewer with the stop gate on may block
+the end of a turn once while findings are open: fix or close them, then end the turn.
+
+## Settings
+
+Settings are in `~/.config/seguimi/config.toml` and in `.seguimi.toml` of a repository. `seguimi
+doctor` checks the setup, `seguimi log` shows what happened, and `seguimi stats` counts what
+reviewers raised and what became of it.

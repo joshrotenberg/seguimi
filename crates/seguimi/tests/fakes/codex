@@ -13,6 +13,16 @@ set -eu
 root=${0%/*}/..
 directory="$root/codex"
 /bin/mkdir -p "$directory"
+# As a host, `codex plugin ...` records the call in codex-calls next to its
+# bin directory. A file codex-fail there makes every such call fail.
+if [ "${1:-}" = plugin ]; then
+    printf '%s\n' "$*" >> "$root/codex-calls"
+    if [ -f "$root/codex-fail" ]; then
+        /bin/cat "$root/codex-fail" >&2
+        exit 1
+    fi
+    exit 0
+fi
 if [ "${1:-}" = --version ]; then
     printf 'codex-cli 0.173.0\n'
     exit 0
