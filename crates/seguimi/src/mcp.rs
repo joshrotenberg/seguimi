@@ -116,6 +116,10 @@ struct FocusInput {
     focus: Option<String>,
 }
 
+/// A tool without arguments.
+#[derive(Deserialize, JsonSchema)]
+struct NoInput {}
+
 #[derive(Deserialize, JsonSchema)]
 struct PauseInput {
     /// How long, 1 to 480.
@@ -382,7 +386,20 @@ fn router(state_dir: PathBuf) -> McpRouter {
             }
         })
         .build();
+    let dir = state_dir.clone();
+    let status_tool = ToolBuilder::new("status")
+        .description(
+            "Show this session's followers (focus, reviewer, state, last and next review, open \
+             items), the worker, the queue and the review budget.",
+        )
+        .read_only_safe()
+        .handler(move |_: NoInput| {
+            let dir = dir.clone();
+            async move { respond(crate::status::for_mcp(&dir)) }
+        })
+        .build();
     base.tool(items_tool)
+        .tool(status_tool)
         .tool(unfollow_tool)
         .tool(pause_tool)
         .tool(resume_tool)

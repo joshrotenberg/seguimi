@@ -208,7 +208,7 @@ fn a_permanent_failure_pauses_the_follower_until_it_is_followed_again() {
         assert_eq!(last_review(&machine), format!("failed {kind}"));
         assert_eq!(follower(&machine), "paused - 1", "{kind}");
         assert_eq!(
-            machine.text("SELECT kind || ' ' || json_extract(data_json, '$.failure') FROM events"),
+            machine.text("SELECT kind || ' ' || json_extract(data_json, '$.failure') FROM events WHERE kind = 'paused'"),
             format!("paused {kind}")
         );
         // Turns that follow do not queue reviews that would fail the same way.

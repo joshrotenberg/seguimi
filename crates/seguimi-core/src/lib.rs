@@ -10,6 +10,7 @@
 pub mod config;
 pub mod db;
 pub mod delivery;
+pub mod events;
 pub mod failure;
 pub mod focus;
 pub mod follower;

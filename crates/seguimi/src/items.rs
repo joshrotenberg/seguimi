@@ -211,7 +211,7 @@ pub fn tag(conn: &Connection, id: &str, tag: &str, remove: bool) -> Result<Detai
     get(conn, id)
 }
 
-fn print(json: bool, value: Value, text: &str) {
+pub fn print(json: bool, value: Value, text: &str) {
     if json {
         println!("{value}");
     } else {

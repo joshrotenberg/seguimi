@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use seguimi_core::{
     config,
     db::{self, Access, Db},
-    failure, focus, follower, ids,
+    events, failure, focus, follower, ids,
     input::{body, changes, shadow, transcript},
     items, oneoff, process, prompt,
     queue::{self, Claimed},
@@ -97,13 +97,11 @@ async fn work(db: &mut Db, state_dir: &Path, once: bool) -> Result<()> {
         let claimed = {
             let tx = db.write()?;
             let caps = |workspace_id: &str| {
-                let settings = workspace::settings(&tx, config_dir.as_deref(), workspace_id);
-                queue::Caps {
-                    global: settings.global_reviews_per_hour,
-                    workspace: settings.workspace_reviews_per_hour,
-                    slowdown_after: settings.slowdown_after_wrong,
-                    slowdown_gap_ms: settings.slowdown_min_gap_min * 60 * 1000,
-                }
+                queue::Caps::from(&workspace::settings(
+                    &tx,
+                    config_dir.as_deref(),
+                    workspace_id,
+                ))
             };
             let claimed = queue::claim_with(&tx, std::process::id(), ids::now_ms(), &caps)?;
             tx.commit()?;
@@ -1131,9 +1129,9 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
         "INSERT INTO reviews
            (id, request_id, follower_id, reviewer_provider, model, conversation_id, fresh, focus,
             scope_json, input_bytes, outcome, failure_kind, coverage, more, warnings_json,
-            started_at, ended_at, trimmed_json, suppressed)
+            started_at, ended_at, trimmed_json, suppressed, reply_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19)",
+                 ?18, ?19, ?20)",
         params![
             review_id,
             request.id,
@@ -1163,7 +1161,36 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
             now,
             outcome.trimmed_json,
             suppressed as i64,
+            outcome
+                .reply
+                .as_ref()
+                .and_then(|reply| serde_json::to_string(reply).ok()),
         ],
+    )?;
+    let raised: i64 = tx.query_row(
+        "SELECT count(*) FROM items WHERE review_id = ?1",
+        [&review_id],
+        |row| row.get(0),
+    )?;
+    events::record(
+        &tx,
+        now,
+        "review",
+        events::About {
+            follower: request.follower_id.as_deref(),
+            review: Some(&review_id),
+            item: None,
+        },
+        json!({
+            "outcome": state,
+            "reviewer": subject.map(|subject| subject.reviewer.as_str()),
+            "focus": focus,
+            "fresh": outcome.fresh,
+            "items": raised,
+            "suppressed": suppressed,
+            "failure": outcome.failure_kind,
+            "seconds": (now - outcome.started_at) / 1000,
+        }),
     )?;
     match (&outcome.reached, subject) {
         (Some((reached, offset, anchor, turns)), Some(subject)) => {

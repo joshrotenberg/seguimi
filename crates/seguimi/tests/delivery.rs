@@ -370,10 +370,19 @@ fn items_are_read_and_closed_over_mcp() {
             "resume",
             "review_now",
             "scope",
+            "status",
             "tag",
             "unfollow"
         ]
     );
+
+    // The session's status.
+    let (text, value, error) = server.call("status", json!({}));
+    assert!(!error, "{text}");
+    assert!(text.starts_with("session claude:"), "{text}");
+    assert_eq!(value["followers"][0]["focus"], "general");
+    assert_eq!(value["followers"][0]["open"]["findings"], 1);
+    assert_eq!(value["followers"][0]["last_review"]["outcome"], "items");
 
     // Scope and tags.
     let (text, value, error) = server.call("scope", json!({"id": id, "branch_only": true}));
