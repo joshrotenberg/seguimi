@@ -393,7 +393,7 @@ fn home() -> Option<PathBuf> {
 }
 
 /// The Claude Code plugin: registered, and the package of this binary.
-fn claude_plugin() -> Check {
+pub fn claude_plugin() -> Check {
     let config = env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -416,7 +416,7 @@ fn claude_plugin() -> Check {
     let ours = env::current_exe()
         .ok()
         .and_then(|exe| std::path::absolute(exe).ok())
-        .and_then(|exe| crate::plugin::package_version(&exe).ok());
+        .and_then(|exe| crate::plugin::package_version(crate::plugin::Host::Claude, &exe).ok());
     match ours {
         Some(ours) if ours == version => {
             Check::new("claude plugin", Level::Ok, format!("{version}, this build"))
@@ -433,7 +433,7 @@ fn claude_plugin() -> Check {
 }
 
 /// The Codex plugin, and whether Codex trusts its hooks.
-fn codex_plugin() -> Vec<Check> {
+pub fn codex_plugin() -> Vec<Check> {
     let home = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -454,8 +454,27 @@ fn codex_plugin() -> Vec<Check> {
         .and_then(|plugins| plugins.get(crate::plugin::PLUGIN))
         .and_then(|plugin| plugin.get("enabled"))
         .and_then(toml::Value::as_bool);
+    let ours = env::current_exe()
+        .ok()
+        .and_then(|exe| std::path::absolute(exe).ok())
+        .and_then(|exe| crate::plugin::package_version(crate::plugin::Host::Codex, &exe).ok());
+    let written = crate::plugin::version_on_disk(crate::plugin::Host::Codex);
     let mut checks = vec![match enabled {
-        Some(true) => Check::new("codex plugin", Level::Ok, "enabled"),
+        Some(true) => match (written, ours) {
+            (Some(written), Some(ours)) if written != ours => Check::new(
+                "codex plugin",
+                Level::Warn,
+                format!(
+                    "enabled with package {written}, this binary's is {ours}: run seguimi plugin install from the binary hosts should use"
+                ),
+            ),
+            (Some(written), _) => Check::new(
+                "codex plugin",
+                Level::Ok,
+                format!("enabled, package {written}"),
+            ),
+            (None, _) => Check::new("codex plugin", Level::Ok, "enabled"),
+        },
         Some(false) => Check::new("codex plugin", Level::Warn, "installed but disabled"),
         None => {
             return vec![Check::new(
