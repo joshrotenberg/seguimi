@@ -18,6 +18,7 @@ use seguimi_core::{
     input::{body, changes, shadow, transcript},
     items, oneoff, process, prompt,
     queue::{self, Claimed},
+    retention,
     reviewer::{self, Launcher, Plan, Reply, Turn, registry},
     session::Provider,
     text, workspace,
@@ -91,6 +92,13 @@ async fn work(db: &mut Db, state_dir: &Path, once: bool) -> Result<()> {
     let config_dir = config::dir();
     let user = config::user(config_dir.as_deref());
     let idle_timeout = millis("SEGUIMI_WORKER_IDLE_MS", user.worker_idle_timeout_s);
+    // Old rows go before the first review. A failure here does not stop
+    // reviews; the next worker tries again.
+    if let Ok(tx) = db.write()
+        && retention::prune(&tx, &user, ids::now_ms()).is_ok()
+    {
+        let _ = tx.commit();
+    }
     let mut terminate = signal(SignalKind::terminate())?;
     let mut idle_since = Instant::now();
     loop {

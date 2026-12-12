@@ -104,7 +104,7 @@ The schema is [`001_baseline.sql`](crates/seguimi-core/src/db/001_baseline.sql).
 | `events` | The append-only log read by `seguimi log` and `stats` |
 
 
-Retention (planned, not built): the worker deletes closed items older than 90 days, done requests older than 7 days, events older than 30 days, and shadows of workspaces with no follower for 30 days.
+Retention: when it starts, the worker deletes closed items closed more than `retention.closed_items_days` (90) ago, with their deliveries and scope keys, unless a suppression or another item (`regression_of`, `superseded_by`) refers to them; lifted suppressions as old; finished requests (`done`, `failed`, `skipped`, `coalesced`) older than `retention.requests_days` (7); events older than `retention.events_days` (30); and the shadows of a workspace with no active or paused follower when none was seen for `retention.shadows_days` (30). A pass that deleted anything records a `retention` event with the counts.
 
 ## Hooks
 
@@ -570,6 +570,12 @@ slowdown_min_gap_min = 20
 
 [scope]
 branch_only_auto = false
+
+[retention]                  # user file only
+closed_items_days = 90
+requests_days = 7
+events_days = 30
+shadows_days = 30
 ```
 
 ```toml
@@ -722,7 +728,6 @@ The automated tests use fake CLIs and need no account.
 
 | Gap | Effect |
 | --- | --- |
-| Retention is not built. | Closed items, done requests, events and shadows are kept. |
 | Codex hook trust is the user's step. | After `plugin install`, Codex asks to trust the hooks. Until then nothing is reviewed, and `doctor` says so. |
 | The stop gate is Claude-only. | `follow` with `gate` is refused in a Codex session, and a gate from settings stays off there, until Codex's stop-block output is tested. |
 | Claude reviewer conversations are listed by `claude --resume`. | They start with a line that names them as seguimi reviews. |

@@ -22,6 +22,7 @@ pub mod oneoff;
 pub mod process;
 pub mod prompt;
 pub mod queue;
+pub mod retention;
 pub mod reviewer;
 pub mod session;
 pub mod text;

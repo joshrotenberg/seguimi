@@ -196,6 +196,8 @@ started by the hosts and by seguimi itself.
 | The plugin packages | `$XDG_DATA_HOME/seguimi/plugin/claude` and `codex`, else under `~/.local/share` |
 | Settings | `~/.config/seguimi/`, or `$XDG_CONFIG_HOME/seguimi` |
 
-`SEGUIMI_STATE_DIR` and `SEGUIMI_CONFIG_DIR` move the state and the settings, for tests and trials.
+The worker deletes old rows when it starts: closed items after 90 days, finished requests after 7,
+events after 30, by the [`[retention]` settings](settings.md#keys). `SEGUIMI_STATE_DIR` and
+`SEGUIMI_CONFIG_DIR` move the state and the settings, for tests and trials.
 Claude reviewer conversations are kept by Claude Code and listed by `claude --resume`; Codex
 reviewer sessions stay in the reviewer's own home.
