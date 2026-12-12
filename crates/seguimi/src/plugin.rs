@@ -163,7 +163,6 @@ fn install(only: Option<Host>, no_register: bool) -> Result<()> {
             }
             Host::Codex => {
                 plugin(host, &program, &["add", PLUGIN])?;
-                approval(true)?;
                 println!(
                     "codex: installed. Accept its hooks when Codex asks, then restart open sessions. seguimi doctor checks them."
                 );
@@ -187,9 +186,6 @@ fn uninstall(only: Option<Host>) -> Result<()> {
         };
         plugin(host, &program, &[remove, PLUGIN])?;
         plugin(host, &program, &["marketplace", "remove", MARKETPLACE])?;
-        if host == Host::Codex {
-            approval(false)?;
-        }
         let root = host.root()?;
         if root.exists() {
             fs::remove_dir_all(&root)?;
@@ -258,9 +254,13 @@ fn package(host: Host, binary: &Path) -> Result<(String, Vec<(&'static str, Stri
         })
         .collect();
     let hooks = json!({"hooks": hooks});
-    let mcp = json!({"mcpServers": {
-        "seguimi": {"type": "stdio", "command": binary, "args": ["mcp"]}
-    }});
+    let mut server = json!({"type": "stdio", "command": binary, "args": ["mcp"]});
+    if host == Host::Codex {
+        // codex exec asks before each tool call of a server without it. A
+        // table in config.toml that sets only this is rejected by Codex.
+        server["default_tools_approval_mode"] = json!("approve");
+    }
+    let mcp = json!({"mcpServers": {"seguimi": server}});
     // Hosts cache a package by version, so a change needs a new one.
     let mut hash = DefaultHasher::new();
     (hooks.to_string(), mcp.to_string(), SKILL).hash(&mut hash);
@@ -310,7 +310,8 @@ fn package(host: Host, binary: &Path) -> Result<(String, Vec<(&'static str, Stri
     Ok((version, files))
 }
 
-/// Runs `<host> plugin` with `args` and fails with the first line it printed.
+/// Runs `<host> plugin` with `args` and fails with the first line it printed
+/// that is not a warning.
 fn plugin(host: Host, program: &Path, args: &[&str]) -> Result<()> {
     let output = Command::new(program)
         .arg("plugin")
@@ -321,7 +322,13 @@ fn plugin(host: Host, program: &Path, args: &[&str]) -> Result<()> {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&output.stderr);
-    let said = said.lines().next().unwrap_or_default();
+    // Codex prints warnings before the error.
+    let mut lines = said.lines().map(str::trim).filter(|line| !line.is_empty());
+    let said = lines
+        .clone()
+        .find(|line| !line.starts_with("WARNING"))
+        .or_else(|| lines.next())
+        .unwrap_or_default();
     Err(format!("{} plugin {} failed: {said}", host.name(), args.join(" ")).into())
 }
 
@@ -331,140 +338,6 @@ fn read_json(path: &Path) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&fs::read(path).ok()?).ok()
-}
-
-/// The key that lets `codex exec` call seguimi's tools without asking.
-const APPROVAL: &str = "default_tools_approval_mode";
-
-/// Sets (`set`) or removes the approval mode of seguimi's server in Codex's
-/// config.toml. The file is edited line by line, so its comments and layout
-/// stay. When the edit would change anything else, or the file does not
-/// parse, nothing is written and the line to add or remove is printed.
-fn approval(set: bool) -> Result<()> {
-    let home = absolute("HOME").ok_or("set HOME")?;
-    let path = absolute("CODEX_HOME")
-        .unwrap_or_else(|| home.join(".codex"))
-        .join("config.toml");
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let line = format!("[mcp_servers.seguimi] {APPROVAL} = \"approve\"");
-    let Some(new) = with_approval(&text, set) else {
-        let verb = if set { "add" } else { "remove" };
-        println!(
-            "codex: {verb} {line} in {} by hand. seguimi did not edit the file.",
-            path.display()
-        );
-        return Ok(());
-    };
-    if new == text {
-        return Ok(());
-    }
-    fs::create_dir_all(path.parent().expect("config.toml is in a directory"))?;
-    let temporary = path.with_extension("toml.seguimi");
-    fs::write(&temporary, &new)?;
-    if let Ok(old) = fs::metadata(&path) {
-        fs::set_permissions(&temporary, old.permissions())?;
-    }
-    fs::rename(&temporary, &path)?;
-    let verb = if set { "set" } else { "removed" };
-    println!("codex: {verb} {line} in {}.", path.display());
-    Ok(())
-}
-
-/// `text` with seguimi's approval mode set or removed. `None` when `text`
-/// does not parse, or the edit would change more than that key.
-fn with_approval(text: &str, set: bool) -> Option<String> {
-    let before: toml::Table = text.parse().ok()?;
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let is_header = |line: &str| line.trim_start().starts_with('[');
-    let ours =
-        |line: &str| line.split('#').next().unwrap_or_default().trim() == "[mcp_servers.seguimi]";
-    let is_key = |line: &str| {
-        line.trim_start()
-            .strip_prefix(APPROVAL)
-            .is_some_and(|rest| rest.trim_start().starts_with('='))
-    };
-    let wanted = format!("{APPROVAL} = \"approve\"");
-    let header = lines.iter().position(|line| ours(line));
-    match (header, set) {
-        (None, true) => {
-            if lines.last().is_some_and(|line| !line.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push("[mcp_servers.seguimi]".to_owned());
-            lines.push(wanted);
-        }
-        (None, false) => return Some(text.to_owned()),
-        (Some(header), _) => {
-            let end = lines[header + 1..]
-                .iter()
-                .position(|line| is_header(line))
-                .map_or(lines.len(), |at| header + 1 + at);
-            let key = (header + 1..end).find(|&at| is_key(&lines[at]));
-            match (key, set) {
-                (Some(key), true) => lines[key] = wanted,
-                (None, true) => lines.insert(header + 1, wanted),
-                (Some(key), false) => {
-                    lines.remove(key);
-                    let rest = &lines[header + 1..end - 1];
-                    if rest.iter().all(|line| line.trim().is_empty()) {
-                        lines.drain(header..end - 1);
-                        while lines.last().is_some_and(|line| line.trim().is_empty()) {
-                            lines.pop();
-                        }
-                    }
-                }
-                (None, false) => return Some(text.to_owned()),
-            }
-        }
-    }
-    let mut new = lines.join("\n");
-    if !new.is_empty() {
-        new.push('\n');
-    }
-    // The parsed file must differ by the key alone.
-    let mut after: toml::Table = new.parse().ok()?;
-    let mut expected = before;
-    let servers = expected
-        .entry("mcp_servers")
-        .or_insert_with(|| toml::Table::new().into());
-    let server = servers
-        .as_table_mut()?
-        .entry("seguimi")
-        .or_insert_with(|| toml::Table::new().into())
-        .as_table_mut()?;
-    if set {
-        server.insert(APPROVAL.to_owned(), "approve".into());
-    } else {
-        server.remove(APPROVAL);
-    }
-    for table in [&mut expected, &mut after] {
-        prune(table);
-    }
-    (after == expected).then_some(new)
-}
-
-/// Removes `mcp_servers.seguimi` and then `mcp_servers` when they are empty.
-fn prune(table: &mut toml::Table) {
-    let Some(servers) = table
-        .get_mut("mcp_servers")
-        .and_then(toml::Value::as_table_mut)
-    else {
-        return;
-    };
-    if servers
-        .get("seguimi")
-        .and_then(toml::Value::as_table)
-        .is_some_and(toml::Table::is_empty)
-    {
-        servers.remove("seguimi");
-    }
-    if servers.is_empty() {
-        table.remove("mcp_servers");
-    }
 }
 
 fn read_toml(path: &Path) -> Option<Value> {
@@ -495,9 +368,9 @@ fn manual_setup(host: Host, home: &Path) -> Option<PathBuf> {
             if read_json(&hooks).is_some_and(|value| has_hook(&value["hooks"])) {
                 return Some(hooks);
             }
-            // Codex also reads hooks from a [hooks] table in config.toml. An
-            // entry for the plugin's server that only sets its approval mode
-            // is not a setup.
+            // Codex also reads hooks from a [hooks] table in config.toml. A
+            // server entry without a command is not a setup; Codex rejects
+            // it, and doctor says so.
             let settings = config.join("config.toml");
             read_toml(&settings)
                 .filter(|value| has_hook(&value["hooks"]) || has_server(&value["mcp_servers"]))
@@ -530,60 +403,4 @@ fn has_server(servers: &Value) -> bool {
                 && server["args"][0] == "mcp"
         })
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::with_approval;
-
-    #[test]
-    fn the_approval_mode_is_set_and_removed_in_place() {
-        let text = "# mine\nmodel = \"x\"\n\n[mcp_servers.other]\ncommand = \"other\"\n";
-        let set = with_approval(text, true).unwrap();
-        assert_eq!(
-            set,
-            format!("{text}\n[mcp_servers.seguimi]\ndefault_tools_approval_mode = \"approve\"\n")
-        );
-        assert_eq!(with_approval(&set, true).unwrap(), set);
-        assert_eq!(with_approval(&set, false).unwrap(), text);
-        assert_eq!(with_approval(text, false).unwrap(), text);
-
-        // An existing value is replaced, and other keys of the table stay.
-        let text = "[mcp_servers.seguimi] # ours\ndefault_tools_approval_mode = \"prompt\"\nstartup_timeout_sec = 5\n\n[tui]\nx = 1\n";
-        let set = with_approval(text, true).unwrap();
-        assert_eq!(set, text.replace("\"prompt\"", "\"approve\""));
-        assert_eq!(
-            with_approval(&set, false).unwrap(),
-            "[mcp_servers.seguimi] # ours\nstartup_timeout_sec = 5\n\n[tui]\nx = 1\n"
-        );
-        // A table with only the key goes away with it.
-        let text = "a = 1\n\n[mcp_servers.seguimi]\ndefault_tools_approval_mode = \"approve\"\n\n[tui]\nx = 1\n";
-        assert_eq!(
-            with_approval(text, false).unwrap(),
-            "a = 1\n\n[tui]\nx = 1\n"
-        );
-        assert_eq!(
-            with_approval("", true).unwrap(),
-            "[mcp_servers.seguimi]\ndefault_tools_approval_mode = \"approve\"\n"
-        );
-    }
-
-    #[test]
-    fn an_edit_that_would_change_more_is_refused() {
-        // Not TOML.
-        assert_eq!(with_approval("a = ", true), None);
-        // The server set as an inline table: a second header would break it.
-        assert_eq!(
-            with_approval("[mcp_servers]\nseguimi = { command = \"s\" }\n", true),
-            None
-        );
-        // A dotted key in another table.
-        assert_eq!(
-            with_approval(
-                "mcp_servers.seguimi.default_tools_approval_mode = \"prompt\"\n",
-                true
-            ),
-            None
-        );
-    }
 }

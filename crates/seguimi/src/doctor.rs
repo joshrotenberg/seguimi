@@ -449,6 +449,19 @@ pub fn codex_plugin() -> Vec<Check> {
             "no Codex config.toml: seguimi is not set up for Codex hosts",
         )];
     };
+    // Codex rejects the whole file over a server table without a transport,
+    // such as one that sets only the approval mode.
+    if config
+        .get("mcp_servers")
+        .and_then(|servers| servers.get("seguimi"))
+        .is_some_and(|server| server.get("command").is_none() && server.get("url").is_none())
+    {
+        return vec![Check::new(
+            "codex tools",
+            Level::Fail,
+            "config.toml has [mcp_servers.seguimi] without a command, and Codex rejects the file (invalid transport): remove the table. The plugin sets the approval mode itself.",
+        )];
+    }
     let enabled = config
         .get("plugins")
         .and_then(|plugins| plugins.get(crate::plugin::PLUGIN))

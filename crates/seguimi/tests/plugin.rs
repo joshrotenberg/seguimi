@@ -110,24 +110,26 @@ fn install_sets_up_codex_too() {
         ),
         "{said}"
     );
-    let config = machine.dir.path().join(".codex/config.toml");
-    assert!(
-        said.contains(&format!(
-            "codex: set [mcp_servers.seguimi] default_tools_approval_mode = \"approve\" in {}.\n",
-            config.display()
-        )),
-        "{said}"
-    );
-    assert_eq!(
-        fs::read_to_string(&config).unwrap(),
-        "[mcp_servers.seguimi]\ndefault_tools_approval_mode = \"approve\"\n"
-    );
+    // Install leaves Codex's config.toml alone: a table there with only the
+    // approval mode makes Codex reject the file.
+    assert!(!machine.dir.path().join(".codex/config.toml").exists());
     let codex = root(&machine, "codex");
     let binary = env!("CARGO_BIN_EXE_seguimi");
     let hooks = json(&codex.join("seguimi/hooks/hooks.json"));
     assert_eq!(
         hooks["hooks"]["Stop"][0]["hooks"][0]["command"],
         format!("exec '{binary}' hook --provider codex")
+    );
+    let mcp = json(&codex.join("seguimi/.mcp.json"));
+    assert_eq!(
+        mcp["mcpServers"]["seguimi"]["default_tools_approval_mode"],
+        "approve"
+    );
+    let claude_mcp = json(&package(&machine).join("seguimi/.mcp.json"));
+    assert!(
+        claude_mcp["mcpServers"]["seguimi"]
+            .get("default_tools_approval_mode")
+            .is_none()
     );
     let manifest = json(&codex.join("seguimi/.codex-plugin/plugin.json"));
     assert_eq!(manifest["hooks"], "./hooks/hooks.json");
@@ -175,7 +177,7 @@ fn uninstall_and_status() {
     fs::create_dir_all(home.join(".codex")).unwrap();
     fs::write(
         home.join(".codex/config.toml"),
-        "[plugins.\"seguimi@seguimi-local\"]\nenabled = true\n\n[mcp_servers.seguimi]\ndefault_tools_approval_mode = \"approve\"\n",
+        "[plugins.\"seguimi@seguimi-local\"]\nenabled = true\n",
     )
     .unwrap();
     let output = machine.seguimi(&["plugin", "status"]);
@@ -206,10 +208,7 @@ fn uninstall_and_status() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!(
-            "claude: removed. The database and settings stay.\ncodex: removed [mcp_servers.seguimi] default_tools_approval_mode = \"approve\" in {}.\ncodex: removed. The database and settings stay.\n",
-            home.join(".codex/config.toml").display()
-        )
+        "claude: removed. The database and settings stay.\ncodex: removed. The database and settings stay.\n"
     );
     assert!(calls(&machine, "claude").ends_with(
         "plugin uninstall seguimi@seguimi-local\nplugin marketplace remove seguimi-local\n"
@@ -270,6 +269,21 @@ fn install_says_what_stopped_it() {
     );
     assert!(
         error.ends_with(" failed: Marketplace is broken\n"),
+        "{error}"
+    );
+
+    // Codex prints warnings before its error.
+    let machine = with_claude();
+    fs::write(
+        machine.dir.path().join("codex-fail"),
+        "WARNING: proceeding\nError: failed to resolve CODEX_HOME\n",
+    )
+    .unwrap();
+    let output = machine.seguimi(&["plugin", "install", "--host", "codex"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.ends_with(" failed: Error: failed to resolve CODEX_HOME\n"),
         "{error}"
     );
 }
@@ -355,4 +369,10 @@ fn install_refuses_a_codex_setup_made_by_hand() {
     )
     .unwrap();
     assert!(machine.seguimi(&["plugin", "install"]).status.success());
+    // Codex rejects that table, and status says so.
+    let said = String::from_utf8(machine.seguimi(&["plugin", "status"]).stdout).unwrap();
+    assert!(
+        said.contains("FAIL codex tools: config.toml has [mcp_servers.seguimi] without a command"),
+        "{said}"
+    );
 }
