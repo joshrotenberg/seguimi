@@ -19,6 +19,8 @@ pub struct Follower {
     /// The host of the followed session.
     pub host: Provider,
     pub label: Option<String>,
+    /// Whether the session's Stop hook blocks once while a finding is open.
+    pub gate: bool,
 }
 
 impl Follower {
@@ -38,8 +40,9 @@ impl Follower {
             .as_deref()
             .map(|label| format!(" ({label})"))
             .unwrap_or_default();
+        let gate = if self.gate { ", stop gate on" } else { "" };
         format!(
-            "[seguimi] following{label}: {}, {} focus. seguimi unfollow to stop.",
+            "[seguimi] following{label}: {}, {} focus{gate}. seguimi unfollow to stop.",
             self.reviewers(),
             self.focus
         )
@@ -83,6 +86,10 @@ pub struct New<'a> {
     /// follower, and on an existing one when `trigger_set` is true.
     pub trigger_tools: Option<i64>,
     pub trigger_set: bool,
+    /// The Stop gate. Set on a new follower, and on an existing one when
+    /// `gate_set` is true.
+    pub gate: bool,
+    pub gate_set: bool,
 }
 
 /// Creates a follower of the session, or makes a stopped or paused one
@@ -114,7 +121,8 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
             "UPDATE followers SET focus_pinned = max(focus_pinned, ?2),
                focus_text = coalesce(?3, focus_text), reviewer = coalesce(?4, reviewer),
                label = coalesce(?5, label),
-               trigger_tools = CASE WHEN ?7 THEN ?6 ELSE trigger_tools END
+               trigger_tools = CASE WHEN ?7 THEN ?6 ELSE trigger_tools END,
+               gate = CASE WHEN ?9 THEN ?8 ELSE gate END
              WHERE id = ?1",
             params![
                 id,
@@ -123,7 +131,9 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
                 new.reviewer,
                 new.label,
                 new.trigger_tools,
-                new.trigger_set
+                new.trigger_set,
+                new.gate,
+                new.gate_set
             ],
         )?;
         let state: String =
@@ -182,9 +192,9 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
            (id, provider, session_id, workspace_id, focus, focus_text, focus_pinned, reviewer,
             state, checkpoint_commit, checkpoint_dirty_hash, transcript_offset,
             transcript_anchor, created_at, updated_at, label, stagger_ms, trigger_tools,
-            transcript_turns)
+            transcript_turns, gate)
          VALUES (?1, ?2, ?3, ?4, ?5, ?11, ?12, ?13, 'active', ?6, ?7, ?8, ?10, ?9, ?9, ?14, ?15,
-                 ?16, ?17)",
+                 ?16, ?17, ?18)",
         params![
             id,
             new.provider.as_str(),
@@ -203,6 +213,7 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
             others * STAGGER_MS,
             new.trigger_tools,
             new.transcript_turns,
+            new.gate,
         ],
     )?;
     Ok((get(conn, &id)?, false))
@@ -216,10 +227,11 @@ fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Follower> {
         reviewer: row.get(2)?,
         host: Provider::parse(&host).unwrap_or(Provider::Claude),
         label: row.get(4)?,
+        gate: row.get(5)?,
     })
 }
 
-const COLUMNS: &str = "id, focus, reviewer, provider, label";
+const COLUMNS: &str = "id, focus, reviewer, provider, label, gate";
 
 pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Follower> {
     conn.query_row(

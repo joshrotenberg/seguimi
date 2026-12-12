@@ -105,6 +105,9 @@ struct FollowInput {
     /// "auto" (the default: the Git repository, else the directory) or
     /// "transcript" (the conversation alone, no files).
     workspace: Option<String>,
+    /// Block the end of a turn once while a finding is open, so the session
+    /// fixes or closes it first. Claude Code sessions only.
+    gate: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -284,6 +287,7 @@ fn router(state_dir: PathBuf) -> McpRouter {
                             label: input.label.as_deref(),
                             trigger_tools: input.trigger_tools.clone(),
                             workspace: input.workspace.as_deref(),
+                            gate: input.gate,
                         },
                     )?;
                     Ok((

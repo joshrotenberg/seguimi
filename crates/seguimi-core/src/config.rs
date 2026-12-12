@@ -65,6 +65,8 @@ pub struct FollowerSpec {
     pub label: Option<String>,
     /// `Some(None)` is off; `None` is `defaults.trigger_tools`.
     pub trigger_tools: Option<Option<i64>>,
+    /// `None` is `defaults.gate`.
+    pub gate: Option<bool>,
 }
 
 /// A `trigger_tools` argument: a count from 1 to 10000 (also as text, as the
@@ -404,12 +406,17 @@ fn follower_specs(value: &Value) -> Result<Vec<FollowerSpec>, String> {
                     Some(trigger_tools(value).ok_or("trigger_tools must be a count or off")?)
                 }
             };
+            let gate = match table.get("gate") {
+                None => None,
+                Some(value) => Some(value.as_bool().ok_or("gate must be true or false")?),
+            };
             Ok(FollowerSpec {
                 focus,
                 focus_text,
                 reviewer,
                 label,
                 trigger_tools: trigger,
+                gate,
             })
         })
         .collect()
