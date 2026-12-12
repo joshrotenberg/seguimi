@@ -45,6 +45,8 @@ pub struct Open {
     pub quote: String,
     /// Raised by the follower that this review is for.
     pub own: bool,
+    /// The agent says it fixed it; the reviewer is to confirm.
+    pub claimed: bool,
 }
 
 /// An item that was closed lately.
@@ -285,8 +287,13 @@ fn render(parts: &Parts<'_>, limits: &Limits, room: Room) -> Rendered {
             items.push_str(heading);
         }
         for item in group {
+            let claimed = if item.claimed {
+                " (the agent says it fixed this: fixed with evidence, or still_open)"
+            } else {
+                ""
+            };
             let mut line = format!(
-                "- {} [{}] {} {}\n",
+                "- {} [{}] {} {}{claimed}\n",
                 item.id, item.fingerprint, item.place, item.title
             );
             if parts.carry {
@@ -466,6 +473,7 @@ mod tests {
             detail: "The cache is not cleared\non a price change.".to_owned(),
             quote: "cache.get(id)".to_owned(),
             own: true,
+            claimed: false,
         }
     }
 
@@ -505,6 +513,7 @@ mod tests {
             open("s-7k2q"),
             Open {
                 own: false,
+                claimed: false,
                 ..open("s-0000")
             },
         ];

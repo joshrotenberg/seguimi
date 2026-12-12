@@ -27,7 +27,8 @@ tool and a reason. Call follow only if the user or the project's instructions as
 
 #[derive(Deserialize, JsonSchema)]
 struct ItemsInput {
-    /// open (the default), closed or all.
+    /// open (the default), claimed (fixed by the agent, until its reviewer
+    /// confirms), closed or all.
     state: Option<String>,
     /// finding or note. Without it, both.
     kind: Option<String>,
@@ -160,11 +161,12 @@ fn router(state_dir: PathBuf) -> McpRouter {
                 respond((|| {
                     let state = match input.state.as_deref() {
                         None | Some("open") => State::Open,
+                        Some("claimed") => State::Claimed,
                         Some("closed") => State::Closed,
                         Some("all") => State::All,
                         Some(other) => {
                             return Err(format!(
-                                "unknown state {other:?}. Use open, closed or all."
+                                "unknown state {other:?}. Use open, claimed, closed or all."
                             )
                             .into());
                         }
@@ -205,7 +207,8 @@ fn router(state_dir: PathBuf) -> McpRouter {
     let close_tool = ToolBuilder::new("close")
         .description(
             "Close a review item with a reason: fixed, wrong, not_now or stale. \
-             wrong needs a note that says why the finding is incorrect.",
+             wrong needs a note that says why the finding is incorrect. \
+             While the item has a reviewer, fixed is a claim until that reviewer confirms it.",
         )
         .non_destructive()
         .handler(move |input: CloseInput| {
@@ -220,10 +223,7 @@ fn router(state_dir: PathBuf) -> McpRouter {
                         input.note.as_deref(),
                         Closer::Agent,
                     )?;
-                    Ok((
-                        format!("closed {} ({})", item.summary.id, input.reason),
-                        json!(item),
-                    ))
+                    Ok((items::closed_text(&item, &input.reason), json!(item)))
                 })())
             }
         })

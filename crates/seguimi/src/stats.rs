@@ -41,6 +41,10 @@ pub struct Row {
     pub not_now: i64,
     pub stale: i64,
     pub superseded: i64,
+    /// Claimed fixed by the agent, not yet confirmed.
+    pub claimed: i64,
+    /// Claims a reviewer found still open.
+    pub reopened: i64,
     pub open: i64,
     /// Minutes from raised to fixed, the median.
     pub median_fix_minutes: Option<i64>,
@@ -103,7 +107,7 @@ pub fn stats(conn: &Connection, since: i64) -> rusqlite::Result<Stats> {
     for row in &mut rows {
         let (items, regressions, fixed, wrong, not_now, stale, superseded, open) = conn.query_row(
             "SELECT count(*), count(i.regression_of),
-                        count(*) FILTER (WHERE i.close_reason = 'fixed'),
+                        count(*) FILTER (WHERE i.state = 'closed' AND i.close_reason = 'fixed'),
                         count(*) FILTER (WHERE i.close_reason = 'wrong'),
                         count(*) FILTER (WHERE i.close_reason = 'not_now'),
                         count(*) FILTER (WHERE i.close_reason = 'stale'),
@@ -129,14 +133,24 @@ pub fn stats(conn: &Connection, since: i64) -> rusqlite::Result<Stats> {
             .prepare(
                 "SELECT i.closed_at - i.created_at FROM items i JOIN reviews r ON r.id = i.review_id
                  WHERE r.started_at > ?1 AND r.focus = ?2 AND r.reviewer_provider = ?3
-                   AND i.close_reason = 'fixed' AND i.closed_at IS NOT NULL",
+                   AND i.state = 'closed' AND i.close_reason = 'fixed'
+                   AND i.closed_at IS NOT NULL",
             )?
             .query_map(params![since, row.focus, row.reviewer], |found| {
                 found.get(0)
             })?
             .collect::<rusqlite::Result<_>>()?;
         fixes.sort_unstable();
+        let (claimed, reopened): (i64, i64) = conn.query_row(
+            "SELECT count(*) FILTER (WHERE i.state = 'claimed'), coalesce(sum(i.reopened), 0)
+             FROM items i JOIN reviews r ON r.id = i.review_id
+             WHERE r.started_at > ?1 AND r.focus = ?2 AND r.reviewer_provider = ?3",
+            params![since, row.focus, row.reviewer],
+            |found| Ok((found.get(0)?, found.get(1)?)),
+        )?;
         *row = Row {
+            claimed,
+            reopened,
             items,
             regressions,
             fixed,
@@ -172,7 +186,7 @@ impl Stats {
         }
         let header = [
             "focus", "reviewer", "reviews", "empty", "failed", "items", "fixed", "wrong",
-            "not_now", "stale", "open", "regr", "fix min", "review s",
+            "not_now", "stale", "claimed", "open", "regr", "fix min", "review s",
         ];
         let mut table: Vec<Vec<String>> = vec![header.iter().map(|&h| h.to_owned()).collect()];
         for row in &self.rows {
@@ -188,6 +202,7 @@ impl Stats {
                 percent(row.wrong, row.items),
                 percent(row.not_now, row.items),
                 percent(row.stale, row.items),
+                row.claimed.to_string(),
                 row.open.to_string(),
                 row.regressions.to_string(),
                 optional(row.median_fix_minutes),

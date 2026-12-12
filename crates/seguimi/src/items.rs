@@ -17,6 +17,8 @@ use crate::Result;
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum State {
     Open,
+    /// Claimed fixed by an agent, until its reviewer confirms.
+    Claimed,
     Closed,
     All,
 }
@@ -40,6 +42,7 @@ impl State {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::Claimed => "claimed",
             Self::Closed => "closed",
             Self::All => "all",
         }
@@ -172,6 +175,7 @@ pub fn list_text(items: &[Summary], state: State) -> String {
     if items.is_empty() {
         return match state {
             State::Open => "No open items.".to_owned(),
+            State::Claimed => "No items claimed fixed.".to_owned(),
             State::Closed => "No closed items.".to_owned(),
             State::All => "No items.".to_owned(),
         };
@@ -185,6 +189,18 @@ pub fn list_text(items: &[Summary], state: State) -> String {
 
 pub fn get(conn: &Connection, id: &str) -> Result<Detail> {
     items::get(conn, id)?.ok_or_else(|| format!("no item {id}.").into())
+}
+
+/// What a close says: closed, or claimed fixed until the reviewer confirms.
+pub fn closed_text(item: &Detail, reason: &str) -> String {
+    if item.summary.state == "claimed" {
+        format!(
+            "claimed {} fixed. Its reviewer confirms it at its next review.",
+            item.summary.id
+        )
+    } else {
+        format!("closed {} ({reason})", item.summary.id)
+    }
 }
 
 /// Closes an item and returns it as it is now.
@@ -246,11 +262,7 @@ pub fn run_close(args: &CloseArgs) -> Result<()> {
         None => Closer::Human,
     };
     let item = close(conn, &args.id, &args.reason, args.note.as_deref(), closer)?;
-    print(
-        args.json,
-        json!(item),
-        &format!("closed {} ({})", item.summary.id, args.reason),
-    );
+    print(args.json, json!(item), &closed_text(&item, &args.reason));
     Ok(())
 }
 

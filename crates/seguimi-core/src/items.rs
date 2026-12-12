@@ -221,7 +221,7 @@ fn matching(
                 "SELECT id, state, close_reason, closed_at FROM items
                  WHERE workspace_id = ?1 AND focus = ?2
                    AND (fingerprint = ?3 OR snippet_hash = ?4) AND NOT {}
-                 ORDER BY state = 'open' DESC, closed_at DESC, created_at DESC
+                 ORDER BY state != 'closed' DESC, closed_at DESC, created_at DESC
                  LIMIT 1",
                 other_branch("items.id", "?5")
             ),
@@ -237,7 +237,8 @@ fn matching(
         .optional()?;
     Ok(match found {
         None => Match::New,
-        Some((id, state, _, _)) if state == "open" => Match::Known(id),
+        // A claimed fix waits for its reviewer, which is asked about it.
+        Some((id, state, _, _)) if state != "closed" => Match::Known(id),
         Some((id, _, Some(reason), _)) if reason == "fixed" => Match::Regression(id),
         Some((id, _, Some(reason), Some(at)))
             if reason == "not_now" && now - at < NOT_NOW_TTL_MS =>
@@ -410,7 +411,49 @@ pub struct Settled {
     /// Closed as stale: the file is gone, or the quote is gone and two
     /// reviews in a row could not tell.
     pub stale: Vec<String>,
+    /// Claimed fixed by the agent, and found still open: open again.
+    pub reopened: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+/// A claimed fix that the reviewer found still open: the item is open again
+/// with the reviewer's note, and is delivered once more as new.
+fn reopen(
+    conn: &Connection,
+    id: &str,
+    evidence: Option<&str>,
+    target: &Target<'_>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let note = evidence
+        .map(str::trim)
+        .filter(|evidence| !evidence.is_empty())
+        .map_or("The reviewer found it still open.", |evidence| {
+            head(evidence, 400)
+        });
+    conn.execute(
+        "UPDATE items SET state = 'open', close_reason = NULL, close_note = NULL,
+           closed_by = NULL, claimed_at = NULL, reopened = reopened + 1, reopen_note = ?2,
+           quote_missing = 0
+         WHERE id = ?1 AND state = 'claimed'",
+        params![id, note],
+    )?;
+    conn.execute(
+        "DELETE FROM deliveries WHERE item_id = ?1
+           AND channel IN ('prompt', 'post_tool', 'gate', 'reminder')",
+        [id],
+    )?;
+    crate::events::record(
+        conn,
+        now,
+        "reopened",
+        crate::events::About {
+            follower: target.follower_id,
+            item: Some(id),
+            review: Some(target.review_id),
+        },
+        json!({"note": note}),
+    )
 }
 
 /// Reviews in a row that may not tell about an item whose quote is gone.
@@ -456,21 +499,21 @@ pub fn settle(
     now: i64,
 ) -> rusqlite::Result<Settled> {
     let mut settled = Settled::default();
-    let open: Vec<(String, String, String)> = conn
+    let open: Vec<(String, String, String, bool)> = conn
         .prepare(&format!(
-            "SELECT id, location_json, quote FROM items
-                 WHERE follower_id = ?1 AND state = 'open' AND NOT {}
+            "SELECT id, location_json, quote, state = 'claimed' FROM items
+                 WHERE follower_id = ?1 AND state IN ('open', 'claimed') AND NOT {}
                  ORDER BY created_at, rank",
             // An item of another branch is not checked against this one.
             other_branch("items.id", "?2")
         ))?
         .query_map(params![target.follower_id, target.branch], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut answers: HashMap<&str, &Checked> = HashMap::new();
     for result in results {
-        if open.iter().any(|(id, _, _)| *id == result.id) {
+        if open.iter().any(|(id, _, _, _)| *id == result.id) {
             answers.insert(&result.id, result);
         } else {
             settled.warnings.push(format!(
@@ -480,10 +523,11 @@ pub fn settle(
         }
     }
     let close = |id: &str, reason: &str, note: Option<&str>, evidence: Option<&str>| {
+        // A confirmed claim keeps the agent's note.
         let closed = conn.execute(
             "UPDATE items SET state = 'closed', close_reason = ?2, closed_by = 'reviewer',
-               close_note = ?3, close_evidence = ?4, closed_at = ?5
-             WHERE id = ?1 AND state = 'open'",
+               close_note = coalesce(?3, close_note), close_evidence = ?4, closed_at = ?5
+             WHERE id = ?1 AND state IN ('open', 'claimed')",
             params![id, reason, note, evidence, now],
         )?;
         if closed == 1 {
@@ -501,8 +545,19 @@ pub fn settle(
         }
         Ok::<_, rusqlite::Error>(closed)
     };
-    for (id, location, quote) in &open {
+    for (id, location, quote, claimed) in &open {
         let answer = answers.get(id.as_str());
+        if *claimed && answer.is_some_and(|answer| answer.status == Status::StillOpen) {
+            reopen(
+                conn,
+                id,
+                answer.and_then(|answer| answer.evidence.as_deref()),
+                target,
+                now,
+            )?;
+            settled.reopened.push(id.clone());
+            continue;
+        }
         let evidence = answer
             .filter(|answer| answer.status == Status::Fixed)
             .and_then(|answer| answer.evidence.as_deref())
@@ -513,6 +568,11 @@ pub fn settle(
             settled.fixed.push(id.clone());
             // A confirmed fix ends a run of wrong closes.
             end_wrong_run(conn, target.follower_id, now)?;
+            continue;
+        }
+        // A claimed fix waits for the reviewer's answer. A gone quote is what
+        // a fix looks like, so it is not stale.
+        if *claimed {
             continue;
         }
         let Some(path) = file_in(root, location) else {
@@ -561,8 +621,9 @@ pub fn for_review(
 ) -> rusqlite::Result<(Vec<body::Open>, Vec<body::Closed>)> {
     let open = conn
         .prepare(&format!(
-            "SELECT id, fingerprint, location_json, title, detail, quote, follower_id IS ?2
-             FROM items WHERE workspace_id = ?1 AND state = 'open' AND NOT {}
+            "SELECT id, fingerprint, location_json, title, detail, quote, follower_id IS ?2,
+                    state = 'claimed'
+             FROM items WHERE workspace_id = ?1 AND state IN ('open', 'claimed') AND NOT {}
              ORDER BY created_at, rank",
             other_branch("items.id", "?3")
         ))?
@@ -576,6 +637,7 @@ pub fn for_review(
                 detail: row.get(4)?,
                 quote: row.get(5)?,
                 own: row.get(6)?,
+                claimed: row.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -796,9 +858,10 @@ pub struct Summary {
 impl Summary {
     /// One compact line.
     pub fn line(&self) -> String {
-        let state = match &self.close_reason {
-            Some(reason) => format!("closed ({reason})"),
-            None => self.state.clone(),
+        let state = match (self.state.as_str(), &self.close_reason) {
+            ("claimed", _) => "claimed fixed".to_owned(),
+            (_, Some(reason)) => format!("closed ({reason})"),
+            (state, None) => state.to_owned(),
         };
         format!(
             "{} {state} {} {} {}",
@@ -811,7 +874,7 @@ impl Summary {
 pub struct Filter<'a> {
     /// `None` is every workspace.
     pub workspaces: Option<&'a [String]>,
-    /// `open`, `closed` or `all`.
+    /// `open`, `claimed`, `closed` or `all`.
     pub state: &'a str,
     /// `finding` or `note`; `None` is both.
     pub kind: Option<&'a str>,
@@ -823,7 +886,8 @@ pub fn list(conn: &Connection, filter: &Filter<'_>) -> rusqlite::Result<Vec<Summ
         .prepare(
             "SELECT workspace_id, id, state, close_reason, kind, focus, location_json, title
              FROM items WHERE (?1 = 'all' OR state = ?1) AND (?2 IS NULL OR kind = ?2)
-             ORDER BY state DESC, regression_of IS NULL, created_at DESC, rank, id LIMIT 200",
+             ORDER BY CASE state WHEN 'open' THEN 0 WHEN 'claimed' THEN 1 ELSE 2 END,
+                      regression_of IS NULL, created_at DESC, rank, id LIMIT 200",
         )?
         .query_map(params![filter.state, filter.kind], |row| {
             let location: String = row.get(6)?;
@@ -862,6 +926,11 @@ pub struct Detail {
     pub regression_of: Option<String>,
     pub created_at: i64,
     pub closed_at: Option<i64>,
+    /// When the agent claimed it fixed, while its reviewer has not confirmed.
+    pub claimed_at: Option<i64>,
+    /// Times a reviewer found a claimed fix still open, and what it said.
+    pub reopened: i64,
+    pub reopen_note: Option<String>,
     /// The sessions that were shown the item, as `provider:session channel`.
     pub deliveries: Vec<String>,
     /// Its branch, path, `branch_only` and tags, as `key=value`.
@@ -886,7 +955,20 @@ impl Detail {
         if !self.scopes.is_empty() {
             text.push_str(&format!("\nScope: {}.\n", self.scopes.join(", ")));
         }
-        if let Some(by) = &self.closed_by {
+        if let Some(note) = &self.reopen_note {
+            text.push_str(&format!(
+                "\nReopened: a reviewer found the claimed fix still open. {note}\n"
+            ));
+        }
+        if self.summary.state == "claimed" {
+            text.push_str(
+                "\nClaimed fixed by the agent. Its reviewer confirms it at its next review.",
+            );
+            if let Some(note) = &self.close_note {
+                text.push_str(&format!(" Note: {note}"));
+            }
+            text.push('\n');
+        } else if let Some(by) = &self.closed_by {
             text.push_str(&format!("\nClosed by the {by}."));
             if let Some(note) = &self.close_note {
                 text.push_str(&format!(" Note: {note}"));
@@ -898,7 +980,8 @@ impl Detail {
         } else {
             text.push_str(&format!(
                 "\nThis is a claim from another model. Verify it, then fix it or close it: \
-                 seguimi close {} fixed|wrong|not_now|stale [--note TEXT]. wrong needs a note.\n",
+                 seguimi close {} fixed|wrong|not_now|stale [--note TEXT]. wrong needs a note. \
+                 A fixed close waits for the reviewer to confirm it.\n",
                 self.summary.id
             ));
         }
@@ -911,7 +994,8 @@ pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
         .query_row(
             "SELECT i.id, i.state, i.close_reason, i.kind, i.focus, i.location_json, i.title,
                     i.detail, i.quote, i.fingerprint, i.closed_by, i.close_note, i.created_at,
-                    i.closed_at, i.close_evidence, i.regression_of, w.root
+                    i.closed_at, i.close_evidence, i.regression_of, w.root, i.claimed_at,
+                    i.reopened, i.reopen_note
              FROM items i LEFT JOIN workspaces w ON w.id = i.workspace_id WHERE i.id = ?1",
             [id],
             |row| {
@@ -944,6 +1028,9 @@ pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
                     closed_at: row.get(13)?,
                     close_evidence: row.get(14)?,
                     regression_of: row.get(15)?,
+                    claimed_at: row.get(17)?,
+                    reopened: row.get(18)?,
+                    reopen_note: row.get(19)?,
                     deliveries: Vec::new(),
                     scopes: Vec::new(),
                 })
@@ -1194,11 +1281,57 @@ fn close_in(
             "the note can have at most {MAX_NOTE_CHARS} characters."
         ));
     }
+    let state: Option<String> = conn
+        .query_row("SELECT state FROM items WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|error| error.to_string())?;
+    if closer == Closer::Agent && reason == "fixed" && state.as_deref() == Some("claimed") {
+        return Err(format!(
+            "{id} is already claimed fixed. Its reviewer confirms it at its next review."
+        ));
+    }
+    // An agent's fix waits for the item's reviewer, while it has one.
+    let reviewed: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM items i JOIN followers f ON f.id = i.follower_id
+                            WHERE i.id = ?1 AND i.state = 'open'
+                              AND f.state IN ('active', 'paused'))",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if closer == Closer::Agent && reason == "fixed" && reviewed {
+        conn.execute(
+            "UPDATE items SET state = 'claimed', close_reason = 'fixed', close_note = ?2,
+               closed_by = 'agent', claimed_at = ?3
+             WHERE id = ?1 AND state = 'open'",
+            params![id, note, now],
+        )
+        .map_err(|error| error.to_string())?;
+        // The agent acted on the finding: a run of wrong closes ends here,
+        // or the slow-down would hold back the review that confirms it.
+        let follower: Option<String> = conn
+            .query_row("SELECT follower_id FROM items WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())?;
+        end_wrong_run(conn, follower.as_deref(), now).map_err(|error| error.to_string())?;
+        return crate::events::record(
+            conn,
+            now,
+            "claimed",
+            crate::events::About::item(id),
+            serde_json::json!({"note": note}),
+        )
+        .map_err(|error| error.to_string());
+    }
     let closed = conn
         .execute(
             "UPDATE items SET state = 'closed', close_reason = ?2, close_note = ?3, closed_by = ?4,
                closed_at = ?5
-             WHERE id = ?1 AND state = 'open'",
+             WHERE id = ?1 AND state IN ('open', 'claimed')",
             params![
                 id,
                 reason,
@@ -1227,6 +1360,9 @@ fn close_in(
         return after_close(conn, id, reason, note, now).map_err(|error| error.to_string());
     }
     match get(conn, id).map_err(|error| error.to_string())? {
+        Some(item) if item.summary.state == "claimed" => Err(format!(
+            "{id} is already claimed fixed. Its reviewer confirms it at its next review."
+        )),
         Some(item) => Err(format!(
             "{id} is already closed ({}).",
             item.summary.close_reason.unwrap_or_default()
@@ -1523,6 +1659,99 @@ mod tests {
         let third = raise("third", "let x = 3;", 9).new[0].clone();
         close(conn, &third, "fixed", None, Closer::Agent, 10).unwrap();
         assert_eq!(streak(), 0);
+    }
+
+    #[test]
+    fn an_agents_fix_is_a_claim_until_its_reviewer_answers() {
+        let (dir, db) = db();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO followers (id, provider, session_id, workspace_id, focus, reviewer,
+               state, created_at, updated_at)
+             VALUES ('f', 'claude', 's', 'w', 'general', 'opposite', 'active', 1, 1)",
+            [],
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {\n    call();\n}\n").unwrap();
+        let raise = |name: &str, at: i64| {
+            let raised = reply(&format!("[{}]", item(name, r#""a.rs""#, "2", "call();")));
+            apply(conn, &TARGET, &raised.items, at).unwrap()
+        };
+        let state = |id: &str| get(conn, id).unwrap().unwrap().summary.state;
+        let answer = |id: &str, status: &str, evidence: &str| {
+            parse(&format!(
+                r#"{{"items":[],"results":[{{"id":"{id}","status":"{status}","evidence":{evidence}}}],
+                    "more":false,"coverage":{{"level":"full","reason":"read","commands":"ran"}}}}"#
+            ))
+            .unwrap()
+            .results
+        };
+
+        let id = raise("bad call", 1).new[0].clone();
+        close(conn, &id, "fixed", Some("Changed it."), Closer::Agent, 2).unwrap();
+        assert_eq!(state(&id), "claimed");
+        assert_eq!(
+            close(conn, &id, "fixed", None, Closer::Agent, 3).unwrap_err(),
+            format!("{id} is already claimed fixed. Its reviewer confirms it at its next review.")
+        );
+        // Raised again while claimed, it is the same point.
+        assert!(raise("bad call", 4).new.is_empty());
+        // The fix took the quote away, and the reviewer cannot tell: the
+        // claim waits, and does not go stale.
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        for at in [4, 5] {
+            let settled = settle(
+                conn,
+                &TARGET,
+                dir.path(),
+                &answer(&id, "cant_tell", "null"),
+                at,
+            )
+            .unwrap();
+            assert!(settled.stale.is_empty());
+        }
+        assert_eq!(state(&id), "claimed");
+
+        // Still open: open again, with the reviewer's note.
+        let settled = settle(
+            conn,
+            &TARGET,
+            dir.path(),
+            &answer(&id, "still_open", r#""a.rs:2 still calls it""#),
+            5,
+        )
+        .unwrap();
+        assert_eq!(settled.reopened, std::slice::from_ref(&id));
+        let item = get(conn, &id).unwrap().unwrap();
+        assert_eq!(
+            (item.summary.state.as_str(), item.reopened, item.closed_by),
+            ("open", 1, None)
+        );
+        assert_eq!(item.reopen_note.as_deref(), Some("a.rs:2 still calls it"));
+
+        // Claimed again, then confirmed with evidence.
+        close(conn, &id, "fixed", None, Closer::Agent, 6).unwrap();
+        let settled = settle(
+            conn,
+            &TARGET,
+            dir.path(),
+            &answer(&id, "fixed", r#""a.rs:2 is gone""#),
+            7,
+        )
+        .unwrap();
+        assert_eq!(settled.fixed, std::slice::from_ref(&id));
+        let item = get(conn, &id).unwrap().unwrap();
+        assert_eq!(
+            (item.summary.state.as_str(), item.closed_by.as_deref()),
+            ("closed", Some("reviewer"))
+        );
+
+        // Without a follower to confirm it, an agent's fix is final.
+        let other = raise("other call", 8).new[0].clone();
+        conn.execute("UPDATE followers SET state = 'stopped'", [])
+            .unwrap();
+        close(conn, &other, "fixed", None, Closer::Agent, 9).unwrap();
+        assert_eq!(state(&other), "closed");
     }
 
     #[test]

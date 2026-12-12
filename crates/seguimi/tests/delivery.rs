@@ -437,11 +437,29 @@ fn items_are_read_and_closed_over_mcp() {
         json!({"id": id, "reason": "fixed", "note": "Renamed the call."}),
     );
     assert!(!error, "{text}");
-    assert_eq!(text, format!("closed {id} (fixed)"));
-    assert_eq!(value["closed_by"], "agent");
+    // The item has a follower, which confirms the fix at its next review.
     assert_eq!(
-        machine.text("SELECT close_reason || ' ' || closed_by || ' ' || close_note FROM items"),
-        "fixed agent Renamed the call."
+        text,
+        format!("claimed {id} fixed. Its reviewer confirms it at its next review.")
+    );
+    assert_eq!(value["closed_by"], "agent");
+    assert_eq!(value["state"], "claimed");
+    assert_eq!(
+        machine.text(
+            "SELECT state || ' ' || close_reason || ' ' || closed_by || ' ' || close_note FROM items"
+        ),
+        "claimed fixed agent Renamed the call."
+    );
+    let (text, _, error) = server.call("close", json!({"id": id, "reason": "fixed"}));
+    assert!(error, "{text}");
+    assert_eq!(
+        text,
+        format!("{id} is already claimed fixed. Its reviewer confirms it at its next review.")
+    );
+    let (text, _, _) = server.call("items", json!({"state": "claimed"}));
+    assert!(
+        text.starts_with(&format!("{id} claimed fixed finding ")),
+        "{text}"
     );
     assert_eq!(server.call("items", json!({})).0, "No open items.");
 

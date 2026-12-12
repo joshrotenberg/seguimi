@@ -304,6 +304,12 @@ pub fn unfollow(
             "UPDATE requests SET state = 'skipped' WHERE follower_id = ?1 AND state = 'queued'",
             [id],
         )?;
+        // With no reviewer left to confirm them, the agent's claims stand.
+        conn.execute(
+            "UPDATE items SET state = 'closed', closed_at = ?2, claimed_at = NULL
+             WHERE follower_id = ?1 AND state = 'claimed'",
+            params![id, now],
+        )?;
         events::record(
             conn,
             now,

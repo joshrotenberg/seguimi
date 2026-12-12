@@ -93,7 +93,8 @@ fn the_log_shows_what_happened_and_one_review_in_full() {
         .iter()
         .map(|event| event["kind"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, ["followed", "raised", "review", "closed"]);
+    // The agent's fix is a claim, until the reviewer confirms it.
+    assert_eq!(kinds, ["followed", "raised", "review", "claimed"]);
     assert_shape("log", &log);
     let text = stdout(&machine.seguimi(&["log"]));
     let lines: Vec<&str> = text.lines().collect();
@@ -107,10 +108,7 @@ fn the_log_shows_what_happened_and_one_review_in_full() {
         "{text}"
     );
     assert!(lines[2].contains(" outcome=items "), "{text}");
-    assert!(
-        lines[3].ends_with(&format!("closed {id} reason=fixed by=agent")),
-        "{text}"
-    );
+    assert!(lines[3].ends_with(&format!("claimed {id}")), "{text}");
     // The newest one, and the events of one item.
     assert_eq!(
         stdout(&machine.seguimi(&["log", "--limit", "1"]))
@@ -164,7 +162,10 @@ fn status_shows_the_followers_queue_and_budget() {
     assert_eq!(follower["reviewer"], "opposite");
     assert_eq!(follower["last_review"]["outcome"], "items");
     assert_eq!(follower["next"]["held"], "now");
-    assert_eq!(follower["open"], json!({"findings": 1, "notes": 0}));
+    assert_eq!(
+        follower["open"],
+        json!({"findings": 1, "notes": 0, "claimed": 0})
+    );
     assert_eq!(
         status["queue"],
         json!({"queued": 0, "due": 0, "running": 0})
@@ -231,8 +232,21 @@ fn stats_count_reviews_and_what_became_of_their_items() {
     let mut close = machine.command(&["close", &id, "fixed"]);
     close.current_dir(machine.repo());
     assert!(close.output().unwrap().status.success());
+    // The agent's claim is not a fix yet.
+    let claimed = json_of(&machine, &["stats", "--json"]);
+    assert_eq!(
+        (&claimed["rows"][0]["claimed"], &claimed["rows"][0]["fixed"]),
+        (&json!(1), &json!(0))
+    );
+    // A person's close is final.
+    machine
+        .db()
+        .execute("UPDATE sessions SET host_pid = 1, host_start = 1", [])
+        .unwrap();
+    assert!(machine.seguimi(&["close", &id, "fixed"]).status.success());
     let stats = json_of(&machine, &["stats", "--json"]);
     assert_eq!(stats["rows"][0]["fixed"], 1);
+    assert_eq!(stats["rows"][0]["claimed"], 0);
     assert_eq!(stats["rows"][0]["median_fix_minutes"], 0);
     assert_shape("stats", &stats);
     let text = stdout(&machine.seguimi(&["stats"]));
