@@ -17,6 +17,7 @@ pub mod git;
 pub mod ids;
 pub mod input;
 pub mod items;
+pub mod oneoff;
 pub mod process;
 pub mod prompt;
 pub mod queue;

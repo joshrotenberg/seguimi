@@ -303,7 +303,14 @@ fn items_are_read_and_closed_over_mcp() {
     assert_eq!(
         names,
         [
-            "close", "follow", "item", "items", "pause", "resume", "unfollow"
+            "close",
+            "follow",
+            "item",
+            "items",
+            "pause",
+            "resume",
+            "review_now",
+            "unfollow"
         ]
     );
 
@@ -349,6 +356,27 @@ fn items_are_read_and_closed_over_mcp() {
     );
     assert_eq!(value["already_following"], true);
     assert_eq!(machine.count("SELECT count(*) FROM followers"), 1);
+
+    // A one-off review, waited for.
+    fs::write(machine.repo().join("late.rs"), "fn late() {}\n").unwrap();
+    machine.plan(
+        2,
+        "reply",
+        r#"{"items":[],"results":[],"more":false,"coverage":{"level":"full","reason":"read","commands":"none"}}"#,
+    );
+    let (text, value, error) = server.call(
+        "review_now",
+        json!({"scope": "diff", "wait": true, "timeout_s": 30}),
+    );
+    assert!(!error, "{text}");
+    assert!(text.ends_with(" done: nothing new."), "{text}");
+    assert_eq!(value["state"], "done");
+    assert_eq!(value["outcome"], "empty");
+    let (text, _, error) = server.call("review_now", json!({"reviewer": "alternate"}));
+    assert!(
+        error && text.contains("unknown reviewer alternate"),
+        "{text}"
+    );
 }
 
 #[test]

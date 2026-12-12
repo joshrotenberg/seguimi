@@ -5,6 +5,7 @@ mod follow;
 mod hook;
 mod items;
 mod mcp;
+mod oneoff;
 mod plugin;
 mod worker;
 
@@ -58,6 +59,9 @@ enum Command {
     Pause(controls::PauseArgs),
     /// Resume paused reviewers of the session this command runs in.
     Resume(controls::Target),
+    /// Run one review of the session this command runs in, outside any
+    /// follower.
+    ReviewNow(oneoff::Args),
     /// List review items of this repository.
     Items(items::ListArgs),
     /// Show one review item.
@@ -114,6 +118,7 @@ fn main() -> ExitCode {
         Command::Unfollow(target) => controls::run_unfollow(&target),
         Command::Pause(args) => controls::run_pause(&args),
         Command::Resume(target) => controls::run_resume(&target),
+        Command::ReviewNow(args) => oneoff::run(&args),
         Command::Items(args) => items::run_list(&args),
         Command::Item(args) => items::run_item(&args),
         Command::Close(args) => items::run_close(&args),

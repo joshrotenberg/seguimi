@@ -154,8 +154,11 @@ pub const UNTIL_RESUMED: i64 = i64::MAX;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claimed {
     pub id: String,
-    pub follower_id: String,
+    /// `None` for a one-off review.
+    pub follower_id: Option<String>,
     pub kind: Kind,
+    /// What a one-off review covers, as `requests.oneoff_json`.
+    pub oneoff: Option<String>,
 }
 
 pub fn recover(conn: &Connection, worker_pid: u32) -> rusqlite::Result<usize> {
@@ -253,6 +256,36 @@ pub fn claim_with(
            (SELECT id FROM followers WHERE state IN ('active', 'paused'))",
         [],
     )?;
+    // A one-off waits only for the global cap, and comes first.
+    let oneoff: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT id, oneoff_json FROM requests
+             WHERE state = 'queued' AND follower_id IS NULL AND not_before <= ?1
+             ORDER BY created_at, id LIMIT 1",
+            [now],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, oneoff)) = oneoff {
+        let at = room_at(conn, None, caps("").global, now)?;
+        if at > now {
+            conn.execute(
+                "UPDATE requests SET not_before = ?2 WHERE id = ?1",
+                params![id, at],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE requests SET state = 'running', claimed_by = ?2, claimed_at = ?3 WHERE id = ?1",
+                params![id, worker_pid, now],
+            )?;
+            return Ok(Some(Claimed {
+                id,
+                follower_id: None,
+                kind: Kind::Now,
+                oneoff,
+            }));
+        }
+    }
     let due: Vec<(String, String, String)> = conn
         .prepare(
             "SELECT r.id, r.follower_id, r.kind FROM requests r
@@ -283,8 +316,9 @@ pub fn claim_with(
         )?;
         return Ok(Some(Claimed {
             id,
-            follower_id,
+            follower_id: Some(follower_id),
             kind,
+            oneoff: None,
         }));
     }
     Ok(None)
@@ -461,9 +495,12 @@ mod tests {
         assert_eq!(claim(conn, 7, 9).unwrap(), None);
         assert_eq!(next_due(conn).unwrap(), Some(10));
         let first = claim(conn, 7, 30).unwrap().unwrap();
-        assert_eq!((first.follower_id.as_str(), first.kind), ("g", Kind::Now));
+        assert_eq!(
+            (first.follower_id.as_deref(), first.kind),
+            (Some("g"), Kind::Now)
+        );
         let second = claim(conn, 7, 30).unwrap().unwrap();
-        assert_eq!(second.follower_id, "f");
+        assert_eq!(second.follower_id.as_deref(), Some("f"));
         assert_eq!(claim(conn, 7, 30).unwrap(), None);
         assert_eq!(next_due(conn).unwrap(), None);
         // The stopped follower's request was skipped, not run.
@@ -540,7 +577,10 @@ mod tests {
         enqueue(conn, "f", Kind::Stop, now, now).unwrap();
         enqueue(conn, "g", Kind::Stop, now, now).unwrap();
         // The other workspace runs; this one waits for the oldest to leave.
-        assert_eq!(claim(conn, 7, now).unwrap().unwrap().follower_id, "g");
+        assert_eq!(
+            claim(conn, 7, now).unwrap().unwrap().follower_id.as_deref(),
+            Some("g")
+        );
         assert_eq!(claim(conn, 7, now).unwrap(), None);
         let due = now + 10 * 60_000;
         let waiting: (String, i64) = conn
@@ -555,7 +595,7 @@ mod tests {
         assert!(!enqueue(conn, "f", Kind::Tools, now + 1, now + 1).unwrap());
         assert_eq!(claim(conn, 7, due - 1).unwrap(), None);
         let claimed = claim(conn, 7, due).unwrap().unwrap();
-        assert_eq!(claimed.follower_id, "f");
+        assert_eq!(claimed.follower_id.as_deref(), Some("f"));
         finish(conn, &claimed.id, "done", "r").unwrap();
         // A review someone asked for does not wait for the workspace budget.
         reviews_at(conn, "f", [due]);

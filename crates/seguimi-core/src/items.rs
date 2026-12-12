@@ -129,7 +129,8 @@ fn short_id(conn: &Connection) -> rusqlite::Result<String> {
 /// Where the new items of one review go.
 pub struct Target<'a> {
     pub workspace_id: &'a str,
-    pub follower_id: &'a str,
+    /// `None` for a one-off review.
+    pub follower_id: Option<&'a str>,
     pub review_id: &'a str,
     pub focus: &'a str,
 }
@@ -736,7 +737,7 @@ mod tests {
 
     const TARGET: Target<'static> = Target {
         workspace_id: "w",
-        follower_id: "f",
+        follower_id: Some("f"),
         review_id: "r",
         focus: "general",
     };

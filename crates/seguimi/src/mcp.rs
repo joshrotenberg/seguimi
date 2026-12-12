@@ -16,6 +16,7 @@ use crate::{
     controls::{self, Control},
     follow,
     items::{self, State},
+    oneoff,
 };
 
 const INSTRUCTIONS: &str = "\
@@ -49,6 +50,24 @@ struct CloseInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct ReviewNowInput {
+    /// general, writing, design, or custom with focus_text. Without it, one
+    /// that fits what the scope covers.
+    focus: Option<String>,
+    /// What to look for, in your words.
+    focus_text: Option<String>,
+    /// since_last (the default), path:<glob>, commits:<a>..<b>, diff, or
+    /// transcript.
+    scope: Option<String>,
+    /// opposite (the default), claude or codex.
+    reviewer: Option<String>,
+    /// Wait for the review and return its items. Default false.
+    wait: Option<bool>,
+    /// The most seconds to wait, default 300. The review keeps running after.
+    timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct FollowInput {
     /// auto (the default), general, writing, design, or custom with
     /// focus_text. Any but auto pins it.
@@ -202,6 +221,36 @@ fn router(state_dir: PathBuf) -> McpRouter {
         })
         .build();
     let dir = state_dir.clone();
+    let review_now_tool = ToolBuilder::new("review_now")
+        .description(
+            "Run one independent review now, outside any follower, with a fresh reviewer. \
+             Returns the request id, or with wait the review's new items.",
+        )
+        .handler(move |input: ReviewNowInput| {
+            let dir = dir.clone();
+            async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let asked = oneoff::review_now(
+                        &dir,
+                        None,
+                        &oneoff::Want {
+                            focus: input.focus.as_deref(),
+                            focus_text: input.focus_text.as_deref(),
+                            scope: input.scope.as_deref(),
+                            reviewer: input.reviewer.as_deref(),
+                            wait: input.wait.unwrap_or(false),
+                            timeout_s: input.timeout_s,
+                        },
+                    )?;
+                    Ok((asked.text(), asked.json()))
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string().into()));
+                respond(result)
+            }
+        })
+        .build();
+    let dir = state_dir.clone();
     let unfollow_tool = ToolBuilder::new("unfollow")
         .description("Stop the reviewers of this session. Config does not follow it again.")
         .idempotent()
@@ -258,6 +307,7 @@ fn router(state_dir: PathBuf) -> McpRouter {
         .tool(item_tool)
         .tool(close_tool)
         .tool(follow_tool)
+        .tool(review_now_tool)
 }
 
 pub fn run() -> Result<()> {
