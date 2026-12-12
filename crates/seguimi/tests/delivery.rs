@@ -348,6 +348,57 @@ impl Drop for Server {
 }
 
 #[test]
+fn an_mcp_close_needs_a_read_since_the_item_was_shown() {
+    let (machine, id) = with_item();
+    let mut server = Server::start(&machine, false);
+    let close = json!({"id": id, "reason": "not_now"});
+    let (text, _, error) = server.call("close", close.clone());
+    assert!(error, "{text}");
+    assert_eq!(text, format!("read {id} with item before closing it."));
+    let (text, _, error) = server.call("close", json!({"id": "s-none", "reason": "not_now"}));
+    assert!(error && text == "no item s-none.", "{text}");
+
+    // Read, then shown again: the read is old.
+    assert!(!server.call("item", json!({"id": id})).2);
+    let shown = stdout(&machine.hook(&machine.payload("claude-user-prompt-submit")));
+    assert!(shown.contains(&id), "{shown}");
+    machine
+        .db()
+        .execute(
+            "UPDATE deliveries SET delivered_at = delivered_at + 1000",
+            [],
+        )
+        .unwrap();
+    let (text, _, error) = server.call("close", close.clone());
+    assert!(error, "{text}");
+    assert_eq!(
+        text,
+        format!("{id} was shown again after you read it: read it with item before closing it.")
+    );
+    assert_eq!(machine.text("SELECT state FROM items"), "open");
+
+    // Now the delivery is older than the next read.
+    machine
+        .db()
+        .execute(
+            "UPDATE deliveries SET delivered_at = delivered_at - 2000",
+            [],
+        )
+        .unwrap();
+    assert!(!server.call("item", json!({"id": id})).2);
+    let (text, _, error) = server.call("close", close);
+    assert!(!error, "{text}");
+    assert_eq!(text, format!("closed {id} (not_now)"));
+    // A person's close from the command line needs no read.
+    let (machine, id) = with_item();
+    machine
+        .db()
+        .execute("UPDATE sessions SET host_pid = 1, host_start = 1", [])
+        .unwrap();
+    stdout(&machine.seguimi(&["close", &id, "not_now"]));
+}
+
+#[test]
 fn items_are_read_and_closed_over_mcp() {
     let (machine, id) = with_item();
     let mut server = Server::start(&machine, false);

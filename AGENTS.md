@@ -30,7 +30,7 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi/src/oneoff.rs` | `review-now` and MCP `review_now`, with the wait |
 | `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands, among them `suppressions` and `unsuppress` (CLI only, refused inside a host session) |
 | `crates/seguimi/src/log.rs`, `status.rs`, `stats.rs`, `doctor.rs` | The read-only commands, all with `--json`: the event log and one review in full, followers with the worker, queue and budget, counts per focus and reviewer, and the checks of the CLIs, sign-in, sandbox, database and host plugins |
-| `crates/seguimi/src/mcp.rs` | The stdio MCP server: `items`, `item`, `status`, `close`, `scope`, `tag`, `follow`, `review_now` and the controls |
+| `crates/seguimi/src/mcp.rs` | The stdio MCP server: `items`, `item`, `status`, `close`, `scope`, `tag`, `follow`, `review_now` and the controls. It remembers the `item` reads of its session, and `close` needs one since the item was last shown |
 | `crates/seguimi/src/plugin.rs` | `plugin install`: the database, the Claude Code plugin package and its registration |
 | `dev/smoke.sh` | The live smoke: one real Claude Code session and a real Codex reviewer, in a scratch directory |
 | `crates/seguimi/tests/fakes/` | The fake `codex` and `claude` that integration tests put on `PATH` |
