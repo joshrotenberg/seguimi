@@ -778,6 +778,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "seguimi-harness"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "rusqlite",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
