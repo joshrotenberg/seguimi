@@ -1,10 +1,15 @@
 //! `seguimi mcp`: the tools of a host session, over stdio. The server only
 //! reads and writes the database. It starts no worker and no reviewer.
 
-use std::{env, path::PathBuf};
+use std::{
+    collections::HashMap,
+    env,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use schemars::JsonSchema;
-use seguimi_core::items::Closer;
+use seguimi_core::{delivery, ids, items::Closer, process, session};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_mcp::{
@@ -144,6 +149,27 @@ fn respond(result: Result<(String, Value)>) -> tower_mcp::Result<CallToolResult>
     Ok(result)
 }
 
+/// An agent closes only what it read with `item` since it was last shown
+/// the item.
+fn read_since_shown(conn: &rusqlite::Connection, id: &str, read: Option<i64>) -> Result<()> {
+    items::get(conn, id)?;
+    let host = session::find_by_host(conn, process::ancestor_identities())?;
+    let shown = delivery::last_shown(
+        conn,
+        id,
+        host.as_ref()
+            .map(|host| (host.provider, host.session_id.as_str())),
+    )?;
+    match (read, shown) {
+        (None, _) => Err(format!("read {id} with item before closing it.").into()),
+        (Some(read), Some(shown)) if shown > read => Err(format!(
+            "{id} was shown again after you read it: read it with item before closing it."
+        )
+        .into()),
+        _ => Ok(()),
+    }
+}
+
 fn router(state_dir: PathBuf) -> McpRouter {
     let base = McpRouter::new()
         .server_info(
@@ -188,16 +214,25 @@ fn router(state_dir: PathBuf) -> McpRouter {
             }
         })
         .build();
+    // When this session read each item with `item`. One server serves one
+    // host session.
+    let reads: Arc<Mutex<HashMap<String, i64>>> = Arc::default();
     let dir = state_dir.clone();
+    let read_by = reads.clone();
     let item_tool = ToolBuilder::new("item")
         .description("Read one review item: its detail, location and the quote it rests on.")
         .read_only_safe()
         .handler(move |input: ItemInput| {
             let dir = dir.clone();
+            let reads = read_by.clone();
             async move {
                 respond((|| {
                     let db = items::open(&dir)?;
                     let item = items::get(db.conn(), &input.id)?;
+                    reads
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(item.summary.id.clone(), ids::now_ms());
                     Ok((item.text(), json!(item)))
                 })())
             }
@@ -206,16 +241,23 @@ fn router(state_dir: PathBuf) -> McpRouter {
     let dir = state_dir.clone();
     let close_tool = ToolBuilder::new("close")
         .description(
-            "Close a review item with a reason: fixed, wrong, not_now or stale. \
-             wrong needs a note that says why the finding is incorrect. \
+            "Close a review item with a reason: fixed, wrong, not_now or stale. Read it with \
+             item first. wrong needs a note that says why the finding is incorrect. \
              While the item has a reviewer, fixed is a claim until that reviewer confirms it.",
         )
         .non_destructive()
         .handler(move |input: CloseInput| {
             let dir = dir.clone();
+            let reads = reads.clone();
             async move {
                 respond((|| {
                     let db = items::open(&dir)?;
+                    let read = reads
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&input.id)
+                        .copied();
+                    read_since_shown(db.conn(), &input.id, read)?;
                     let item = items::close(
                         db.conn(),
                         &input.id,
