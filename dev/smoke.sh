@@ -5,8 +5,8 @@
 #
 # The session copies a function with a planted bug into the code. The script then checks that
 # the reviewer raised an item, that the next prompt delivered it, that the
-# agent closed it, and that the second review continued the reviewer's
-# conversation.
+# agent claimed it fixed, and that the second review continued the reviewer's
+# conversation and confirmed the fix.
 #
 # Everything is in one scratch directory: the repository, seguimi's state and
 # what the host loads seguimi from. Claude Code loads the plugin package for
@@ -80,7 +80,7 @@ claude_turn() {
 codex_turn() {
     local resume=()
     [ "$1" = --resume ] && resume=(resume "$session")
-    (cd "$repo" && CODEX_HOME=$smoke/codex-home codex exec "${resume[@]}" \
+    (cd "$repo" && CODEX_HOME=$smoke/codex-home codex exec ${resume[@]+"${resume[@]}"} \
         --dangerously-bypass-hook-trust \
         --skip-git-repo-check \
         -c 'sandbox_mode="workspace-write"' \
@@ -160,9 +160,10 @@ turn --resume 'Read each seguimi review item above with the seguimi item tool an
 
 [ "$(sql "SELECT count(*) FROM deliveries WHERE item_id = '$item' AND session_id = '$session' AND channel = 'prompt'")" = 1 ] \
     || fail "$item was not delivered once by the prompt hook"
-[ "$(sql "SELECT state || ' ' || closed_by FROM items WHERE id = '$item'")" = "closed agent" ] \
-    || fail "$item was not closed by the agent"
 drained
+# The agent's fixed close is a claim. The second review confirms it.
+[ "$(sql "SELECT state || ' ' || close_reason || ' ' || closed_by || ' ' || (claimed_at IS NOT NULL) FROM items WHERE id = '$item'")" = "closed fixed reviewer 1" ] \
+    || fail "$item was not claimed fixed by the agent and confirmed by the reviewer"
 second=$(sql "SELECT outcome || ' fresh=' || fresh FROM reviews WHERE outcome != 'skipped' ORDER BY id LIMIT 1 OFFSET 1")
 case $second in
     "items fresh=0" | "empty fresh=0") ;;
