@@ -721,7 +721,7 @@ The automated tests use fake CLIs and need no account.
 | --- | --- |
 | Retention is not built. | Closed items, done requests, events and shadows are kept. |
 | Codex hook trust is the user's step. | After `plugin install`, Codex asks to trust the hooks. Until then nothing is reviewed, and `doctor` says so. |
-| The stop gate is Claude-only. | `gate = true` has no effect in a Codex host until Codex's stop-block output is tested. |
+| The stop gate is Claude-only. | `follow` with `gate` is refused in a Codex session, and a gate from settings stays off there, until Codex's stop-block output is tested. |
 | Claude reviewer conversations are listed by `claude --resume`. | They start with a line that names them as seguimi reviews. |
 | Work inside subagents is not in the activity. | Only their file changes are reviewed. |
 | Two sessions share a worktree. | A review can include the other session's changes. |

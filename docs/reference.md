@@ -184,7 +184,7 @@ started by the hosts and by seguimi itself.
   uses the MCP tools instead.
 - In `codex exec`, MCP tools need approval unless the server's `default_tools_approval_mode` is
   `approve`. `plugin install` sets it.
-- The stop gate does not work in Codex yet.
+- The stop gate is not available in Codex yet: `follow` with `gate` is refused there.
 
 ## Saved state
 
