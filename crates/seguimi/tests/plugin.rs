@@ -110,6 +110,18 @@ fn install_sets_up_codex_too() {
         ),
         "{said}"
     );
+    let config = machine.dir.path().join(".codex/config.toml");
+    assert!(
+        said.contains(&format!(
+            "codex: set [mcp_servers.seguimi] default_tools_approval_mode = \"approve\" in {}.\n",
+            config.display()
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "[mcp_servers.seguimi]\ndefault_tools_approval_mode = \"approve\"\n"
+    );
     let codex = root(&machine, "codex");
     let binary = env!("CARGO_BIN_EXE_seguimi");
     let hooks = json(&codex.join("seguimi/hooks/hooks.json"));
@@ -163,7 +175,7 @@ fn uninstall_and_status() {
     fs::create_dir_all(home.join(".codex")).unwrap();
     fs::write(
         home.join(".codex/config.toml"),
-        "[plugins.\"seguimi@seguimi-local\"]\nenabled = true\n",
+        "[plugins.\"seguimi@seguimi-local\"]\nenabled = true\n\n[mcp_servers.seguimi]\ndefault_tools_approval_mode = \"approve\"\n",
     )
     .unwrap();
     let output = machine.seguimi(&["plugin", "status"]);
@@ -194,7 +206,10 @@ fn uninstall_and_status() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "claude: removed. The database and settings stay.\ncodex: removed. The database and settings stay.\n"
+        format!(
+            "claude: removed. The database and settings stay.\ncodex: removed [mcp_servers.seguimi] default_tools_approval_mode = \"approve\" in {}.\ncodex: removed. The database and settings stay.\n",
+            home.join(".codex/config.toml").display()
+        )
     );
     assert!(calls(&machine, "claude").ends_with(
         "plugin uninstall seguimi@seguimi-local\nplugin marketplace remove seguimi-local\n"
@@ -204,6 +219,10 @@ fn uninstall_and_status() {
     ));
     assert!(!package(&machine).exists());
     assert!(!root(&machine, "codex").exists());
+    assert_eq!(
+        fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+        "[plugins.\"seguimi@seguimi-local\"]\nenabled = true\n"
+    );
 }
 
 #[test]
