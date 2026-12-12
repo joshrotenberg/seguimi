@@ -41,6 +41,10 @@ pub struct Args {
     /// from config (15).
     #[arg(long)]
     trigger_tools: Option<String>,
+    /// auto (the default: the Git repository, else the directory), or
+    /// transcript (the session's transcript alone, no files).
+    #[arg(long)]
+    workspace: Option<String>,
 }
 
 /// What a follow asks for.
@@ -52,6 +56,8 @@ pub struct Want<'a> {
     pub label: Option<&'a str>,
     /// A count or `off`.
     pub trigger_tools: Option<serde_json::Value>,
+    /// `auto` or `transcript`.
+    pub workspace: Option<&'a str>,
 }
 
 /// A follow request, checked.
@@ -63,6 +69,8 @@ pub struct Spec {
     pub label: Option<String>,
     /// `Some(None)` is off; `None` is the config default.
     pub trigger_tools: Option<Option<i64>>,
+    /// A workspace of the transcript alone.
+    pub transcript: bool,
 }
 
 impl Want<'_> {
@@ -92,12 +100,20 @@ impl Want<'_> {
                     .ok_or("trigger_tools is a count from 1 to 10000, or off")?,
             ),
         };
+        let transcript = match self.workspace {
+            None | Some("auto") => false,
+            Some("transcript") => true,
+            Some(other) => {
+                return Err(format!("unknown workspace {other}: use auto or transcript").into());
+            }
+        };
         Ok(Spec {
             focus,
             focus_text,
             reviewer: self.reviewer.map(str::to_owned),
             label: self.label.map(str::to_owned),
             trigger_tools,
+            transcript,
         })
     }
 }
@@ -110,6 +126,7 @@ impl From<&config::FollowerSpec> for Spec {
             reviewer: spec.reviewer.clone(),
             label: spec.label.clone(),
             trigger_tools: spec.trigger_tools,
+            transcript: false,
         }
     }
 }
@@ -142,6 +159,7 @@ pub fn run(args: &Args) -> Result<()> {
         reviewer: args.reviewer.as_deref(),
         label: args.label.as_deref(),
         trigger_tools: args.trigger_tools.clone().map(serde_json::Value::String),
+        workspace: args.workspace.as_deref(),
     };
     println!("{}", follow(&crate::state_dir()?, session, &want)?.text());
     Ok(())
@@ -189,16 +207,32 @@ pub fn follow_session(
     spec: &Spec,
     now: i64,
 ) -> Result<Followed> {
-    let workspace = workspace::resolve_git(conn, &session.cwd, now)?.ok_or_else(|| {
-        format!(
-            "{} is not in a Git repository. Only Git workspaces can be followed for now.",
-            session.cwd.display()
-        )
-    })?;
+    let workspace = workspace::resolve(
+        conn,
+        session.provider.as_str(),
+        &session.session_id,
+        &session.cwd,
+        spec.transcript,
+        now,
+    )?;
     let settings = workspace::settings(conn, config::dir().as_deref(), &workspace.id);
-    let state = changes::state(&workspace.root);
+    let state = match workspace.kind {
+        workspace::Kind::Git => changes::state(&workspace.root),
+        _ => changes::State {
+            head: None,
+            dirty_hash: String::new(),
+        },
+    };
     // Reviews cover what the session does from here on.
     let (offset, anchor) = transcript::end(&session.transcript_path).unwrap_or_default();
+    // Turn numbers count from the start of the session.
+    let turns = transcript::read(
+        session.provider,
+        &session.transcript_path,
+        0,
+        transcript::Options::default(),
+    )
+    .map_or(0, |whole| whole.turns);
     let (follower, already) = follower::follow(
         conn,
         &follower::New {
@@ -209,6 +243,7 @@ pub fn follow_session(
             checkpoint_dirty_hash: &state.dirty_hash,
             transcript_offset: offset,
             transcript_anchor: (offset > 0).then_some(anchor.as_str()),
+            transcript_turns: turns,
             focus: &spec.focus,
             focus_text: spec.focus_text.as_deref(),
             reviewer: spec.reviewer.as_deref(),

@@ -41,6 +41,7 @@ CREATE TABLE followers (
   paused_until INTEGER,
   checkpoint_commit TEXT, checkpoint_dirty_hash TEXT, -- diff baseline
   transcript_offset INTEGER NOT NULL DEFAULT 0,
+  transcript_turns INTEGER NOT NULL DEFAULT 0, -- user prompts before the offset
   transcript_anchor TEXT,              -- hash of the 256 bytes before the offset
   reviews_since_fresh INTEGER NOT NULL DEFAULT 0,
   failures_in_row INTEGER NOT NULL DEFAULT 0, backoff_until INTEGER,
@@ -112,6 +113,20 @@ CREATE TABLE deliveries (
   channel TEXT NOT NULL CHECK (channel IN ('post_tool','prompt','gate','session_start','reminder')),
   delivered_at INTEGER NOT NULL,
   PRIMARY KEY (item_id, provider, session_id, channel)
+);
+
+CREATE TABLE item_scopes (                 -- typed keys + free tags
+  item_id TEXT NOT NULL REFERENCES items(id),
+  key TEXT NOT NULL,                       -- workspace|branch|worktree|path|focus|session|tag|branch_only
+  value TEXT NOT NULL,
+  PRIMARY KEY (item_id, key, value)
+);
+
+CREATE TABLE shadows (                     -- plain-dir workspaces: what the last review saw
+  workspace_id TEXT NOT NULL, path TEXT NOT NULL,
+  content_hash TEXT NOT NULL, blob BLOB,   -- capped 256 KiB per file
+  seen_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, path)
 );
 
 CREATE TABLE events (                      -- append-only log for `seguimi log` and stats

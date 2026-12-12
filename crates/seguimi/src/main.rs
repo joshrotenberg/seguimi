@@ -68,6 +68,10 @@ enum Command {
     Item(items::ItemArgs),
     /// Close a review item with a reason.
     Close(items::CloseArgs),
+    /// Show an item only on the branch it was raised on, or on every branch.
+    Scope(items::ScopeArgs),
+    /// Add a tag to an item, or remove it.
+    Tag(items::TagArgs),
     /// Serve the session tools over stdio.
     Mcp,
     /// Set seguimi up on this machine.
@@ -122,6 +126,8 @@ fn main() -> ExitCode {
         Command::Items(args) => items::run_list(&args),
         Command::Item(args) => items::run_item(&args),
         Command::Close(args) => items::run_close(&args),
+        Command::Scope(args) => items::run_scope(&args),
+        Command::Tag(args) => items::run_tag(&args),
         Command::Mcp => mcp::run(),
         Command::Plugin(command) => plugin::run(&command),
     };

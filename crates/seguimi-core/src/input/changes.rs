@@ -22,6 +22,22 @@ const WITHHELD: [&str; 11] = [
     "**/id_ed25519*",
 ];
 
+/// Whether a path is one of the files never shown, by its name: the same
+/// files as [`WITHHELD`].
+pub fn withheld_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name == ".env"
+        || name.starts_with(".env.")
+        || name == ".envrc"
+        || (name.contains("key") && name.ends_with(".pem"))
+        || [".key", ".p12", ".pfx", ".kdbx"]
+            .iter()
+            .any(|end| name.ends_with(end))
+        || ["id_rsa", "id_ecdsa", "id_ed25519"]
+            .iter()
+            .any(|start| name.starts_with(start))
+}
+
 const MAX_NEW_FILES: usize = 20;
 const MAX_NEW_FILE_BYTES: u64 = 64 * 1024;
 const MAX_WITHHELD_NAMES: usize = 20;

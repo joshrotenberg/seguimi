@@ -70,6 +70,8 @@ pub struct New<'a> {
     pub transcript_offset: u64,
     /// A hash of the bytes before that offset.
     pub transcript_anchor: Option<&'a str>,
+    /// User prompts before the offset.
+    pub transcript_turns: u32,
     /// `auto`, a preset or `custom`, as `focus::validate` returns it.
     pub focus: &'a str,
     pub focus_text: Option<&'a str>,
@@ -179,9 +181,10 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
         "INSERT INTO followers
            (id, provider, session_id, workspace_id, focus, focus_text, focus_pinned, reviewer,
             state, checkpoint_commit, checkpoint_dirty_hash, transcript_offset,
-            transcript_anchor, created_at, updated_at, label, stagger_ms, trigger_tools)
+            transcript_anchor, created_at, updated_at, label, stagger_ms, trigger_tools,
+            transcript_turns)
          VALUES (?1, ?2, ?3, ?4, ?5, ?11, ?12, ?13, 'active', ?6, ?7, ?8, ?10, ?9, ?9, ?14, ?15,
-                 ?16)",
+                 ?16, ?17)",
         params![
             id,
             new.provider.as_str(),
@@ -199,6 +202,7 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
             new.label,
             others * STAGGER_MS,
             new.trigger_tools,
+            new.transcript_turns,
         ],
     )?;
     Ok((get(conn, &id)?, false))

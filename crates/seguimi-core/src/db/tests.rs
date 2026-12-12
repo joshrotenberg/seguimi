@@ -9,15 +9,17 @@ use tempfile::TempDir;
 
 use super::*;
 
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 11] = [
     "deliveries",
     "events",
     "followers",
+    "item_scopes",
     "items",
     "requests",
     "reviewer_sessions",
     "reviews",
     "sessions",
+    "shadows",
     "workspaces",
 ];
 

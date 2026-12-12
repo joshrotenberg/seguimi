@@ -4,4 +4,5 @@
 pub mod body;
 pub mod changes;
 pub mod redact;
+pub mod shadow;
 pub mod transcript;

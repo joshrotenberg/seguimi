@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use seguimi_core::{
     delivery, focus, git, ids,
     oneoff::{self, Oneoff, Scope},
@@ -173,12 +173,40 @@ pub fn review_now(
     let conn = db.conn();
     let session = follow::find(conn, session)?;
     let now = ids::now_ms();
-    let workspace = workspace::resolve_git(conn, &session.cwd, now)?.ok_or_else(|| {
-        format!(
-            "{} is not in a Git repository. Only Git workspaces can be reviewed for now.",
-            session.cwd.display()
+    // The workspace of the session's follower, or the one a follow would pin.
+    let pinned: Option<String> = conn
+        .query_row(
+            "SELECT workspace_id FROM followers WHERE provider = ?1 AND session_id = ?2
+             ORDER BY updated_at DESC, id LIMIT 1",
+            params![session.provider.as_str(), session.session_id],
+            |row| row.get(0),
         )
-    })?;
+        .optional()?;
+    let workspace = match pinned {
+        Some(id) => workspace::get(conn, &id, &session.cwd)?,
+        None => None,
+    };
+    let workspace = match workspace {
+        Some(workspace) => workspace,
+        None => workspace::resolve(
+            conn,
+            session.provider.as_str(),
+            &session.session_id,
+            &session.cwd,
+            false,
+            now,
+        )?,
+    };
+    if workspace.kind != workspace::Kind::Git
+        && !matches!(scope, Scope::SinceLast | Scope::Transcript)
+    {
+        return Err(format!(
+            "scope {} needs a Git workspace; this session's is a {} workspace",
+            scope.as_string(),
+            workspace.kind.as_str()
+        )
+        .into());
+    }
     // Revisions are fixed now, so the review covers what was asked even if
     // a branch moves.
     if let Scope::Commits(from, to) = &scope {

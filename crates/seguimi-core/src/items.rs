@@ -61,8 +61,7 @@ pub struct Location {
     pub file: Option<String>,
     pub line: Option<i64>,
     pub heading: Option<String>,
-    #[allow(dead_code)]
-    turn: Option<i64>,
+    pub turn: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,7 +132,28 @@ pub struct Target<'a> {
     pub follower_id: Option<&'a str>,
     pub review_id: &'a str,
     pub focus: &'a str,
+    /// `provider:session_id` of the session reviewed.
+    pub session: Option<&'a str>,
+    /// The branch and worktree root of a Git workspace at review time.
+    pub branch: Option<&'a str>,
+    pub worktree: Option<&'a str>,
+    /// With `scope.branch_only_auto`: the files the branch changed. A new
+    /// item on one of them is only for this branch.
+    pub branch_files: Option<&'a std::collections::BTreeSet<String>>,
 }
+
+/// SQL that holds for an item only for a branch other than the one in
+/// parameter `param`: it carries `branch_only` with another value. `item` is
+/// the item id column.
+pub(crate) fn other_branch(item: &str, param: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM item_scopes sc WHERE sc.item_id = {item}
+           AND sc.key = 'branch_only' AND sc.value IS NOT {param})"
+    )
+}
+
+/// Most characters of a tag.
+pub const MAX_TAG_CHARS: usize = 40;
 
 /// What became of a reply's items.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -170,14 +190,24 @@ fn matching(
     now: i64,
 ) -> rusqlite::Result<Match> {
     // The open item first, then the closed one that was closed last.
+    // An item only for another branch is not the same point here.
     let found: Option<(String, String, Option<String>, Option<i64>)> = conn
         .query_row(
-            "SELECT id, state, close_reason, closed_at FROM items
-             WHERE workspace_id = ?1 AND focus = ?2
-               AND (fingerprint = ?3 OR snippet_hash = ?4)
-             ORDER BY state = 'open' DESC, closed_at DESC, created_at DESC
-             LIMIT 1",
-            params![target.workspace_id, target.focus, fingerprint, snippet],
+            &format!(
+                "SELECT id, state, close_reason, closed_at FROM items
+                 WHERE workspace_id = ?1 AND focus = ?2
+                   AND (fingerprint = ?3 OR snippet_hash = ?4) AND NOT {}
+                 ORDER BY state = 'open' DESC, closed_at DESC, created_at DESC
+                 LIMIT 1",
+                other_branch("items.id", "?5")
+            ),
+            params![
+                target.workspace_id,
+                target.focus,
+                fingerprint,
+                snippet,
+                target.branch
+            ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
@@ -227,19 +257,20 @@ pub fn apply(
             .as_deref()
             .map(str::trim)
             .unwrap_or_default();
+        let turn = item.location.turn.filter(|turn| *turn > 0);
         let location = match (file, item.location.line, heading) {
-            ("", _, _) => None,
-            (file, Some(line), _) if line > 0 => {
+            (file, Some(line), _) if line > 0 && !file.is_empty() => {
                 Some(("line", json!({"file": file, "line": line})))
             }
-            (file, _, heading) if !heading.is_empty() => {
+            (file, _, heading) if !heading.is_empty() && !file.is_empty() => {
                 Some(("heading", json!({"file": file, "heading": heading})))
             }
-            _ => None,
+            // A point about the conversation itself.
+            _ => turn.map(|turn| ("turn", json!({"turn": turn}))),
         };
         let Some((location_kind, location)) = location else {
             applied.warnings.push(format!(
-                "Dropped an item without a file and line or heading: {title}"
+                "Dropped an item without a file and line or heading, or a turn: {title}"
             ));
             continue;
         };
@@ -292,6 +323,31 @@ pub fn apply(
                 regression_of,
             ],
         )?;
+        let mut scopes = vec![
+            ("workspace", target.workspace_id.to_owned()),
+            ("focus", target.focus.to_owned()),
+        ];
+        scopes.extend(
+            target
+                .session
+                .map(|session| ("session", session.to_owned())),
+        );
+        scopes.extend(target.branch.map(|branch| ("branch", branch.to_owned())));
+        scopes.extend(target.worktree.map(|root| ("worktree", root.to_owned())));
+        if !file.is_empty() {
+            scopes.push(("path", file.to_owned()));
+            if let (Some(branch), Some(files)) = (target.branch, target.branch_files)
+                && files.contains(file)
+            {
+                scopes.push(("branch_only", branch.to_owned()));
+            }
+        }
+        for (key, value) in scopes {
+            conn.execute(
+                "INSERT OR IGNORE INTO item_scopes (item_id, key, value) VALUES (?1, ?2, ?3)",
+                params![id, key, value],
+            )?;
+        }
         if let Some(old) = regression_of {
             applied.regressions.push((id.clone(), old));
         }
@@ -355,11 +411,14 @@ pub fn settle(
 ) -> rusqlite::Result<Settled> {
     let mut settled = Settled::default();
     let open: Vec<(String, String, String)> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id, location_json, quote FROM items
-             WHERE follower_id = ?1 AND state = 'open' ORDER BY created_at, rank",
-        )?
-        .query_map([target.follower_id], |row| {
+                 WHERE follower_id = ?1 AND state = 'open' AND NOT {}
+                 ORDER BY created_at, rank",
+            // An item of another branch is not checked against this one.
+            other_branch("items.id", "?2")
+        ))?
+        .query_map(params![target.follower_id, target.branch], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -435,14 +494,17 @@ pub fn for_review(
     conn: &Connection,
     workspace_id: &str,
     follower_id: &str,
+    branch: Option<&str>,
     now: i64,
 ) -> rusqlite::Result<(Vec<body::Open>, Vec<body::Closed>)> {
     let open = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id, fingerprint, location_json, title, detail, quote, follower_id IS ?2
-             FROM items WHERE workspace_id = ?1 AND state = 'open' ORDER BY created_at, rank",
-        )?
-        .query_map(params![workspace_id, follower_id], |row| {
+             FROM items WHERE workspace_id = ?1 AND state = 'open' AND NOT {}
+             ORDER BY created_at, rank",
+            other_branch("items.id", "?3")
+        ))?
+        .query_map(params![workspace_id, follower_id, branch], |row| {
             let location: String = row.get(2)?;
             Ok(body::Open {
                 id: row.get(0)?,
@@ -477,15 +539,73 @@ pub fn for_review(
     Ok((open, closed))
 }
 
-/// `file:line` or `file (heading)` from a stored location.
+/// `file:line`, `file (heading)` or `turn N` from a stored location.
 pub fn place(location_json: &str) -> String {
     let location: serde_json::Value = serde_json::from_str(location_json).unwrap_or_default();
+    if let (None, Some(turn)) = (location["file"].as_str(), location["turn"].as_i64()) {
+        return format!("turn {turn}");
+    }
     let file = location["file"].as_str().unwrap_or("?");
     match (location["line"].as_i64(), location["heading"].as_str()) {
         (Some(line), _) => format!("{file}:{line}"),
         (None, Some(heading)) => format!("{file} ({heading})"),
         _ => file.to_owned(),
     }
+}
+
+/// Lines around the stored one searched first for an item's quote.
+const NEAR_LINES: usize = 50;
+
+/// A `file:line` location with the line where the quote is now: near the
+/// stored line, else anywhere in the file, else the stored line. Line
+/// numbers are hints; the quote is the evidence.
+pub fn current(root: &Path, location_json: &str, quote: &str) -> String {
+    let Ok(mut location) = serde_json::from_str::<serde_json::Value>(location_json) else {
+        return location_json.to_owned();
+    };
+    let Some(stored) = location["line"].as_i64().filter(|line| *line > 0) else {
+        return location_json.to_owned();
+    };
+    let Some(first) = quote
+        .lines()
+        .map(normal_space)
+        .find(|line| !line.is_empty())
+    else {
+        return location_json.to_owned();
+    };
+    let Some(path) = file_in(root, location_json) else {
+        return location_json.to_owned();
+    };
+    let text = File::open(&path).ok().and_then(|file| {
+        if file.metadata().ok()?.len() > MAX_SEARCHED_BYTES {
+            return None;
+        }
+        let mut text = String::new();
+        file.take(MAX_SEARCHED_BYTES)
+            .read_to_string(&mut text)
+            .ok()?;
+        Some(text)
+    });
+    let Some(text) = text else {
+        return location_json.to_owned();
+    };
+    let stored = stored as usize;
+    let found: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| normal_space(line).contains(&first))
+        .map(|(index, _)| index + 1)
+        .collect();
+    let distance = |line: &usize| line.abs_diff(stored);
+    let near = found
+        .iter()
+        .copied()
+        .filter(|line| distance(line) <= NEAR_LINES)
+        .min_by_key(distance);
+    if let Some(line) = near.or_else(|| found.iter().copied().min_by_key(distance)) {
+        location["line"] = json!(line);
+    }
+    location.to_string()
 }
 
 /// An item as lists show it.
@@ -570,6 +690,8 @@ pub struct Detail {
     pub closed_at: Option<i64>,
     /// The sessions that were shown the item, as `provider:session channel`.
     pub deliveries: Vec<String>,
+    /// Its branch, path, `branch_only` and tags, as `key=value`.
+    pub scopes: Vec<String>,
 }
 
 impl Detail {
@@ -586,6 +708,9 @@ impl Detail {
             text.push_str(&format!(
                 "\nA regression of {old}, which was closed as fixed.\n"
             ));
+        }
+        if !self.scopes.is_empty() {
+            text.push_str(&format!("\nScope: {}.\n", self.scopes.join(", ")));
         }
         if let Some(by) = &self.closed_by {
             text.push_str(&format!("\nClosed by the {by}."));
@@ -610,13 +735,22 @@ impl Detail {
 pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
     let detail = conn
         .query_row(
-            "SELECT id, state, close_reason, kind, focus, location_json, title, detail, quote,
-                    fingerprint, closed_by, close_note, created_at, closed_at, close_evidence,
-                    regression_of
-             FROM items WHERE id = ?1",
+            "SELECT i.id, i.state, i.close_reason, i.kind, i.focus, i.location_json, i.title,
+                    i.detail, i.quote, i.fingerprint, i.closed_by, i.close_note, i.created_at,
+                    i.closed_at, i.close_evidence, i.regression_of, w.root
+             FROM items i LEFT JOIN workspaces w ON w.id = i.workspace_id WHERE i.id = ?1",
             [id],
             |row| {
                 let location: String = row.get(5)?;
+                let root: Option<String> = row.get(16)?;
+                let quote: String = row.get(8)?;
+                // An open item shows where its quote is now.
+                let location = match root {
+                    Some(root) if row.get::<_, String>(1)? == "open" => {
+                        current(Path::new(&root), &location, &quote)
+                    }
+                    _ => location,
+                };
                 Ok(Detail {
                     summary: Summary {
                         id: row.get(0)?,
@@ -628,7 +762,7 @@ pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
                         title: row.get(6)?,
                     },
                     detail: row.get(7)?,
-                    quote: row.get(8)?,
+                    quote,
                     fingerprint: row.get(9)?,
                     closed_by: row.get(10)?,
                     close_note: row.get(11)?,
@@ -637,6 +771,7 @@ pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
                     close_evidence: row.get(14)?,
                     regression_of: row.get(15)?,
                     deliveries: Vec::new(),
+                    scopes: Vec::new(),
                 })
             },
         )
@@ -651,7 +786,95 @@ pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<Detail>> {
         )?
         .query_map([id], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    detail.scopes = conn
+        .prepare(
+            "SELECT key || '=' || value FROM item_scopes
+             WHERE item_id = ?1 AND key IN ('branch', 'branch_only', 'path', 'tag')
+             ORDER BY CASE key WHEN 'branch' THEN 0 WHEN 'branch_only' THEN 1
+                               WHEN 'path' THEN 2 ELSE 3 END, value",
+        )?
+        .query_map([id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Some(detail))
+}
+
+/// Marks an item as only for its branch, or for every branch again.
+/// `Err` says why it cannot.
+pub fn set_branch_only(
+    conn: &Connection,
+    id: &str,
+    on: bool,
+) -> rusqlite::Result<Result<(), String>> {
+    if !exists(conn, id)? {
+        return Ok(Err(format!("no item {id}.")));
+    }
+    if !on {
+        conn.execute(
+            "DELETE FROM item_scopes WHERE item_id = ?1 AND key = 'branch_only'",
+            [id],
+        )?;
+        return Ok(Ok(()));
+    }
+    let branch: Option<String> = conn
+        .query_row(
+            "SELECT value FROM item_scopes WHERE item_id = ?1 AND key = 'branch' LIMIT 1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(branch) = branch else {
+        return Ok(Err(format!(
+            "{id} has no branch: it was raised outside a Git branch."
+        )));
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO item_scopes (item_id, key, value) VALUES (?1, 'branch_only', ?2)",
+        params![id, branch],
+    )?;
+    Ok(Ok(()))
+}
+
+/// Adds a free tag to an item, or removes it.
+pub fn tag(
+    conn: &Connection,
+    id: &str,
+    tag: &str,
+    remove: bool,
+) -> rusqlite::Result<Result<(), String>> {
+    let tag = tag.trim();
+    let valid = !tag.is_empty()
+        && tag.chars().count() <= MAX_TAG_CHARS
+        && tag
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._:/-".contains(c));
+    if !valid {
+        return Ok(Err(format!(
+            "a tag is one word of at most {MAX_TAG_CHARS} letters, digits or ._:/-"
+        )));
+    }
+    if !exists(conn, id)? {
+        return Ok(Err(format!("no item {id}.")));
+    }
+    if remove {
+        conn.execute(
+            "DELETE FROM item_scopes WHERE item_id = ?1 AND key = 'tag' AND value = ?2",
+            params![id, tag],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT OR IGNORE INTO item_scopes (item_id, key, value) VALUES (?1, 'tag', ?2)",
+            params![id, tag],
+        )?;
+    }
+    Ok(Ok(()))
+}
+
+fn exists(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM items WHERE id = ?1)",
+        [id],
+        |row| row.get(0),
+    )
 }
 
 /// Who closes an item.
@@ -740,6 +963,10 @@ mod tests {
         follower_id: Some("f"),
         review_id: "r",
         focus: "general",
+        session: None,
+        branch: None,
+        worktree: None,
+        branch_files: None,
     };
 
     fn reply(items: &str) -> Reply {
@@ -812,13 +1039,121 @@ mod tests {
         assert_eq!(rows[0].1, "general:broken-caller");
         assert_eq!(place(&rows[0].2), "src/order.rs:12");
         assert_eq!(rows[1].3, "open");
-        let (open, closed) = for_review(db.conn(), "w", "f", 10).unwrap();
+        let (open, closed) = for_review(db.conn(), "w", "f", None, 10).unwrap();
         assert_eq!(open.len(), 2);
         assert_eq!(open[1].place, "README.md:3");
         assert!(open[0].own && closed.is_empty());
         // Another follower of the workspace sees them as someone else's.
-        let (open, _) = for_review(db.conn(), "w", "other", 10).unwrap();
+        let (open, _) = for_review(db.conn(), "w", "other", None, 10).unwrap();
         assert!(!open[0].own);
+    }
+
+    fn scopes_of(db: &Db, id: &str) -> Vec<String> {
+        db.conn()
+            .prepare("SELECT key || '=' || value FROM item_scopes WHERE item_id = ?1 ORDER BY key")
+            .unwrap()
+            .query_map([id], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn new_items_carry_scopes_and_branch_only_items_stay_on_their_branch() {
+        let (_dir, db) = db();
+        let changed: std::collections::BTreeSet<String> = ["src/a.rs".to_owned()].into();
+        let feature = Target {
+            session: Some("claude:s1"),
+            branch: Some("feature"),
+            worktree: Some("/r"),
+            branch_files: Some(&changed),
+            ..TARGET
+        };
+        let raised = reply(&format!(
+            "[{},{}]",
+            item("on the branch", r#""src/a.rs""#, "3", "let a = 1;"),
+            item("elsewhere", r#""src/b.rs""#, "4", "let b = 2;")
+        ));
+        let applied = apply(db.conn(), &feature, &raised.items, 1).unwrap();
+        let (a, b) = (&applied.new[0], &applied.new[1]);
+        assert_eq!(
+            scopes_of(&db, a),
+            [
+                "branch=feature",
+                "branch_only=feature",
+                "focus=general",
+                "path=src/a.rs",
+                "session=claude:s1",
+                "workspace=w",
+                "worktree=/r"
+            ]
+        );
+        assert!(
+            !scopes_of(&db, b)
+                .iter()
+                .any(|scope| scope.starts_with("branch_only"))
+        );
+
+        // On main, a review sees only the item for every branch.
+        let ids = |branch| {
+            for_review(db.conn(), "w", "f", branch, 10)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|open| open.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(Some("main")), std::slice::from_ref(b));
+        assert_eq!(ids(None), std::slice::from_ref(b));
+        assert_eq!(ids(Some("feature")), [a.clone(), b.clone()]);
+
+        // The same point raised on main is new there, not a duplicate of the
+        // item that main does not see.
+        let main = Target {
+            branch: Some("main"),
+            branch_files: None,
+            ..feature
+        };
+        let again = reply(&format!(
+            "[{}]",
+            item("on the branch", r#""src/a.rs""#, "3", "let a = 1;")
+        ));
+        let applied = apply(db.conn(), &main, &again.items, 2).unwrap();
+        assert_eq!(applied.new.len(), 1, "{:?}", applied.warnings);
+        // On feature it is still a duplicate.
+        assert!(
+            apply(db.conn(), &feature, &again.items, 3)
+                .unwrap()
+                .new
+                .is_empty()
+        );
+
+        // By hand: for every branch again, then only for its branch.
+        set_branch_only(db.conn(), a, false).unwrap().unwrap();
+        assert_eq!(ids(Some("main")).len(), 3);
+        set_branch_only(db.conn(), a, true).unwrap().unwrap();
+        assert_eq!(ids(Some("main")).len(), 2);
+        assert!(set_branch_only(db.conn(), "s-none", true).unwrap().is_err());
+    }
+
+    #[test]
+    fn tags_are_one_word() {
+        let (_dir, db) = db();
+        let raised = reply(&format!("[{}]", item("x", r#""a.rs""#, "1", "q")));
+        let id = apply(db.conn(), &TARGET, &raised.items, 1).unwrap().new[0].clone();
+        tag(db.conn(), &id, " perf ", false).unwrap().unwrap();
+        tag(db.conn(), &id, "perf", false).unwrap().unwrap();
+        assert!(scopes_of(&db, &id).contains(&"tag=perf".to_owned()));
+        assert!(tag(db.conn(), &id, "two words", false).unwrap().is_err());
+        assert!(
+            tag(db.conn(), &id, &"x".repeat(41), false)
+                .unwrap()
+                .is_err()
+        );
+        tag(db.conn(), &id, "perf", true).unwrap().unwrap();
+        assert!(!scopes_of(&db, &id).contains(&"tag=perf".to_owned()));
+        // An item outside Git has no branch to be only for.
+        assert!(set_branch_only(db.conn(), &id, true).unwrap().is_err());
     }
 
     #[test]
