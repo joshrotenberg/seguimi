@@ -119,12 +119,24 @@ pub fn count_tool_call(
     )
 }
 
-/// Starts a turn: its counts begin at zero.
+/// Starts a turn with a user prompt: its counts begin at zero, and the
+/// prompt is counted.
 pub fn start_turn(conn: &Connection, provider: Provider, session_id: &str) -> rusqlite::Result<()> {
+    reset_turn(conn, provider, session_id, 1)
+}
+
+/// Sets the counts of the turn to zero and adds `prompts` to the prompts of
+/// the session.
+fn reset_turn(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+    prompts: i64,
+) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE sessions SET turn_tool_calls = 0, turn_own_calls = 0
+        "UPDATE sessions SET turn_tool_calls = 0, turn_own_calls = 0, prompts = prompts + ?3
          WHERE provider = ?1 AND session_id = ?2",
-        params![provider.as_str(), session_id],
+        params![provider.as_str(), session_id, prompts],
     )?;
     Ok(())
 }
@@ -138,7 +150,8 @@ pub fn end_turn(conn: &Connection, provider: Provider, session_id: &str) -> rusq
         params![provider.as_str(), session_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    start_turn(conn, provider, session_id)?;
+    // A stop is not a prompt: reminders count user turns.
+    reset_turn(conn, provider, session_id, 0)?;
     Ok(work > 0 || own == 0)
 }
 

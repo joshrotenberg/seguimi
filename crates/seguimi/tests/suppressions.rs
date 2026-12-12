@@ -134,8 +134,10 @@ fn three_wrong_closes_slow_the_follower_down_until_a_fix() {
 
     // A tool call no longer queues a review, and a turn end waits 20
     // minutes after the last review.
+    // The call shows the open finding, which no prompt has shown yet.
     let tool = machine.payload("claude-post-tool-use");
-    assert_silent(&machine.hook(&tool));
+    let output = machine.hook(&tool);
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&open("keep")));
     assert_eq!(
         machine.count("SELECT count(*) FROM requests WHERE state = 'queued'"),
         0

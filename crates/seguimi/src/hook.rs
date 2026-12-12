@@ -84,6 +84,29 @@ impl Payload {
     }
 }
 
+/// The delivery limits of the workspace of the session's first follower.
+fn limits(conn: &rusqlite::Connection, provider: Provider, session_id: &str) -> delivery::Limits {
+    let workspace: Option<String> = conn
+        .query_row(
+            "SELECT workspace_id FROM followers WHERE provider = ?1 AND session_id = ?2
+               AND state IN ('active', 'paused')
+             ORDER BY created_at, id LIMIT 1",
+            rusqlite::params![provider.as_str(), session_id],
+            |row| row.get(0),
+        )
+        .ok();
+    match workspace {
+        Some(workspace) => {
+            let settings = workspace::settings(conn, config::dir().as_deref(), &workspace);
+            delivery::Limits {
+                max_lines_per_hour: settings.max_lines_per_hour,
+                reminder_after_turns: settings.reminder_after_turns,
+            }
+        }
+        None => delivery::Limits::default(),
+    }
+}
+
 /// Follows a new session when the config says so.
 fn follow_by_config(
     conn: &rusqlite::Connection,
@@ -226,11 +249,24 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
             )
             .ok()?;
         }
+        // A finding from a review that ran during the turn, as context of
+        // this tool call.
+        let limits = || limits(&tx, provider, &payload.session_id);
+        output = delivery::post_tool(&tx, provider, &payload.session_id, now, &limits)
+            .ok()?
+            .map(|text| {
+                serde_json::json!({"hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": text,
+                }})
+                .to_string()
+            });
     } else if event == Event::Prompt {
         session::start_turn(&tx, provider, &payload.session_id).ok()?;
         // The lines are recorded as delivered in this transaction, and
         // printed only once it has committed.
-        output = delivery::prompt(&tx, provider, &payload.session_id, now).ok()?;
+        let limits = limits(&tx, provider, &payload.session_id);
+        output = delivery::prompt(&tx, provider, &payload.session_id, now, limits).ok()?;
     } else if start {
         let headless = host
             .and_then(|host| process::args(host.pid))
@@ -249,11 +285,14 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
                 now,
             );
         }
-        let lines: Vec<String> = follower::active(&tx, provider, &payload.session_id)
+        let mut lines: Vec<String> = follower::active(&tx, provider, &payload.session_id)
             .ok()?
             .iter()
             .map(follower::Follower::line)
             .collect();
+        if !lines.is_empty() {
+            lines.extend(delivery::session_start(&tx, provider, &payload.session_id).ok()?);
+        }
         output = (!lines.is_empty()).then(|| lines.join("\n"));
     } else if session::end_turn(&tx, provider, &payload.session_id).ok()? {
         queued = queue::enqueue_stop(&tx, provider, &payload.session_id, now).ok()?;

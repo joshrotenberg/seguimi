@@ -775,17 +775,19 @@ pub struct Filter<'a> {
     pub workspaces: Option<&'a [String]>,
     /// `open`, `closed` or `all`.
     pub state: &'a str,
+    /// `finding` or `note`; `None` is both.
+    pub kind: Option<&'a str>,
 }
 
-/// Items, open first and then newest first.
+/// Items: open first, regressions first, then newest first.
 pub fn list(conn: &Connection, filter: &Filter<'_>) -> rusqlite::Result<Vec<Summary>> {
     let rows: Vec<(String, Summary)> = conn
         .prepare(
             "SELECT workspace_id, id, state, close_reason, kind, focus, location_json, title
-             FROM items WHERE ?1 = 'all' OR state = ?1
-             ORDER BY state DESC, created_at DESC, rank, id LIMIT 200",
+             FROM items WHERE (?1 = 'all' OR state = ?1) AND (?2 IS NULL OR kind = ?2)
+             ORDER BY state DESC, regression_of IS NULL, created_at DESC, rank, id LIMIT 200",
         )?
-        .query_map([filter.state], |row| {
+        .query_map(params![filter.state, filter.kind], |row| {
             let location: String = row.get(6)?;
             Ok((
                 row.get(0)?,
@@ -1542,7 +1544,8 @@ mod tests {
                 conn,
                 &Filter {
                     workspaces: None,
-                    state: "open"
+                    state: "open",
+                    kind: None,
                 }
             )
             .unwrap()
@@ -1586,6 +1589,7 @@ mod tests {
         let all = Filter {
             workspaces: None,
             state: "all",
+            kind: None,
         };
         assert_eq!(list(conn, &all).unwrap().len(), 2);
         assert!(
@@ -1593,7 +1597,8 @@ mod tests {
                 conn,
                 &Filter {
                     workspaces: None,
-                    state: "open"
+                    state: "open",
+                    kind: None,
                 }
             )
             .unwrap()
@@ -1604,7 +1609,8 @@ mod tests {
                 conn,
                 &Filter {
                     workspaces: Some(&none),
-                    state: "all"
+                    state: "all",
+                    kind: None,
                 }
             )
             .unwrap()
@@ -1616,6 +1622,7 @@ mod tests {
             &Filter {
                 workspaces: Some(&here),
                 state: "closed",
+                kind: None,
             },
         )
         .unwrap();

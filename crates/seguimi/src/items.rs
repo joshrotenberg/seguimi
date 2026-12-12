@@ -21,6 +21,21 @@ pub enum State {
     All,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Kind {
+    Finding,
+    Note,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Finding => "finding",
+            Self::Note => "note",
+        }
+    }
+}
+
 impl State {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -36,6 +51,9 @@ pub struct ListArgs {
     /// Which items to list.
     #[arg(long, value_enum, default_value = "open")]
     state: State,
+    /// Only findings, or only notes.
+    #[arg(long, value_enum)]
+    kind: Option<Kind>,
     /// Items of every workspace, not only the repository of this directory.
     #[arg(long)]
     all: bool,
@@ -128,7 +146,12 @@ fn workspace_of(conn: &Connection, dir: &Path) -> rusqlite::Result<Option<String
 }
 
 /// Items of the repository of this directory, or of every workspace.
-pub fn list(conn: &Connection, state: State, all: bool) -> Result<Vec<Summary>> {
+pub fn list(
+    conn: &Connection,
+    state: State,
+    kind: Option<Kind>,
+    all: bool,
+) -> Result<Vec<Summary>> {
     let here = match env::current_dir() {
         Ok(dir) if !all => workspace_of(conn, &dir)?,
         _ => None,
@@ -140,6 +163,7 @@ pub fn list(conn: &Connection, state: State, all: bool) -> Result<Vec<Summary>> 
             // Outside a known repository there is nothing to narrow to.
             workspaces: (!all && !workspaces.is_empty()).then_some(&workspaces),
             state: state.as_str(),
+            kind: kind.map(Kind::as_str),
         },
     )?)
 }
@@ -197,7 +221,7 @@ fn print(json: bool, value: Value, text: &str) {
 
 pub fn run_list(args: &ListArgs) -> Result<()> {
     let db = open(&crate::state_dir()?)?;
-    let items = list(db.conn(), args.state, args.all)?;
+    let items = list(db.conn(), args.state, args.kind, args.all)?;
     print(
         args.json,
         json!({"items": items}),

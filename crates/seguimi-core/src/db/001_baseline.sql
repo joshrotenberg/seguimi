@@ -13,6 +13,7 @@ CREATE TABLE sessions (
   tool_calls_since_review INTEGER NOT NULL DEFAULT 0,
   turn_tool_calls INTEGER NOT NULL DEFAULT 0, -- this turn's, not seguimi's own
   turn_own_calls  INTEGER NOT NULL DEFAULT 0, -- this turn's calls of seguimi
+  prompts         INTEGER NOT NULL DEFAULT 0, -- user prompts so far, for reminders
   PRIMARY KEY (provider, session_id)
 );
 
@@ -66,6 +67,7 @@ CREATE TABLE requests (
   kind        TEXT NOT NULL CHECK (kind IN ('stop','tools','now')),
   oneoff_json TEXT,                        -- review_now params (focus, scope, provider)
   not_before  INTEGER NOT NULL,            -- stagger / back-off
+  held        TEXT,                        -- the gate that last moved not_before
   state       TEXT NOT NULL CHECK (state IN ('queued','running','done','failed','skipped','coalesced')),
   claimed_by  INTEGER, claimed_at INTEGER, -- worker pid
   review_id   TEXT,
@@ -90,7 +92,6 @@ CREATE TABLE items (
   workspace_id TEXT NOT NULL REFERENCES workspaces(id),
   follower_id TEXT, review_id TEXT NOT NULL,
   focus TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('finding','note')),
-  severity TEXT,                           -- undecided; unused in Phase 1
   rank INTEGER NOT NULL,                   -- 1..3 within review
   title TEXT NOT NULL, detail TEXT NOT NULL,
   location_kind TEXT NOT NULL CHECK (location_kind IN ('line','heading','turn')),
@@ -112,10 +113,18 @@ CREATE INDEX items_open ON items(workspace_id, state);
 CREATE TABLE deliveries (
   item_id TEXT NOT NULL REFERENCES items(id),
   provider TEXT NOT NULL, session_id TEXT NOT NULL,
-  channel TEXT NOT NULL CHECK (channel IN ('post_tool','prompt','gate','session_start','reminder')),
+  channel TEXT NOT NULL CHECK (channel IN ('post_tool','prompt','gate','session_start','reminder','stale')),
   delivered_at INTEGER NOT NULL,
+  turn INTEGER NOT NULL DEFAULT 0,         -- sessions.prompts when it was printed
   PRIMARY KEY (item_id, provider, session_id, channel)
 );
+
+CREATE TABLE status_lines (                -- follower trouble told to a session
+  provider TEXT NOT NULL, session_id TEXT NOT NULL, follower_id TEXT NOT NULL,
+  status TEXT NOT NULL,                    -- a key such as paused:signin; '' when it cleared
+  delivered_at INTEGER NOT NULL
+);
+CREATE INDEX status_lines_session ON status_lines(provider, session_id, delivered_at);
 
 CREATE TABLE item_scopes (                 -- typed keys + free tags
   item_id TEXT NOT NULL REFERENCES items(id),

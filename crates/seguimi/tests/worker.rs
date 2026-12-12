@@ -66,18 +66,17 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     machine.stop_and_wait();
 
     assert_eq!(review(&machine), ("items".into(), None, None));
-    let (title, kind, place, quote, fingerprint, state, severity): (
+    let (title, kind, place, quote, fingerprint, state): (
         String,
         String,
         String,
         String,
         String,
         String,
-        Option<String>,
     ) = machine
         .db()
         .query_row(
-            "SELECT title, kind, location_json, quote, fingerprint, state, severity FROM items",
+            "SELECT title, kind, location_json, quote, fingerprint, state FROM items",
             [],
             |row| {
                 Ok((
@@ -87,7 +86,6 @@ fn a_turn_end_becomes_a_review_and_an_item() {
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
-                    row.get(6)?,
                 ))
             },
         )
@@ -97,7 +95,6 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     assert_eq!(place, r#"{"file":"src/order.rs","line":2}"#);
     assert_eq!(quote, "parse_price();");
     assert_eq!(fingerprint, "general:broken-caller");
-    assert_eq!(severity, None);
     assert_eq!(
         machine.text("SELECT state FROM requests"),
         "done".to_owned()

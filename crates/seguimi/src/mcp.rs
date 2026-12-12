@@ -29,6 +29,8 @@ tool and a reason. Call follow only if the user or the project's instructions as
 struct ItemsInput {
     /// open (the default), closed or all.
     state: Option<String>,
+    /// finding or note. Without it, both.
+    kind: Option<String>,
     /// Items of every workspace, not only this repository.
     all: Option<bool>,
 }
@@ -160,8 +162,18 @@ fn router(state_dir: PathBuf) -> McpRouter {
                             .into());
                         }
                     };
+                    let kind = match input.kind.as_deref() {
+                        None => None,
+                        Some("finding") => Some(items::Kind::Finding),
+                        Some("note") => Some(items::Kind::Note),
+                        Some(other) => {
+                            return Err(
+                                format!("unknown kind {other:?}. Use finding or note.").into()
+                            );
+                        }
+                    };
                     let db = items::open(&dir)?;
-                    let list = items::list(db.conn(), state, input.all.unwrap_or(false))?;
+                    let list = items::list(db.conn(), state, kind, input.all.unwrap_or(false))?;
                     Ok((items::list_text(&list, state), json!({"items": list})))
                 })())
             }
