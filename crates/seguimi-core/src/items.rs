@@ -107,15 +107,20 @@ pub fn snippet_hash(quote: &str, place: &str) -> String {
 /// A short ID that agents type: `s-` and four characters that are hard to
 /// mix up.
 fn short_id(conn: &Connection) -> rusqlite::Result<String> {
+    short_id_in(conn, "s", "items")
+}
+
+/// A short ID with `prefix` that is not in `table`, which is a fixed name.
+fn short_id_in(conn: &Connection, prefix: &str, table: &str) -> rusqlite::Result<String> {
     const ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
     loop {
         let random = ulid::Ulid::new().random();
         let id: String = (0..4)
             .map(|index| ALPHABET[(random >> (index * 5)) as usize % 32] as char)
             .collect();
-        let id = format!("s-{id}");
+        let id = format!("{prefix}-{id}");
         let taken: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM items WHERE id = ?1)",
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE id = ?1)"),
             [&id],
             |row| row.get(0),
         )?;
@@ -164,6 +169,25 @@ pub struct Applied {
     pub regressions: Vec<(String, String)>,
     /// Why items were dropped, one line each.
     pub warnings: Vec<String>,
+    /// New items dropped because a suppression matches them.
+    pub suppressed: usize,
+}
+
+/// Whether an active suppression of the workspace and focus matches either
+/// value.
+fn suppressed(
+    conn: &Connection,
+    target: &Target<'_>,
+    fingerprint: &str,
+    snippet: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM suppressions
+           WHERE workspace_id = ?1 AND focus = ?2 AND removed_at IS NULL
+             AND (fingerprint = ?3 OR snippet_hash = ?4))",
+        params![target.workspace_id, target.focus, fingerprint, snippet],
+        |row| row.get(0),
+    )
 }
 
 /// An item closed as `not_now` holds back the same point for this long.
@@ -282,6 +306,11 @@ pub fn apply(
         }
         let fingerprint = fingerprint(target.focus, &item.fingerprint);
         let snippet = snippet_hash(quote, file);
+        // A point closed as wrong is not raised again, on any branch.
+        if suppressed(conn, target, &fingerprint, &snippet)? {
+            applied.suppressed += 1;
+            continue;
+        }
         let regression_of = match matching(conn, target, &fingerprint, &snippet, now)? {
             Match::New => None,
             Match::Known(_) => continue,
@@ -451,6 +480,8 @@ pub fn settle(
         if let Some(evidence) = evidence {
             close(id, "fixed", None, Some(head(evidence, 400)))?;
             settled.fixed.push(id.clone());
+            // A confirmed fix ends a run of wrong closes.
+            end_wrong_run(conn, target.follower_id, now)?;
             continue;
         }
         let Some(path) = file_in(root, location) else {
@@ -537,6 +568,109 @@ pub fn for_review(
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok((open, closed))
+}
+
+/// The active suppressions of a workspace and focus, oldest first, for the
+/// review body.
+pub fn suppressed_for_review(
+    conn: &Connection,
+    workspace_id: &str,
+    focus: &str,
+) -> rusqlite::Result<Vec<body::Suppressed>> {
+    conn.prepare(
+        "SELECT s.fingerprint, i.location_json, i.title, s.note
+         FROM suppressions s JOIN items i ON i.id = s.source_item
+         WHERE s.workspace_id = ?1 AND s.focus = ?2 AND s.removed_at IS NULL
+         ORDER BY s.created_at, s.id",
+    )?
+    .query_map(params![workspace_id, focus], |row| {
+        let location: String = row.get(1)?;
+        Ok(body::Suppressed {
+            fingerprint: row.get(0)?,
+            place: place(&location),
+            title: row.get(2)?,
+            note: row.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+/// A suppression, as `seguimi suppressions` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Suppression {
+    pub id: String,
+    /// The workspace's root, or its key when it has none.
+    pub workspace: String,
+    pub focus: String,
+    pub fingerprint: String,
+    pub source_item: String,
+    pub title: String,
+    pub location: String,
+    pub note: String,
+    pub created_at: i64,
+}
+
+impl Suppression {
+    pub fn line(&self) -> String {
+        format!(
+            "{} {} {} {} (from {}): {}",
+            self.id,
+            self.focus,
+            self.location,
+            self.title,
+            self.source_item,
+            self.note.replace('\n', " ")
+        )
+    }
+}
+
+/// The active suppressions, newest first.
+pub fn suppressions(conn: &Connection) -> rusqlite::Result<Vec<Suppression>> {
+    conn.prepare(
+        "SELECT s.id, coalesce(w.root, w.key), s.focus, s.fingerprint, s.source_item, i.title,
+                i.location_json, s.note, s.created_at
+         FROM suppressions s JOIN items i ON i.id = s.source_item
+           JOIN workspaces w ON w.id = s.workspace_id
+         WHERE s.removed_at IS NULL
+         ORDER BY s.created_at DESC, s.id",
+    )?
+    .query_map([], |row| {
+        let location: String = row.get(6)?;
+        Ok(Suppression {
+            id: row.get(0)?,
+            workspace: row.get(1)?,
+            focus: row.get(2)?,
+            fingerprint: row.get(3)?,
+            source_item: row.get(4)?,
+            title: row.get(5)?,
+            location: place(&location),
+            note: row.get(7)?,
+            created_at: row.get(8)?,
+        })
+    })?
+    .collect()
+}
+
+/// Removes a suppression: its point may be raised again. The item it came
+/// from stays closed.
+pub fn unsuppress(conn: &Connection, id: &str, now: i64) -> rusqlite::Result<Result<(), String>> {
+    let removed = conn.execute(
+        "UPDATE suppressions SET removed_at = ?2 WHERE id = ?1 AND removed_at IS NULL",
+        params![id, now],
+    )?;
+    if removed == 1 {
+        return Ok(Ok(()));
+    }
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM suppressions WHERE id = ?1)",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(Err(if exists {
+        format!("{id} was already removed.")
+    } else {
+        format!("no suppression {id}.")
+    }))
 }
 
 /// `file:line`, `file (heading)` or `turn N` from a stored location.
@@ -897,6 +1031,107 @@ pub fn close(
     closer: Closer,
     now: i64,
 ) -> Result<(), String> {
+    // One unit, in a transaction of the caller's or its own.
+    conn.execute_batch("SAVEPOINT close_item")
+        .map_err(|error| error.to_string())?;
+    let result = close_in(conn, id, reason, note, closer, now);
+    let end = if result.is_ok() {
+        "RELEASE close_item"
+    } else {
+        "ROLLBACK TO close_item; RELEASE close_item"
+    };
+    conn.execute_batch(end).map_err(|error| error.to_string())?;
+    result
+}
+
+/// A `wrong` close makes a suppression and adds to the follower's run of
+/// wrong closes. A `fixed` close ends the run.
+fn after_close(
+    conn: &Connection,
+    id: &str,
+    reason: &str,
+    note: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let (workspace_id, focus, fingerprint, snippet, follower): (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    ) = conn.query_row(
+        "SELECT workspace_id, focus, fingerprint, snippet_hash, follower_id FROM items
+         WHERE id = ?1",
+        [id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    match reason {
+        "wrong" => {
+            let suppression = short_id_in(conn, "x", "suppressions")?;
+            conn.execute(
+                "INSERT INTO suppressions
+                   (id, workspace_id, focus, fingerprint, snippet_hash, source_item, note,
+                    created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    suppression,
+                    workspace_id,
+                    focus,
+                    fingerprint,
+                    snippet,
+                    id,
+                    note.unwrap_or_default(),
+                    now
+                ],
+            )?;
+            conn.execute(
+                "UPDATE followers SET wrong_streak = wrong_streak + 1 WHERE id = ?1",
+                [follower],
+            )?;
+        }
+        "fixed" => end_wrong_run(conn, follower.as_deref(), now)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Ends a follower's run of wrong closes. A request that the slow-down held
+/// back is due again; the worker checks its other gates when it claims it.
+fn end_wrong_run(conn: &Connection, follower: Option<&str>, now: i64) -> rusqlite::Result<()> {
+    let Some(follower) = follower else {
+        return Ok(());
+    };
+    let ended = conn.execute(
+        "UPDATE followers SET wrong_streak = 0 WHERE id = ?1 AND wrong_streak > 0",
+        [follower],
+    )?;
+    if ended == 1 {
+        conn.execute(
+            "UPDATE requests SET not_before = ?2
+             WHERE follower_id = ?1 AND state = 'queued' AND not_before > ?2
+               AND not_before < ?3",
+            params![follower, now, crate::queue::UNTIL_RESUMED],
+        )?;
+    }
+    Ok(())
+}
+
+fn close_in(
+    conn: &Connection,
+    id: &str,
+    reason: &str,
+    note: Option<&str>,
+    closer: Closer,
+    now: i64,
+) -> Result<(), String> {
     let note = note.map(str::trim).filter(|note| !note.is_empty());
     if !CLOSE_REASONS.contains(&reason) {
         return Err(format!(
@@ -930,7 +1165,7 @@ pub fn close(
         )
         .map_err(|error| error.to_string())?;
     if closed == 1 {
-        return Ok(());
+        return after_close(conn, id, reason, note, now).map_err(|error| error.to_string());
     }
     match get(conn, id).map_err(|error| error.to_string())? {
         Some(item) => Err(format!(
@@ -1154,6 +1389,81 @@ mod tests {
         assert!(!scopes_of(&db, &id).contains(&"tag=perf".to_owned()));
         // An item outside Git has no branch to be only for.
         assert!(set_branch_only(db.conn(), &id, true).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_wrong_close_suppresses_the_point_until_it_is_removed() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO followers (id, provider, session_id, workspace_id, focus, reviewer,
+               state, created_at, updated_at)
+             VALUES ('f', 'claude', 's', 'w', 'general', 'opposite', 'active', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let streak = || -> i64 {
+            conn.query_row("SELECT wrong_streak FROM followers", [], |row| row.get(0))
+                .unwrap()
+        };
+        let raise = |name: &str, quote: &str, at: i64| {
+            let raised = reply(&format!("[{}]", item(name, r#""a.rs""#, "2", quote)));
+            apply(conn, &TARGET, &raised.items, at).unwrap()
+        };
+        let first = raise("odd loop", "for i in 0..n", 1).new[0].clone();
+        assert!(close(conn, &first, "wrong", None, Closer::Agent, 2).is_err());
+        assert_eq!(streak(), 0);
+        close(
+            conn,
+            &first,
+            "wrong",
+            Some("n is exclusive on purpose."),
+            Closer::Agent,
+            2,
+        )
+        .unwrap();
+        assert_eq!(streak(), 1);
+        let listed = suppressions(conn).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].source_item, first);
+        assert_eq!(listed[0].note, "n is exclusive on purpose.");
+        assert!(listed[0].id.starts_with("x-"));
+        assert_eq!(
+            suppressed_for_review(conn, "w", "general").unwrap()[0].fingerprint,
+            "general:odd-loop"
+        );
+        assert!(
+            suppressed_for_review(conn, "w", "writing")
+                .unwrap()
+                .is_empty()
+        );
+
+        // By name, and by quote under another name.
+        let again = raise("odd loop", "something else", 3);
+        assert_eq!((again.new.len(), again.suppressed), (0, 1));
+        let renamed = raise("loop bound", "for i in 0..n", 4);
+        assert_eq!((renamed.new.len(), renamed.suppressed), (0, 1));
+
+        // Removed, the point is new again; the old item stays closed.
+        let id = listed[0].id.clone();
+        unsuppress(conn, &id, 5).unwrap().unwrap();
+        assert_eq!(
+            unsuppress(conn, &id, 6).unwrap(),
+            Err(format!("{id} was already removed."))
+        );
+        assert!(unsuppress(conn, "x-none", 6).unwrap().is_err());
+        assert!(suppressions(conn).unwrap().is_empty());
+        let raised = raise("odd loop", "for i in 0..n", 7);
+        assert_eq!((raised.new.len(), raised.suppressed), (1, 0));
+        assert_eq!(get(conn, &first).unwrap().unwrap().summary.state, "closed");
+
+        // A fixed close ends the run; not_now and stale leave it.
+        let second = raised.new[0].clone();
+        close(conn, &second, "not_now", None, Closer::Agent, 8).unwrap();
+        assert_eq!(streak(), 1);
+        let third = raise("third", "let x = 3;", 9).new[0].clone();
+        close(conn, &third, "fixed", None, Closer::Agent, 10).unwrap();
+        assert_eq!(streak(), 0);
     }
 
     #[test]

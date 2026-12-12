@@ -59,6 +59,15 @@ pub struct Closed {
     pub note: Option<String>,
 }
 
+/// A point closed as wrong, which the reviewer must not raise again.
+#[derive(Clone, Debug)]
+pub struct Suppressed {
+    pub fingerprint: String,
+    pub place: String,
+    pub title: String,
+    pub note: String,
+}
+
 pub struct Parts<'a> {
     /// Why the review runs, such as "a turn ended".
     pub trigger: &'a str,
@@ -76,6 +85,8 @@ pub struct Parts<'a> {
     pub open: &'a [Open],
     /// Newest first.
     pub closed: &'a [Closed],
+    /// Oldest first.
+    pub suppressed: &'a [Suppressed],
     pub latest_request: Option<&'a str>,
     /// Oldest first.
     pub activity: &'a [String],
@@ -288,6 +299,32 @@ fn render(parts: &Parts<'_>, limits: &Limits, room: Room) -> Rendered {
             items.push_str(&redact_str(&line));
         }
     }
+    // Before closed items, so that the cap cuts those first.
+    let suppressed: Vec<String> = parts
+        .suppressed
+        .iter()
+        .map(|point| {
+            redact_str(&format!(
+                "- [{}] {} {} Note: {}",
+                point.fingerprint,
+                point.place,
+                point.title,
+                point.note.replace('\n', " ")
+            ))
+            .into_owned()
+        })
+        .collect();
+    if !suppressed.is_empty() {
+        let text = newest(
+            "items",
+            "older suppressions",
+            &suppressed,
+            limits.items.saturating_sub(items.len()),
+            &mut cuts,
+        );
+        items.push_str("Closed as wrong; do not raise these again:\n");
+        items.push_str(&text);
+    }
     let closed: Vec<String> = parts
         .closed
         .iter()
@@ -455,6 +492,7 @@ mod tests {
             carry: false,
             open: &[],
             closed: &[],
+            suppressed: &[],
             latest_request: Some("add a cache"),
             activity: &[],
             changes: None,
@@ -490,6 +528,7 @@ mod tests {
                 notes: &notes,
                 open: &open,
                 closed: &closed,
+                suppressed: &[],
                 activity: &activity,
                 changes: Some(&changes),
                 ..parts()
@@ -561,6 +600,7 @@ mod tests {
         let built = build(
             &Parts {
                 closed: &closed,
+                suppressed: &[],
                 latest_request: Some(&request),
                 activity: &activity,
                 changes: Some(&changes),
@@ -625,6 +665,7 @@ mod tests {
         let all = Parts {
             open: &open,
             closed: &closed,
+            suppressed: &[],
             latest_request: Some(&request),
             activity: &activity,
             changes: Some(&changes),
@@ -709,6 +750,7 @@ mod tests {
                 carry: true,
                 open: &open,
                 closed: &closed,
+                suppressed: &[],
                 latest_request: Some(&request),
                 activity: &activity,
                 changes: Some(&changes),

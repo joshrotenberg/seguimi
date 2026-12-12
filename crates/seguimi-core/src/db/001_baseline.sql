@@ -45,6 +45,7 @@ CREATE TABLE followers (
   transcript_anchor TEXT,              -- hash of the 256 bytes before the offset
   reviews_since_fresh INTEGER NOT NULL DEFAULT 0,
   failures_in_row INTEGER NOT NULL DEFAULT 0, backoff_until INTEGER,
+  wrong_streak INTEGER NOT NULL DEFAULT 0, -- wrong closes since a fixed close or focus change
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   UNIQUE (provider, session_id, focus)
 );
@@ -80,6 +81,7 @@ CREATE TABLE reviews (
   outcome TEXT NOT NULL CHECK (outcome IN ('items','empty','skipped','failed')),
   failure_kind TEXT,                        -- signin | missing_cli | no_sandbox | timeout | usage_limit | other
   coverage TEXT, more INTEGER, warnings_json TEXT,
+  suppressed INTEGER NOT NULL DEFAULT 0,    -- new items dropped by a suppression
   started_at INTEGER NOT NULL, ended_at INTEGER
 );
 
@@ -121,6 +123,14 @@ CREATE TABLE item_scopes (                 -- typed keys + free tags
   value TEXT NOT NULL,
   PRIMARY KEY (item_id, key, value)
 );
+
+CREATE TABLE suppressions (                -- made by a wrong close; for the workspace and focus
+  id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  focus TEXT NOT NULL, fingerprint TEXT NOT NULL, snippet_hash TEXT NOT NULL,
+  source_item TEXT NOT NULL REFERENCES items(id), note TEXT NOT NULL,
+  created_at INTEGER NOT NULL, removed_at INTEGER
+);
+CREATE INDEX suppressions_workspace ON suppressions(workspace_id, focus);
 
 CREATE TABLE shadows (                     -- plain-dir workspaces: what the last review saw
   workspace_id TEXT NOT NULL, path TEXT NOT NULL,

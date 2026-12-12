@@ -101,6 +101,8 @@ async fn work(db: &mut Db, state_dir: &Path, once: bool) -> Result<()> {
                 queue::Caps {
                     global: settings.global_reviews_per_hour,
                     workspace: settings.workspace_reviews_per_hour,
+                    slowdown_after: settings.slowdown_after_wrong,
+                    slowdown_gap_ms: settings.slowdown_min_gap_min * 60 * 1000,
                 }
             };
             let claimed = queue::claim_with(&tx, std::process::id(), ids::now_ms(), &caps)?;
@@ -321,7 +323,7 @@ fn switch_focus(
         }
     }
     let moved = conn.execute(
-        "UPDATE followers SET focus = ?2, updated_at = ?3
+        "UPDATE followers SET focus = ?2, wrong_streak = 0, updated_at = ?3
          WHERE id = ?1 AND NOT EXISTS (
            SELECT 1 FROM followers other
            WHERE other.provider = followers.provider AND other.session_id = followers.session_id
@@ -581,6 +583,7 @@ async fn review(
         subject.branch.as_deref(),
         started_at,
     )?;
+    let suppressed = items::suppressed_for_review(conn, &subject.workspace_id, &subject.focus)?;
     let mut notes = Vec::new();
     if activity.reset {
         notes.push(
@@ -620,6 +623,7 @@ async fn review(
                 carry,
                 open: &open,
                 closed: &closed,
+                suppressed: &suppressed,
                 latest_request: latest_request.as_deref(),
                 activity: &activity.lines,
                 changes: changed.as_ref(),
@@ -891,6 +895,7 @@ async fn review_oneoff(
         subject.branch.as_deref(),
         started_at,
     )?;
+    let suppressed = items::suppressed_for_review(conn, &oneoff.workspace_id, &focus)?;
     let workspace_text = describe(kind, &root);
     let described = scope.describe();
     let build = |_carry: bool| {
@@ -905,6 +910,7 @@ async fn review_oneoff(
                 carry: true,
                 open: &open,
                 closed: &closed,
+                suppressed: &suppressed,
                 latest_request: latest_request.as_deref(),
                 activity: &activity.lines,
                 changes: changed.as_ref(),
@@ -1095,6 +1101,7 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
     let subject = outcome.subject.as_ref();
     let focus = subject.map_or("general", |subject| subject.focus.as_str());
     let mut state = outcome.outcome;
+    let mut suppressed = 0;
     if let (Some(reply), Some(subject)) = (&outcome.reply, subject) {
         let session = format!("{}:{}", subject.provider, subject.session_id);
         let target = items::Target {
@@ -1118,14 +1125,15 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
             "items"
         };
         outcome.warnings.extend(applied.warnings);
+        suppressed = applied.suppressed;
     }
     tx.execute(
         "INSERT INTO reviews
            (id, request_id, follower_id, reviewer_provider, model, conversation_id, fresh, focus,
             scope_json, input_bytes, outcome, failure_kind, coverage, more, warnings_json,
-            started_at, ended_at, trimmed_json)
+            started_at, ended_at, trimmed_json, suppressed)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18)",
+                 ?18, ?19)",
         params![
             review_id,
             request.id,
@@ -1154,6 +1162,7 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
             outcome.started_at,
             now,
             outcome.trimmed_json,
+            suppressed as i64,
         ],
     )?;
     match (&outcome.reached, subject) {

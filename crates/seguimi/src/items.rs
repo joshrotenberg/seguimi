@@ -68,6 +68,22 @@ pub struct CloseArgs {
 }
 
 #[derive(clap::Args)]
+pub struct SuppressionsArgs {
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+pub struct UnsuppressArgs {
+    /// The suppression, such as x-7k2q.
+    id: String,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
 pub struct ScopeArgs {
     /// The item, such as s-7k2q.
     id: String,
@@ -234,6 +250,41 @@ pub fn run_tag(args: &TagArgs) -> Result<()> {
         args.json,
         json!(item),
         &format!("{verb} {} {}", item.summary.id, args.tag.trim()),
+    );
+    Ok(())
+}
+
+pub fn run_suppressions(args: &SuppressionsArgs) -> Result<()> {
+    let db = open(&crate::state_dir()?)?;
+    let list = items::suppressions(db.conn())?;
+    let text = if list.is_empty() {
+        "No suppressions.".to_owned()
+    } else {
+        list.iter()
+            .map(items::Suppression::line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    print(args.json, json!({"suppressions": list}), &text);
+    Ok(())
+}
+
+/// Only a person removes a suppression: not from inside a host session.
+pub fn run_unsuppress(args: &UnsuppressArgs) -> Result<()> {
+    let db = open(&crate::state_dir()?)?;
+    let conn = db.conn();
+    if session::find_by_host(conn, process::ancestor_identities())?.is_some() {
+        return Err(
+            "unsuppress is for a person. Run it in a terminal outside Claude Code \
+                    and Codex."
+                .into(),
+        );
+    }
+    items::unsuppress(conn, &args.id, ids::now_ms())??;
+    print(
+        args.json,
+        json!({"id": args.id, "removed": true}),
+        &format!("removed {}; its point may be raised again", args.id),
     );
     Ok(())
 }
