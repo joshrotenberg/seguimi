@@ -52,6 +52,12 @@ pub struct Activity {
     /// The file was not the one the offset was taken from, so the read
     /// started over and kept what follows the last prompt.
     pub reset: bool,
+    /// The number of the last turn read: turns are counted by user prompts
+    /// from the start of the transcript.
+    pub turns: u32,
+    /// Files that the session's tool calls wrote, as the calls name them,
+    /// oldest first. Relative paths are relative to the session's cwd.
+    pub written: Vec<String>,
 }
 
 /// How a read treats what it finds.
@@ -62,6 +68,8 @@ pub struct Options<'a> {
     /// The diff shows the content of edits, so calls keep only the path and
     /// a line count.
     pub reduce_edits: bool,
+    /// The turns before the offset.
+    pub first_turn: u32,
 }
 
 fn cut(text: &str, limit: usize) -> String {
@@ -216,6 +224,21 @@ fn reduced_edit(tool: &str, input: &Value) -> Option<String> {
     }
 }
 
+/// The files a Codex patch adds, updates, deletes or moves to.
+fn patch_files(patch: &str) -> impl Iterator<Item = String> + '_ {
+    patch.lines().filter_map(|line| {
+        [
+            "*** Add File: ",
+            "*** Update File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ]
+        .into_iter()
+        .find_map(|mark| Some(line.strip_prefix(mark)?.trim().to_owned()))
+        .filter(|path| !path.is_empty())
+    })
+}
+
 /// A Codex patch as its files and size.
 fn reduced_patch(patch: &str) -> String {
     let mut files = Vec::new();
@@ -257,9 +280,12 @@ impl Filter<'_> {
             self.activity.lines.clear();
             self.calls.clear();
         }
-        self.activity
-            .lines
-            .push(format!("user: {}", cut(text, MAX_TEXT_BYTES)));
+        self.activity.turns += 1;
+        self.activity.lines.push(format!(
+            "user (turn {}): {}",
+            self.activity.turns,
+            cut(text, MAX_TEXT_BYTES)
+        ));
         self.activity.latest_request = Some(cut(text, MAX_REQUEST_BYTES));
     }
 
@@ -382,6 +408,13 @@ impl Filter<'_> {
                 ("assistant", Some("tool_use")) => {
                     let tool = block["name"].as_str().unwrap_or("tool");
                     let input = &block["input"];
+                    if matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+                        && let Some(path) = input["file_path"]
+                            .as_str()
+                            .or_else(|| input["notebook_path"].as_str())
+                    {
+                        self.activity.written.push(path.to_owned());
+                    }
                     let arguments = self
                         .options
                         .reduce_edits
@@ -459,6 +492,11 @@ impl Filter<'_> {
                     Value::String(command) => Some(command.clone()),
                     _ => parsed["cmd"].as_str().map(str::to_owned),
                 };
+                if tool == "apply_patch" {
+                    // A function call carries the patch as `input` in JSON.
+                    let patch = parsed["input"].as_str().unwrap_or(&arguments);
+                    self.activity.written.extend(patch_files(patch));
+                }
                 let arguments = if self.options.reduce_edits && tool == "apply_patch" {
                     reduced_patch(&arguments)
                 } else {
@@ -585,6 +623,7 @@ pub fn read(
     let mut filter = Filter {
         activity: Activity {
             reset: !known,
+            turns: options.first_turn,
             ..Activity::default()
         },
         options,
@@ -660,10 +699,10 @@ mod tests {
         assert_eq!(
             activity.lines,
             [
-                "user: Rename parse_price.",
+                "user (turn 1): Rename parse_price.",
                 "assistant: On it.",
                 r#"tool Edit: {"file_path":"src/a.rs"}"#,
-                "user: /review the diff",
+                "user (turn 2): /review the diff",
             ]
         );
         assert_eq!(activity.latest_request.as_deref(), Some("/review the diff"));
@@ -753,7 +792,7 @@ mod tests {
     fn reads_from_the_offset_and_stops_before_a_partial_line() {
         let mut file = file(&[r#"{"type":"user","message":{"content":"one"}}"#]);
         let first = read_claude(file.path(), 0).unwrap();
-        assert_eq!(first.lines, ["user: one"]);
+        assert_eq!(first.lines, ["user (turn 1): one"]);
         file.write_all(
             concat!(
                 r#"{"type":"user","message":{"content":"two"}}"#,
@@ -768,7 +807,7 @@ mod tests {
             ..Options::default()
         };
         let second = read(Provider::Claude, file.path(), first.offset, options).unwrap();
-        assert_eq!(second.lines, ["user: two"]);
+        assert_eq!(second.lines, ["user (turn 1): two"]);
         assert!(!second.reset);
         // Nothing new: the same offset and anchor come back.
         let options = Options {
@@ -806,7 +845,7 @@ mod tests {
         assert_eq!(
             after.lines,
             [
-                "user: second prompt",
+                "user (turn 2): second prompt",
                 "assistant: answer two, long enough to pass the old offset"
             ]
         );
@@ -855,7 +894,7 @@ mod tests {
         assert_eq!(
             activity.lines,
             [
-                "user: Rename it.",
+                "user (turn 1): Rename it.",
                 "tool apply_patch: *** Begin Patch",
                 "result of apply_patch (exit 0):\n  Success. Updated the files.",
                 r#"tool local_shell_call: {"command":["ls"]}"#,

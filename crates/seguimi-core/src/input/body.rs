@@ -45,6 +45,8 @@ pub struct Open {
     pub quote: String,
     /// Raised by the follower that this review is for.
     pub own: bool,
+    /// The agent says it fixed it; the reviewer is to confirm.
+    pub claimed: bool,
 }
 
 /// An item that was closed lately.
@@ -59,12 +61,24 @@ pub struct Closed {
     pub note: Option<String>,
 }
 
+/// A point closed as wrong, which the reviewer must not raise again.
+#[derive(Clone, Debug)]
+pub struct Suppressed {
+    pub fingerprint: String,
+    pub place: String,
+    pub title: String,
+    pub note: String,
+}
+
 pub struct Parts<'a> {
     /// Why the review runs, such as "a turn ended".
     pub trigger: &'a str,
     pub turn_running: bool,
     pub focus: &'a str,
-    pub workspace_root: &'a str,
+    /// The workspace, such as "the Git repository at /repo".
+    pub workspace: &'a str,
+    /// What the review covers, such as "the whole workspace".
+    pub scope: &'a str,
     /// More lines for the header, such as a transcript that was replaced.
     pub notes: &'a [String],
     /// The reviewer conversation is new, so open items come with their
@@ -73,6 +87,8 @@ pub struct Parts<'a> {
     pub open: &'a [Open],
     /// Newest first.
     pub closed: &'a [Closed],
+    /// Oldest first.
+    pub suppressed: &'a [Suppressed],
     pub latest_request: Option<&'a str>,
     /// Oldest first.
     pub activity: &'a [String],
@@ -109,12 +125,21 @@ impl Built {
 /// The latest request keeps at least this much, whatever the cap.
 const MIN_REQUEST: usize = 2 * 1024;
 
+/// A carried detail is cut at this many bytes.
+const CARRIED_DETAIL: usize = 600;
+
 /// The budgets that the cap can lower.
 #[derive(Clone, Copy)]
 struct Room {
     closed: usize,
     activity: usize,
     changes: usize,
+    /// Open items of other followers.
+    others: usize,
+    /// Whether open items come with their detail and quote.
+    carry: bool,
+    /// This follower's open items.
+    own: usize,
 }
 
 struct Rendered {
@@ -123,6 +148,8 @@ struct Rendered {
     closed: usize,
     activity: usize,
     changes: usize,
+    others: usize,
+    own: usize,
 }
 
 fn start(part: &'static str, text: &str, limit: usize, cuts: &mut Vec<Cut>) -> String {
@@ -246,7 +273,7 @@ fn render(parts: &Parts<'_>, limits: &Limits, room: Room) -> Rendered {
     let mut cuts = Vec::new();
 
     let mut header = format!(
-        "Trigger: {}. The turn {}. Focus: {}. Workspace: the Git repository at {}. Scope: the whole workspace.\n",
+        "Trigger: {}. The turn {}. Focus: {}. Workspace: {}. Scope: {}.\n",
         parts.trigger,
         if parts.turn_running {
             "is still running"
@@ -254,7 +281,8 @@ fn render(parts: &Parts<'_>, limits: &Limits, room: Room) -> Rendered {
             "has ended"
         },
         parts.focus,
-        parts.workspace_root,
+        parts.workspace,
+        parts.scope,
     );
     for note in parts.notes {
         header.push_str(note);
@@ -262,27 +290,80 @@ fn render(parts: &Parts<'_>, limits: &Limits, room: Room) -> Rendered {
     }
     let header = start("header", &redact_str(&header), limits.header, &mut cuts);
 
-    // Open items are never cut. This reviewer answers for its own.
+    // Open items go last of all: other followers' first, then the detail,
+    // then this follower's oldest.
     let mut items = String::new();
+    let (mut own_size, mut others_size) = (0, 0);
     for (own, heading) in [(true, "Yours:\n"), (false, "Open from other reviewers:\n")] {
         let group: Vec<&Open> = parts.open.iter().filter(|item| item.own == own).collect();
-        if !group.is_empty() {
-            items.push_str(heading);
+        if group.is_empty() {
+            continue;
         }
+        let mut lines = Vec::new();
         for item in group {
+            let claimed = if item.claimed {
+                " (the agent says it fixed this: fixed with evidence, or still_open)"
+            } else {
+                ""
+            };
             let mut line = format!(
-                "- {} [{}] {} {}\n",
+                "- {} [{}] {} {}{claimed}",
                 item.id, item.fingerprint, item.place, item.title
             );
-            if parts.carry {
+            if parts.carry && room.carry {
+                let detail = item.detail.replace('\n', " ");
+                let kept = head(&detail, CARRIED_DETAIL);
+                let more = if kept.len() < detail.len() {
+                    " [cut]"
+                } else {
+                    ""
+                };
                 line.push_str(&format!(
-                    "  Detail: {}\n  Quote: {}\n",
-                    item.detail.replace('\n', " "),
+                    "\n  Detail: {kept}{more}\n  Quote: {}",
                     item.quote.replace('\n', " ")
                 ));
             }
-            items.push_str(&redact_str(&line));
+            lines.push(redact_str(&line).into_owned());
         }
+        let (what, limit) = if own {
+            ("older open items of yours", room.own)
+        } else {
+            ("older open items of other reviewers", room.others)
+        };
+        let text = newest("items", what, &lines, limit, &mut cuts);
+        if own {
+            own_size = text.len();
+        } else {
+            others_size = text.len();
+        }
+        items.push_str(heading);
+        items.push_str(&text);
+    }
+    // Before closed items, so that the cap cuts those first.
+    let suppressed: Vec<String> = parts
+        .suppressed
+        .iter()
+        .map(|point| {
+            redact_str(&format!(
+                "- [{}] {} {} Note: {}",
+                point.fingerprint,
+                point.place,
+                point.title,
+                point.note.replace('\n', " ")
+            ))
+            .into_owned()
+        })
+        .collect();
+    if !suppressed.is_empty() {
+        let text = newest(
+            "items",
+            "older suppressions",
+            &suppressed,
+            limits.items.saturating_sub(items.len()),
+            &mut cuts,
+        );
+        items.push_str("Closed as wrong; do not raise these again:\n");
+        items.push_str(&text);
     }
     let closed: Vec<String> = parts
         .closed
@@ -371,12 +452,16 @@ fn render(parts: &Parts<'_>, limits: &Limits, room: Room) -> Rendered {
         closed: closed_size,
         activity: activity.len(),
         changes: changed.len(),
+        others: others_size,
+        own: own_size,
     }
 }
 
 /// Builds the body. Over the cap, the oldest activity goes first, then the
-/// diffs of the largest files, then the oldest closed items. Open items and
-/// the first 2 KiB of the latest request always stay.
+/// diffs of the largest files, then the oldest closed items, then the open
+/// items of other followers, then the detail of open items, then this
+/// follower's oldest open items. The first 2 KiB of the latest request
+/// always stay.
 pub fn build(parts: &Parts<'_>, limits: &Limits) -> Built {
     // Room for the mark of a cut.
     const MARK: usize = 128;
@@ -384,9 +469,12 @@ pub fn build(parts: &Parts<'_>, limits: &Limits) -> Built {
         closed: limits.items,
         activity: limits.activity,
         changes: limits.changes,
+        others: usize::MAX,
+        carry: true,
+        own: usize::MAX,
     };
     let mut rendered = render(parts, limits, room);
-    for step in 0..3 {
+    for step in 0..6 {
         let Some(excess) = rendered
             .text
             .len()
@@ -399,7 +487,10 @@ pub fn build(parts: &Parts<'_>, limits: &Limits) -> Built {
         match step {
             0 => room.activity = lower(rendered.activity),
             1 => room.changes = lower(rendered.changes),
-            _ => room.closed = lower(rendered.closed),
+            2 => room.closed = lower(rendered.closed),
+            3 => room.others = lower(rendered.others),
+            4 => room.carry = false,
+            _ => room.own = lower(rendered.own),
         }
         rendered = render(parts, limits, room);
     }
@@ -425,6 +516,7 @@ mod tests {
             detail: "The cache is not cleared\non a price change.".to_owned(),
             quote: "cache.get(id)".to_owned(),
             own: true,
+            claimed: false,
         }
     }
 
@@ -445,11 +537,13 @@ mod tests {
             trigger: "a turn ended",
             turn_running: false,
             focus: "general",
-            workspace_root: "/repo",
+            workspace: "the Git repository at /repo",
+            scope: "the whole workspace",
             notes: &[],
             carry: false,
             open: &[],
             closed: &[],
+            suppressed: &[],
             latest_request: Some("add a cache"),
             activity: &[],
             changes: None,
@@ -462,6 +556,7 @@ mod tests {
             open("s-7k2q"),
             Open {
                 own: false,
+                claimed: false,
                 ..open("s-0000")
             },
         ];
@@ -485,6 +580,7 @@ mod tests {
                 notes: &notes,
                 open: &open,
                 closed: &closed,
+                suppressed: &[],
                 activity: &activity,
                 changes: Some(&changes),
                 ..parts()
@@ -556,6 +652,7 @@ mod tests {
         let built = build(
             &Parts {
                 closed: &closed,
+                suppressed: &[],
                 latest_request: Some(&request),
                 activity: &activity,
                 changes: Some(&changes),
@@ -620,6 +717,7 @@ mod tests {
         let all = Parts {
             open: &open,
             closed: &closed,
+            suppressed: &[],
             latest_request: Some(&request),
             activity: &activity,
             changes: Some(&changes),
@@ -655,13 +753,63 @@ mod tests {
         // Still more: closed items go last.
         let third = capped(size - 4000);
         assert_eq!(parts_cut(&third), ["items", "activity", "changes"]);
-        // Open items and the request are whole under any cap.
+        // Under any cap the request stays, and the cut of open items is marked.
         let least = capped(10);
-        for item in &open {
-            assert!(least.text.contains(&format!("- {} ", item.id)));
-        }
+        assert!(
+            least
+                .text
+                .contains("[cut here: 40 older open items of yours are not shown]")
+        );
         assert!(least.text.contains(&request));
         assert!(!least.text.contains("- s-c"));
+    }
+
+    #[test]
+    fn over_the_cap_open_items_go_last_others_then_detail_then_the_oldest() {
+        let mut open: Vec<Open> = (0..30).map(|n| open(&format!("s-o{n:03}"))).collect();
+        for (n, item) in open.iter_mut().enumerate() {
+            item.own = n < 15;
+            item.detail = "d".repeat(2000);
+        }
+        let all = Parts {
+            carry: true,
+            open: &open,
+            ..parts()
+        };
+        let whole = build(&all, &Limits::default());
+        // A carried detail is cut at 600 bytes.
+        assert!(
+            whole
+                .text
+                .contains(&format!("  Detail: {} [cut]\n", "d".repeat(600)))
+        );
+        let size = whole.text.len();
+        let capped = |total| {
+            let built = build(
+                &all,
+                &Limits {
+                    total,
+                    ..Limits::default()
+                },
+            );
+            assert!(built.text.len() <= total, "{}", built.text.len());
+            built.text
+        };
+        // Other followers' items go first, newest kept.
+        let text = capped(size - 2000);
+        assert!(text.contains("older open items of other reviewers are not shown]"));
+        assert!(text.contains("- s-o029 "));
+        assert!(text.contains("- s-o000 "));
+        assert!(text.contains("  Detail: "));
+        // Then the detail of all.
+        let text = capped(size - 18_000);
+        assert!(!text.contains("  Detail: "));
+        assert!(text.contains("- s-o000 "));
+        // Then this follower's oldest.
+        let text = capped(1200);
+        assert!(text.contains("older open items of yours are not shown]"));
+        assert!(text.contains("- s-o014 "));
+        assert!(!text.contains("- s-o000 "));
     }
 
     #[test]
@@ -704,6 +852,7 @@ mod tests {
                 carry: true,
                 open: &open,
                 closed: &closed,
+                suppressed: &[],
                 latest_request: Some(&request),
                 activity: &activity,
                 changes: Some(&changes),

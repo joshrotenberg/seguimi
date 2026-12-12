@@ -88,7 +88,11 @@ fn a_large_session_is_cut_to_the_cap_and_the_cuts_are_recorded() {
         "Changed and not shown, because seguimi withholds these files: .env\n",
         "## Latest user request\nRename parse_price to parse_amount.",
     ] {
-        assert!(prompt.contains(part), "missing {part:?}");
+        assert!(
+            prompt.contains(part),
+            "missing {part:?} in\n{}",
+            &prompt[prompt.find("## Activity").unwrap_or(0)..]
+        );
     }
     assert!(!prompt.contains("assistant: step 00.00 "));
     assert!(!prompt.contains("hunter2"));
@@ -145,7 +149,7 @@ fn a_replaced_transcript_is_read_from_its_last_prompt() {
     for part in [
         "The session's transcript was replaced or rewritten. The activity starts at its last user prompt.\n",
         "## Latest user request\nNow add a size limit.",
-        "## Activity since the last review\nuser: Now add a size limit.\nassistant: Added the limit.\n",
+        "## Activity since the last review\nuser (turn 3): Now add a size limit.\nassistant: Added the limit.\n",
     ] {
         assert!(prompt.contains(part), "missing {part:?} in:\n{prompt}");
     }
@@ -168,17 +172,17 @@ fn a_replaced_transcript_is_read_from_its_last_prompt() {
 #[test]
 fn a_new_conversation_is_told_the_open_items_in_full() {
     let machine = followed();
-    fs::write(machine.repo().join("a.txt"), "one\nparse_price();\n").unwrap();
+    fs::write(machine.repo().join("a.rs"), "one\nparse_price();\n").unwrap();
     machine.say(&[USER, DONE]);
     machine.plan(
         1,
         "reply",
-        &reply_with_item("broken caller", "a.txt", "parse_price();"),
+        &reply_with_item("broken caller", "a.rs", "parse_price();"),
     );
     machine.stop_and_wait();
     let id = machine.text("SELECT id FROM items");
     let line =
-        format!("- {id} [general:broken-caller] a.txt:2 The caller still uses the old name.\n");
+        format!("- {id} [general:broken-caller] a.rs:2 The caller still uses the old name.\n");
     assert!(
         machine
             .run_file(1, "stdin")
@@ -219,7 +223,11 @@ fn a_new_conversation_is_told_the_open_items_in_full() {
     let after = machine.run_file(4, "stdin");
     assert!(
         after.contains(&format!(
-            "## Already raised\nClosed in the last 7 days:\n- {id} [general:broken-caller] a.txt:2 The caller still uses the old name. Closed as wrong by the agent: The caller is generated.\n"
+            "## Already raised\n\
+             Closed as wrong; do not raise these again:\n\
+             - [general:broken-caller] a.rs:2 The caller still uses the old name. Note: The caller is generated.\n\
+             Closed in the last 7 days:\n\
+             - {id} [general:broken-caller] a.rs:2 The caller still uses the old name. Closed as wrong by the agent: The caller is generated.\n"
         )),
         "{after}"
     );
@@ -229,11 +237,16 @@ fn a_new_conversation_is_told_the_open_items_in_full() {
         .unwrap();
     machine.say(&[DONE]);
     machine.stop_and_wait();
+    // The suppression stays after the seven days.
+    let later = machine.run_file(5, "stdin");
     assert!(
-        machine
-            .run_file(5, "stdin")
-            .contains("## Already raised\nNothing is open.\n")
+        later.contains(
+            "## Already raised\nClosed as wrong; do not raise these again:\n\
+             - [general:broken-caller] a.rs:2 The caller still uses the old name. Note: The caller is generated.\n\n"
+        ),
+        "{later}"
     );
+    assert!(!later.contains("Closed in the last 7 days"));
 }
 
 #[test]
@@ -279,11 +292,11 @@ fn recorded_transcripts_of_both_clis_are_filtered() {
     assert_eq!(
         lines(Provider::Claude, "claude-2.1.321.jsonl"),
         [
-            "user: Run the example.",
+            "user (turn 1): Run the example.",
             r#"tool Bash: {"command":"echo one"}"#,
             "result of Bash:\n  one",
             // Sent while the turn was running.
-            "user: Also do this.",
+            "user (turn 2): Also do this.",
             r#"tool mcp__example__lookup: {"key":"a"}"#,
             "result of mcp__example__lookup:\n  two\n  three",
             r#"tool Bash: {"command":"echo denied"}"#,
@@ -291,23 +304,23 @@ fn recorded_transcripts_of_both_clis_are_filtered() {
             "assistant: Done.",
             // A reminder that the host wrote as the user is not here.
             "assistant: API error.",
-            "user: Prompt from a program.",
+            "user (turn 3): Prompt from a program.",
             r#"tool Bash: {"command":"sleep 60"}"#,
             "user: (interrupted the turn)",
-            "user: Try again.",
+            "user (turn 4): Try again.",
             "user: (interrupted the turn)",
         ]
     );
     assert_eq!(
         lines(Provider::Codex, "codex-0.167.0.jsonl"),
         [
-            "user: first prompt",
+            "user (turn 1): first prompt",
             r#"tool exec_command: {"cmd":"echo fixture"}"#,
             "result of exec_command (exit 0):\n  fixture",
             "tool apply_patch: *** Begin Patch\n*** Add File: fixture.txt\n+fixture\n*** End Patch",
             "result of apply_patch:\n  unsupported custom tool call: apply_patch",
             "assistant: fixture answer",
-            "user: interrupted prompt",
+            "user (turn 2): interrupted prompt",
         ]
     );
 }

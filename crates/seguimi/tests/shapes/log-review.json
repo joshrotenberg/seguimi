@@ -1,0 +1,62 @@
+{
+  "coverage": {
+    "commands": "string",
+    "level": "string",
+    "reason": "string"
+  },
+  "cuts": "null",
+  "ended_at": "number",
+  "events": [
+    {
+      "at": "number",
+      "data": {
+        "kind": "string",
+        "regression_of": "null"
+      },
+      "follower_id": "string",
+      "id": "number",
+      "item_id": "string",
+      "kind": "string",
+      "review_id": "string"
+    }
+  ],
+  "failure": "null",
+  "focus": "string",
+  "follower_id": "string",
+  "fresh": "bool",
+  "id": "string",
+  "input_bytes": "number",
+  "model": "null",
+  "more": "bool",
+  "outcome": "string",
+  "reply": {
+    "coverage": {
+      "commands": "string",
+      "level": "string",
+      "reason": "string"
+    },
+    "items": [
+      {
+        "detail": "string",
+        "fingerprint": "string",
+        "kind": "string",
+        "location": {
+          "file": "string",
+          "heading": "null",
+          "line": "number",
+          "turn": "null"
+        },
+        "quote": "string",
+        "title": "string"
+      }
+    ],
+    "more": "bool",
+    "results": [
+      "empty"
+    ]
+  },
+  "reviewer": "string",
+  "started_at": "number",
+  "suppressed": "number",
+  "warnings": "null"
+}

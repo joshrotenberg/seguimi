@@ -126,6 +126,111 @@ pub fn host() -> Option<Identity> {
 }
 
 /// True while the process with this identity exists.
+/// The command line of a process, when the system shows it.
+#[cfg(target_os = "macos")]
+pub fn args(pid: u32) -> Option<Vec<String>> {
+    let mut size: libc::size_t = 0;
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.try_into().ok()?];
+    // SAFETY: a null buffer asks for the size only.
+    if unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let mut buffer = vec![0u8; size];
+    // SAFETY: the buffer has the size the kernel asked for.
+    if unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    buffer.truncate(size);
+    // argc, the executable path, padding, then argc strings.
+    let count = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
+    let mut rest = &buffer[4..];
+    let path_end = rest.iter().position(|byte| *byte == 0)?;
+    rest = &rest[path_end..];
+    let start = rest.iter().position(|byte| *byte != 0)?;
+    rest = &rest[start..];
+    Some(
+        rest.split(|byte| *byte == 0)
+            .take(usize::try_from(count).ok()?)
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn args(pid: u32) -> Option<Vec<String>> {
+    let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(
+        line.split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect(),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn args(_: u32) -> Option<Vec<String>> {
+    None
+}
+
+/// Codex options that take a value as the next argument.
+const CODEX_VALUE_OPTIONS: &[&str] = &[
+    "-c",
+    "--config",
+    "-m",
+    "--model",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-a",
+    "--ask-for-approval",
+    "-C",
+    "--cd",
+    "-i",
+    "--image",
+    "--enable",
+    "--disable",
+    "--add-dir",
+    "--local-provider",
+];
+
+/// Whether a host command line runs without a person: `claude -p` or
+/// `codex exec`. `codex` is the host when `codex` is true.
+pub fn headless(codex: bool, args: &[String]) -> bool {
+    let mut rest = args.iter().skip(1);
+    if !codex {
+        return rest.any(|arg| arg == "-p" || arg == "--print");
+    }
+    while let Some(arg) = rest.next() {
+        if CODEX_VALUE_OPTIONS.contains(&arg.as_str()) {
+            rest.next();
+        } else if !arg.starts_with('-') {
+            return arg == "exec" || arg == "e";
+        }
+    }
+    false
+}
+
 pub fn live(identity: Identity) -> bool {
     inspect(identity.pid).is_some_and(|process| process.identity == identity)
 }
@@ -133,6 +238,26 @@ pub fn live(identity: Identity) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn args_of_this_process_and_headless_command_lines() {
+        let args = args(std::process::id()).unwrap();
+        assert_eq!(args, std::env::args().collect::<Vec<_>>());
+        let line = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert!(headless(false, &line("claude -p hello")));
+        assert!(headless(false, &line("claude --model haiku --print hi")));
+        assert!(!headless(false, &line("claude")));
+        assert!(!headless(false, &line("claude --resume x")));
+        assert!(headless(true, &line("codex exec do-it")));
+        assert!(headless(
+            true,
+            &line("codex -c a=b --no-alt-screen exec do-it")
+        ));
+        assert!(!headless(true, &line("node /opt/codex e hi")));
+        assert!(!headless(true, &line("codex -p work")));
+        assert!(!headless(true, &line("codex resume")));
+        assert!(!headless(true, &line("codex")));
+    }
 
     #[test]
     fn this_process_is_live_and_has_a_host() {

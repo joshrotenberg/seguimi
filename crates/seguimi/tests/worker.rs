@@ -66,18 +66,17 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     machine.stop_and_wait();
 
     assert_eq!(review(&machine), ("items".into(), None, None));
-    let (title, kind, place, quote, fingerprint, state, severity): (
+    let (title, kind, place, quote, fingerprint, state): (
         String,
         String,
         String,
         String,
         String,
         String,
-        Option<String>,
     ) = machine
         .db()
         .query_row(
-            "SELECT title, kind, location_json, quote, fingerprint, state, severity FROM items",
+            "SELECT title, kind, location_json, quote, fingerprint, state FROM items",
             [],
             |row| {
                 Ok((
@@ -87,7 +86,6 @@ fn a_turn_end_becomes_a_review_and_an_item() {
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
-                    row.get(6)?,
                 ))
             },
         )
@@ -97,7 +95,6 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     assert_eq!(place, r#"{"file":"src/order.rs","line":2}"#);
     assert_eq!(quote, "parse_price();");
     assert_eq!(fingerprint, "general:broken-caller");
-    assert_eq!(severity, None);
     assert_eq!(
         machine.text("SELECT state FROM requests"),
         "done".to_owned()
@@ -112,7 +109,7 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     assert!(prompt.starts_with("seguimi reviewer."));
     for part in [
         "## Latest user request\nRename parse_price to parse_amount.",
-        "user: Rename parse_price to parse_amount.",
+        "user (turn 1): Rename parse_price to parse_amount.",
         "tool Edit: src/price.rs (-0 +0 lines)",
         "Changed and not shown, because seguimi withholds these files: .env\n",
         "assistant: Renamed it.",
@@ -131,6 +128,16 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     assert!(env.contains("SEGUIMI_REVIEWER_DEPTH=1"));
     assert!(!env.contains("MY_SECRET_TOKEN"));
     assert!(!env.contains("SEGUIMI_STATE_DIR"));
+    // Codex runs in its own home, which links only the user's login.
+    let home = machine.state().join("codex-home");
+    assert!(
+        env.contains(&format!("CODEX_HOME={}\n", home.display())),
+        "{env}"
+    );
+    assert_eq!(
+        fs::read_link(home.join("auth.json")).unwrap(),
+        machine.dir.path().join(".codex/auth.json")
+    );
     assert!(machine.run_file(1, "schema").contains(r#""fingerprint""#));
 
     // The checkpoint moved, so the same turn end again is not reviewed twice.
@@ -484,6 +491,78 @@ fn a_follower_keeps_one_reviewer_conversation() {
         machine.count("SELECT reviews_since_fresh FROM followers"),
         1
     );
+}
+
+fn config(machine: &Machine, text: &str) {
+    let dir = machine.dir.path().join(".config/seguimi");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.toml"), text).unwrap();
+}
+
+#[test]
+fn a_conversation_is_replaced_before_its_input_passes_fresh_after_kib() {
+    let machine = renamed();
+    // Room for one more full review of 80 KiB: 20 KiB.
+    config(&machine, "[defaults]\nfresh_after_kib = 100\n");
+    assert_eq!(turn(&machine), (1, "empty".into()));
+    assert_eq!(
+        machine.count("SELECT input_bytes FROM reviewer_sessions"),
+        machine.count("SELECT input_bytes FROM reviews")
+    );
+    machine
+        .db()
+        .execute("UPDATE reviewer_sessions SET input_bytes = 20 * 1024", [])
+        .unwrap();
+    assert_eq!(turn(&machine), (0, "empty".into()));
+    machine
+        .db()
+        .execute(
+            "UPDATE reviewer_sessions SET input_bytes = 20 * 1024 + 1",
+            [],
+        )
+        .unwrap();
+    assert_eq!(turn(&machine), (1, "empty".into()));
+    assert_eq!(machine.run_file(3, "resume").trim(), "");
+}
+
+#[test]
+fn the_input_stays_under_max_input_kib_with_a_full_backlog() {
+    let machine = renamed();
+    config(&machine, "[budget]\nmax_input_kib = 8\n");
+    let (workspace, follower) = machine
+        .db()
+        .query_row("SELECT workspace_id, id FROM followers", [], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap();
+    // Thirty open items of this follower and thirty of another one, each
+    // with a long detail.
+    let db = machine.db();
+    for n in 0..60 {
+        let owner = if n < 30 {
+            Some(follower.as_str())
+        } else {
+            None
+        };
+        db.execute(
+            "INSERT INTO items (id, workspace_id, follower_id, review_id, focus, kind, rank, title,
+               detail, location_kind, location_json, quote, fingerprint, snippet_hash, state,
+               created_at)
+             VALUES (?1, ?2, ?3, 'r', 'general', 'finding', 1, 'A point that is open.', ?4,
+               'line', '{\"file\":\"src/order.rs\",\"line\":2}', 'parse_price();', ?1, ?1,
+               'open', ?5)",
+            rusqlite::params![format!("s-b{n:03}"), workspace, owner, "d".repeat(1200), n],
+        )
+        .unwrap();
+    }
+    assert_eq!(turn(&machine), (1, "empty".into()));
+    let input = machine.run_file(1, "stdin");
+    assert!(input.len() <= 8 * 1024, "{}", input.len());
+    assert!(
+        input.contains("older open items of other reviewers are not shown]"),
+        "{input}"
+    );
+    assert!(input.contains("- s-b029 "), "{input}");
 }
 
 #[test]

@@ -85,18 +85,74 @@ pub fn upsert(conn: &Connection, seen: &Seen<'_>, now: i64) -> rusqlite::Result<
     Ok(())
 }
 
-/// Counts one tool call of the session since its last review.
-pub fn count_tool_call(
+/// Marks a session that runs without a person.
+pub fn mark_headless(
     conn: &Connection,
     provider: Provider,
     session_id: &str,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE sessions SET tool_calls_since_review = tool_calls_since_review + 1
-         WHERE provider = ?1 AND session_id = ?2",
+        "UPDATE sessions SET headless = 1 WHERE provider = ?1 AND session_id = ?2",
         params![provider.as_str(), session_id],
     )?;
     Ok(())
+}
+
+/// Counts one tool call of the session since its last review.
+/// seguimi's own calls count only toward telling a turn that did nothing
+/// else. Returns the session's tool calls since its last review.
+pub fn count_tool_call(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+    own: bool,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "UPDATE sessions SET
+           tool_calls_since_review = tool_calls_since_review + (1 - ?3),
+           turn_tool_calls = turn_tool_calls + (1 - ?3),
+           turn_own_calls = turn_own_calls + ?3
+         WHERE provider = ?1 AND session_id = ?2
+         RETURNING tool_calls_since_review",
+        params![provider.as_str(), session_id, own],
+        |row| row.get(0),
+    )
+}
+
+/// Starts a turn with a user prompt: its counts begin at zero, and the
+/// prompt is counted.
+pub fn start_turn(conn: &Connection, provider: Provider, session_id: &str) -> rusqlite::Result<()> {
+    reset_turn(conn, provider, session_id, 1)
+}
+
+/// Sets the counts of the turn to zero and adds `prompts` to the prompts of
+/// the session.
+fn reset_turn(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+    prompts: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE sessions SET turn_tool_calls = 0, turn_own_calls = 0, prompts = prompts + ?3
+         WHERE provider = ?1 AND session_id = ?2",
+        params![provider.as_str(), session_id, prompts],
+    )?;
+    Ok(())
+}
+
+/// Ends a turn. Returns false for a turn whose only tool calls were
+/// seguimi's own, such as closing items, which needs no review.
+pub fn end_turn(conn: &Connection, provider: Provider, session_id: &str) -> rusqlite::Result<bool> {
+    let (work, own): (i64, i64) = conn.query_row(
+        "SELECT turn_tool_calls, turn_own_calls FROM sessions
+         WHERE provider = ?1 AND session_id = ?2",
+        params![provider.as_str(), session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    // A stop is not a prompt: reminders count user turns.
+    reset_turn(conn, provider, session_id, 0)?;
+    Ok(work > 0 || own == 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

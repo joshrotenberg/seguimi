@@ -22,6 +22,22 @@ const WITHHELD: [&str; 11] = [
     "**/id_ed25519*",
 ];
 
+/// Whether a path is one of the files never shown, by its name: the same
+/// files as [`WITHHELD`].
+pub fn withheld_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name == ".env"
+        || name.starts_with(".env.")
+        || name == ".envrc"
+        || (name.contains("key") && name.ends_with(".pem"))
+        || [".key", ".p12", ".pfx", ".kdbx"]
+            .iter()
+            .any(|end| name.ends_with(end))
+        || ["id_rsa", "id_ecdsa", "id_ed25519"]
+            .iter()
+            .any(|start| name.starts_with(start))
+}
+
 const MAX_NEW_FILES: usize = 20;
 const MAX_NEW_FILE_BYTES: u64 = 64 * 1024;
 const MAX_WITHHELD_NAMES: usize = 20;
@@ -182,36 +198,121 @@ pub fn since(root: &Path, checkpoint: Option<&str>, private: &[String]) -> Optio
         (None, _) => head.clone(),
     };
     if let Some(base) = &base {
-        if head.as_ref() != Some(base) {
-            changes.commits = text(git::run(
-                root,
-                &[
-                    "log",
-                    "--oneline",
-                    "--no-decorate",
-                    "-n",
-                    "20",
-                    &format!("{base}..HEAD"),
-                ],
-            ));
-        }
-        changes.stat = text(run(
+        range(
             root,
-            &["diff", "--stat=120", "--no-ext-diff", "--no-textconv", base],
+            &mut changes,
+            base,
+            None,
+            head.as_deref(),
             &spec,
-        ));
-        changes.files = files(&text(run(
-            root,
-            &["diff", "--no-color", "--no-ext-diff", "--no-textconv", base],
-            &spec,
-        )));
-        changes.withheld = names(run(
-            root,
-            &["diff", "--name-only", "--no-ext-diff", "-z", base],
             &hidden,
+        );
+    }
+    add_untracked(root, &mut changes, &spec, &hidden);
+    finish(changes)
+}
+
+/// What a one-off review covers: the commits after `base` up to `tip`, or
+/// with no tip the working tree against `base` and new files. `only`
+/// narrows it to the files that match a glob.
+pub fn scoped(
+    root: &Path,
+    base: &str,
+    tip: Option<&str>,
+    only: Option<&str>,
+    private: &[String],
+) -> Option<Changes> {
+    let mut spec = pathspec(private, false);
+    if let Some(glob) = only {
+        // In place of ".", which selects everything.
+        spec[1] = format!(":(glob){glob}");
+    }
+    let hidden = pathspec(private, true);
+    let mut changes = Changes::default();
+    let head = git::head(root);
+    range(
+        root,
+        &mut changes,
+        base,
+        tip,
+        head.as_deref(),
+        &spec,
+        &hidden,
+    );
+    if tip.is_none() {
+        add_untracked(root, &mut changes, &spec, &hidden);
+    }
+    finish(changes)
+}
+
+/// The tracked files that match a glob, at most `limit`, and how many
+/// there are.
+pub fn matching(root: &Path, glob: &str, private: &[String], limit: usize) -> (Vec<String>, usize) {
+    let mut spec = pathspec(private, false);
+    spec[1] = format!(":(glob){glob}");
+    let mut names = names(run(root, &["ls-files", "-z"], &spec));
+    names.extend(untracked(root, &spec));
+    let total = names.len();
+    names.truncate(limit);
+    (names, total)
+}
+
+/// Commits from `base` to `tip` (HEAD when none), and the diff from `base`
+/// to `tip`, or to the working tree when there is no tip.
+fn range(
+    root: &Path,
+    changes: &mut Changes,
+    base: &str,
+    tip: Option<&str>,
+    head: Option<&str>,
+    spec: &[String],
+    hidden: &[String],
+) {
+    let end = tip.or(head);
+    if end.is_some_and(|end| end != base) {
+        let end = end.unwrap_or("HEAD");
+        changes.commits = text(git::run(
+            root,
+            &[
+                "log",
+                "--oneline",
+                "--no-decorate",
+                "-n",
+                "20",
+                &format!("{base}..{end}"),
+            ],
         ));
     }
-    for (index, name) in untracked(root, &spec).iter().enumerate() {
+    let ends: Vec<&str> = std::iter::once(base).chain(tip).collect();
+    let with = |args: &[&str]| -> Vec<String> {
+        args.iter()
+            .copied()
+            .chain(ends.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let args = with(&["diff", "--stat=120", "--no-ext-diff", "--no-textconv"]);
+    changes.stat = text(run(
+        root,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        spec,
+    ));
+    let args = with(&["diff", "--no-color", "--no-ext-diff", "--no-textconv"]);
+    changes.files = files(&text(run(
+        root,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        spec,
+    )));
+    let args = with(&["diff", "--name-only", "--no-ext-diff", "-z"]);
+    changes.withheld = names(run(
+        root,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        hidden,
+    ));
+}
+
+fn add_untracked(root: &Path, changes: &mut Changes, spec: &[String], hidden: &[String]) {
+    for (index, name) in untracked(root, spec).iter().enumerate() {
         let path = root.join(name);
         let content = (index < MAX_NEW_FILES)
             .then(|| fs::metadata(&path).ok())
@@ -227,12 +328,15 @@ pub fn since(root: &Path, checkpoint: Option<&str>, private: &[String]) -> Optio
             },
         });
     }
-    changes.withheld.extend(untracked(root, &hidden));
+    changes.withheld.extend(untracked(root, hidden));
     if changes.withheld.len() > MAX_WITHHELD_NAMES {
         let more = changes.withheld.len() - MAX_WITHHELD_NAMES;
         changes.withheld.truncate(MAX_WITHHELD_NAMES);
         changes.withheld.push(format!("and {more} more"));
     }
+}
+
+fn finish(changes: Changes) -> Option<Changes> {
     let empty =
         changes.commits.is_empty() && changes.files.is_empty() && changes.withheld.is_empty();
     (!empty).then_some(changes)

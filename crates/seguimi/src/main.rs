@@ -1,10 +1,16 @@
 //! The seguimi binary: the host hook, the worker and the commands.
 
+mod controls;
+mod doctor;
 mod follow;
 mod hook;
 mod items;
+mod log;
 mod mcp;
+mod oneoff;
 mod plugin;
+mod stats;
+mod status;
 mod worker;
 
 use std::process::ExitCode;
@@ -51,17 +57,49 @@ enum Command {
     Worker(worker::Args),
     /// Add a reviewer to the session this command runs in.
     Follow(follow::Args),
+    /// Stop the reviewers of the session this command runs in.
+    Unfollow(controls::Target),
+    /// Pause the reviewers of the session this command runs in.
+    Pause(controls::PauseArgs),
+    /// Resume paused reviewers of the session this command runs in.
+    Resume(controls::Target),
+    /// Run one review of the session this command runs in, outside any
+    /// follower.
+    ReviewNow(oneoff::Args),
     /// List review items of this repository.
     Items(items::ListArgs),
     /// Show one review item.
     Item(items::ItemArgs),
     /// Close a review item with a reason.
     Close(items::CloseArgs),
+    /// Show an item only on the branch it was raised on, or on every branch.
+    Scope(items::ScopeArgs),
+    /// Add a tag to an item, or remove it.
+    Tag(items::TagArgs),
+    /// List points closed as wrong, which reviewers may not raise again.
+    Suppressions(items::SuppressionsArgs),
+    /// Let a suppressed point be raised again. Not from inside a session.
+    Unsuppress(items::UnsuppressArgs),
+    /// Show what happened: follows, reviews, items raised and closed.
+    Log(log::Args),
+    /// Show followers, the worker, the queue and the review budget.
+    Status(status::Args),
+    /// Count reviews and what became of their items, per focus and reviewer.
+    Stats(stats::Args),
+    /// Check what seguimi needs on this machine: the CLIs, sign-in, the
+    /// sandbox, the database and the host plugins.
+    Doctor(doctor::Args),
     /// Serve the session tools over stdio.
     Mcp,
     /// Set seguimi up on this machine.
     #[command(subcommand)]
     Plugin(plugin::PluginCommand),
+}
+
+/// Whether this process runs inside a reviewer.
+fn in_reviewer() -> bool {
+    std::env::var("SEGUIMI_REVIEWER_DEPTH")
+        .is_ok_and(|depth| depth.parse::<u32>().is_ok_and(|depth| depth > 0))
 }
 
 fn state_dir() -> Result<std::path::PathBuf> {
@@ -98,9 +136,21 @@ fn main() -> ExitCode {
         }
         Command::Worker(args) => worker::run(&args),
         Command::Follow(args) => follow::run(&args),
+        Command::Unfollow(target) => controls::run_unfollow(&target),
+        Command::Pause(args) => controls::run_pause(&args),
+        Command::Resume(target) => controls::run_resume(&target),
+        Command::ReviewNow(args) => oneoff::run(&args),
         Command::Items(args) => items::run_list(&args),
         Command::Item(args) => items::run_item(&args),
         Command::Close(args) => items::run_close(&args),
+        Command::Scope(args) => items::run_scope(&args),
+        Command::Tag(args) => items::run_tag(&args),
+        Command::Suppressions(args) => items::run_suppressions(&args),
+        Command::Unsuppress(args) => items::run_unsuppress(&args),
+        Command::Log(args) => log::run(&args),
+        Command::Status(args) => status::run(&args),
+        Command::Stats(args) => stats::run(&args),
+        Command::Doctor(args) => doctor::run(&args),
         Command::Mcp => mcp::run(),
         Command::Plugin(command) => plugin::run(&command),
     };

@@ -196,6 +196,8 @@ impl Machine {
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("XDG_STATE_HOME")
             .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("SEGUIMI_CONFIG_DIR")
             .env_remove("SEGUIMI_REVIEWER_DEPTH")
             .env_remove("SEGUIMI_DISABLE");
         for (name, value) in &self.env {
@@ -268,12 +270,11 @@ pub fn run_with_stdin(mut command: Command, stdin: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    // A hook may exit without reading its input, as in a reviewer session.
+    let written = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    if let Err(error) = written {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
     child.wait_with_output().unwrap()
 }
 

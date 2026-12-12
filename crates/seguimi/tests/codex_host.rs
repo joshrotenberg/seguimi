@@ -37,7 +37,7 @@ fn renamed() -> Machine {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "[seguimi] following: claude reviewer, general focus.\n"
+        "[seguimi] following: claude reviewer, general focus. seguimi unfollow to stop.\n"
     );
     fs::write(
         machine.repo().join("src/price.rs"),
@@ -79,7 +79,7 @@ fn a_codex_turn_is_reviewed_by_claude_and_the_item_is_delivered() {
     let prompt = machine.run_file_of("claude", 1, "stdin");
     for part in [
         "## Latest user request\nRename parse_price to parse_amount.",
-        "user: Rename parse_price to parse_amount.",
+        "user (turn 1): Rename parse_price to parse_amount.",
         "tool apply_patch: update src/price.rs (+1 -1 lines)",
         "result of apply_patch (exit 0):\n  Success.\n  line 2\n  line 3\n  line 4\n  line 5\n  [1 more lines cut]",
         "Trigger: a turn ended. The turn has ended. Focus: general.",
