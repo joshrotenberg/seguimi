@@ -246,10 +246,23 @@ pub fn run_list(args: &ListArgs) -> Result<()> {
     Ok(())
 }
 
+/// The item as text, with its detail cut at its workspace's
+/// `delivery.detail_max_bytes`.
+pub fn text_of(conn: &Connection, item: &Detail) -> Result<String> {
+    let workspace: String = conn.query_row(
+        "SELECT workspace_id FROM items WHERE id = ?1",
+        [&item.summary.id],
+        |row| row.get(0),
+    )?;
+    let settings =
+        seguimi_core::workspace::settings(conn, seguimi_core::config::dir().as_deref(), &workspace);
+    Ok(item.text_within(settings.detail_max_bytes.max(0) as usize))
+}
+
 pub fn run_item(args: &ItemArgs) -> Result<()> {
     let db = open(&crate::state_dir()?)?;
     let item = get(db.conn(), &args.id)?;
-    print(args.json, json!(item), &item.text());
+    print(args.json, json!(item), &text_of(db.conn(), &item)?);
     Ok(())
 }
 

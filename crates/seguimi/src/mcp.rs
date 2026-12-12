@@ -233,7 +233,7 @@ fn router(state_dir: PathBuf) -> McpRouter {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .insert(item.summary.id.clone(), ids::now_ms());
-                    Ok((item.text(), json!(item)))
+                    Ok((items::text_of(db.conn(), &item)?, json!(item)))
                 })())
             }
         })
