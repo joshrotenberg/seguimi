@@ -1,0 +1,15 @@
+[package]
+name = "seguimi-harness"
+description = "Drives real Claude Code sessions in tmux against a build of seguimi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+clap.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

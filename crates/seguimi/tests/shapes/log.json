@@ -1,0 +1,17 @@
+{
+  "events": [
+    {
+      "at": "number",
+      "data": {
+        "focus": "string",
+        "gate": "bool",
+        "reviewer": "string"
+      },
+      "follower_id": "string",
+      "id": "number",
+      "item_id": "null",
+      "kind": "string",
+      "review_id": "null"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+[package]
+name = "seguimi-core"
+description = "Queue, database and reviewer logic for seguimi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+claude-wrapper.workspace = true
+codex-wrapper.workspace = true
+memchr.workspace = true
+toml.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+ulid.workspace = true
+uuid.workspace = true
+which.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
