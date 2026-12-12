@@ -24,7 +24,7 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi-core/src/focus.rs` | Focus presets and their text, auto choice from changed files, checks on caller focus text |
 | `crates/seguimi-core/src/oneoff.rs` | One-off reviews: scopes, what a request carries, and its status |
 | `crates/seguimi-core/src/delivery.rs` | The only writer of hook output: item lines and their delivery records |
-| `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a Codex or Claude reviewer under the fixed policy, and the import of Claude deny rules |
+| `crates/seguimi-core/src/reviewer.rs`, `reviewer/` | Starting a Codex or Claude reviewer under the fixed policy, the Codex reviewer's own home (`codex-home` in the state directory, with the user's `auth.json` linked in), and the import of Claude deny rules |
 | `crates/seguimi/src/controls.rs` | `unfollow`, `pause`, `resume` for CLI and MCP |
 | `crates/seguimi/src/oneoff.rs` | `review-now` and MCP `review_now`, with the wait |
 | `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands |
@@ -34,6 +34,7 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi/tests/fakes/` | The fake `codex` and `claude` that integration tests put on `PATH` |
 | `crates/seguimi/tests/`, `tests/payloads/` | Integration tests through the binary, with recorded hook payloads |
 | `crates/seguimi/tests/fixtures/` | Fake reviewer CLI and transcripts of the previous build |
+| `harness/` | `seguimi-harness`: drives real Claude Code sessions in a private tmux server against a seguimi build, with scratch state under `target/harness/<run>/`. Runs only with `--yes`, by the lead session |
 
 ## Checks
 

@@ -131,6 +131,16 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     assert!(env.contains("SEGUIMI_REVIEWER_DEPTH=1"));
     assert!(!env.contains("MY_SECRET_TOKEN"));
     assert!(!env.contains("SEGUIMI_STATE_DIR"));
+    // Codex runs in its own home, which links only the user's login.
+    let home = machine.state().join("codex-home");
+    assert!(
+        env.contains(&format!("CODEX_HOME={}\n", home.display())),
+        "{env}"
+    );
+    assert_eq!(
+        fs::read_link(home.join("auth.json")).unwrap(),
+        machine.dir.path().join(".codex/auth.json")
+    );
     assert!(machine.run_file(1, "schema").contains(r#""fingerprint""#));
 
     // The checkpoint moved, so the same turn end again is not reviewed twice.

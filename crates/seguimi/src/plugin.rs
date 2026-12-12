@@ -21,7 +21,7 @@ const MARKETPLACE: &str = "seguimi-local";
 const PLUGIN: &str = "seguimi@seguimi-local";
 const DESCRIPTION: &str = "Follow a coding session with an independent reviewer.";
 /// The host events that seguimi handles.
-const EVENTS: [&str; 3] = ["SessionStart", "UserPromptSubmit", "Stop"];
+const EVENTS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"];
 /// The most of a settings file that is read to look for a setup by hand.
 const SETTINGS_LIMIT: u64 = 64 * 1024 * 1024;
 
