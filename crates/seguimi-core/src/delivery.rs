@@ -499,6 +499,25 @@ pub fn post_tool(
 }
 
 /// The last line of a blocked stop.
+/// When an item was last shown to a session, or to any session when the
+/// session is not known.
+pub fn last_shown(
+    conn: &Connection,
+    item_id: &str,
+    session: Option<(Provider, &str)>,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT max(delivered_at) FROM deliveries
+         WHERE item_id = ?1 AND (?2 IS NULL OR (provider = ?2 AND session_id = ?3))",
+        params![
+            item_id,
+            session.map(|(provider, _)| provider.as_str()),
+            session.map(|(_, id)| id)
+        ],
+        |row| row.get(0),
+    )
+}
+
 pub const GATE_ASK: &str = "Fix or close these before ending the turn.";
 
 /// Why a Claude `Stop` hook blocks the stop, if it does: the open findings
