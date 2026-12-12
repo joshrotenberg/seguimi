@@ -1,0 +1,59 @@
+{
+  "budget": {
+    "global": {
+      "cap": "number",
+      "left": "number"
+    },
+    "workspaces": [
+      {
+        "cap": "number",
+        "id": "string",
+        "left": "number",
+        "root": "string"
+      }
+    ]
+  },
+  "followers": [
+    {
+      "auto": "bool",
+      "focus": "string",
+      "gate": "bool",
+      "id": "string",
+      "label": "null",
+      "last_review": {
+        "at": "number",
+        "failure": "null",
+        "id": "string",
+        "outcome": "string"
+      },
+      "next": {
+        "at": "number",
+        "held": "string"
+      },
+      "open": {
+        "findings": "number",
+        "notes": "number"
+      },
+      "reviewer": "string",
+      "session": "string",
+      "state": "string",
+      "suppressions": "number",
+      "trigger_tools": "number",
+      "workspace": {
+        "id": "string",
+        "kind": "string",
+        "root": "string"
+      }
+    }
+  ],
+  "queue": {
+    "due": "number",
+    "queued": "number",
+    "running": "number"
+  },
+  "session": "string",
+  "worker": {
+    "pid": "null",
+    "reviewing": "bool"
+  }
+}

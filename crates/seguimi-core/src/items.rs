@@ -9,13 +9,13 @@ use std::{
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{input::body, prompt::MAX_ITEMS, text::head};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Reply {
     pub items: Vec<Raised>,
     pub results: Vec<Checked>,
@@ -24,14 +24,14 @@ pub struct Reply {
 }
 
 /// The reviewer's answer about one of its follower's open items.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Checked {
     pub id: String,
     pub status: Status,
     pub evidence: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     StillOpen,
@@ -39,7 +39,7 @@ pub enum Status {
     CantTell,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Raised {
     pub kind: Kind,
     pub title: String,
@@ -49,14 +49,14 @@ pub struct Raised {
     pub fingerprint: String,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Finding,
     Note,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Location {
     pub file: Option<String>,
     pub line: Option<i64>,
@@ -64,7 +64,7 @@ pub struct Location {
     pub turn: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Coverage {
     pub level: String,
     pub reason: String,
@@ -352,6 +352,23 @@ pub fn apply(
                 regression_of,
             ],
         )?;
+        crate::events::record(
+            conn,
+            now,
+            "raised",
+            crate::events::About {
+                follower: target.follower_id,
+                item: Some(&id),
+                review: Some(target.review_id),
+            },
+            serde_json::json!({
+                "kind": match item.kind {
+                    Kind::Finding => "finding",
+                    Kind::Note => "note",
+                },
+                "regression_of": regression_of,
+            }),
+        )?;
         let mut scopes = vec![
             ("workspace", target.workspace_id.to_owned()),
             ("focus", target.focus.to_owned()),
@@ -463,12 +480,26 @@ pub fn settle(
         }
     }
     let close = |id: &str, reason: &str, note: Option<&str>, evidence: Option<&str>| {
-        conn.execute(
+        let closed = conn.execute(
             "UPDATE items SET state = 'closed', close_reason = ?2, closed_by = 'reviewer',
                close_note = ?3, close_evidence = ?4, closed_at = ?5
              WHERE id = ?1 AND state = 'open'",
             params![id, reason, note, evidence, now],
-        )
+        )?;
+        if closed == 1 {
+            crate::events::record(
+                conn,
+                now,
+                "closed",
+                crate::events::About {
+                    item: Some(id),
+                    review: Some(target.review_id),
+                    ..Default::default()
+                },
+                serde_json::json!({"reason": reason, "by": "reviewer", "note": note}),
+            )?;
+        }
+        Ok::<_, rusqlite::Error>(closed)
     };
     for (id, location, quote) in &open {
         let answer = answers.get(id.as_str());
@@ -659,6 +690,13 @@ pub fn unsuppress(conn: &Connection, id: &str, now: i64) -> rusqlite::Result<Res
         params![id, now],
     )?;
     if removed == 1 {
+        crate::events::record(
+            conn,
+            now,
+            "unsuppressed",
+            crate::events::About::default(),
+            serde_json::json!({"suppression": id}),
+        )?;
         return Ok(Ok(()));
     }
     let exists: bool = conn.query_row(
@@ -1098,6 +1136,13 @@ fn after_close(
                 "UPDATE followers SET wrong_streak = wrong_streak + 1 WHERE id = ?1",
                 [follower],
             )?;
+            crate::events::record(
+                conn,
+                now,
+                "suppressed",
+                crate::events::About::item(id),
+                serde_json::json!({"suppression": suppression}),
+            )?;
         }
         "fixed" => end_wrong_run(conn, follower.as_deref(), now)?,
         _ => {}
@@ -1167,6 +1212,18 @@ fn close_in(
         )
         .map_err(|error| error.to_string())?;
     if closed == 1 {
+        let by = match closer {
+            Closer::Agent => "agent",
+            Closer::Human => "human",
+        };
+        crate::events::record(
+            conn,
+            now,
+            "closed",
+            crate::events::About::item(id),
+            serde_json::json!({"reason": reason, "by": by, "note": note}),
+        )
+        .map_err(|error| error.to_string())?;
         return after_close(conn, id, reason, note, now).map_err(|error| error.to_string());
     }
     match get(conn, id).map_err(|error| error.to_string())? {

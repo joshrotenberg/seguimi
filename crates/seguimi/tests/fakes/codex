@@ -17,6 +17,22 @@ if [ "${1:-}" = --version ]; then
     printf 'codex-cli 0.173.0\n'
     exit 0
 fi
+# What `seguimi doctor` asks. A file codex-signed-out next to the bin
+# directory makes it signed out.
+if [ "${1:-}" = exec ] && [ "${2:-}" = --help ]; then
+    printf '%s\n' 'Usage: codex exec [OPTIONS] [PROMPT] [COMMAND]' 'Commands:' '  resume' \
+        'Options:' '  -s, --sandbox <SANDBOX_MODE>' '      --output-schema <FILE>' \
+        '      --json' '  -o, --output-last-message <FILE>'
+    exit 0
+fi
+if [ "${1:-}" = login ] && [ "${2:-}" = status ]; then
+    if [ -f "$root/codex-signed-out" ]; then
+        printf 'Not logged in\n' >&2
+        exit 1
+    fi
+    printf 'Logged in using ChatGPT\n' >&2
+    exit 0
+fi
 
 argv=("$@")
 resume=

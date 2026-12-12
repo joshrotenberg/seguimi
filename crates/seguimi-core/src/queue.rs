@@ -160,6 +160,17 @@ impl Default for Caps {
         }
     }
 }
+impl From<&crate::config::Settings> for Caps {
+    fn from(settings: &crate::config::Settings) -> Self {
+        Self {
+            global: settings.global_reviews_per_hour,
+            workspace: settings.workspace_reviews_per_hour,
+            slowdown_after: settings.slowdown_after_wrong,
+            slowdown_gap_ms: settings.slowdown_min_gap_min * 60 * 1000,
+        }
+    }
+}
+
 const HOUR_MS: i64 = 60 * 60 * 1000;
 /// `not_before` of a request whose follower waits for someone to resume it.
 pub const UNTIL_RESUMED: i64 = i64::MAX;
@@ -205,6 +216,35 @@ fn room_at(
         Some(at) => at + HOUR_MS,
         None => now,
     })
+}
+
+/// Reviews that may still start in this hour under `cap`: over all
+/// workspaces, or for the followers of one.
+pub fn budget_left(
+    conn: &Connection,
+    workspace: Option<&str>,
+    cap: i64,
+    now: i64,
+) -> rusqlite::Result<i64> {
+    let started: i64 = conn.query_row(
+        "SELECT count(*) FROM reviews r LEFT JOIN followers f ON f.id = r.follower_id
+         WHERE r.started_at > ?1 AND r.outcome != 'skipped'
+           AND (?2 IS NULL OR f.workspace_id = ?2)",
+        params![now - HOUR_MS, workspace],
+        |row| row.get(0),
+    )?;
+    Ok((cap - started).max(0))
+}
+
+/// When the follower's next review after a turn may start, and the gate that
+/// holds it until then. [`UNTIL_RESUMED`] when it waits to be resumed.
+pub fn next_eligible(
+    conn: &Connection,
+    follower_id: &str,
+    now: i64,
+    caps: &dyn Fn(&str) -> Caps,
+) -> rusqlite::Result<(i64, &'static str)> {
+    due_at(conn, follower_id, Kind::Stop, now, caps)
 }
 
 /// When the gates let this request run: now, or a later time, with the gate

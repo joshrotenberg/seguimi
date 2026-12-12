@@ -544,6 +544,7 @@ pub fn gate(
     let labels = labels(conn, provider, session_id)?;
     let mut recorder = Recorder::new(conn, provider, session_id, now, turn)?;
     let mut lines = vec![HEADING.to_owned()];
+    let mut shown = Vec::new();
     let waiting = due.len().saturating_sub(MAX_LINES);
     for row in due.into_iter().take(MAX_LINES) {
         let label = row.follower.as_ref().and_then(|id| labels.get(id));
@@ -555,7 +556,18 @@ pub fn gate(
             row.regression_of.as_deref(),
         ));
         recorder.record(&row.id, "gate")?;
+        shown.push(row.id);
     }
+    crate::events::record(
+        conn,
+        now,
+        "gate",
+        crate::events::About::default(),
+        serde_json::json!({
+            "session": format!("{}:{session_id}", provider.as_str()),
+            "items": shown,
+        }),
+    )?;
     if waiting > 0 {
         // They block a later turn.
         lines.push(format!("[seguimi] {waiting} more open (seguimi items)"));

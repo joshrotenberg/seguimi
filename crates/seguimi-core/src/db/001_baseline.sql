@@ -83,6 +83,7 @@ CREATE TABLE reviews (
   outcome TEXT NOT NULL CHECK (outcome IN ('items','empty','skipped','failed')),
   failure_kind TEXT,                        -- signin | missing_cli | no_sandbox | timeout | usage_limit | other
   coverage TEXT, more INTEGER, warnings_json TEXT,
+  reply_json TEXT,                          -- the reply as the reviewer gave it, after checks
   suppressed INTEGER NOT NULL DEFAULT 0,    -- new items dropped by a suppression
   started_at INTEGER NOT NULL, ended_at INTEGER
 );

@@ -1,12 +1,16 @@
 //! The seguimi binary: the host hook, the worker and the commands.
 
 mod controls;
+mod doctor;
 mod follow;
 mod hook;
 mod items;
+mod log;
 mod mcp;
 mod oneoff;
 mod plugin;
+mod stats;
+mod status;
 mod worker;
 
 use std::process::ExitCode;
@@ -76,6 +80,15 @@ enum Command {
     Suppressions(items::SuppressionsArgs),
     /// Let a suppressed point be raised again. Not from inside a session.
     Unsuppress(items::UnsuppressArgs),
+    /// Show what happened: follows, reviews, items raised and closed.
+    Log(log::Args),
+    /// Show followers, the worker, the queue and the review budget.
+    Status(status::Args),
+    /// Count reviews and what became of their items, per focus and reviewer.
+    Stats(stats::Args),
+    /// Check what seguimi needs on this machine: the CLIs, sign-in, the
+    /// sandbox, the database and the host plugins.
+    Doctor(doctor::Args),
     /// Serve the session tools over stdio.
     Mcp,
     /// Set seguimi up on this machine.
@@ -134,6 +147,10 @@ fn main() -> ExitCode {
         Command::Tag(args) => items::run_tag(&args),
         Command::Suppressions(args) => items::run_suppressions(&args),
         Command::Unsuppress(args) => items::run_unsuppress(&args),
+        Command::Log(args) => log::run(&args),
+        Command::Status(args) => status::run(&args),
+        Command::Stats(args) => stats::run(&args),
+        Command::Doctor(args) => doctor::run(&args),
         Command::Mcp => mcp::run(),
         Command::Plugin(command) => plugin::run(&command),
     };

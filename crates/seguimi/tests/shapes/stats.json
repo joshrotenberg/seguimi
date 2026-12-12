@@ -1,0 +1,22 @@
+{
+  "rows": [
+    {
+      "empty": "number",
+      "failed": "number",
+      "fixed": "number",
+      "focus": "string",
+      "items": "number",
+      "mean_review_seconds": "number",
+      "median_fix_minutes": "number",
+      "not_now": "number",
+      "open": "number",
+      "regressions": "number",
+      "reviewer": "string",
+      "reviews": "number",
+      "stale": "number",
+      "superseded": "number",
+      "wrong": "number"
+    }
+  ],
+  "since": "number"
+}

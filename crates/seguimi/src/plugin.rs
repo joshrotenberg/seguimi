@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::Result;
 
 const MARKETPLACE: &str = "seguimi-local";
-const PLUGIN: &str = "seguimi@seguimi-local";
+pub const PLUGIN: &str = "seguimi@seguimi-local";
 const DESCRIPTION: &str = "Follow a coding session with an independent reviewer.";
 /// The host events that seguimi handles.
 const EVENTS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"];
@@ -80,6 +80,12 @@ fn absolute(name: &str) -> Option<PathBuf> {
 }
 
 /// The package files, relative to the marketplace, and their version.
+/// The version of the plugin package for `binary`. It changes with the
+/// binary's path and version.
+pub fn package_version(binary: &Path) -> Result<String> {
+    Ok(package(binary)?.0)
+}
+
 fn package(binary: &Path) -> Result<(String, Vec<(&'static str, String)>)> {
     let binary = binary.to_str().ok_or("seguimi's path is not UTF-8")?;
     let command = format!(

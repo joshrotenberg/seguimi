@@ -2,7 +2,13 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{focus, ids, session::Provider};
+use serde_json::json;
+
+use crate::{
+    events::{self, About},
+    focus, ids,
+    session::Provider,
+};
 
 /// The focus a new auto follower starts with.
 pub const GENERAL: &str = "general";
@@ -160,7 +166,9 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
             ],
         )?;
         crate::queue::resumed(conn, &id, now)?;
-        return Ok((get(conn, &id)?, false));
+        let follower = get(conn, &id)?;
+        followed(conn, &follower, now)?;
+        return Ok((follower, false));
     }
     // A new auto follower starts as general, unless a pinned one has that.
     let focus = if auto {
@@ -216,7 +224,19 @@ pub fn follow(conn: &Connection, new: &New<'_>, now: i64) -> rusqlite::Result<(F
             new.gate,
         ],
     )?;
-    Ok((get(conn, &id)?, false))
+    let follower = get(conn, &id)?;
+    followed(conn, &follower, now)?;
+    Ok((follower, false))
+}
+
+fn followed(conn: &Connection, follower: &Follower, now: i64) -> rusqlite::Result<()> {
+    events::record(
+        conn,
+        now,
+        "followed",
+        About::follower(&follower.id),
+        json!({"focus": follower.focus, "reviewer": follower.reviewer, "gate": follower.gate}),
+    )
 }
 
 fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Follower> {
@@ -284,6 +304,13 @@ pub fn unfollow(
             "UPDATE requests SET state = 'skipped' WHERE follower_id = ?1 AND state = 'queued'",
             [id],
         )?;
+        events::record(
+            conn,
+            now,
+            "unfollowed",
+            About::follower(id),
+            serde_json::Value::Null,
+        )?;
     }
     Ok(ids.len())
 }
@@ -310,6 +337,13 @@ pub fn pause(
              WHERE follower_id = ?1 AND state = 'queued' AND kind != 'now'",
             params![id, until],
         )?;
+        events::record(
+            conn,
+            now,
+            "paused",
+            About::follower(id),
+            json!({"minutes": (until - now) / 60_000}),
+        )?;
     }
     Ok(ids.len())
 }
@@ -334,6 +368,13 @@ pub fn resume(
         conn.execute(
             "UPDATE requests SET not_before = ?2 WHERE follower_id = ?1 AND state = 'queued'",
             params![id, now],
+        )?;
+        events::record(
+            conn,
+            now,
+            "resumed",
+            About::follower(id),
+            serde_json::Value::Null,
         )?;
     }
     Ok(ids.len())
