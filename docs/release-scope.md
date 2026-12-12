@@ -27,6 +27,7 @@ outside events.
 - An optional stop gate in Claude Code.
 - Following by settings: globs for the user, a switch for a repository.
 - The fixed reviewer policy, redaction and withheld files of the previous build.
+- Old rows are deleted after a window set in the user's settings.
 
 **Tools:** `follow`, `unfollow`, `pause`, `resume`, `review_now`, `status`, `items`, `item`, `close`,
 `scope`, `tag`.
@@ -39,7 +40,6 @@ outside events.
 
 | Not in | Note |
 | --- | --- |
-| Retention | Planned in SPEC.md. Old rows are kept. |
 | The stop gate in Codex | Until Codex's stop-block output is tested. |
 | A setting for reports on the review loop itself | Issue 210. |
 | The live test matrix | The harness runs its first scenarios. |

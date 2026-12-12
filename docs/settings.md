@@ -48,6 +48,10 @@ read the files as they run, so open sessions need no restart after a change.
 | `items.slowdown_after_wrong` | `3` | 1 to 100 | workspace | `wrong` closes in a row that slow a follower down. |
 | `items.slowdown_min_gap_min` | `20` | 0 to 1440 | workspace | Minutes between reviews of a slowed follower. |
 | `scope.branch_only_auto` | `false` | bool | workspace | A new item on a file that the branch changed shows only on that branch. |
+| `retention.closed_items_days` | `90` | 1 to 3650 | user | Days a closed item is kept. Items that a suppression or another item refers to stay. |
+| `retention.requests_days` | `7` | 1 to 3650 | user | Days a finished review request is kept. |
+| `retention.events_days` | `30` | 1 to 3650 | user | Days the events of `seguimi log` are kept. |
+| `retention.shadows_days` | `30` | 1 to 3650 | user | Days the copies of a plain directory with no follower are kept. |
 
 ## Followers
 
