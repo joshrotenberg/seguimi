@@ -7,9 +7,9 @@ untested. Read it before you change behavior.
 
 ## Where things are
 
-This branch is the rewrite: hooks enqueue, one worker runs the reviewer, and all state is one
-SQLite file. It is built in epics, so most of the design in `SPEC.md`, the README, `docs/`, `skills/`
-and `dev/` still describes the previous build until the last epic replaces them.
+Hooks enqueue, one worker runs the reviewer, and all state is one SQLite file. The README is for
+users, `docs/` has the reference, settings and privacy pages, and `skills/seguimi.md` is the skill
+that both plugins carry.
 
 | Path | Content |
 | --- | --- |
@@ -31,12 +31,12 @@ and `dev/` still describes the previous build until the last epic replaces them.
 | `crates/seguimi/src/main.rs`, `hook.rs`, `follow.rs`, `worker.rs`, `items.rs` | The binary: the host hook, the worker and the commands, among them `suppressions` and `unsuppress` (CLI only, refused inside a host session) |
 | `crates/seguimi/src/log.rs`, `status.rs`, `stats.rs`, `doctor.rs` | The read-only commands, all with `--json`: the event log and one review in full, followers with the worker, queue and budget, counts per focus and reviewer, and the checks of the CLIs, sign-in, sandbox, database and host plugins |
 | `crates/seguimi/src/mcp.rs` | The stdio MCP server: `items`, `item`, `status`, `close`, `scope`, `tag`, `follow`, `review_now` and the controls. It remembers the `item` reads of its session, and `close` needs one since the item was last shown |
-| `crates/seguimi/src/plugin.rs` | `plugin install`: the database, the Claude Code plugin package and its registration |
+| `crates/seguimi/src/plugin.rs` | `plugin install`, `uninstall` and `status`: the database, the Claude Code and Codex packages (hooks, MCP server, skill) and their registration with each host's `plugin` commands, the refusal of a setup by hand, and the Codex package's MCP approval mode. Host settings files are read, never written |
 | `dev/smoke.sh` | The live smoke: one real Claude Code session and a real Codex reviewer, in a scratch directory |
 | `crates/seguimi/tests/fakes/` | The fake `codex` and `claude` that integration tests put on `PATH` |
 | `crates/seguimi/tests/`, `tests/payloads/` | Integration tests through the binary, with recorded hook payloads |
 | `crates/seguimi/tests/shapes/` | The recorded shapes (keys and value types) of the JSON of `log`, `status`, `stats` and `doctor`. `SEGUIMI_BLESS=1` records new ones |
-| `crates/seguimi/tests/fixtures/` | Fake reviewer CLI and transcripts of the previous build |
+| `crates/seguimi/tests/fixtures/` | Recorded Claude Code and Codex transcripts for the transcript filter |
 | `harness/` | `seguimi-harness`: drives real Claude Code sessions in a private tmux server against a seguimi build, with scratch state under `target/harness/<run>/`. Runs only with `--yes`, by the lead session |
 
 ## Checks
@@ -66,7 +66,7 @@ cargo +1.95 check --all-targets
 - **A released migration never changes.** The schema starts at version 1 for 0.1.0 and only moves
   forward. State of builds before the rewrite is not read.
 - **Docs change with the code.** Update `SPEC.md`, the [README](README.md), [docs/](docs) and the
-  guides in `skills/` in the same pull request. Each fact has one home, and other places link to it.
+  skill in `skills/` in the same pull request. Each fact has one home, and other places link to it.
 
 ## Branches and commits
 
