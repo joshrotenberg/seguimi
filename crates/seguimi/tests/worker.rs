@@ -608,3 +608,38 @@ fn a_conversation_that_cannot_be_continued_is_replaced() {
         1
     );
 }
+
+#[test]
+fn the_worker_deletes_old_rows_when_it_starts() {
+    let machine = renamed();
+    // An event and a finished request from long ago.
+    let long_ago = 1_000;
+    machine
+        .db()
+        .execute_batch(&format!(
+            "INSERT INTO events (at, kind) VALUES ({long_ago}, 'old');
+             INSERT INTO requests (id, kind, not_before, state, created_at)
+             VALUES ('old-request', 'now', 0, 'done', {long_ago});"
+        ))
+        .unwrap();
+    machine.plan(
+        1,
+        "reply",
+        r#"{"items":[],"results":[],"more":false,"coverage":{"level":"full","reason":"read the diff","commands":"none"}}"#,
+    );
+    machine.stop_and_wait();
+    assert_eq!(
+        machine.count("SELECT count(*) FROM events WHERE kind = 'old'"),
+        0
+    );
+    assert_eq!(
+        machine.count("SELECT count(*) FROM requests WHERE id = 'old-request'"),
+        0
+    );
+    assert_eq!(
+        machine.text("SELECT data_json FROM events WHERE kind = 'retention'"),
+        r#"{"items":0,"suppressions":0,"requests":1,"events":1,"shadows":0}"#
+    );
+    // The review of the turn ran after it.
+    assert_eq!(review(&machine).0, "empty");
+}

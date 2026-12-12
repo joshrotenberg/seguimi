@@ -1,92 +1,95 @@
 # seguimi settings
 
-There are ten settings for a reviewer. Set them in one of three places:
+Settings come from three TOML files. None of them can change what a reviewer is allowed to do.
 
-| Where | Applies to |
-| --- | --- |
-| `[defaults]` in the settings file | New followers |
-| `follow` | The follower it creates |
-| `configure` | One existing follower |
+| File | For | May set |
+| --- | --- | --- |
+| `~/.config/seguimi/config.toml` | You | Every key except `follow.enabled` |
+| `<repository>/.seguimi.toml` | A repository, shared and committed | Workspace keys. A budget only goes down from yours. |
+| `~/.config/seguimi/workspaces/<hash>.toml` | A repository, private to you | Workspace keys. Wins over `.seguimi.toml`, key by key. |
 
-The settings file is `$XDG_CONFIG_HOME/seguimi/config.toml` (by default
-`~/.config/seguimi/config.toml`), or the file that `SEGUIMI_CONFIG` names. Restart open
-sessions after changing it.
+The first directory is `$SEGUIMI_CONFIG_DIR`, else `$XDG_CONFIG_HOME/seguimi`, else
+`~/.config/seguimi`. `<hash>` is the first 16 hex digits of the SHA-256 of the workspace key: the
+repository's Git common directory, or the directory. An unknown key or a bad value is a warning in
+`seguimi doctor`, and the value falls back to the next file or the default. Hooks and the worker
+read the files as they run, so open sessions need no restart after a change.
+
+## Keys
+
+"Reach" says which files may set a key: **user** only your file, **workspace** any file,
+**budget** any file, but the repository files only lower it, **repository** the repository files only.
+
+| Key | Default | Values | Reach | Does |
+| --- | --- | --- | --- | --- |
+| `follow.auto` | `[]` | globs of directories | user | Follow sessions that start in a matching directory. |
+| `follow.skip_headless` | `true` | bool | user | Do not follow `claude -p` and `codex exec` sessions by settings. |
+| `follow.enabled` | unset | bool | repository | Follow every interactive session in this repository, or none. |
+| `defaults.reviewer` | `opposite` | `opposite`, `claude`, `codex`, `alternate` | workspace | The reviewer's provider. `opposite` is the one the session does not use. |
+| `defaults.fallback` | `none` | `none`, `same` | user | With `same`, a follower whose reviewer CLI is missing or signed out uses the session's own provider. |
+| `defaults.focus` | `auto` | `auto`, `general`, `writing`, `design` | workspace | The focus of new followers. |
+| `defaults.trigger_tools` | `15` | 1 to 10000, or `"off"` | workspace | Review during a turn after this many tool calls. |
+| `defaults.fresh_after` | `8` | 1 to 1000 | workspace | Start a fresh reviewer conversation after this many reviews. |
+| `defaults.fresh_after_kib` | `320` | 16 to 16384 | workspace | Start a fresh conversation before the input sent in it passes this. |
+| `defaults.max_open_items` | `30` | 5 to 500 | workspace | Open items per follower. The oldest beyond it close as stale. |
+| `defaults.gate` | `false` | bool | workspace | The stop gate, in Claude Code. |
+| `reviewer.claude.model` | CLI default | text | workspace | The model of a Claude reviewer. |
+| `reviewer.codex.model` | CLI default | text | workspace | The model of a Codex reviewer. |
+| `reviewer.codex.effort` | CLI default | `low`, `medium`, `high` | workspace | The reasoning effort of a Codex reviewer. |
+| `budget.global_reviews_per_hour` | `30` | 1 to 1000 | user | Reviews in any 60 minutes, all workspaces. |
+| `budget.workspace_reviews_per_hour` | `12` | 1 to 1000 | budget | Reviews in any 60 minutes, one workspace. |
+| `budget.max_input_kib` | `80` | 8 to 1024 | budget | The most a review sends, the fixed prompt included. |
+| `budget.review_timeout_s` | `300` | 10 to 3600 | user | How long a review may run. |
+| `budget.worker_idle_timeout_s` | `120` | 0 to 3600 | user | How long the worker waits for work before it exits. |
+| `budget.max_parallel_reviews` | `1` | 1 to 16 | user | Reviews at once, of different sessions. |
+| `delivery.max_lines_per_hour` | `12` | 0 to 1000 | budget | Item lines per session in any 60 minutes. |
+| `delivery.detail_max_bytes` | `2048` | 256 to 65536 | budget | The detail that `item` prints. `--json` has all of it. |
+| `delivery.reminder_after_turns` | `3` | 0 to 1000 | workspace | Remind once of a finding still open after this many turns. 0 is never. |
+| `items.not_now_ttl_h` | `24` | 0 to 8760 | workspace | Hours a `not_now` point is not raised again. |
+| `items.slowdown_after_wrong` | `3` | 1 to 100 | workspace | `wrong` closes in a row that slow a follower down. |
+| `items.slowdown_min_gap_min` | `20` | 0 to 1440 | workspace | Minutes between reviews of a slowed follower. |
+| `scope.branch_only_auto` | `false` | bool | workspace | A new item on a file that the branch changed shows only on that branch. |
+| `retention.closed_items_days` | `90` | 1 to 3650 | user | Days a closed item is kept. Items that a suppression or another item refers to stay. |
+| `retention.requests_days` | `7` | 1 to 3650 | user | Days a finished review request is kept. |
+| `retention.events_days` | `30` | 1 to 3650 | user | Days the events of `seguimi log` are kept. |
+| `retention.shadows_days` | `30` | 1 to 3650 | user | Days the copies of a plain directory with no follower are kept. |
+
+## Followers
+
+`[[follower]]` tables list the followers a session gets when settings follow it. Without them it
+gets one with the defaults. The tables of the last file that has any are used.
 
 ```toml
-retention_days = 30
-
-[hooks]
+# .seguimi.toml
+[follow]
 enabled = true
 
-[defaults]
-focus = "Error handling and regressions"
-min_severity = "high"
+[[follower]]
+focus = "auto"
 
-# Optional, for one provider
-[reviewers.claude]
-model = "claude-model-name"
-effort = "low"
+[[follower]]
+focus = "writing"
+reviewer = "claude"
+label = "docs"
+trigger_tools = "off"
 ```
 
-## For a reviewer
+A `[[follower]]` table takes `focus` (or `custom` with `focus_text`), `reviewer`, `label`,
+`trigger_tools` and `gate`.
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `focus` | none | Text that each review gets with the reviewer's standing instructions, at most 4,096 bytes. See [what a reviewer looks for](../README.md#what-a-reviewer-looks-for). |
-| `reviewer` | `auto` | `auto` is the session's own provider, `other` the one it does not use, and `claude` or `codex` the one named. `follow` fails if that provider's CLI is not on `PATH`. An existing follower keeps its provider until you set `reviewer`. |
-| `model`, `effort` | provider's default | Effort is `low`, `medium` or `high`. The tool's arguments come first, then the provider's table under `[reviewers]`, then `[defaults]`. See [model and effort](#model-and-effort). |
-| `tell_user` | `mention` | What the agent tells the user about items: `never` (only when the user must decide), `mention` (in passing) or `detailed` (a short list now and then). |
-| `automatic` | `true` | Review on its own. With it off, only `review_now` starts a review. Items of earlier reviews still reach the session. Passing it to `configure` also ends [back-off](reference.md#pace). |
-| `reviews_per_hour` | `12` | Limit for each follower. Zero turns off all reviews, also from `review_now`. |
-| `min_severity` | `medium` | `low`, `medium`, `high` or `critical`. Items below it are only in `updates`. |
-| `capture_diff` | `true` | Whether the reviewer gets diffs of the code changes. [Other text of the changes](privacy.md#what-is-left-out) can still be sent. `SEGUIMI_CAPTURE_DIFF`, set to `true` or `false`, replaces the value in the settings file for new followers. |
-| `label` | none | A name that shows which reviewer an item is from. Up to 40 characters without double quotes or square brackets. An empty one removes it. Only `follow` and `configure` accept it. |
+## Example
 
-### Model and effort
+```toml
+# ~/.config/seguimi/config.toml
+[follow]
+auto = ["~/Code/*"]
 
-The provider's default is a good start. To spend less, use a model with a lower price, such as Claude
-Haiku, or low effort for Codex. In the test below, Haiku wrote more output tokens than the larger
-Claude models, so the saving comes from its price.
+[defaults]
+reviewer = "opposite"
+trigger_tools = 15
 
-In 20 small test sessions, each of these setups found every planted problem and reported nothing in
-the sessions without one:
+[reviewer.codex]
+effort = "medium"
 
-| Reviewer | Median duration | Output tokens | Input context |
-| --- | --- | --- | --- |
-| Claude Haiku 5.5, medium effort | 9 s | 956 | 14,716 |
-| Claude Sonnet 5.5, medium effort | 8 s | 451 | 13,526 |
-| Claude Opus 5.5, medium effort | 10 s | 482 | 13,558 |
-| Codex gpt-6.2-sol, low effort | 15 s | 204 | 12,986 |
-| Codex gpt-6.2-sol, medium effort | 16 s | 276 | 13,239 |
-| Codex gpt-6.2-sol, high effort | 16 s | 419 | 13,442 |
-
-Tokens are the means for one review. Output tokens count every model call of the review. Input
-context is that of the last model call, cached tokens included. A resumed reviewer conversation also sends its earlier turns. The sessions are small, so
-the test does not show which setup finds harder problems. [`dev/quality.py`](../dev/quality.py) runs
-it with any settings.
-
-## For seguimi
-
-These are only in the settings file.
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `retention_days` | `30` | When a server starts, it removes items that were closed for that long and followers that were not used for that long. Items that were open for that long become `expired`. |
-| `hooks.enabled` | `true` | With it off, sessions are not registered and no items are sent. |
-
-An unknown name is an error. An older build does not know `automatic`, so it does not
-start with a settings file that has it.
-
-## Retired settings
-
-These settings have no effect. `followers` names the ones that it found in the
-settings file, the environment or a saved follower. `follow` and `configure` ignore the
-ones for a reviewer with a warning, except `profile` and `native_args`.
-
-| Settings | Now |
-| --- | --- |
-| `turn_end`, `tool_calls`, `interval_seconds` | `automatic` turns all automatic reviews on or off. A saved follower that was paused, or had all three off, has it off. |
-| `min_tool_calls`, `min_gap_seconds`, `idle_seconds`, `timeout_seconds`, `initial_context_bytes`, `rotate_after_input_tokens`, `max_items`, `max_reopens`, `lines_per_delivery`, `lines_per_hook`, `lines_per_hour`, `max_concurrent_reviews`, `restore`, `max_depth` | The earlier default always applies. |
-| `auto_follow`, `delivery`, `stop_block`, `block_severity`, `rechecks`, `profile`, `profiles`, `native_args` | Removed. Items that waited with `quiet` or `offer` delivery are not sent. `updates` and `item` still read them. |
-| `tell_user = "verbose"` | Means `detailed`. |
-| An environment variable for a setting, such as `SEGUIMI_MODEL` | Settings come from the settings file, `follow` and `configure`. The exception is `SEGUIMI_CAPTURE_DIFF`, which still works. |
+[budget]
+workspace_reviews_per_hour = 6
+```

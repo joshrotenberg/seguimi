@@ -131,6 +131,13 @@ pub struct Settings {
     pub slowdown_after_wrong: i64,
     pub slowdown_min_gap_min: i64,
     pub branch_only_auto: bool,
+    /// Days a closed item is kept after it closed.
+    pub retention_closed_items_days: i64,
+    /// Days a finished request is kept.
+    pub retention_requests_days: i64,
+    pub retention_events_days: i64,
+    /// Days the shadow copies of a workspace with no follower are kept.
+    pub retention_shadows_days: i64,
     /// What was wrong in the files, one line each.
     pub warnings: Vec<String>,
 }
@@ -166,6 +173,10 @@ impl Default for Settings {
             slowdown_after_wrong: 3,
             slowdown_min_gap_min: 20,
             branch_only_auto: false,
+            retention_closed_items_days: 90,
+            retention_requests_days: 7,
+            retention_events_days: 30,
+            retention_shadows_days: 30,
             warnings: Vec::new(),
         }
     }
@@ -212,6 +223,10 @@ const KEYS: &[(&str, &str, Reach)] = &[
     ("items", "slowdown_after_wrong", Reach::Workspace),
     ("items", "slowdown_min_gap_min", Reach::Workspace),
     ("scope", "branch_only_auto", Reach::Workspace),
+    ("retention", "closed_items_days", Reach::User),
+    ("retention", "requests_days", Reach::User),
+    ("retention", "events_days", Reach::User),
+    ("retention", "shadows_days", Reach::User),
 ];
 
 /// One file, read. A file that is missing is empty; one that is not TOML is a
@@ -374,6 +389,12 @@ fn apply(
             settings.slowdown_min_gap_min = int(value, 0, 24 * 60)?;
         }
         ("scope", "branch_only_auto") => settings.branch_only_auto = value.as_bool()?,
+        ("retention", "closed_items_days") => {
+            settings.retention_closed_items_days = int(value, 1, 3650)?;
+        }
+        ("retention", "requests_days") => settings.retention_requests_days = int(value, 1, 3650)?,
+        ("retention", "events_days") => settings.retention_events_days = int(value, 1, 3650)?,
+        ("retention", "shadows_days") => settings.retention_shadows_days = int(value, 1, 3650)?,
         _ => return None,
     }
     Some(())
