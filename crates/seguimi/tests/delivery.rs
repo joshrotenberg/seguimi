@@ -398,11 +398,21 @@ fn an_mcp_close_needs_a_read_since_the_item_was_shown() {
     stdout(&machine.seguimi(&["close", &id, "not_now"]));
 }
 
+/// The bytes of the MCP tool definitions, as `tools/list` returns them.
+const TOOLS_BUDGET: usize = 8 * 1024;
+
 #[test]
 fn items_are_read_and_closed_over_mcp() {
     let (machine, id) = with_item();
     let mut server = Server::start(&machine, false);
     let tools = server.request("tools/list", json!({}));
+    // The definitions go into every host session's context: they stay
+    // within a fixed budget.
+    let size = tools["result"]["tools"].to_string().len();
+    assert!(
+        size <= TOOLS_BUDGET,
+        "the tool definitions are {size} bytes"
+    );
     let mut names: Vec<&str> = tools["result"]["tools"]
         .as_array()
         .unwrap()

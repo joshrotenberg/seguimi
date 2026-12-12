@@ -389,7 +389,7 @@ pub fn prompt(
         branch,
         &format!(
             "i.state = 'closed' AND i.close_reason = 'stale' AND i.closed_by = 'reviewer'
-             AND i.kind = 'finding'
+             AND i.close_note IS NOT ?4 AND i.kind = 'finding'
              AND EXISTS (SELECT 1 FROM deliveries d
                WHERE d.item_id = i.id AND d.provider = ?1 AND d.session_id = ?2
                  AND d.channel IN {SHOWN})
@@ -397,7 +397,7 @@ pub fn prompt(
                WHERE d.item_id = i.id AND d.provider = ?1 AND d.session_id = ?2
                  AND d.channel = 'stale')"
         ),
-        &[],
+        &[&crate::items::AGED_OUT],
     )?;
     for row in stale {
         if lines.len() >= MAX_LINES || room == 0 {
@@ -1038,6 +1038,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ids(&text), ["0003"]);
+    }
+
+    #[test]
+    fn the_hourly_cap_is_per_session_across_its_followers() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        conn.execute_batch(
+            "INSERT INTO followers (id, provider, session_id, workspace_id, focus, reviewer,
+               state, created_at, updated_at) VALUES
+               ('f2', 'claude', 's', 'w', 'writing', 'opposite', 'active', 1, 1),
+               ('f3', 'claude', 's', 'w', 'design', 'opposite', 'active', 1, 1);",
+        )
+        .unwrap();
+        for (n, follower) in ["f", "f2", "f3"].iter().cycle().take(9).enumerate() {
+            add(conn, &format!("s-000{n}"), "finding", follower, n as i64);
+        }
+        let limits = Limits {
+            max_lines_per_hour: 4,
+            reminder_after_turns: 0,
+        };
+        let mut shown = 0;
+        for at in 10..20 {
+            if let Some(text) = prompt(conn, Provider::Claude, "s", at, limits).unwrap() {
+                shown += ids(&text).len();
+            }
+            if let Some(text) = post_tool(conn, Provider::Claude, "s", at, &|| limits).unwrap() {
+                shown += ids(&text).len();
+            }
+        }
+        assert_eq!(shown, 4);
+        let delivered: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM deliveries WHERE provider = 'claude' AND session_id = 's'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delivered, 4);
     }
 
     #[test]

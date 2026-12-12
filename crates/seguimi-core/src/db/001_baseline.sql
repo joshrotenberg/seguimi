@@ -57,6 +57,7 @@ CREATE TABLE reviewer_sessions (           -- resumed reviewer conversations
   conversation_id TEXT NOT NULL,           -- hyphenated UUID only
   plan        TEXT NOT NULL DEFAULT '',    -- model and effort it started with
   reviews     INTEGER NOT NULL DEFAULT 0,
+  input_bytes INTEGER NOT NULL DEFAULT 0,  -- prompts sent in it so far
   created_at INTEGER NOT NULL, retired_at INTEGER,
   PRIMARY KEY (follower_id, provider, conversation_id)
 );

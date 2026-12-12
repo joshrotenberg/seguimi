@@ -177,6 +177,8 @@ struct Subject {
     branch_files: Option<std::collections::BTreeSet<String>>,
     /// User prompts before the transcript offset.
     transcript_turns: u32,
+    /// Open items the follower keeps; the oldest beyond age out.
+    max_open_items: i64,
 }
 
 /// The workspace as the review header names it.
@@ -209,9 +211,23 @@ fn on_branch(subject: &mut Subject, settings: &config::Settings) {
     }
 }
 
-fn limits(settings: &config::Settings, kind: workspace::Kind) -> body::Limits {
+fn focus_of<'a>(focus: &str, text: Option<&'a str>) -> prompt::Focus<'a> {
+    prompt::Focus {
+        preset: focus::Preset::parse(focus),
+        text,
+    }
+}
+
+/// The budgets of a body. The cap is for the whole input, so the fixed
+/// prompt comes off it.
+fn limits(
+    settings: &config::Settings,
+    kind: workspace::Kind,
+    focus: &prompt::Focus<'_>,
+) -> body::Limits {
+    let fixed = prompt::review(focus, "").len();
     let mut limits = body::Limits {
-        total: settings.max_input_kib as usize * 1024,
+        total: (settings.max_input_kib as usize * 1024).saturating_sub(fixed),
         ..body::Limits::default()
     };
     if kind == workspace::Kind::Transcript {
@@ -226,14 +242,15 @@ fn hyphenated_uuid(id: &str) -> bool {
 }
 
 /// The follower's open conversation with this reviewer. A review is fresh
-/// when there is none, when it has had its share of reviews, and after a
-/// review that failed.
+/// when there is none, when it has had its share of reviews or of input
+/// bytes, and after a review that failed.
 fn conversation(
     conn: &Connection,
     follower_id: &str,
     reviewer: Provider,
     plan: &str,
     fresh_after: i64,
+    max_input_bytes: i64,
 ) -> rusqlite::Result<Option<String>> {
     let found: Option<String> = conn
         .query_row(
@@ -241,8 +258,15 @@ fn conversation(
              JOIN followers f ON f.id = r.follower_id
              WHERE r.follower_id = ?1 AND r.provider = ?2 AND r.retired_at IS NULL
                AND r.reviews < ?3 AND f.failures_in_row = 0 AND r.plan = ?4
+               AND r.input_bytes <= ?5
              ORDER BY r.created_at DESC LIMIT 1",
-            params![follower_id, reviewer.as_str(), fresh_after, plan],
+            params![
+                follower_id,
+                reviewer.as_str(),
+                fresh_after,
+                plan,
+                max_input_bytes
+            ],
             |row| row.get(0),
         )
         .optional()?;
@@ -384,6 +408,7 @@ fn subject(conn: &Connection, follower_id: &str) -> rusqlite::Result<Option<Subj
                 branch: None,
                 worktree: None,
                 branch_files: None,
+                max_open_items: config::Settings::default().max_open_items,
             })
         },
     )
@@ -460,12 +485,15 @@ async fn review(
     );
     let plan = plan_for(&settings, subject.reviewer);
     subject.plan = plan_key(&plan);
+    subject.max_open_items = settings.max_open_items;
     subject.conversation = conversation(
         conn,
         &subject.follower_id,
         subject.reviewer,
         &subject.plan,
         settings.fresh_after,
+        // Room for one more full review under the cap.
+        (settings.fresh_after_kib - settings.max_input_kib) * 1024,
     )?;
     let git = subject.kind == workspace::Kind::Git;
     let state = if git {
@@ -626,12 +654,9 @@ async fn review(
                 activity: &activity.lines,
                 changes: changed.as_ref(),
             },
-            &limits(&settings, kind),
+            &limits(&settings, kind, &focus_of(&focus, focus_text.as_deref())),
         );
-        let focus = prompt::Focus {
-            preset: focus::Preset::parse(&focus),
-            text: focus_text.as_deref(),
-        };
+        let focus = focus_of(&focus, focus_text.as_deref());
         (prompt::review(&focus, &built.text), built.trimmed_json())
     };
     launch(
@@ -861,6 +886,7 @@ async fn review_oneoff(
         branch: None,
         worktree: None,
         branch_files: None,
+        max_open_items: settings.max_open_items,
     };
     let mut subject = subject;
     on_branch(&mut subject, &settings);
@@ -913,12 +939,9 @@ async fn review_oneoff(
                 activity: &activity.lines,
                 changes: changed.as_ref(),
             },
-            &limits(&settings, kind),
+            &limits(&settings, kind, &focus_of(&focus, focus_text.as_deref())),
         );
-        let focus = prompt::Focus {
-            preset: focus::Preset::parse(&focus),
-            text: focus_text.as_deref(),
-        };
+        let focus = focus_of(&focus, focus_text.as_deref());
         (prompt::review(&focus, &built.text), built.trimmed_json())
     };
     launch(
@@ -1124,6 +1147,9 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
         };
         outcome.warnings.extend(applied.warnings);
         suppressed = applied.suppressed;
+        if let Some(follower_id) = request.follower_id.as_deref() {
+            items::age_out(&tx, follower_id, subject.max_open_items, now)?;
+        }
     }
     tx.execute(
         "INSERT INTO reviews
@@ -1282,15 +1308,17 @@ fn record(db: &mut Db, request: &Claimed, mut outcome: Outcome) -> Result<()> {
         if let Some(conversation) = kept {
             tx.execute(
                 "INSERT INTO reviewer_sessions
-                   (follower_id, provider, conversation_id, reviews, created_at, plan)
-                 VALUES (?1, ?2, ?3, 1, ?4, ?5)
-                 ON CONFLICT DO UPDATE SET reviews = reviews + 1",
+                   (follower_id, provider, conversation_id, reviews, created_at, plan, input_bytes)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
+                 ON CONFLICT DO UPDATE SET reviews = reviews + 1,
+                   input_bytes = input_bytes + excluded.input_bytes",
                 params![
                     subject.follower_id,
                     reviewer,
                     conversation,
                     now,
-                    subject.plan
+                    subject.plan,
+                    outcome.input_bytes.unwrap_or(0) as i64
                 ],
             )?;
         }

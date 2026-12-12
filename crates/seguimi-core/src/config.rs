@@ -108,6 +108,11 @@ pub struct Settings {
     /// `None` is off.
     pub trigger_tools: Option<i64>,
     pub fresh_after: i64,
+    /// A resumed conversation is kept while its input so far, plus one full
+    /// review, stays under this many KiB.
+    pub fresh_after_kib: i64,
+    /// Open items per follower; the oldest beyond it age out as stale.
+    pub max_open_items: i64,
     pub gate: bool,
     pub claude_model: Option<String>,
     pub codex_model: Option<String>,
@@ -119,6 +124,8 @@ pub struct Settings {
     pub worker_idle_timeout_s: i64,
     pub max_parallel_reviews: i64,
     pub max_lines_per_hour: i64,
+    /// The detail that `item` prints; the rest is in `--json`.
+    pub detail_max_bytes: i64,
     pub reminder_after_turns: i64,
     pub not_now_ttl_h: i64,
     pub slowdown_after_wrong: i64,
@@ -140,6 +147,8 @@ impl Default for Settings {
             focus: "auto".to_owned(),
             trigger_tools: Some(15),
             fresh_after: 8,
+            fresh_after_kib: 320,
+            max_open_items: 30,
             gate: false,
             claude_model: None,
             codex_model: None,
@@ -151,6 +160,7 @@ impl Default for Settings {
             worker_idle_timeout_s: 120,
             max_parallel_reviews: 1,
             max_lines_per_hour: 12,
+            detail_max_bytes: 2048,
             reminder_after_turns: 3,
             not_now_ttl_h: 24,
             slowdown_after_wrong: 3,
@@ -183,6 +193,8 @@ const KEYS: &[(&str, &str, Reach)] = &[
     ("defaults", "focus", Reach::Workspace),
     ("defaults", "trigger_tools", Reach::Workspace),
     ("defaults", "fresh_after", Reach::Workspace),
+    ("defaults", "fresh_after_kib", Reach::Workspace),
+    ("defaults", "max_open_items", Reach::Workspace),
     ("defaults", "gate", Reach::Workspace),
     ("reviewer.claude", "model", Reach::Workspace),
     ("reviewer.codex", "model", Reach::Workspace),
@@ -194,6 +206,7 @@ const KEYS: &[(&str, &str, Reach)] = &[
     ("budget", "worker_idle_timeout_s", Reach::User),
     ("budget", "max_parallel_reviews", Reach::User),
     ("delivery", "max_lines_per_hour", Reach::Budget),
+    ("delivery", "detail_max_bytes", Reach::Budget),
     ("delivery", "reminder_after_turns", Reach::Workspace),
     ("items", "not_now_ttl_h", Reach::Workspace),
     ("items", "slowdown_after_wrong", Reach::Workspace),
@@ -315,6 +328,8 @@ fn apply(
         }
         ("defaults", "trigger_tools") => settings.trigger_tools = trigger_tools(value)?,
         ("defaults", "fresh_after") => settings.fresh_after = int(value, 1, 1000)?,
+        ("defaults", "fresh_after_kib") => settings.fresh_after_kib = int(value, 16, 16 * 1024)?,
+        ("defaults", "max_open_items") => settings.max_open_items = int(value, 5, 500)?,
         ("defaults", "gate") => settings.gate = value.as_bool()?,
         ("reviewer.claude", "model") => settings.claude_model = text(value)?,
         ("reviewer.codex", "model") => settings.codex_model = text(value)?,
@@ -345,6 +360,10 @@ fn apply(
         ("budget", "max_parallel_reviews") => settings.max_parallel_reviews = int(value, 1, 16)?,
         ("delivery", "max_lines_per_hour") => {
             settings.max_lines_per_hour = lower(settings.max_lines_per_hour, int(value, 0, 1000)?);
+        }
+        ("delivery", "detail_max_bytes") => {
+            settings.detail_max_bytes =
+                lower(settings.detail_max_bytes, int(value, 256, 64 * 1024)?);
         }
         ("delivery", "reminder_after_turns") => {
             settings.reminder_after_turns = int(value, 0, 1000)?;

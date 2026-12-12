@@ -607,6 +607,46 @@ pub fn settle(
     Ok(settled)
 }
 
+/// The note of an item closed because its follower had too many open.
+pub const AGED_OUT: &str = "Aged out: its follower has too many open items.";
+
+/// Closes a follower's oldest open items beyond `max` as stale, and returns
+/// them. Claimed items wait for their reviewer and do not count.
+pub fn age_out(
+    conn: &Connection,
+    follower_id: &str,
+    max: i64,
+    now: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let old: Vec<String> = conn
+        .prepare(
+            "SELECT id FROM items WHERE follower_id = ?1 AND state = 'open'
+             ORDER BY created_at DESC, rank DESC, id DESC LIMIT -1 OFFSET ?2",
+        )?
+        .query_map(params![follower_id, max.max(0)], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in &old {
+        conn.execute(
+            "UPDATE items SET state = 'closed', close_reason = 'stale', closed_by = 'reviewer',
+               close_note = ?2, closed_at = ?3
+             WHERE id = ?1",
+            params![id, AGED_OUT, now],
+        )?;
+        crate::events::record(
+            conn,
+            now,
+            "closed",
+            crate::events::About {
+                follower: Some(follower_id),
+                item: Some(id),
+                review: None,
+            },
+            json!({"reason": "stale", "by": "reviewer", "note": AGED_OUT}),
+        )?;
+    }
+    Ok(old)
+}
+
 /// Closed items stay in the reviewer's input for this long.
 const CLOSED_SHOWN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -940,10 +980,24 @@ pub struct Detail {
 impl Detail {
     /// The item as text for an agent.
     pub fn text(&self) -> String {
+        self.text_within(usize::MAX)
+    }
+
+    /// The item as text, with the detail cut at `max` bytes.
+    pub fn text_within(&self, max: usize) -> String {
+        let kept = head(&self.detail, max);
+        let detail = if kept.len() < self.detail.len() {
+            format!(
+                "{kept}\n[cut here: {} more bytes; seguimi item {} --json has all of it]",
+                self.detail.len() - kept.len(),
+                self.summary.id
+            )
+        } else {
+            self.detail.clone()
+        };
         let mut text = format!(
-            "{}\n\n{}\n\nQuote from {}:\n{}\n",
+            "{}\n\n{detail}\n\nQuote from {}:\n{}\n",
             self.summary.line(),
-            self.detail,
             self.summary.location,
             self.quote
         );
@@ -1752,6 +1806,62 @@ mod tests {
             .unwrap();
         close(conn, &other, "fixed", None, Closer::Agent, 9).unwrap();
         assert_eq!(state(&other), "closed");
+    }
+
+    #[test]
+    fn a_followers_oldest_open_items_age_out_past_the_cap() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        let names: Vec<String> = (0..7).map(|n| format!("point {n}")).collect();
+        let mut ids = Vec::new();
+        for (n, name) in names.iter().enumerate() {
+            let raised = reply(&format!(
+                "[{}]",
+                item(name, r#""a.rs""#, "2", &format!("call_{n}();"))
+            ));
+            ids.extend(apply(conn, &TARGET, &raised.items, n as i64).unwrap().new);
+        }
+        // A claim does not count, and is not aged out.
+        conn.execute(
+            "UPDATE items SET state = 'claimed' WHERE id = ?1",
+            [&ids[0]],
+        )
+        .unwrap();
+        let aged = age_out(conn, "f", 4, 100).unwrap();
+        assert_eq!(aged, [ids[2].clone(), ids[1].clone()]);
+        let state = |id: &str| {
+            let item = get(conn, id).unwrap().unwrap();
+            format!(
+                "{} {}",
+                item.summary.state,
+                item.close_note.unwrap_or_default()
+            )
+        };
+        assert_eq!(state(&ids[1]), format!("closed {AGED_OUT}"));
+        assert_eq!(state(&ids[0]), "claimed ");
+        assert_eq!(state(&ids[6]), "open ");
+        assert!(age_out(conn, "f", 4, 101).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_item_text_cuts_a_long_detail() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        let raised = reply(&format!("[{}]", item("long", r#""a.rs""#, "2", "call();")));
+        let id = apply(conn, &TARGET, &raised.items, 1).unwrap().new[0].clone();
+        // A reply holds at most 1200 bytes of detail; the cut is by bytes.
+        conn.execute(
+            "UPDATE items SET detail = ?2 WHERE id = ?1",
+            params![id, "d".repeat(3000)],
+        )
+        .unwrap();
+        let item = get(conn, &id).unwrap().unwrap();
+        let text = item.text_within(2048);
+        assert!(text.contains(&format!(
+            "{}\n[cut here: 952 more bytes; seguimi item {id} --json has all of it]\n",
+            "d".repeat(2048)
+        )));
+        assert!(!item.text().contains("[cut here"));
     }
 
     #[test]
