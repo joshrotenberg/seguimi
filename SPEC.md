@@ -576,6 +576,9 @@ closed_items_days = 90
 requests_days = 7
 events_days = 30
 shadows_days = 30
+
+[feedback]                   # user file only
+enabled = false
 ```
 
 ```toml
@@ -596,6 +599,7 @@ trigger_tools = "off"
 ### Session start and controls
 
 - When any follower exists for the session after SessionStart resolution, one line: `[seguimi] following: codex reviewer, general focus. seguimi unfollow to stop.`
+- With `feedback.enabled` on, a line after the session-start lines and after the result of `follow` (CLI and MCP): `[seguimi] feedback on: when the review loop goes wrong (an item that is wrong or late, a review that did not run, a line you cannot act on, a setting that did not apply), tell the user and suggest an issue in joshrotenberg/seguimi with the item id, the follower id from seguimi status and build <version>. Do not file it yourself.` The skill says what counts as a loop problem. The agent suggests the issue; it files one only when the user asks. Off by default, and only the user's file can turn it on, so a repository cannot.
 - `unfollow [--focus F]` stops followers (state `stopped`); `pause --minutes N` sets `paused_until`; `resume` clears it.
 - Headless runs (`claude -p`, `codex exec`) are skipped unless followed explicitly.
 - `SEGUIMI_REVIEWER_DEPTH` > 0 stops any following, so reviewer sessions are never reviewed. `SEGUIMI_DISABLE=1` turns seguimi off for a process tree.

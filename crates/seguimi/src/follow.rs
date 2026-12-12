@@ -149,12 +149,12 @@ pub struct Followed {
 
 impl Followed {
     pub fn text(&self) -> String {
-        let line = self.follower.line();
+        let mut lines = vec![self.follower.line()];
         if self.already {
-            format!("{line}\nIt was already following.")
-        } else {
-            line
+            lines.push("It was already following.".to_owned());
         }
+        lines.extend(crate::feedback::line());
+        lines.join("\n")
     }
 }
 

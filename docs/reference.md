@@ -108,7 +108,7 @@ Items reach the agent only as hook output: one line each, at most 150 characters
 | --- | --- |
 | A prompt | New findings, then a count of new notes; a reminder for a finding still open after `reminder_after_turns` turns (3); items just closed as stale; follower trouble. |
 | A tool call | One new finding, at most 3 an hour. |
-| The session start | The followers, and the count of open findings. |
+| The session start | The followers, the count of open findings, and with [`feedback.enabled`](settings.md#keys) on, a request to report problems of the review loop. |
 | A stop, with the gate on | Open findings not yet shown at a stop. The turn goes on once; the next stop ends it. |
 
 Item lines are capped at `max_lines_per_hour` (12) per session. `item` prints the detail up to

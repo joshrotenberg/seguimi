@@ -295,6 +295,7 @@ fn handle(provider: Provider, input: impl Read) -> Option<String> {
             .collect();
         if !lines.is_empty() {
             lines.extend(delivery::session_start(&tx, provider, &payload.session_id).ok()?);
+            lines.extend(crate::feedback::line());
         }
         output = (!lines.is_empty()).then(|| lines.join("\n"));
     } else {

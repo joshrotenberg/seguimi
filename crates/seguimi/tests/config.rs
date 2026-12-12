@@ -289,3 +289,35 @@ fn the_worker_takes_budgets_and_the_reviewer_model_from_config() {
     });
     assert_eq!(machine.runs(), 1);
 }
+
+#[test]
+fn feedback_adds_a_line_for_a_followed_session() {
+    let machine = Machine::new();
+    user_file(&machine, &glob(&machine));
+    // Off by default, and a shared file cannot turn it on.
+    shared_file(&machine, "[feedback]\nenabled = true\n");
+    assert_eq!(start(&machine), LINE);
+
+    user_file(
+        &machine,
+        &format!("{}[feedback]\nenabled = true\n", glob(&machine)),
+    );
+    let output = start(&machine);
+    let (first, feedback) = output.split_once('\n').unwrap();
+    assert_eq!(format!("{first}\n"), LINE);
+    assert!(feedback.starts_with("[seguimi] feedback on: "), "{output}");
+    assert!(
+        feedback.contains("an issue in joshrotenberg/seguimi ")
+            && feedback.contains("build 0.1.0 (")
+            && feedback.ends_with("Do not file it yourself.\n"),
+        "{output}"
+    );
+
+    // seguimi follow says it too.
+    let follow = machine.seguimi(&["follow"]);
+    assert!(follow.status.success(), "{follow:?}");
+    assert_eq!(
+        String::from_utf8(follow.stdout).unwrap(),
+        format!("{LINE}It was already following.\n{feedback}")
+    );
+}

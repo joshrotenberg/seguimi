@@ -52,6 +52,7 @@ read the files as they run, so open sessions need no restart after a change.
 | `retention.requests_days` | `7` | 1 to 3650 | user | Days a finished review request is kept. |
 | `retention.events_days` | `30` | 1 to 3650 | user | Days the events of `seguimi log` are kept. |
 | `retention.shadows_days` | `30` | 1 to 3650 | user | Days the copies of a plain directory with no follower are kept. |
+| `feedback.enabled` | `false` | bool | user | A followed session is asked to tell you when the review loop goes wrong, and to suggest an issue in joshrotenberg/seguimi. It never files one on its own. |
 
 ## Followers
 
