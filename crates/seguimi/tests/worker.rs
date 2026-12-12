@@ -113,7 +113,8 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     for part in [
         "## Latest user request\nRename parse_price to parse_amount.",
         "user: Rename parse_price to parse_amount.",
-        r#"tool Edit: {"file_path":"src/price.rs"}"#,
+        "tool Edit: src/price.rs (-0 +0 lines)",
+        "Changed and not shown, because seguimi withholds these files: .env\n",
         "assistant: Renamed it.",
         "-pub fn parse_price() {}",
         "+pub fn parse_amount() {}",

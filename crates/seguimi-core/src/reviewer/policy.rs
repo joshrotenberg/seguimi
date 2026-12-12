@@ -12,14 +12,12 @@ use uuid::Uuid;
 
 use crate::{Result, input::redact, session::Provider, text};
 
-struct PrivatePaths {
-    // Read by the Claude launch, which is not compiled yet.
-    #[allow(dead_code)]
-    claude_home: PathBuf,
-    paths: Vec<(PathBuf, bool)>,
+pub(super) struct PrivatePaths {
+    pub(super) claude_home: PathBuf,
+    pub(super) paths: Vec<(PathBuf, bool)>,
 }
 
-fn private_paths(
+pub(super) fn private_paths(
     reviewer: &str,
     cwd: &Path,
     state_dir: &Path,
@@ -95,12 +93,12 @@ pub(super) fn codex_permissions(
     Ok((permissions, format!(r#"default_permissions="{profile}""#)))
 }
 
-pub fn literal_and_canonical(path: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+pub(super) fn literal_and_canonical(path: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     let canonical = path.canonicalize().ok().filter(|resolved| resolved != path);
     std::iter::once(path.to_owned()).chain(canonical)
 }
 
-fn path_error(reviewer: &str, path: &Path, reason: &str) -> String {
+pub(super) fn path_error(reviewer: &str, path: &Path, reason: &str) -> String {
     let path = text::bounded_redaction(&path.to_string_lossy(), 512);
     format!("{reviewer} reviewer cannot run here. {reason} ({path:?}).")
 }
@@ -124,10 +122,10 @@ fn codex_deny_path(path: &Path) -> Result<&str> {
     Ok(absolute)
 }
 
-const GLOB_CHARACTERS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
+pub(super) const GLOB_CHARACTERS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
 /// Files that can be anywhere. `.npmrc` and certificates are not among them, because
 /// commands that a review needs read them.
-const PRIVATE_PATTERNS: [&str; 11] = [
+pub(super) const PRIVATE_PATTERNS: [&str; 11] = [
     "**/.env",
     "**/.env.*",
     "**/.envrc",

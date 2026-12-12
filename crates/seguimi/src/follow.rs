@@ -1,11 +1,10 @@
 //! `seguimi follow`: add a reviewer to a host session.
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 use seguimi_core::{
-    db::{self, Access, Db},
     follower, ids,
-    input::changes,
+    input::{changes, transcript},
     process,
     session::{self, Provider},
     workspace,
@@ -52,7 +51,7 @@ pub fn run(args: &Args) -> Result<()> {
 
 /// Follows the named session, or the one that this process runs in.
 pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Followed> {
-    let db = Db::open(&state_dir.join(db::FILE_NAME), Access::Cli)?;
+    let db = crate::open_db(state_dir)?;
     let conn = db.conn();
     let session = match session {
         Some((provider, id)) => session::find(conn, provider, id)?
@@ -61,9 +60,6 @@ pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Fol
             "no session found for this process. Run it inside a host session, or pass --session.",
         )?,
     };
-    if session.provider != Provider::Claude {
-        return Err("only Claude Code sessions can be followed for now.".into());
-    }
     let now = ids::now_ms();
     let workspace = workspace::resolve_git(conn, &session.cwd, now)?.ok_or_else(|| {
         format!(
@@ -72,6 +68,8 @@ pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Fol
         )
     })?;
     let state = changes::state(&workspace.root);
+    // Reviews cover what the session does from here on.
+    let (offset, anchor) = transcript::end(&session.transcript_path).unwrap_or_default();
     let (follower, already) = follower::follow(
         conn,
         &follower::New {
@@ -80,7 +78,8 @@ pub fn follow(state_dir: &Path, session: Option<(Provider, &str)>) -> Result<Fol
             workspace_id: &workspace.id,
             checkpoint_commit: state.head.as_deref(),
             checkpoint_dirty_hash: &state.dirty_hash,
-            transcript_offset: fs::metadata(&session.transcript_path).map_or(0, |file| file.len()),
+            transcript_offset: offset,
+            transcript_anchor: (offset > 0).then_some(anchor.as_str()),
         },
         now,
     )?;

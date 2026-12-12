@@ -1,15 +1,38 @@
-//! The Claude reviewer launch of the previous build, moved here unchanged.
-//! It is not compiled until the Claude reviewer is wired in.
+//! The Claude reviewer launch. The options and the settings are the fixed
+//! policy of the previous build, moved unchanged.
 
-async fn claude(
-    plan: &ReviewerPlan,
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+};
+
+use claude_wrapper::{Claude, OutputFormat, QueryCommand};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::{
+    Effort, OUTPUT_LIMIT, Plan, REVIEW_EXEC, Reply, ReviewCommand, STOP_GRACE, Turn,
+    command_failure, denied_calls,
+    deny::ImportedRules,
+    policy::{
+        Environment, GLOB_CHARACTERS, PRIVATE_PATTERNS, PrivatePaths, literal_and_canonical,
+        path_error, private_paths, sign_in_variables,
+    },
+};
+use crate::{Result, session::Provider};
+
+pub(super) async fn review(
+    state_dir: &Path,
+    plan: &Plan,
     cwd: &Path,
     program: &ReviewCommand,
     env: &Environment,
     turn: Turn<'_>,
-    settings: &str,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<Reply> {
+    // The session is taken to have started in the directory it is reviewed in.
+    let (settings, rule_warnings) = claude_settings(cwd, cwd, state_dir, None, env)?;
+    let settings = settings.as_str();
     let mut command = QueryCommand::new(turn.prompt)
         .prompt_via_stdin(true)
         .output_format(OutputFormat::Json)
@@ -89,16 +112,22 @@ async fn claude(
             return Ok(Reply {
                 timed_out: matches!(error, claude_wrapper::Error::Timeout { .. }),
                 error: Some(text),
-                warnings: serde_json::from_str(stdout)
-                    .ok()
-                    .and_then(|result| claude_denials(&result).1)
+                warnings: rule_warnings
                     .into_iter()
+                    .chain(
+                        serde_json::from_str(stdout)
+                            .ok()
+                            .and_then(|result| claude_denials(&result)),
+                    )
                     .collect(),
                 ..Reply::default()
             });
         }
     };
-    let mut reply = Reply::default();
+    let mut reply = Reply {
+        warnings: rule_warnings,
+        ..Reply::default()
+    };
     let value: Value = match serde_json::from_str(&output.stdout) {
         Ok(value) => value,
         Err(error) => {
@@ -106,34 +135,19 @@ async fn claude(
             return Ok(reply);
         }
     };
-    let (denied, warning) = claude_denials(&value);
-    reply.denied = denied;
-    reply.warnings.extend(warning);
+    reply.warnings.extend(claude_denials(&value));
     for record in claude_records(&value) {
         match (record["type"].as_str(), record["subtype"].as_str()) {
             (Some("system"), Some("init")) if record["parent_tool_use_id"].is_null() => {
                 reply.model = record["model"].as_str().map(str::to_owned);
-                reply.version = record["claude_code_version"].as_str().map(str::to_owned);
             }
             (Some("result"), _) => {
                 reply.session_id = record["session_id"].as_str().map(str::to_owned);
-                let usage = &record["usage"];
-                reply.input_tokens = usage["iterations"]
-                    .as_array()
-                    .and_then(|iterations| iterations.last())
-                    .and_then(|last| {
-                        last["input_tokens"]
-                            .as_u64()?
-                            .checked_add(last["cache_read_input_tokens"].as_u64()?)?
-                            .checked_add(last["cache_creation_input_tokens"].as_u64()?)
-                    });
-                reply.output_tokens = usage["output_tokens"].as_u64();
                 if let Some(models) = record["modelUsage"]
                     .as_object()
                     .filter(|models| models.len() == 1)
                 {
                     reply.model = models.keys().next().cloned();
-                    reply.model_from_usage = true;
                 }
                 if record["is_error"] == true {
                     reply.error = Some(
@@ -145,12 +159,15 @@ async fn claude(
                     );
                 } else {
                     let structured = &record["structured_output"];
-                    reply.structured = structured.is_object().then(|| structured.clone());
-                    reply.text = structured
-                        .as_str()
-                        .or_else(|| record["result"].as_str())
-                        .unwrap_or_default()
-                        .to_owned();
+                    reply.text = if structured.is_object() {
+                        structured.to_string()
+                    } else {
+                        structured
+                            .as_str()
+                            .or_else(|| record["result"].as_str())
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
                 }
             }
             _ => {}
@@ -169,8 +186,7 @@ fn claude_records(output: &Value) -> &[Value] {
         .map_or(std::slice::from_ref(output), Vec::as_slice)
 }
 
-fn claude_denials(output: &Value) -> (Vec<PathBuf>, Option<String>) {
-    let mut paths = Vec::new();
+fn claude_denials(output: &Value) -> Option<String> {
     let calls: Vec<_> = claude_records(output)
         .iter()
         .filter_map(|record| record["permission_denials"].as_array())
@@ -179,18 +195,13 @@ fn claude_denials(output: &Value) -> (Vec<PathBuf>, Option<String>) {
             let tool = call["tool_name"].as_str().unwrap_or("call");
             let input = &call["tool_input"];
             match input["file_path"].as_str().or(input["path"].as_str()) {
-                Some(path) => {
-                    paths.push(path.into());
-                    format!("{tool} {path}")
-                }
+                Some(path) => format!("{tool} {path}"),
                 None => tool.to_owned(),
             }
         })
         .collect();
-    (paths, denied_calls(&calls))
+    denied_calls(&calls)
 }
-
-/// One review warning for the tool calls that the reviewer's CLI denied.
 
 fn claude_client(cwd: &Path, binary: &Path, env: &Environment) -> claude_wrapper::ClaudeBuilder {
     Claude::builder()
@@ -203,7 +214,6 @@ fn claude_client(cwd: &Path, binary: &Path, env: &Environment) -> claude_wrapper
         .termination_signal(claude_wrapper::TerminationSignal::Interrupt)
         .kill_grace(STOP_GRACE)
 }
-
 
 fn claude_settings(
     cwd: &Path,
@@ -300,8 +310,7 @@ fn claude_settings(
     Ok((settings, warnings))
 }
 
-
-pub fn claude_path_pattern(path: &Path) -> Result<String> {
+pub(super) fn claude_path_pattern(path: &Path) -> Result<String> {
     let error = |reason: &str| path_error("Claude", path, reason);
     let absolute = path
         .to_str()
@@ -333,4 +342,3 @@ pub fn claude_path_pattern(path: &Path) -> Result<String> {
     }
     Ok(format!("//{}", absolute.trim_end_matches('/')))
 }
-
