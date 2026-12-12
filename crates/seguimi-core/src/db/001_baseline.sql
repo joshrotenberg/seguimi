@@ -100,12 +100,15 @@ CREATE TABLE items (
   quote TEXT NOT NULL,                     -- evidence quote, <= 300 chars
   fingerprint TEXT NOT NULL,               -- reviewer name + location + snippet hash
   snippet_hash TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('open','closed')),
+  state TEXT NOT NULL CHECK (state IN ('open','claimed','closed')), -- claimed: an agent's fixed, until its reviewer confirms
   close_reason TEXT CHECK (close_reason IN ('fixed','wrong','not_now','stale','superseded')),
   closed_by TEXT CHECK (closed_by IN ('reviewer','agent','human')),
   close_note TEXT, close_evidence TEXT,
   regression_of TEXT REFERENCES items(id),
   quote_missing INTEGER NOT NULL DEFAULT 0, -- reviews in a row: quote gone, no answer
+  claimed_at INTEGER,                      -- when an agent claimed it fixed
+  reopened INTEGER NOT NULL DEFAULT 0,     -- times a reviewer found a claimed fix still open
+  reopen_note TEXT,                        -- what the reviewer said then
   superseded_by TEXT REFERENCES items(id),
   created_at INTEGER NOT NULL, closed_at INTEGER
 );

@@ -87,6 +87,8 @@ pub struct Next {
 pub struct Open {
     pub findings: i64,
     pub notes: i64,
+    /// Claimed fixed by the agent, until the reviewer confirms.
+    pub claimed: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -271,6 +273,7 @@ fn follower(
                 open: Open {
                     findings: 0,
                     notes: 0,
+                    claimed: 0,
                 },
                 suppressions: 0,
             })
@@ -307,9 +310,11 @@ fn follower(
         Next { at: Some(at), held }
     };
     follower.open = conn.query_row(
-        "SELECT count(*) FILTER (WHERE kind = 'finding'), count(*) FILTER (WHERE kind = 'note')
+        "SELECT count(*) FILTER (WHERE i.state = 'open' AND kind = 'finding'),
+                count(*) FILTER (WHERE i.state = 'open' AND kind = 'note'),
+                count(*) FILTER (WHERE i.state = 'claimed')
          FROM items i JOIN followers f ON f.id = ?1
-         WHERE i.state = 'open' AND i.workspace_id = f.workspace_id
+         WHERE i.state IN ('open', 'claimed') AND i.workspace_id = f.workspace_id
            AND (i.focus = f.focus OR (f.focus_pinned = 0
                 AND i.focus IN ('general', 'writing', 'design')))",
         [id],
@@ -317,6 +322,7 @@ fn follower(
             Ok(Open {
                 findings: row.get(0)?,
                 notes: row.get(1)?,
+                claimed: row.get(2)?,
             })
         },
     )?;
@@ -386,8 +392,13 @@ impl Status {
                 (Some(at), held) => format!("{} ({held})", when(conn, at)),
             };
             lines.push(format!("  last review {last}; next {next}"));
+            let claimed = if follower.open.claimed > 0 {
+                format!(", {} claimed fixed", follower.open.claimed)
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "  open {}, {}; {} here",
+                "  open {}, {}{claimed}; {} here",
                 plural(follower.open.findings, "finding", "findings"),
                 plural(follower.open.notes, "note", "notes"),
                 plural(follower.suppressions, "suppression", "suppressions")

@@ -1,6 +1,7 @@
 {
   "rows": [
     {
+      "claimed": "number",
       "empty": "number",
       "failed": "number",
       "fixed": "number",
@@ -11,6 +12,7 @@
       "not_now": "number",
       "open": "number",
       "regressions": "number",
+      "reopened": "number",
       "reviewer": "string",
       "reviews": "number",
       "stale": "number",

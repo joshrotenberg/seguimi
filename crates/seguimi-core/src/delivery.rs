@@ -156,8 +156,10 @@ fn rows(
     let mut all: Vec<&dyn rusqlite::ToSql> = vec![&provider, &session_id, &branch];
     all.extend_from_slice(args);
     conn.prepare(&format!(
-        "SELECT i.id, i.kind, i.location_json, i.title, i.follower_id, i.regression_of,
-                i.quote, w.root
+        "SELECT i.id, i.kind, i.location_json,
+                CASE WHEN i.reopened > 0 THEN 'still open after the claimed fix: ' || i.title
+                     ELSE i.title END,
+                i.follower_id, i.regression_of, i.quote, w.root
          FROM items i LEFT JOIN workspaces w ON w.id = i.workspace_id
          WHERE {} AND {condition}
          ORDER BY i.regression_of IS NULL, i.created_at, i.rank, i.id",
