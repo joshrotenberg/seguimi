@@ -28,8 +28,8 @@ seguimi plugin install
 ```
 
 The second command creates the database and installs the plugin (hooks, MCP server and a skill) in
-each host whose CLI is on `PATH`. `--host claude` or `--host codex` installs one. For Codex it also
-sets `default_tools_approval_mode = "approve"` for seguimi's server in `~/.codex/config.toml`. Then:
+each host whose CLI is on `PATH`. `--host claude` or `--host codex` installs one. It does not edit the
+hosts' settings files. Then:
 
 - **Claude Code:** restart open sessions.
 - **Codex:** trust seguimi's hooks when Codex asks (or in `/hooks`), then restart open sessions.

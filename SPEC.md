@@ -604,7 +604,7 @@ trigger_tools = "off"
 
 ## MCP tools and CLI
 
-The MCP server and the CLI expose the same operations over the same DB code. Codex hosts must use MCP: the CLI cannot open SQLite from inside Codex's shell sandbox. In `codex exec` the seguimi server needs `default_tools_approval_mode = "approve"`; `plugin install` writes it and `doctor` checks it.
+The MCP server and the CLI expose the same operations over the same DB code. Codex hosts must use MCP: the CLI cannot open SQLite from inside Codex's shell sandbox. In `codex exec` the seguimi server needs `default_tools_approval_mode = "approve"`. The Codex package's `.mcp.json` sets it on the plugin's server. A `[mcp_servers.seguimi]` table in `config.toml` with only this key is rejected by codex-cli 0.176.0 ("invalid transport"), for the whole file, also as a `-c` override; `doctor` fails such a table, and `plugin install` never writes one.
 
 MCP replies are compact text by default (one line per item, like delivery) with `format: "json"` for structured output. Every CLI command takes `--json`.
 
@@ -712,6 +712,9 @@ Live checks on macOS, each with scratch state and config:
   network access, private paths and private files refused.
 - `seguimi-harness` starts a Claude Code TUI in a private tmux server, sees the trust dialog, and
   quits with the pane dead and the socket removed.
+- `plugin install`, `status` and `uninstall` with Claude Code 2.1.339 and codex-cli 0.176.0, in
+  scratch homes: both hosts register the package, Codex caches it and lists the server, `status`
+  reads both, and uninstall leaves no plugin, marketplace or server in either.
 
 The automated tests use fake CLIs and need no account.
 
@@ -734,8 +737,9 @@ The automated tests use fake CLIs and need no account.
 - That the Codex reviewer no longer reads the user's `~/.codex/AGENTS.md`. An earlier live run with
   the shared home showed it in the reviewer's context.
 - The reviewer policy of the Codex launch with its own home: writes, network and private files.
-- `plugin install` and `uninstall` with the real `claude plugin` and `codex plugin` commands, and
-  whether an update makes Codex ask to trust the hooks again.
+- That `codex exec` honors the approval mode set in the package's `.mcp.json`. Codex accepts and
+  caches the key.
+- Whether an update of the plugin makes Codex ask to trust the hooks again.
 - The stop gate and the `SessionStart` line in an interactive Claude Code session.
 - The harness scenarios past launch, and the live matrix.
 - Linux with the real CLIs.

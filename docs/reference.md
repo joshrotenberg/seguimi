@@ -183,7 +183,8 @@ started by the hosts and by seguimi itself.
 - Commands run inside Codex's shell sandbox cannot open the database. They say so, and the agent
   uses the MCP tools instead.
 - In `codex exec`, MCP tools need approval unless the server's `default_tools_approval_mode` is
-  `approve`. `plugin install` sets it.
+  `approve`. The Codex package sets it on its server. Do not add a `[mcp_servers.seguimi]` table
+  with only that key to `config.toml`: Codex rejects the whole file, and `doctor` fails it.
 - The stop gate is not available in Codex yet: `follow` with `gate` is refused there.
 
 ## Saved state
