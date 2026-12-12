@@ -1,0 +1,9 @@
+{
+  "checks": [
+    {
+      "detail": "string",
+      "level": "string",
+      "name": "string"
+    }
+  ]
+}

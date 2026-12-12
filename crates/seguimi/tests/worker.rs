@@ -66,18 +66,17 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     machine.stop_and_wait();
 
     assert_eq!(review(&machine), ("items".into(), None, None));
-    let (title, kind, place, quote, fingerprint, state, severity): (
+    let (title, kind, place, quote, fingerprint, state): (
         String,
         String,
         String,
         String,
         String,
         String,
-        Option<String>,
     ) = machine
         .db()
         .query_row(
-            "SELECT title, kind, location_json, quote, fingerprint, state, severity FROM items",
+            "SELECT title, kind, location_json, quote, fingerprint, state FROM items",
             [],
             |row| {
                 Ok((
@@ -87,7 +86,6 @@ fn a_turn_end_becomes_a_review_and_an_item() {
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
-                    row.get(6)?,
                 ))
             },
         )
@@ -97,7 +95,6 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     assert_eq!(place, r#"{"file":"src/order.rs","line":2}"#);
     assert_eq!(quote, "parse_price();");
     assert_eq!(fingerprint, "general:broken-caller");
-    assert_eq!(severity, None);
     assert_eq!(
         machine.text("SELECT state FROM requests"),
         "done".to_owned()
@@ -112,7 +109,7 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     assert!(prompt.starts_with("seguimi reviewer."));
     for part in [
         "## Latest user request\nRename parse_price to parse_amount.",
-        "user: Rename parse_price to parse_amount.",
+        "user (turn 1): Rename parse_price to parse_amount.",
         "tool Edit: src/price.rs (-0 +0 lines)",
         "Changed and not shown, because seguimi withholds these files: .env\n",
         "assistant: Renamed it.",
@@ -131,6 +128,16 @@ fn a_turn_end_becomes_a_review_and_an_item() {
     assert!(env.contains("SEGUIMI_REVIEWER_DEPTH=1"));
     assert!(!env.contains("MY_SECRET_TOKEN"));
     assert!(!env.contains("SEGUIMI_STATE_DIR"));
+    // Codex runs in its own home, which links only the user's login.
+    let home = machine.state().join("codex-home");
+    assert!(
+        env.contains(&format!("CODEX_HOME={}\n", home.display())),
+        "{env}"
+    );
+    assert_eq!(
+        fs::read_link(home.join("auth.json")).unwrap(),
+        machine.dir.path().join(".codex/auth.json")
+    );
     assert!(machine.run_file(1, "schema").contains(r#""fingerprint""#));
 
     // The checkpoint moved, so the same turn end again is not reviewed twice.

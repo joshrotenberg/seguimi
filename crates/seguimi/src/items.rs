@@ -21,6 +21,21 @@ pub enum State {
     All,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Kind {
+    Finding,
+    Note,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Finding => "finding",
+            Self::Note => "note",
+        }
+    }
+}
+
 impl State {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -36,6 +51,9 @@ pub struct ListArgs {
     /// Which items to list.
     #[arg(long, value_enum, default_value = "open")]
     state: State,
+    /// Only findings, or only notes.
+    #[arg(long, value_enum)]
+    kind: Option<Kind>,
     /// Items of every workspace, not only the repository of this directory.
     #[arg(long)]
     all: bool,
@@ -67,6 +85,49 @@ pub struct CloseArgs {
     json: bool,
 }
 
+#[derive(clap::Args)]
+pub struct SuppressionsArgs {
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+pub struct UnsuppressArgs {
+    /// The suppression, such as x-7k2q.
+    id: String,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+pub struct ScopeArgs {
+    /// The item, such as s-7k2q.
+    id: String,
+    /// true: only sessions on the branch it was raised on see it. false:
+    /// every branch does.
+    #[arg(long, action = clap::ArgAction::Set)]
+    branch_only: bool,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+pub struct TagArgs {
+    /// The item, such as s-7k2q.
+    id: String,
+    /// One word of at most 40 letters, digits or ._:/-
+    tag: String,
+    /// Remove the tag.
+    #[arg(long)]
+    remove: bool,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
 pub fn open(state_dir: &Path) -> Result<Db> {
     crate::open_db(state_dir)
 }
@@ -85,7 +146,12 @@ fn workspace_of(conn: &Connection, dir: &Path) -> rusqlite::Result<Option<String
 }
 
 /// Items of the repository of this directory, or of every workspace.
-pub fn list(conn: &Connection, state: State, all: bool) -> Result<Vec<Summary>> {
+pub fn list(
+    conn: &Connection,
+    state: State,
+    kind: Option<Kind>,
+    all: bool,
+) -> Result<Vec<Summary>> {
     let here = match env::current_dir() {
         Ok(dir) if !all => workspace_of(conn, &dir)?,
         _ => None,
@@ -97,6 +163,7 @@ pub fn list(conn: &Connection, state: State, all: bool) -> Result<Vec<Summary>> 
             // Outside a known repository there is nothing to narrow to.
             workspaces: (!all && !workspaces.is_empty()).then_some(&workspaces),
             state: state.as_str(),
+            kind: kind.map(Kind::as_str),
         },
     )?)
 }
@@ -132,7 +199,19 @@ pub fn close(
     get(conn, id)
 }
 
-fn print(json: bool, value: Value, text: &str) {
+/// Marks an item as only for its branch, or for every branch, and returns it.
+pub fn set_branch_only(conn: &Connection, id: &str, on: bool) -> Result<Detail> {
+    items::set_branch_only(conn, id, on)??;
+    get(conn, id)
+}
+
+/// Adds or removes a tag and returns the item.
+pub fn tag(conn: &Connection, id: &str, tag: &str, remove: bool) -> Result<Detail> {
+    items::tag(conn, id, tag, remove)??;
+    get(conn, id)
+}
+
+pub fn print(json: bool, value: Value, text: &str) {
     if json {
         println!("{value}");
     } else {
@@ -142,7 +221,7 @@ fn print(json: bool, value: Value, text: &str) {
 
 pub fn run_list(args: &ListArgs) -> Result<()> {
     let db = open(&crate::state_dir()?)?;
-    let items = list(db.conn(), args.state, args.all)?;
+    let items = list(db.conn(), args.state, args.kind, args.all)?;
     print(
         args.json,
         json!({"items": items}),
@@ -171,6 +250,65 @@ pub fn run_close(args: &CloseArgs) -> Result<()> {
         args.json,
         json!(item),
         &format!("closed {} ({})", item.summary.id, args.reason),
+    );
+    Ok(())
+}
+
+pub fn run_scope(args: &ScopeArgs) -> Result<()> {
+    let db = open(&crate::state_dir()?)?;
+    let item = set_branch_only(db.conn(), &args.id, args.branch_only)?;
+    let text = if args.branch_only {
+        format!("{} is only for its branch", item.summary.id)
+    } else {
+        format!("{} is for every branch", item.summary.id)
+    };
+    print(args.json, json!(item), &text);
+    Ok(())
+}
+
+pub fn run_tag(args: &TagArgs) -> Result<()> {
+    let db = open(&crate::state_dir()?)?;
+    let item = tag(db.conn(), &args.id, &args.tag, args.remove)?;
+    let verb = if args.remove { "untagged" } else { "tagged" };
+    print(
+        args.json,
+        json!(item),
+        &format!("{verb} {} {}", item.summary.id, args.tag.trim()),
+    );
+    Ok(())
+}
+
+pub fn run_suppressions(args: &SuppressionsArgs) -> Result<()> {
+    let db = open(&crate::state_dir()?)?;
+    let list = items::suppressions(db.conn())?;
+    let text = if list.is_empty() {
+        "No suppressions.".to_owned()
+    } else {
+        list.iter()
+            .map(items::Suppression::line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    print(args.json, json!({"suppressions": list}), &text);
+    Ok(())
+}
+
+/// Only a person removes a suppression: not from inside a host session.
+pub fn run_unsuppress(args: &UnsuppressArgs) -> Result<()> {
+    let db = open(&crate::state_dir()?)?;
+    let conn = db.conn();
+    if session::find_by_host(conn, process::ancestor_identities())?.is_some() {
+        return Err(
+            "unsuppress is for a person. Run it in a terminal outside Claude Code \
+                    and Codex."
+                .into(),
+        );
+    }
+    items::unsuppress(conn, &args.id, ids::now_ms())??;
+    print(
+        args.json,
+        json!({"id": args.id, "removed": true}),
+        &format!("removed {}; its point may be raised again", args.id),
     );
     Ok(())
 }

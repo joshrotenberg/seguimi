@@ -9,15 +9,19 @@ use tempfile::TempDir;
 
 use super::*;
 
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 13] = [
     "deliveries",
     "events",
     "followers",
+    "item_scopes",
     "items",
     "requests",
     "reviewer_sessions",
     "reviews",
     "sessions",
+    "shadows",
+    "status_lines",
+    "suppressions",
     "workspaces",
 ];
 
@@ -57,7 +61,13 @@ fn full_access_creates_the_schema_from_nothing() {
     assert_eq!(names(conn, "table"), TABLES);
     assert_eq!(
         names(conn, "index"),
-        ["events_at", "items_open", "requests_queue"]
+        [
+            "events_at",
+            "items_open",
+            "requests_queue",
+            "status_lines_session",
+            "suppressions_workspace"
+        ]
     );
     let mode: String = conn
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))

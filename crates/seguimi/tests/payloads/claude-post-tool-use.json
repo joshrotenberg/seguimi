@@ -1,0 +1,25 @@
+{
+  "session_id": "SESSION",
+  "transcript_path": "TRANSCRIPT",
+  "cwd": "CWD",
+  "prompt_id": "acf83a31-17d5-4d45-8d64-e480aeec61b6",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "echo hi",
+    "description": "Print hi via echo"
+  },
+  "tool_response": {
+    "stdout": "hi",
+    "stderr": "",
+    "interrupted": false,
+    "isImage": false,
+    "noOutputExpected": false
+  },
+  "tool_use_id": "toolu_01Vwx9AL45tuLNpKjy3ezs9m",
+  "duration_ms": 213
+}

@@ -98,11 +98,79 @@ pub fn enqueue_stop(
     Ok(followers.len())
 }
 
-/// The most reviews that start in any 60 minutes. Skipped ones do not count.
-/// Reviews that may start in any 60 minutes, over all workspaces.
+/// Queues a mid-turn review for each active follower of the session whose
+/// `trigger_tools` the count has reached, unless it is slowed down: it has
+/// as many wrong closes in a row as `slowdown_after` gives for its workspace.
+/// Returns how many followers have one queued.
+pub fn enqueue_tools(
+    conn: &Connection,
+    provider: Provider,
+    session_id: &str,
+    tool_calls: i64,
+    now: i64,
+    slowdown_after: &dyn Fn(&str) -> i64,
+) -> rusqlite::Result<usize> {
+    let followers: Vec<(String, String, i64)> = conn
+        .prepare(
+            "SELECT id, workspace_id, wrong_streak FROM followers
+             WHERE provider = ?1 AND session_id = ?2 AND state = 'active'
+               AND trigger_tools IS NOT NULL AND ?3 >= trigger_tools",
+        )?
+        .query_map(params![provider.as_str(), session_id, tool_calls], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let followers: Vec<String> = followers
+        .into_iter()
+        .filter(|(_, workspace, streak)| *streak < slowdown_after(workspace))
+        .map(|(id, _, _)| id)
+        .collect();
+    for id in &followers {
+        enqueue(conn, id, Kind::Tools, now, now)?;
+    }
+    Ok(followers.len())
+}
+
+/// Reviews that may start in any 60 minutes, by default. Skipped ones do not
+/// count.
 pub const GLOBAL_REVIEWS_PER_HOUR: i64 = 30;
-/// Reviews that may start in any 60 minutes for followers of one workspace.
+/// Reviews that may start in any 60 minutes for followers of one workspace,
+/// by default.
 pub const WORKSPACE_REVIEWS_PER_HOUR: i64 = 12;
+
+/// The caps that apply to the followers of one workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// Over all workspaces.
+    pub global: i64,
+    pub workspace: i64,
+    /// Wrong closes in a row after which a follower slows down.
+    pub slowdown_after: i64,
+    /// The least time between reviews of a slowed follower.
+    pub slowdown_gap_ms: i64,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            global: GLOBAL_REVIEWS_PER_HOUR,
+            workspace: WORKSPACE_REVIEWS_PER_HOUR,
+            slowdown_after: 3,
+            slowdown_gap_ms: 20 * 60 * 1000,
+        }
+    }
+}
+impl From<&crate::config::Settings> for Caps {
+    fn from(settings: &crate::config::Settings) -> Self {
+        Self {
+            global: settings.global_reviews_per_hour,
+            workspace: settings.workspace_reviews_per_hour,
+            slowdown_after: settings.slowdown_after_wrong,
+            slowdown_gap_ms: settings.slowdown_min_gap_min * 60 * 1000,
+        }
+    }
+}
+
 const HOUR_MS: i64 = 60 * 60 * 1000;
 /// `not_before` of a request whose follower waits for someone to resume it.
 pub const UNTIL_RESUMED: i64 = i64::MAX;
@@ -110,8 +178,11 @@ pub const UNTIL_RESUMED: i64 = i64::MAX;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claimed {
     pub id: String,
-    pub follower_id: String,
+    /// `None` for a one-off review.
+    pub follower_id: Option<String>,
     pub kind: Kind,
+    /// What a one-off review covers, as `requests.oneoff_json`.
+    pub oneoff: Option<String>,
 }
 
 pub fn recover(conn: &Connection, worker_pid: u32) -> rusqlite::Result<usize> {
@@ -141,49 +212,118 @@ fn room_at(
         .query_map(params![now - HOUR_MS, workspace], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     // The cap-th newest review is the one that has to leave first.
-    Ok(match started.get(cap as usize - 1) {
+    Ok(match started.get(cap.max(1) as usize - 1) {
         Some(at) => at + HOUR_MS,
         None => now,
     })
 }
 
-/// When the gates let this request run: now, or a later time. A follower
-/// that waits to be resumed never lets it.
-fn due_at(conn: &Connection, follower_id: &str, kind: Kind, now: i64) -> rusqlite::Result<i64> {
-    let (state, paused_until, backoff_until, workspace): (
-        String,
-        Option<i64>,
-        Option<i64>,
-        String,
-    ) = conn.query_row(
-        "SELECT state, paused_until, backoff_until, workspace_id FROM followers WHERE id = ?1",
-        [follower_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+/// Reviews that may still start in this hour under `cap`: over all
+/// workspaces, or for the followers of one.
+pub fn budget_left(
+    conn: &Connection,
+    workspace: Option<&str>,
+    cap: i64,
+    now: i64,
+) -> rusqlite::Result<i64> {
+    let started: i64 = conn.query_row(
+        "SELECT count(*) FROM reviews r LEFT JOIN followers f ON f.id = r.follower_id
+         WHERE r.started_at > ?1 AND r.outcome != 'skipped'
+           AND (?2 IS NULL OR f.workspace_id = ?2)",
+        params![now - HOUR_MS, workspace],
+        |row| row.get(0),
     )?;
-    let global = room_at(conn, None, GLOBAL_REVIEWS_PER_HOUR, now)?;
+    Ok((cap - started).max(0))
+}
+
+/// When the follower's next review after a turn may start, and the gate that
+/// holds it until then. [`UNTIL_RESUMED`] when it waits to be resumed.
+pub fn next_eligible(
+    conn: &Connection,
+    follower_id: &str,
+    now: i64,
+    caps: &dyn Fn(&str) -> Caps,
+) -> rusqlite::Result<(i64, &'static str)> {
+    due_at(conn, follower_id, Kind::Stop, now, caps)
+}
+
+/// When the gates let this request run: now, or a later time, with the gate
+/// that holds it. A follower that waits to be resumed never lets it.
+fn due_at(
+    conn: &Connection,
+    follower_id: &str,
+    kind: Kind,
+    now: i64,
+    caps: &dyn Fn(&str) -> Caps,
+) -> rusqlite::Result<(i64, &'static str)> {
+    let (state, paused_until, backoff_until, workspace, wrong_streak): (
+        String,
+        Option<i64>,
+        Option<i64>,
+        String,
+        i64,
+    ) = conn.query_row(
+        "SELECT state, paused_until, backoff_until, workspace_id, wrong_streak
+         FROM followers WHERE id = ?1",
+        [follower_id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    let caps = caps(&workspace);
+    let global = room_at(conn, None, caps.global, now)?;
     // A review that someone asked for waits only for the global cap.
     if kind == Kind::Now {
-        return Ok(global);
+        return Ok((global, "budget"));
     }
     if state == "paused" && paused_until.is_none() {
-        return Ok(UNTIL_RESUMED);
+        return Ok((UNTIL_RESUMED, "paused"));
     }
-    let workspace = room_at(conn, Some(&workspace), WORKSPACE_REVIEWS_PER_HOUR, now)?;
+    let workspace = room_at(conn, Some(&workspace), caps.workspace, now)?;
+    // A slowed follower waits the gap after its last review.
+    let slowed = if wrong_streak >= caps.slowdown_after {
+        let last: Option<i64> = conn.query_row(
+            "SELECT max(started_at) FROM reviews WHERE follower_id = ?1 AND outcome != 'skipped'",
+            [follower_id],
+            |row| row.get(0),
+        )?;
+        last.map_or(now, |last| last + caps.slowdown_gap_ms)
+    } else {
+        now
+    };
     Ok([
-        global,
-        workspace,
-        paused_until.unwrap_or(now),
-        backoff_until.unwrap_or(now),
+        (global, "budget"),
+        (workspace, "budget"),
+        (paused_until.unwrap_or(now), "paused"),
+        (backoff_until.unwrap_or(now), "backoff"),
+        (slowed, "slowdown"),
     ]
     .into_iter()
-    .max()
-    .unwrap_or(now))
+    .max_by_key(|(at, _)| *at)
+    .unwrap_or((now, "budget")))
 }
 
 /// Takes the strongest due request that its gates let run. A request that a
 /// gate holds back waits in the queue until the gate opens: it is never
 /// dropped, and later triggers of its follower join it.
 pub fn claim(conn: &Connection, worker_pid: u32, now: i64) -> rusqlite::Result<Option<Claimed>> {
+    claim_with(conn, worker_pid, now, &|_| Caps::default())
+}
+
+/// [`claim`] with the caps of each workspace, by its ID.
+pub fn claim_with(
+    conn: &Connection,
+    worker_pid: u32,
+    now: i64,
+    caps: &dyn Fn(&str) -> Caps,
+) -> rusqlite::Result<Option<Claimed>> {
+    crate::follower::wake(conn, now)?;
     // A follower that was stopped or removed has nothing to review.
     conn.execute(
         "UPDATE requests SET state = 'skipped'
@@ -191,21 +331,57 @@ pub fn claim(conn: &Connection, worker_pid: u32, now: i64) -> rusqlite::Result<O
            (SELECT id FROM followers WHERE state IN ('active', 'paused'))",
         [],
     )?;
+    // A one-off waits only for the global cap, and comes first.
+    let oneoff: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT id, oneoff_json FROM requests
+             WHERE state = 'queued' AND follower_id IS NULL AND not_before <= ?1
+             ORDER BY created_at, id LIMIT 1",
+            [now],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, oneoff)) = oneoff {
+        let at = room_at(conn, None, caps("").global, now)?;
+        if at > now {
+            conn.execute(
+                "UPDATE requests SET not_before = ?2, held = 'budget' WHERE id = ?1",
+                params![id, at],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE requests SET state = 'running', claimed_by = ?2, claimed_at = ?3 WHERE id = ?1",
+                params![id, worker_pid, now],
+            )?;
+            return Ok(Some(Claimed {
+                id,
+                follower_id: None,
+                kind: Kind::Now,
+                oneoff,
+            }));
+        }
+    }
     let due: Vec<(String, String, String)> = conn
         .prepare(
-            "SELECT id, follower_id, kind FROM requests
-             WHERE state = 'queued' AND not_before <= ?1 AND follower_id IS NOT NULL
-             ORDER BY CASE kind WHEN 'now' THEN 0 WHEN 'stop' THEN 1 ELSE 2 END, created_at, id",
+            "SELECT r.id, r.follower_id, r.kind FROM requests r
+             JOIN followers f ON f.id = r.follower_id
+             WHERE r.state = 'queued' AND r.not_before <= ?1
+               -- One review at a time per host session, over all its followers.
+               AND NOT EXISTS (
+                 SELECT 1 FROM requests running JOIN followers other ON other.id = running.follower_id
+                 WHERE running.state = 'running' AND other.provider = f.provider
+                   AND other.session_id = f.session_id)
+             ORDER BY CASE r.kind WHEN 'now' THEN 0 WHEN 'stop' THEN 1 ELSE 2 END, r.created_at, r.id",
         )?
         .query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (id, follower_id, kind) in due {
         let kind = Kind::parse(&kind).unwrap_or(Kind::Stop);
-        let at = due_at(conn, &follower_id, kind, now)?;
+        let (at, held) = due_at(conn, &follower_id, kind, now, caps)?;
         if at > now {
             conn.execute(
-                "UPDATE requests SET not_before = ?2 WHERE id = ?1",
-                params![id, at],
+                "UPDATE requests SET not_before = ?2, held = ?3 WHERE id = ?1",
+                params![id, at, held],
             )?;
             continue;
         }
@@ -215,8 +391,9 @@ pub fn claim(conn: &Connection, worker_pid: u32, now: i64) -> rusqlite::Result<O
         )?;
         return Ok(Some(Claimed {
             id,
-            follower_id,
+            follower_id: Some(follower_id),
             kind,
+            oneoff: None,
         }));
     }
     Ok(None)
@@ -393,9 +570,12 @@ mod tests {
         assert_eq!(claim(conn, 7, 9).unwrap(), None);
         assert_eq!(next_due(conn).unwrap(), Some(10));
         let first = claim(conn, 7, 30).unwrap().unwrap();
-        assert_eq!((first.follower_id.as_str(), first.kind), ("g", Kind::Now));
+        assert_eq!(
+            (first.follower_id.as_deref(), first.kind),
+            (Some("g"), Kind::Now)
+        );
         let second = claim(conn, 7, 30).unwrap().unwrap();
-        assert_eq!(second.follower_id, "f");
+        assert_eq!(second.follower_id.as_deref(), Some("f"));
         assert_eq!(claim(conn, 7, 30).unwrap(), None);
         assert_eq!(next_due(conn).unwrap(), None);
         // The stopped follower's request was skipped, not run.
@@ -472,7 +652,10 @@ mod tests {
         enqueue(conn, "f", Kind::Stop, now, now).unwrap();
         enqueue(conn, "g", Kind::Stop, now, now).unwrap();
         // The other workspace runs; this one waits for the oldest to leave.
-        assert_eq!(claim(conn, 7, now).unwrap().unwrap().follower_id, "g");
+        assert_eq!(
+            claim(conn, 7, now).unwrap().unwrap().follower_id.as_deref(),
+            Some("g")
+        );
         assert_eq!(claim(conn, 7, now).unwrap(), None);
         let due = now + 10 * 60_000;
         let waiting: (String, i64) = conn
@@ -486,11 +669,35 @@ mod tests {
         // A later trigger joins the waiting request.
         assert!(!enqueue(conn, "f", Kind::Tools, now + 1, now + 1).unwrap());
         assert_eq!(claim(conn, 7, due - 1).unwrap(), None);
-        assert_eq!(claim(conn, 7, due).unwrap().unwrap().follower_id, "f");
+        let claimed = claim(conn, 7, due).unwrap().unwrap();
+        assert_eq!(claimed.follower_id.as_deref(), Some("f"));
+        finish(conn, &claimed.id, "done", "r").unwrap();
         // A review someone asked for does not wait for the workspace budget.
         reviews_at(conn, "f", [due]);
         enqueue(conn, "f", Kind::Now, due, due).unwrap();
         assert_eq!(claim(conn, 7, due).unwrap().unwrap().kind, Kind::Now);
+    }
+
+    #[test]
+    fn one_review_at_a_time_per_session() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        // A second follower of the same session.
+        conn.execute_batch(
+            "INSERT INTO followers (id, provider, session_id, workspace_id, focus, reviewer,
+               state, created_at, updated_at)
+             SELECT 'h', provider, session_id, workspace_id, 'writing', 'opposite', 'active', 1, 1
+             FROM followers WHERE id = 'f';",
+        )
+        .unwrap();
+        let now = 10 * HOUR_MS;
+        enqueue(conn, "f", Kind::Stop, now, now).unwrap();
+        enqueue(conn, "h", Kind::Stop, now, now).unwrap();
+        let first = claim(conn, 7, now).unwrap().unwrap();
+        assert_eq!(claim(conn, 7, now).unwrap(), None);
+        finish(conn, &first.id, "done", "r").unwrap();
+        let second = claim(conn, 7, now).unwrap().unwrap();
+        assert_ne!(first.follower_id, second.follower_id);
     }
 
     #[test]
@@ -549,6 +756,45 @@ mod tests {
         resumed(conn, "f", now + 5).unwrap();
         assert_eq!(next_due(conn).unwrap(), Some(now + 5));
         assert!(claim(conn, 7, now + 5).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_slowed_follower_skips_tool_triggers_and_waits_the_gap() {
+        let (_dir, db) = db();
+        let conn = db.conn();
+        conn.execute("UPDATE followers SET trigger_tools = 2, stagger_ms = 0", [])
+            .unwrap();
+        let three = |_: &str| 3;
+        assert_eq!(
+            enqueue_tools(conn, Provider::Claude, "s", 2, 10, &three).unwrap(),
+            1
+        );
+        conn.execute("DELETE FROM requests", []).unwrap();
+        conn.execute("UPDATE followers SET wrong_streak = 3", [])
+            .unwrap();
+        assert_eq!(
+            enqueue_tools(conn, Provider::Claude, "s", 5, 10, &three).unwrap(),
+            0
+        );
+        assert_eq!(requests(conn), []);
+
+        // A turn end waits 20 minutes after the last review.
+        let minute = 60 * 1000;
+        reviews_at(conn, "f", [1_000]);
+        enqueue_stop(conn, Provider::Claude, "s", 2_000).unwrap();
+        assert_eq!(claim(conn, 7, 2_000).unwrap(), None);
+        assert_eq!(
+            requests(conn),
+            [("stop".into(), "queued".into(), 1_000 + 20 * minute)]
+        );
+        assert!(claim(conn, 7, 1_000 + 20 * minute).unwrap().is_some());
+
+        // Below the count, the gap does not apply.
+        conn.execute("DELETE FROM requests", []).unwrap();
+        conn.execute("UPDATE followers SET wrong_streak = 2", [])
+            .unwrap();
+        enqueue_stop(conn, Provider::Claude, "s", 3_000).unwrap();
+        assert!(claim(conn, 7, 3_000).unwrap().is_some());
     }
 
     #[test]

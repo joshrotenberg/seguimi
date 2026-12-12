@@ -36,7 +36,7 @@ fn follow_binds_to_the_session_of_its_host_and_pins_the_repository() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "[seguimi] following: codex reviewer, general focus.\n"
+        "[seguimi] following: codex reviewer, general focus. seguimi unfollow to stop.\n"
     );
     let (session, focus, reviewer, state, commit, offset, key): (
         String,
@@ -90,7 +90,7 @@ fn follow_binds_to_the_session_of_its_host_and_pins_the_repository() {
     assert_eq!(start.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&start.stdout),
-        "[seguimi] following: codex reviewer, general focus.\n"
+        "[seguimi] following: codex reviewer, general focus. seguimi unfollow to stop.\n"
     );
 }
 
@@ -111,14 +111,19 @@ fn follow_says_what_is_missing() {
     let output = machine.seguimi(&["follow", "--session", "unknown"]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("no session unknown"));
 
-    // A session outside Git.
+    // A session outside Git follows its directory.
+    let notes = machine.dir.path().canonicalize().unwrap().join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
     let payload = machine
         .payload("claude-session-start")
-        .replace(machine.repo().to_str().unwrap(), "/");
+        .replace(machine.repo().to_str().unwrap(), notes.to_str().unwrap());
     assert_silent(&machine.hook(&payload));
     let output = machine.seguimi(&["follow"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("not in a Git repository"));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        machine.text("SELECT kind || ' ' || root FROM workspaces"),
+        format!("dir {}", notes.display())
+    );
 }
 
 #[test]
