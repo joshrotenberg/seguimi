@@ -44,6 +44,18 @@ Other lines: a reminder that an item is still open, an item that went stale, and
 is paused, backing off or over budget. In Claude Code, a reviewer with the stop gate on may block
 the end of a turn once while findings are open: fix or close them, then end the turn.
 
+## Feedback on the loop
+
+A line `[seguimi] feedback on: ...` means the user wants to hear when seguimi itself goes wrong.
+When that happens, tell them and suggest an issue in joshrotenberg/seguimi. File it only if they
+ask.
+
+- What counts: an item that is wrong or arrives late, a review that did not run after a turn, a
+  line you cannot act on, a setting that did not take effect.
+- What an issue carries: what happened and what you expected, the item id, the follower id from
+  `status`, and the build named in the line.
+- What does not count: an item you disagree with. Close it as `wrong` with a note.
+
 ## Settings
 
 Settings are in `~/.config/seguimi/config.toml` and in `.seguimi.toml` of a repository. `seguimi

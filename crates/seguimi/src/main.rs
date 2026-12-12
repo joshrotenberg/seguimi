@@ -2,6 +2,7 @@
 
 mod controls;
 mod doctor;
+mod feedback;
 mod follow;
 mod hook;
 mod items;
@@ -23,7 +24,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Parser)]
 #[command(
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SEGUIMI_BUILD_LABEL"), ")"),
+    version = feedback::BUILD,
     about
 )]
 struct Cli {

@@ -28,6 +28,7 @@ outside events.
 - Following by settings: globs for the user, a switch for a repository.
 - The fixed reviewer policy, redaction and withheld files of the previous build.
 - Old rows are deleted after a window set in the user's settings.
+- A setting, off by default, that asks the agent to report problems of the review loop itself.
 
 **Tools:** `follow`, `unfollow`, `pause`, `resume`, `review_now`, `status`, `items`, `item`, `close`,
 `scope`, `tag`.
@@ -41,7 +42,6 @@ outside events.
 | Not in | Note |
 | --- | --- |
 | The stop gate in Codex | Until Codex's stop-block output is tested. |
-| A setting for reports on the review loop itself | Issue 210. |
 | The live test matrix | The harness runs its first scenarios. |
 | Windows | |
 | Following across repositories, shared or remote state, severity | Non-goals in SPEC.md. |

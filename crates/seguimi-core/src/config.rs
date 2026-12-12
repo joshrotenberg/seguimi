@@ -138,6 +138,9 @@ pub struct Settings {
     pub retention_events_days: i64,
     /// Days the shadow copies of a workspace with no follower are kept.
     pub retention_shadows_days: i64,
+    /// A followed session is asked to report problems of the review loop.
+    /// User file only.
+    pub feedback: bool,
     /// What was wrong in the files, one line each.
     pub warnings: Vec<String>,
 }
@@ -177,6 +180,7 @@ impl Default for Settings {
             retention_requests_days: 7,
             retention_events_days: 30,
             retention_shadows_days: 30,
+            feedback: false,
             warnings: Vec::new(),
         }
     }
@@ -227,6 +231,7 @@ const KEYS: &[(&str, &str, Reach)] = &[
     ("retention", "requests_days", Reach::User),
     ("retention", "events_days", Reach::User),
     ("retention", "shadows_days", Reach::User),
+    ("feedback", "enabled", Reach::User),
 ];
 
 /// One file, read. A file that is missing is empty; one that is not TOML is a
@@ -395,6 +400,7 @@ fn apply(
         ("retention", "requests_days") => settings.retention_requests_days = int(value, 1, 3650)?,
         ("retention", "events_days") => settings.retention_events_days = int(value, 1, 3650)?,
         ("retention", "shadows_days") => settings.retention_shadows_days = int(value, 1, 3650)?,
+        ("feedback", "enabled") => settings.feedback = value.as_bool()?,
         _ => return None,
     }
     Some(())
